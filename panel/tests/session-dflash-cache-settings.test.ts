@@ -18,6 +18,7 @@ const { rows, db } = vi.hoisted(() => {
 vi.mock('../src/main/database', () => ({ db }))
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/tmp', isPackaged: false },
   powerSaveBlocker: { isStarted: () => false, start: () => 1, stop: () => undefined } }))
+import { addWeights } from './fixtures/dflash2Weights'
 import { SessionManager } from '../src/main/sessions'
 const dirs: string[] = []
 function bundle(modelType: string, maxNew = 4096): string {
@@ -34,11 +35,34 @@ beforeEach(() => { rows.length = 0 })
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 describe('DFlash2 session SSD launch wiring', () => {
+  it.each([
+    [true, false, true, false], [true, true, true, true],
+    [true, false, false, true], [false, false, false, false],
+  ])('launches the Lyber DFly2 cache choices (%s, %s, %s)', async (prefix, copy, ssd, ram) => {
+    const manager = new SessionManager()
+    const modelPath = bundle('lyber_hy4_text')
+    mkdirSync(join(modelPath, 'dfly2'))
+    writeFileSync(join(modelPath, 'dfly2', 'config.json'), JSON.stringify({ model_type: 'hy4_dfly2' }))
+    writeFileSync(join(modelPath, 'dfly2', 'model.safetensors'), 'sidecar')
+    const row = await manager.createSession(modelPath, { port: 8123, enablePrefixCache: prefix,
+      usePagedCache: copy, enableBlockDiskCache: ssd, cacheMemoryPercent: 12 })
+    const command = args(manager, row)
+    expect(command).toContain('--no-continuous-batching')
+    expect(command[command.indexOf('--dfly2-verify') + 1]).toBe('exact')
+    expect(command).toContain('--text-only')
+    expect(command).not.toContain('--is-mllm')
+    expect(command.includes('--disable-prefix-cache')).toBe(!prefix)
+    expect(command.includes('--enable-block-disk-cache')).toBe(ssd)
+    expect(command.includes('--cache-memory-percent')).toBe(ram)
+    expect(command).toContain('--no-paged-cache')
+    expect(command.includes('--cache-memory-mb')).toBe(!ram)
+  })
   it.each(['qwen3_5', 'glm5_next'])('preserves the native SSD settings for %s with a bundled drafter', async family => {
     const manager = new SessionManager()
     const modelPath = bundle(family)
     mkdirSync(join(modelPath, 'dflash2'))
     writeFileSync(join(modelPath, 'dflash2', 'config.json'), JSON.stringify({ architectures: ['DFlash2DraftModel'] }))
+    addWeights(modelPath, 'dflash2')
     const row = await manager.createSession(modelPath, { port: 8123,
       enableBlockDiskCache: true, blockDiskCacheDir: '/private/test-native-ssd', blockDiskCacheMaxPercent: 7 })
     const command = args(manager, row)

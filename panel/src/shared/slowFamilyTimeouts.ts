@@ -50,6 +50,7 @@ export const SLOW_FAMILY_TIMEOUTS: Readonly<Record<string, number>> = Object.fre
   openpangu_v2: SLOW_FAMILY_TIMEOUT_SECONDS,
   ernie5_5: SLOW_FAMILY_TIMEOUT_SECONDS,
   'hy4-flash': SLOW_FAMILY_TIMEOUT_SECONDS,
+  'lyber-hy4': SLOW_FAMILY_TIMEOUT_SECONDS,
   'qwen3.5': SLOW_FAMILY_TIMEOUT_SECONDS,
   'qwen3.5-moe': SLOW_FAMILY_TIMEOUT_SECONDS,
   'qwen3-next': SLOW_FAMILY_TIMEOUT_SECONDS,

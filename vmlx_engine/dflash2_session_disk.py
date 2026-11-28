@@ -280,7 +280,7 @@ def _assemble_kv(pieces: list, step: int):
 
     n = sum(int(p.shape[2]) for p in pieces)
     pad = (-n) % step if step > 0 else 0
-    if pad == 0 and step > 0:
+    if pad == 0 and step > 1:
         pad = step
     parts = list(pieces)
     if pad:
@@ -609,6 +609,9 @@ class DFlash2SessionSSD:
 
         while True:
             item = self._q.get()
+            if item is None:
+                self._q.task_done()
+                return
             sig, arrays, meta, receipt = item[:4]
             parent_receipt = item[4] if len(item) > 4 else None
             del item
@@ -686,13 +689,22 @@ class DFlash2SessionSSD:
         """Settle every queued write (tests and shutdown paths)."""
         self._q.join()
 
+    def close(self) -> None:
+        """Drain the writer and release its pool lease after the owner stops serving."""
+        self._q.put(None)
+        self._worker.join()
+        self.store.close()
+
     # ---- read ----------------------------------------------------------------
     def take_matching(self, prompt: list[int], *, im_start_id: Optional[int], eos_ids: Iterable[int],
-                      make_target: Callable[[], list], make_draft: Callable[[], list], every: int = 0) -> Optional[dict]:
+                      make_target: Callable[[], list], make_draft: Callable[[], list], every: int = 0,
+                      extra_cuts: Iterable[int] = ()) -> Optional[dict]:
         import mlx.core as mx
 
         t0 = time.perf_counter()
-        for cut in candidate_cuts(prompt, im_start_id, eos_ids, every):
+        cuts = set(candidate_cuts(prompt, im_start_id, eos_ids, every))
+        cuts.update(c for c in extra_cuts if 0 < c < len(prompt))
+        for cut in sorted(cuts, reverse=True):
             prefix = prompt[:cut]
             loaded = self.store.load(signature_for(prefix), lambda p: mx.load(str(p), return_metadata=True))
             if loaded is None:

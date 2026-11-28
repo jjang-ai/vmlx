@@ -706,6 +706,9 @@ class SimpleEngine(BaseEngine):
         glm_runtime = sys.modules.get("vmlx_engine.glm_dflash2")
         if glm_runtime is not None:
             await self._run_model_call(glm_runtime.shutdown_runtime)
+        cache = getattr(self._model, "_hy4_prefix_cache", None)
+        if getattr(cache, "ssd", None) is not None:
+            await self._run_model_call(cache.ssd.close)
         self._model = None
         self._loaded = False
         try:
@@ -749,6 +752,10 @@ class SimpleEngine(BaseEngine):
             return False
         lane = getattr(self._model, "dflash2_text_lane", None)
         return bool(lane(kwargs)) if callable(lane) else False
+
+    def _llm_lyber_lane(self, kwargs: dict) -> bool:
+        lane = getattr(self._model, "lyber_hy4_text_lane", None)
+        return not self._is_mllm and callable(lane) and lane(kwargs)
 
     async def _drain(self, stream) -> GenerationOutput:
         """Non-stream result of a streamed DFlash2 generation: it publishes the terminal and fences the session-cache
@@ -798,7 +805,7 @@ class SimpleEngine(BaseEngine):
         _gpu_keepalive_touch()  # GPU idle wake penalty after >=1.5 s (utils/gpu_keepalive.py)
         if not self._loaded:
             await self.start()
-        if self._llm_dflash2_lane(kwargs):
+        if self._llm_dflash2_lane(kwargs) or self._llm_lyber_lane(kwargs):
             # Same route as streaming: DFlash2 decode, session cache, published terminal.
             return await self._drain(self.stream_generate(
                 prompt=prompt, max_tokens=max_tokens, temperature=temperature, top_p=top_p, stop=stop, **kwargs,
@@ -806,7 +813,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled()):
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
         request_seed = kwargs.pop("seed", None)
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
@@ -888,7 +895,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled()):
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
         request_seed = kwargs.pop("seed", None)
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
@@ -915,6 +922,9 @@ class SimpleEngine(BaseEngine):
             cancel_event = threading.Event()
             if request_id:
                 self._cancel_events[request_id] = cancel_event
+            if self._llm_lyber_lane(kwargs):
+                self._hy4_tool_stop = threading.Event()
+                kwargs["_hy4_tool_stop"] = self._hy4_tool_stop
             stream_iter = None
 
             try:
@@ -1063,6 +1073,7 @@ class SimpleEngine(BaseEngine):
                         await self._run_model_call(close)
                 finally:
                     self._current_request_id = None
+                    self._hy4_tool_stop = None
                     if request_id and self._cancel_events.get(request_id) is cancel_event:
                         del self._cancel_events[request_id]
 
@@ -1103,7 +1114,7 @@ class SimpleEngine(BaseEngine):
         # re-prefill every turn). Drain stream_chat() instead, so streamed
         # and non-streamed requests take the same route (MLLM.stream_chat
         # still sends audio and unsupported media to the native VLM path).
-        if self._llm_dflash2_lane(kwargs):
+        if self._llm_dflash2_lane(kwargs) or self._llm_lyber_lane(kwargs):
             return await self._drain(self.stream_chat(
                 messages=messages, max_tokens=max_tokens, temperature=temperature, top_p=top_p, tools=tools,
                 images=images, videos=videos, **kwargs,
@@ -1138,7 +1149,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled()):
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
 
         # Convert tools for template if provided
@@ -1373,7 +1384,7 @@ class SimpleEngine(BaseEngine):
         # The MLLM wrapper owns media and speculative RAM/SSD prefix caches.
         # Translate the server's request-local bypass to its cache contract;
         # ordinary LLM wrappers must not receive the internal routing kwarg.
-        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled()):
+        if kwargs.pop("_bypass_prefix_cache", False) and (self._is_mllm or _dflash2_enabled() or self._llm_lyber_lane(kwargs)):
             kwargs["use_cache"] = False
 
         # Convert tools for template
@@ -1691,6 +1702,10 @@ class SimpleEngine(BaseEngine):
         # A parser can recognize the tool in the final content delta before
         # its SSD fence settles. Let the server drain that existing terminal
         # instead of aborting and bypassing the write receipt.
+        event = getattr(self, "_hy4_tool_stop", None)
+        if event is not None and request_id == self._current_request_id:
+            event.set()
+            return True
         pending = getattr(self, "_pending_terminal_request_id", None)
         return pending is not None and pending == request_id
 
@@ -1730,6 +1745,17 @@ class SimpleEngine(BaseEngine):
             ],
         }
 
+    async def clear_lyber_prefix_cache(self, include_ssd):
+        if getattr(self._model, "_hy4_prefix_cache", None) is None:
+            return False
+        async with self._generation_lock:
+            cache = getattr(self._model, "_hy4_prefix_cache", None)
+            if cache is None:
+                return False
+            await self._await_prior_terminal_persistence(include_background=True)
+            await self._run_model_call(cache.clear_tiers, include_ssd)
+            return True
+
     async def clear_native_media_cache(self) -> bool:
         """Clear direct VLM prefix state without racing a model request."""
         async with self._generation_lock:
@@ -1744,7 +1770,10 @@ class SimpleEngine(BaseEngine):
             return True
 
     def get_cache_stats(self) -> dict[str, Any] | None:
-        """Get cache statistics (for MLLM models)."""
+        """Get native session cache statistics."""
+        cache = getattr(self._model, "_hy4_prefix_cache", None)
+        if cache is not None:
+            return {"lyber_hy4": cache.stats()}
         if self._is_mllm and self._model is not None:
             return self._model.get_cache_stats()
         return None

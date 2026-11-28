@@ -163,6 +163,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -252,6 +253,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -384,7 +386,7 @@ export function buildCommandPreview(
   if (!dsv4Active && completionBatchSize != null) parts.push('--completion-batch-size', completionBatchSize.toString())
 
   if (isVLM) parts.push('--is-mllm')
-  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !omniBackendActive && detected?.isMultimodal && (userForceTextOnly || detected?.forceTextOnly)) {
+  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !omniBackendActive && (detected?.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected?.forceTextOnly)) {
     // Model autodetects as VL but must run TEXT-ONLY (user Force-Off, or a family
     // whose VL runtime path isn't wired). Mirrors buildArgs: --text-only forces
     // is_mllm_model->False so the engine doesn't re-autodetect VL from config.json.
@@ -432,6 +434,7 @@ export function buildCommandPreview(
   const cacheLaunch = buildCacheLaunchArgs({
     // DSpark's multi-turn session tier is native speculative state like DFlash2's: it keeps the SSD settings.
     nativeSpeculativeCache: dflash2Speculative || dsparkSingleRequest,
+    nativeRamCache: dsparkSingleRequest && detectedFamily === 'lyber-hy4',
     continuousBatching: cacheStackActive,
     enablePrefixCache: config.enablePrefixCache !== false,
     usePagedCache: !exactTypedPromptDiskCache && config.usePagedCache === true,
@@ -527,6 +530,9 @@ export function buildCommandPreview(
   }
   if (bundledDspark) {
     parts.push('--dspark', dsparkOverridden ? 'off' : dsparkChoice === undefined ? 'auto' : dsparkActive ? 'on' : 'off')
+    if (dsparkSingleRequest && detectedFamily === 'lyber-hy4') {
+      parts.push('--dfly2-verify', config.dfly2FastVerify ? 'fast' : 'exact')
+    }
   }
   if (compatibleExternalSpeculative) {
     parts.push('--speculative-model', effectiveSpeculativeModel)

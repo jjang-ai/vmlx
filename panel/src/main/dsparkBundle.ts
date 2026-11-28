@@ -122,7 +122,7 @@ export function bundledDsparkMethod(modelPath: string | undefined | null): 'dfly
   if (!findBundledDsparkDrafter(modelPath)) return null
   const root = String(modelPath || '').trim()
   const modelType = root ? bundleModelType(root) || '' : ''
-  return modelType === 'hy_v4_flash' ? 'dfly2' : 'dspark'
+  return modelType === 'hy_v4_flash' || modelType === 'lyber_hy4_text' ? 'dfly2' : 'dspark'
 }
 
 function findErnieDraft(root: string, cfg: any): string | null {
@@ -176,6 +176,10 @@ export function findBundledDsparkDrafter(modelPath: string | undefined | null): 
   if (modelType && DSPARK_DSV41_MODEL_TYPES.has(modelType)) return findDsv41Draft(root, cfg)
   if (modelType === 'ernie5_5_moe') return findErnieDraft(root, cfg)
   if (modelType === 'hy_v4_flash') return findHy4Draft(root, cfg)
+  if (modelType === 'lyber_hy4_text') {
+    const dir = resolve(root, 'dfly2')
+    return bundleConfig(dir)?.model_type === 'hy4_dfly2' && existsSync(join(dir, 'model.safetensors')) ? dir : null
+  }
   if (!modelType || !(DSPARK_SINGLE_REQUEST_MODEL_TYPES.has(modelType) || DSPARK_TEXT_LANE_MODEL_TYPES.has(modelType))) return null
   let spec: any = {}
   try {

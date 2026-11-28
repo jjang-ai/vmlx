@@ -526,6 +526,7 @@ registerFamily('ling', { cacheType: 'hybrid', toolParser: 'deepseek', supportsTh
 // toggle into Hy3's effort field before render.
 registerFamily('hy3', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'qwen3', enableAutoToolChoice: true, description: 'Tencent Hy3-preview', priority: 4 })
 registerFamily('hy4-flash', { cacheType: 'kv', cacheSubtype: 'hy4_hybrid_dsa_swa', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Hy4-flash (Engram + IndexPool DSA/SWA MLA + DFly2)', priority: 4 })
+registerFamily('lyber-hy4', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, description: 'Lyber HY4 770B MXFP4 (Gated MLA + 256-expert MoE + DFly2)', priority: 4 })
 
 // StepFun
 registerFamily('step-vl', { cacheType: 'kv', toolParser: 'step3p5', reasoningParser: 'qwen3', enableAutoToolChoice: true, isMultimodal: true, description: 'StepFun Step-1V Vision-Language', priority: 3 })
@@ -665,6 +666,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   // ── Tencent Hy3 / Hy4-flash ──
   'hy_v3': 'hy3',
   'hy_v4_flash': 'hy4-flash',
+  'lyber_hy4_text': 'lyber-hy4',
   // ── GLM family ──
   'chatglm': 'glm4',
   'glm_moe_dsa': 'glm5',
@@ -1674,6 +1676,11 @@ function applyConfigMetadataOverrides(
   parsedConfig: any,
 ): DetectedConfig {
   const next = { ...detected }
+  if (parsedConfig?.model_type === 'lyber_hy4_text') {
+    next.isMultimodal = false
+    next.forceTextOnly = true
+    next.runtimeModalities = ['text']
+  }
   const isQwen36 = next.family === 'qwen3.5' || next.family === 'qwen3.5-moe'
   if (isQwen36 && configDeclaresLinearAttention(parsedConfig)) {
     next.cacheType = 'hybrid'

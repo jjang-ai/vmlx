@@ -36,6 +36,7 @@ _SLOW_FAMILY_TIMEOUTS = {
     "openpangu_v2": 900,
     "ernie5_5": 900,
     "hy_v4_flash": 900,
+    "lyber_hy4": 900,
     # Hybrid SSM+attention families chunk their prefill, so a long prompt takes
     # minutes before the first token. FOUND LIVE IN THE APP, not by API testing:
     # a 101,502-token prompt to Qwen3.6-27B rendered "Message failed — Request
@@ -1416,6 +1417,7 @@ def serve_command(args):
 
     logger = logging.getLogger(__name__)
     _is_image = _is_image_serve_request(args)
+    _is_lyber_dfly = False
 
     # Engine-owned lifecycle progress: one generation per serve attempt. The
     # panel reads the mirrored LOADPROGRESS stdout lines during cold start
@@ -1491,6 +1493,18 @@ def serve_command(args):
                     getattr(args, "tool_call_parser", None) or "ernie(auto)",
                     getattr(args, "reasoning_parser", None) or "ernie(auto)",
                 )
+            elif _op_c.get("model_type") == "lyber_hy4_text":
+                # The conversion keeps the source tokenizer's media IDs but
+                # ships only text weights, including when the draft is off.
+                args.is_mllm = False
+                args.force_text_only = server._force_text_only = True
+                _is_lyber_dfly = (
+                    getattr(args, "dspark", "auto") != "off"
+                    and not getattr(args, "speculative_model", None)
+                    and _op_os.path.isfile(_op_os.path.join(args.model, "dfly2", "model.safetensors"))
+                )
+                if _is_lyber_dfly:
+                    args.continuous_batching = False
             elif str(_op_c.get("model_type", "")).lower() == "hy_v4_flash":
                 from .models.hy_v4_flash.cache import register_hy4_cache_class
                 register_hy4_cache_class()
@@ -3091,12 +3105,19 @@ def serve_command(args):
             ignored.append(f"--kv-cache-quantization {args.kv_cache_quantization}")
         if args.use_paged_cache:
             ignored.append("--use-paged-cache")
-        if args.enable_prefix_cache and not args.disable_prefix_cache:
+        if args.enable_prefix_cache and not args.disable_prefix_cache and not _is_lyber_dfly:
             ignored.append("--enable-prefix-cache")
         if ignored:
             print(f"  NOTE: These settings require --continuous-batching and will be ignored: {', '.join(ignored)}")
 
     export_dspark_choice(args)
+    if _is_lyber_dfly:
+        if args.dfly2_verify:
+            os.environ["VMLX_DSPARK_VERIFY"] = args.dfly2_verify
+        from .models.lyber_hy4.runtime import configure_cache
+
+        configure_cache(args, ssd_enabled=_block_disk_explicit is not False,
+                        disk_bytes=int(resolve_block_disk_cache_max_gb(args) * 1024**3))
     # DSpark (a drafter shipped inside the bundle, loaded with the model): its multi-turn session tier lives in the
     # same managed SSD pool and budget as the block cache; off with --disable-block-disk-cache (dspark/session.py).
     try:
@@ -4703,6 +4724,11 @@ Examples:
         default=False,
         help="Ignore a DFlash2 drafter shipped inside the model bundle "
              "(<bundle>/dflash2) and use the bundle's native MTP instead.",
+    )
+    serve_parser.add_argument(
+        "--dfly2-verify", choices=("exact", "fast"),
+        help="Lyber HY4 DFly2 verifier: exact checks one target row at a time (default); "
+             "fast verifies a block at once and can change greedy tokens.",
     )
     serve_parser.add_argument(
         "--dspark",

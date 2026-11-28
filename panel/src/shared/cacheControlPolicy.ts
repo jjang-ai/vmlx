@@ -15,6 +15,8 @@ export interface CacheControlState {
   continuousBatching: boolean
   /** DFlash2 / DSpark single-request lanes own an SSD store independently of the batched prefix stack. */
   nativeSpeculativeCache?: boolean
+  /** Lyber DFly2 supports retained prefixes on the single-request lane. */
+  nativeRamCache?: boolean
   enablePrefixCache: boolean
   usePagedCache: boolean
   enableDiskCache: boolean
@@ -58,7 +60,7 @@ export interface SimpleCacheTierState {
 }
 
 function batchedPrefixActive(state: CacheControlState): boolean {
-  return !!state.continuousBatching && !!state.enablePrefixCache
+  return (!!state.continuousBatching || !!state.nativeRamCache) && !!state.enablePrefixCache
 }
 
 /**
@@ -70,7 +72,7 @@ function batchedPrefixActive(state: CacheControlState): boolean {
  *   both off = Prefix Cache off (no reuse)
  */
 export function resolveSimpleCacheTier(state: CacheControlState, lane: SimpleCacheLane = {}): SimpleCacheTierState {
-  if (state.nativeSpeculativeCache) {
+  if (state.nativeSpeculativeCache && !state.nativeRamCache) {
     const ssdOn = !!state.enableBlockDiskCache
     return { ssdOn, ramOn: false, ramAvailable: false, tier: ssdOn ? 'ssd' : 'off' }
   }
@@ -83,12 +85,12 @@ export function resolveSimpleCacheTier(state: CacheControlState, lane: SimpleCac
   const ssdOn = prefix && !!state.enableBlockDiskCache
   const ramOn = prefix && (!ssdOn || !!state.usePagedCache)
   const tier: SimpleCacheTier = !prefix ? 'off' : ssdOn ? (ramOn ? 'ram-ssd' : 'ssd') : 'ram'
-  return { ssdOn, ramOn, ramAvailable: !!state.continuousBatching, tier }
+  return { ssdOn, ramOn, ramAvailable: !!state.continuousBatching || !!state.nativeRamCache, tier }
 }
 
 export function resolveCacheLaunchPolicy(state: CacheControlState): CacheLaunchPolicy {
   const prefixEnabled = batchedPrefixActive(state)
-  const enableBlockDiskCache = !!state.enableBlockDiskCache && (prefixEnabled || !!state.nativeSpeculativeCache)
+  const enableBlockDiskCache = !!state.enableBlockDiskCache && (prefixEnabled || (!!state.nativeSpeculativeCache && !state.nativeRamCache))
   // Paged RAM blocks only ever come from the user's own RAM choice, and only in front of the block store. Neither a
   // per-family registry capability nor an architecture "requires paged" claim may turn it on -- both once did, which
   // is how 18 families ended up launching with --use-paged-cache nobody asked for.
@@ -96,8 +98,8 @@ export function resolveCacheLaunchPolicy(state: CacheControlState): CacheLaunchP
   const enableLegacyDiskCache = !!state.enableDiskCache && prefixEnabled && !enableBlockDiskCache
   const ramCacheActive =
     prefixEnabled &&
-    !state.nativeSpeculativeCache &&
-    (effectiveUsePagedCache || (!enableBlockDiskCache && !enableLegacyDiskCache))
+    (!state.nativeSpeculativeCache || !!state.nativeRamCache) &&
+    (effectiveUsePagedCache || (!!state.nativeRamCache && !!state.usePagedCache) || (!enableBlockDiskCache && !enableLegacyDiskCache))
 
   return {
     prefixCacheOff: !prefixEnabled,
@@ -114,7 +116,7 @@ export function cacheControlUpdatesForSsdToggle(
   state: CacheControlState,
   lane: SimpleCacheLane = {},
 ): CacheControlUpdate[] {
-  if (state.nativeSpeculativeCache) return [['enableBlockDiskCache', enabled]]
+  if (state.nativeSpeculativeCache && !state.nativeRamCache) return [['enableBlockDiskCache', enabled]]
   const current = resolveSimpleCacheTier(state, lane)
   if (lane.exactTypedPromptDiskCache) {
     if (enabled) {
@@ -152,7 +154,7 @@ export function cacheControlUpdatesForRamToggle(
   state: CacheControlState,
   lane: SimpleCacheLane = {},
 ): CacheControlUpdate[] {
-  if (state.nativeSpeculativeCache) return []
+  if (state.nativeSpeculativeCache && !state.nativeRamCache) return []
   const current = resolveSimpleCacheTier(state, lane)
   if (enabled) {
     if (current.ssdOn && lane.exactTypedPromptDiskCache) return []
