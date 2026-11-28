@@ -971,6 +971,9 @@ function numericArgValue(args: string[], flag: string): number | null {
 }
 
 function pagedCacheCapacityLogLine(args: string[]): string | null {
+  // HY4 retains native turn snapshots. Its cache stats report the live RAM
+  // budget and SSD counters without a paged block index.
+  if (args.includes('--dfly2-verify')) return null
   const pagedActive = args.includes('--use-paged-cache')
   const blockDiskActive = args.includes('--enable-block-disk-cache')
   if (!pagedActive && !blockDiskActive) return null

@@ -2132,7 +2132,7 @@ function resolveJangMultimodal(jangCfg: any, parsedConfig: any, modelPath: strin
  * treated as "does not honour it", or a control would be hidden on missing
  * data rather than on evidence.
  */
-function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
+function bundleReadsEnableThinking(modelPath: string, modelType: string): boolean | undefined {
   let sawTemplate = false
   for (const name of ['chat_template.jinja', 'tokenizer_config.json']) {
     const file = join(modelPath, name)
@@ -2141,6 +2141,9 @@ function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
       const text = readFileSync(file, 'utf-8')
       sawTemplate = true
       if (text.includes('enable_thinking')) return true
+      // HY4 translates the boolean into the template's high/no_think effort.
+      if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash')
+          && text.includes('reasoning_effort') && text.includes('no_think')) return true
     } catch {
       // unreadable file tells us nothing; fall through to "unknown"
     }
@@ -2255,7 +2258,7 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
             // (no template on disk) keeps the registry value — a control must
             // be hidden on evidence, never on missing data.
             {
-              const readsIt = bundleReadsEnableThinking(modelPath)
+              const readsIt = bundleReadsEnableThinking(modelPath, modelType)
               if (familyName === 'minimax_m3') {
                 // The server maps the public boolean to M3's native
                 // enabled/disabled thinking_mode, including VL preprocessing.
