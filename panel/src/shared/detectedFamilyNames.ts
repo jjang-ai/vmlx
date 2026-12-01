@@ -47,6 +47,7 @@ const ENGINE_FAMILY_TO_REGISTRY: Readonly<Record<string, string>> = Object.freez
   glm5_next: 'glm5-next',
   glm5_next_text: 'glm5-next',
   hy_v4_flash: 'hy4-flash',
+  lyber_hy4: 'lyber-hy4',
 })
 
 export function normalizeDetectedFamilyName(family?: string): string | undefined {

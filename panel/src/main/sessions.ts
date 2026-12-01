@@ -595,6 +595,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -684,6 +685,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--speculative-model',
   '--no-bundled-dflash2',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',
@@ -969,6 +971,9 @@ function numericArgValue(args: string[], flag: string): number | null {
 }
 
 function pagedCacheCapacityLogLine(args: string[]): string | null {
+  // HY4 retains native turn snapshots. Its cache stats report the live RAM
+  // budget and SSD counters without a paged block index.
+  if (args.includes('--dfly2-verify')) return null
   const pagedActive = args.includes('--use-paged-cache')
   const blockDiskActive = args.includes('--enable-block-disk-cache')
   if (!pagedActive && !blockDiskActive) return null
@@ -3889,7 +3894,7 @@ export class SessionManager extends EventEmitter {
     'maxTokens', 'maxContextLength', 'mcpConfig',
     'mcpEnabledServers', 'mcpDisabledServers', 'mcpEnabledTools', 'mcpDisabledTools',
     'servedModelName',
-    'speculativeModel', 'numDraftTokens', 'useBundledDflash2', 'useBundledDspark', 'smelt', 'smeltExperts',
+    'speculativeModel', 'numDraftTokens', 'useBundledDflash2', 'useBundledDspark', 'dfly2FastVerify', 'smelt', 'smeltExperts',
     'nativeMtpMode', 'lilicorrMode',
     'omniBackend',
     'flashMoe', 'flashMoeSlotBank', 'flashMoePrefetch', 'flashMoeIoSplit',
@@ -5250,7 +5255,7 @@ export class SessionManager extends EventEmitter {
           : false
     if (isVLM) {
       args.push('--is-mllm')
-    } else if (!dsv4Active && !effectiveSmelt && !m3VlRoute && !omniBackendActive && detected.isMultimodal && (userForceTextOnly || detected.forceTextOnly)) {
+    } else if (!dsv4Active && !effectiveSmelt && !m3VlRoute && !omniBackendActive && (detected.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected.forceTextOnly)) {
       // Model autodetects as VL but must run TEXT-ONLY (user Force-Off, or a family
       // whose VL runtime path isn't wired). Omitting --is-mllm is NOT enough — the
       // engine re-autodetects VL from config.json. --text-only forces is_mllm_model->False.
@@ -5377,6 +5382,7 @@ export class SessionManager extends EventEmitter {
     const cacheLaunch = buildCacheLaunchArgs({
       // DSpark's multi-turn session tier is native speculative state like DFlash2's: it keeps the SSD settings.
       nativeSpeculativeCache: dflash2Speculative || dsparkSingleRequest,
+      nativeRamCache: dsparkSingleRequest && detectedFamily === 'lyber-hy4',
       continuousBatching: cacheStackActive,
       enablePrefixCache: config.enablePrefixCache !== false,
       // The user's "Keep a RAM copy" (RAM + SSD); the shared builder honours it only with Block Disk Cache, never
@@ -5547,6 +5553,9 @@ export class SessionManager extends EventEmitter {
       // The user's choice when set; otherwise auto (the engine uses a shipped drafter), which is what the lane above
       // followed.
       args.push('--dspark', dsparkOverridden ? 'off' : dsparkChoice === undefined ? 'auto' : dsparkActive ? 'on' : 'off')
+      if (dsparkSingleRequest && detectedFamily === 'lyber-hy4') {
+        args.push('--dfly2-verify', (config as any).dfly2FastVerify ? 'fast' : 'exact')
+      }
       if (dsparkActive) {
         const draftLabel = bundledDsparkMethod(config.modelPath) === 'dfly2' ? 'DFly2' : 'DSpark'
         console.log(`[SESSION] Using the ${draftLabel} drafter bundled with the model: ${bundledDsparkDrafter}`)

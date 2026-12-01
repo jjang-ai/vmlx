@@ -130,6 +130,11 @@ class MLXLanguageModel:
                     f"setting eos_token to {model_config.eos_tokens[0]}"
                 )
 
+            if model_config.family_name == "lyber_hy4":
+                from .lyber_hy4.runtime import ensure_wired_limit
+
+                ensure_wired_limit()
+
             self.model, self.tokenizer = load_model_with_fallback(
                 self.model_name,
                 tokenizer_config=tokenizer_config,
@@ -219,6 +224,10 @@ class MLXLanguageModel:
 
             self._install_dflash2_lane_matmul()
             self._prewarm_dflash2()
+            if model_config.family_name == "lyber_hy4":
+                from .lyber_hy4.runtime import attach_lyber_hy4_runtime
+
+                attach_lyber_hy4_runtime(self)
             self._loaded = True
             logger.info(f"Model loaded successfully: {self.model_name}")
 
@@ -294,6 +303,22 @@ class MLXLanguageModel:
             for name in ("prompt_tokens", "completion_tokens", "cached_tokens", "cache_detail", "prefill_usage", "persistence_future", "spec_stats"):
                 setattr(out, name, getattr(last, name, None))
             return out
+
+        if self.lyber_hy4_text_lane(kwargs):
+            from .lyber_hy4.runtime import generate_lyber_hy4
+
+            return generate_lyber_hy4(
+                self,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                stop=stop,
+                top_k=top_k,
+                min_p=min_p,
+                **kwargs,
+            )
 
         want_logprobs = bool(kwargs.pop("logprobs", False))
         top_logprobs = int(kwargs.pop("top_logprobs", 0) or 0)
@@ -486,6 +511,13 @@ class MLXLanguageModel:
         except Exception as exc:  # noqa: BLE001 - advisory, the first request does the same work
             logger.warning("DFlash2 prewarm skipped: %s", exc)
 
+    def lyber_hy4_text_lane(self, kwargs: dict | None = None) -> bool:
+        """True when this request decodes on the native Lyber HY4 DFly2 V2 speculative lane."""
+        if getattr(self, "_hy4_drafter", None) is None:
+            return False
+        kw = kwargs or {}
+        return not bool(kw.get("logprobs"))
+
     def dflash2_text_lane(self, kwargs: dict | None = None) -> bool:
         """True when this request decodes on the DFlash2 text lane (a text-only target with a bundled DFlash2 drafter).
 
@@ -582,6 +614,23 @@ class MLXLanguageModel:
         # A text-only target with a DFlash2 drafter runs the same lane the VLM wrapper uses; the generic adaptive path cannot drive this drafter.
         if self.dflash2_text_lane(kwargs):
             yield from self._stream_dflash2(prompt, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, stop, kwargs)
+            return
+
+        if self.lyber_hy4_text_lane(kwargs):
+            from .lyber_hy4.runtime import stream_lyber_hy4_generate
+
+            yield from stream_lyber_hy4_generate(
+                self,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                stop=stop,
+                top_k=top_k,
+                min_p=min_p,
+                **kwargs,
+            )
             return
 
         from mlx_lm import stream_generate

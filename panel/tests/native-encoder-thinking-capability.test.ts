@@ -42,6 +42,11 @@ describe('native encoder thinking capability', () => {
   it('keeps DSV4.1 without its encoder on template evidence', () => {
     expect(detectModelConfigFromDir(bundle('deepseek_v41', {})).honorsEnableThinking).toBe(false)
   })
+  it.each(['lyber_hy4_text', 'hy_v4_flash'])('exposes the translated thinking toggle for %s', modelType => {
+    const template = "{% if reasoning_effort != 'no_think' %}think{% endif %}"
+    expect(detectModelConfigFromDir(bundle(modelType, {}, template)).honorsEnableThinking).toBe(true)
+    expect(detectModelConfigFromDir(bundle(modelType, {}, '{{ messages }}')).honorsEnableThinking).toBe(false)
+  })
   it('preserves genuine template support', () => {
     expect(detectModelConfigFromDir(bundle('qwen2', { chat_template: '{% if enable_thinking %}think{% endif %}' })).honorsEnableThinking).toBe(true)
   })

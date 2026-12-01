@@ -84,6 +84,7 @@ export interface SessionConfig {
   useBundledDflash2?: boolean
   /** Use a DSpark drafter shipped inside the model bundle (<bundle>/dspark). Unset = the bundle's measured default. */
   useBundledDspark?: boolean
+  dfly2FastVerify?: boolean
   numDraftTokens: number
   nativeMtpMode?: 'adaptive' | 'off' | 'auto' | 'deterministic'
   lilicorrMode?: 'adaptive' | 'off'
@@ -536,6 +537,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   const zayaSsdReuseUnavailable = zayaCcaActive && !batchingOff && !prefixOff
   const cacheControlState = {
     nativeSpeculativeCache: dflash2Speculative || dsparkSingleRequest,
+    nativeRamCache: dsparkSingleRequest && normalizedDetectedFamily === 'lyber-hy4',
     continuousBatching: effectiveContinuousBatching,
     enablePrefixCache: effectivePrefixCacheEnabled,
     usePagedCache: exactTypedPromptDiskCache ? false : config.usePagedCache,
@@ -549,7 +551,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   const cacheLane = { exactTypedPromptDiskCache }
   const simpleCacheTier = resolveSimpleCacheTier(cacheControlState, cacheLane)
   const ssdCacheToggleDisabled = batchingOff && !nativeSpeculativeCache
-  const ramCacheToggleDisabled = batchingOff || (!simpleCacheTier.ramOn && !simpleCacheTier.ramAvailable)
+  const ramCacheToggleDisabled = (batchingOff && !cacheControlState.nativeRamCache) || (!simpleCacheTier.ramOn && !simpleCacheTier.ramAvailable)
   const concurrency = resolveGlmConcurrencyControls(normalizedDetectedFamily, config)
   const effectiveMaxNumSeqs = dsv4Active ? 1 : concurrency.maxNumSeqs!
   const effectivePrefillBatchSize = dsv4Active ? 1 : concurrency.prefillBatchSize!
@@ -750,7 +752,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       {/* Product-wide cache contract: the retained paged-RAM tier is locked off
           and SSD is authoritative. Keep this visible outside the collapsed
           section so users can confirm the launched memory policy at a glance. */}
-      {!isImage && <InfoNote text={t(dflash2Speculative || dsparkSingleRequest ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkSingleRequest ? 'DSpark' : 'DFlash2' })} />}
+      {!isImage && <InfoNote text={t(nativeSpeculativeCache && !cacheControlState.nativeRamCache ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkSingleRequest ? 'DSpark' : 'DFlash2' })} />}
 
       {/* Server Settings */}
       <Section title={t('sessions.config.serverSettings')} sectionKey="server" expanded={expandedSections.server} onToggle={() => toggleSection('server')}>
@@ -1055,7 +1057,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           </>
         )}
         {/* DFlash2 / DSpark single-request lanes keep only their SSD store: no RAM choice exists on them. */}
-        {!nativeSpeculativeCache && (
+        {(!nativeSpeculativeCache || cacheControlState.nativeRamCache) && (
           <div data-vmlx-control="ram-cache" data-vmlx-state={simpleCacheTier.ramOn ? 'on' : 'off'}>
             <CheckField
               label={t('sessions.config.ramCache')}
@@ -1557,7 +1559,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
         )}
         </div>}
         <PerformanceHint text={t('sessions.config.specDecodeHint')} />
-        {config.continuousBatching && !dflash2Speculative && !multimodalActive && <IncompatWarning text={t('sessions.config.specDecodeIncompatBatching')} />}
+        {effectiveContinuousBatching && !dflash2Speculative && !multimodalActive && <IncompatWarning text={t('sessions.config.specDecodeIncompatBatching')} />}
         {multimodalActive && config.speculativeModel && !dflash2Speculative && <IncompatWarning text={t('sessions.config.specDecodeIncompatVlm')} />}
         <Field label={t('sessions.config.draftModel')} tooltip={t('sessions.config.draftModelTooltip')}>
           <input type="text" value={config.speculativeModel} onChange={e => onChange('speculativeModel', e.target.value)} placeholder={t('sessions.config.specModelPlaceholder')} className="cfg-input" disabled={dsv4Active || (!multimodalActive && config.continuousBatching)} />
@@ -1570,7 +1572,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 { name: bundledDspark.name },
               )}
               tooltip={t(
-                bundledDspark.method === 'dfly2'
+                normalizedDetectedFamily === 'lyber-hy4' ? 'sessions.config.lyberDfly2Tooltip' : bundledDspark.method === 'dfly2'
                   ? 'sessions.config.useBundledDfly2TextLaneTooltip'
                   : (bundledDspark.textLane ? 'sessions.config.useBundledDsparkTextLaneTooltip' : 'sessions.config.useBundledDsparkTooltip'),
               )}
@@ -1578,6 +1580,12 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
               disabled={dsparkOverridden}
               onChange={v => onChange('useBundledDspark', v)}
             />
+            {cacheControlState.nativeRamCache && <CheckField
+              label={t('sessions.config.dfly2FastVerify')}
+              tooltip={t('sessions.config.dfly2FastVerifyTooltip')}
+              checked={config.dfly2FastVerify === true}
+              onChange={v => onChange('dfly2FastVerify', v)}
+            />}
           </div>
         )}
         {bundledDflash2 && (

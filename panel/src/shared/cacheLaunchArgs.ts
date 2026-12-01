@@ -85,7 +85,7 @@ export function buildCacheLaunchArgs(input: CacheLaunchArgsInput): CacheLaunchAr
     if (!input.nativeSpeculativeCache) return { args, policy, blockDiskOnly }
   }
 
-  if (policy.enableLegacyDiskCache) {
+  if (policy.enableLegacyDiskCache || (input.nativeRamCache && !policy.ramCacheActive)) {
     // Exact typed prompt snapshots use the memory-aware restore adapter, but
     // completed payloads belong on SSD just like native block records. Zero
     // explicitly disables its retained L1; omitting it enables the RAM default.

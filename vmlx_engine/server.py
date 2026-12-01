@@ -3347,12 +3347,12 @@ def _is_hy3_model(model_key: str) -> bool:
 
 
 def _is_hy4_model(model_key: str) -> bool:
-    """Return True when the current registry contract resolves to Hy4-flash."""
+    """Return True when the current registry contract resolves to Hy4-flash or Lyber HY4."""
     try:
         from .model_config_registry import get_model_config_registry
 
         cfg = get_model_config_registry().lookup(_registry_model_key(model_key))
-        return getattr(cfg, "family_name", None) == "hy_v4_flash"
+        return getattr(cfg, "family_name", None) in {"hy_v4_flash", "lyber_hy4"}
     except Exception:
         return False
 
@@ -5517,6 +5517,11 @@ def _resolve_enable_thinking(
         if _template_value is False:
             _reject_unsupported_instruct_mode("chat_template_kwargs")
         return _template_value
+    if _family_l in {"lyber_hy4", "hy_v4_flash"}:
+        # The native no_think template already closed the reasoning rail in the prompt.
+        # The parser must treat untagged completions as visible text or tool calls.
+        if (reasoning_effort or ct_kwargs.get("reasoning_effort")) == "no_think":
+            return False
     _effort = str(reasoning_effort or "").strip().lower()
     _supports_thinking = False
     if _mc is not None:
@@ -6838,7 +6843,7 @@ def _engine_prompt_starts_in_reasoning(
         # Render the seed probe with the SAME native kwarg the real prompt
         # gets, or thinking-off requests are misclassified as reasoning.
         _seed_kwargs["thinking"] = bool(enable_thinking)
-    elif str(family_name or "").lower() == "hy_v4_flash":
+    elif str(family_name or "").lower() in {"hy_v4_flash", "lyber_hy4"}:
         _seed_kwargs["reasoning_effort"] = "high" if enable_thinking else "no_think"
     try:
         rendered = renderer.apply_chat_template(
@@ -14736,6 +14741,16 @@ def _text_lane_dspark_health_status(engine) -> dict | None:
     report or clear."""
     if engine is None or getattr(engine, "_loaded", False) is not True:
         return None
+    wrapper = getattr(engine, "_model", None)
+    drafter = getattr(wrapper, "_hy4_drafter", None)
+    if drafter is not None and getattr(getattr(wrapper, "model", None), "model_type", "") == "lyber_hy4_text":
+        from .models.lyber_hy4.dfly2 import verify_mode
+
+        return {
+            "enabled": True, "method": "dfly2", "lane": "lyber_hy4-text",
+            "draft_model_loaded": True, "adaptive_width": True, "request_dependent": True,
+            "verification": verify_mode(),
+        }
     runtime = getattr(getattr(engine, "_model", None), "_vmlx_dspark_runtime", None)
     if not isinstance(runtime, dict) or runtime.get("drafter") is None or runtime.get("target") is None:
         return None
@@ -17639,6 +17654,9 @@ async def clear_cache(
     clear_resident_prefix = cache_type in ("ram", "prefix", "all")
     clear_prefix_l2 = cache_type in ("prefix", "all")
 
+    clear_lyber = getattr(_engine, "clear_lyber_prefix_cache", None)
+    if clear_resident_prefix and callable(clear_lyber) and await clear_lyber(clear_prefix_l2):
+        cleared.append("lyber_hy4_sessions")
     if (clear_resident_prefix or clear_prefix_l2) and _loaded_dspark_health_status(_engine) is not None:
         try:
             await _clear_dspark_cache(include_ssd=clear_prefix_l2)

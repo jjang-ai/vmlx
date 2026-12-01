@@ -1348,6 +1348,19 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                 )
         return model, tokenizer
 
+    if _get_model_type_from_config(local_model_path) == "lyber_hy4_text":
+        from mlx_lm.utils import load_model, load_tokenizer
+        from ..models.lyber_hy4.language import Model, ModelArgs
+
+        # Older converted bundles install a process-wide generation plugin from
+        # model_file. Use the native architecture for these exact weights.
+        root = Path(local_model_path)
+        model, config = load_model(root, model_config={"model_file": None},
+                                   get_model_classes=lambda config: (Model, ModelArgs))
+        tokenizer = load_tokenizer(root, tokenizer_config, eos_token_ids=config.get("eos_token_id"))
+        _inject_chat_template_if_missing(tokenizer, local_model_path)
+        return _finalize_loaded_model(model, tokenizer)
+
     # ── Architecture-specific routing BEFORE the JANG gate ──
     #
     # `is_jang_model()` only fires for bundles whose `jang_config.weight_format`

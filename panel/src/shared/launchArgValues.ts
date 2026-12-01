@@ -61,6 +61,7 @@ export const ADDITIONAL_ARG_VALUE_FLAGS = new Set([
   '--mflux-class',
   '--model-family',
   '--dspark',
+  '--dfly2-verify',
   '--num-draft-tokens',
   '--native-mtp-depth',
   '--native-mtp-depth-policy',

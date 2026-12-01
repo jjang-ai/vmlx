@@ -526,6 +526,7 @@ registerFamily('ling', { cacheType: 'hybrid', toolParser: 'deepseek', supportsTh
 // toggle into Hy3's effort field before render.
 registerFamily('hy3', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'qwen3', enableAutoToolChoice: true, description: 'Tencent Hy3-preview', priority: 4 })
 registerFamily('hy4-flash', { cacheType: 'kv', cacheSubtype: 'hy4_hybrid_dsa_swa', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Hy4-flash (Engram + IndexPool DSA/SWA MLA + DFly2)', priority: 4 })
+registerFamily('lyber-hy4', { cacheType: 'kv', toolParser: 'hunyuan', reasoningParser: 'hy4', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, supportedReasoningEfforts: ['high'], defaultReasoningEffort: 'high', thinkInTemplate: true, usePagedCache: false, enableAutoToolChoice: true, description: 'Lyber HY4 770B MXFP4 (Gated MLA + 256-expert MoE + DFly2)', priority: 4 })
 
 // StepFun
 registerFamily('step-vl', { cacheType: 'kv', toolParser: 'step3p5', reasoningParser: 'qwen3', enableAutoToolChoice: true, isMultimodal: true, description: 'StepFun Step-1V Vision-Language', priority: 3 })
@@ -665,6 +666,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   // ── Tencent Hy3 / Hy4-flash ──
   'hy_v3': 'hy3',
   'hy_v4_flash': 'hy4-flash',
+  'lyber_hy4_text': 'lyber-hy4',
   // ── GLM family ──
   'chatglm': 'glm4',
   'glm_moe_dsa': 'glm5',
@@ -1674,6 +1676,11 @@ function applyConfigMetadataOverrides(
   parsedConfig: any,
 ): DetectedConfig {
   const next = { ...detected }
+  if (parsedConfig?.model_type === 'lyber_hy4_text') {
+    next.isMultimodal = false
+    next.forceTextOnly = true
+    next.runtimeModalities = ['text']
+  }
   const isQwen36 = next.family === 'qwen3.5' || next.family === 'qwen3.5-moe'
   if (isQwen36 && configDeclaresLinearAttention(parsedConfig)) {
     next.cacheType = 'hybrid'
@@ -2125,7 +2132,7 @@ function resolveJangMultimodal(jangCfg: any, parsedConfig: any, modelPath: strin
  * treated as "does not honour it", or a control would be hidden on missing
  * data rather than on evidence.
  */
-function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
+function bundleReadsEnableThinking(modelPath: string, modelType: string): boolean | undefined {
   let sawTemplate = false
   for (const name of ['chat_template.jinja', 'tokenizer_config.json']) {
     const file = join(modelPath, name)
@@ -2134,6 +2141,9 @@ function bundleReadsEnableThinking(modelPath: string): boolean | undefined {
       const text = readFileSync(file, 'utf-8')
       sawTemplate = true
       if (text.includes('enable_thinking')) return true
+      // HY4 translates the boolean into the template's high/no_think effort.
+      if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash')
+          && text.includes('reasoning_effort') && text.includes('no_think')) return true
     } catch {
       // unreadable file tells us nothing; fall through to "unknown"
     }
@@ -2248,7 +2258,7 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
             // (no template on disk) keeps the registry value — a control must
             // be hidden on evidence, never on missing data.
             {
-              const readsIt = bundleReadsEnableThinking(modelPath)
+              const readsIt = bundleReadsEnableThinking(modelPath, modelType)
               if (familyName === 'minimax_m3') {
                 // The server maps the public boolean to M3's native
                 // enabled/disabled thinking_mode, including VL preprocessing.

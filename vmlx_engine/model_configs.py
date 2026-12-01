@@ -1919,6 +1919,34 @@ def register_all(registry=None):
         )
     )
 
+    # ── Lyber HY4 MXFP4 (model_type=lyber_hy4_text) ──
+    # 770B total / 49B active 78-layer 256-expert MXFP4 MoE + Gated MLA + 4-stream iHC
+    # + full/shared DSA sparse indexer + optional bundled 5-layer DFly2 V2 drafter.
+    _register(
+        ModelConfig(
+            family_name="lyber_hy4",
+            model_types=["lyber_hy4_text"],
+            cache_type="kv",
+            eos_tokens=[
+                "<｜hy_end:opensource｜>",
+                "<｜hy_end｜>",
+            ],
+            tool_parser="hunyuan",
+            reasoning_parser="hy4",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supported_reasoning_efforts=["high"],
+            supports_native_tools=True,
+            architecture_hints={
+                "default_enable_thinking": True,
+                "default_reasoning_effort": "high",
+                "paged_ram_default": False,
+            },
+            priority=15,
+        )
+    )
+
     # ── Others ──
 
     _register(

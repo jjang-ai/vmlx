@@ -51,7 +51,7 @@ from .abstract_tool_parser import (
 )
 
 
-@ToolParserManager.register_module(["hunyuan", "hy_v3", "hy_v4_flash", "hy4", "tencent"])
+@ToolParserManager.register_module(["hunyuan", "hy_v3", "hy_v4_flash", "hy4", "lyber_hy4", "tencent"])
 class HunyuanToolParser(ToolParser):
     """Hunyuan/Tencent Hy3 & Hy4-flash tool-call XML parser."""
 
