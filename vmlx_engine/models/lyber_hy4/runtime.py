@@ -310,6 +310,10 @@ def stream_lyber_hy4_generate(
         min_p=min_p,
         prefill_step_size=step_size,
         stop_token_ids=eos_ids,
+        thinking_end_id=(
+            llm.tokenizer.convert_tokens_to_ids("</think:opensource>")
+            if prompt.endswith("<｜hy_middle:opensource｜><think:opensource>") else None
+        ),
         logits_processors=logits_processors,
         prefix_cache=cache,
         stats=stats,

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import mlx.core as mx
@@ -16,6 +18,7 @@ from vmlx_engine.models.lyber_hy4.dfly2 import (
     HY4PrefixCache,
     Hy4DFly2Drafter,
     RollingSuffixLookup,
+    _repeated_thinking_suffix,
     dfly2_generate_tokens,
 )
 from vmlx_engine.models.lyber_hy4.language import (
@@ -343,6 +346,64 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
         st2 = DFly2Stats()
         _ = list(dfly2_generate_tokens(model, drafter, long_prompt + [99, 100], max_tokens=4, temperature=0.0, prefix_cache=pc, stats=st2))
         self.assertGreaterEqual(st2.cached_tokens, 32)
+
+    def test_repeated_thinking_excludes_prompt_and_overlapping_matches(self):
+        passage = list(range(32))
+        self.assertFalse(_repeated_thinking_suffix(passage * 4, 32))
+        self.assertFalse(_repeated_thinking_suffix([7] * 127, 0))
+        self.assertTrue(_repeated_thinking_suffix(passage * 4, 0))
+
+    def test_thinking_boundary_conditions_the_next_verified_token(self):
+        args = _mini_hy4_args(index_topk=12)
+        model = _init_mini_model(args)
+        drafter = Hy4DFly2Drafter(_mini_dfly_cfg(args))
+        drafter.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+        mx.eval(drafter.parameters())
+        prompt = [10, 20, 30, 40]
+        think, close, answer = 51, 52, 53
+
+        def generate(cap, native_close, temperature, natural_at=None):
+            def distribution(history, logits):
+                generated = history.tolist()[len(prompt):]
+                if close in generated:
+                    token = answer
+                elif len(generated) == natural_at:
+                    token = close
+                else:
+                    token = think
+                return mx.where(mx.arange(logits.shape[-1]) == token, 0.0, -float("inf"))[None]
+
+            return list(dfly2_generate_tokens(
+                model, drafter, prompt, max_tokens=cap, thinking_end_id=native_close,
+                temperature=temperature, logits_processors=[distribution],
+            ))
+
+        for verify in ("fast", "exact"):
+            with patch.dict(os.environ, {"VMLX_DSPARK_VERIFY": verify, "HY4_MAX_THINKING_TOKENS": "20"}):
+                for temp in (0.0, 0.9):
+                    with self.subTest(verify=verify, temp=temp):
+                        self.assertEqual(generate(8, close, temp), [think] * 5 + [close, answer, answer])
+                        self.assertEqual(generate(2, close, temp), [close, answer])
+                        self.assertEqual(generate(8, close, temp, natural_at=1), [think, close] + [answer] * 6)
+                        self.assertEqual(generate(8, None, temp), [think] * 8)
+
+                def accepted_drafts(*, max_draft, **kwargs):
+                    return [think] * max_draft, None
+
+                with patch.object(type(drafter), "draft_block", side_effect=accepted_drafts):
+                    self.assertEqual(generate(8, close, 0), [think] * 5 + [close, answer, answer])
+                    with patch.dict(os.environ, {"HY4_MAX_THINKING_TOKENS": "4096"}):
+                        tokens = generate(512, close, 0)
+                    boundary = tokens.index(close)
+                    self.assertGreaterEqual(boundary, 256)
+                    self.assertLess(boundary, 280)
+                    self.assertEqual(tokens[boundary + 1:], [answer] * (511 - boundary))
+
+                def naturally_closed_drafts(*, max_draft, **kwargs):
+                    return ([close] + [answer] * max_draft)[:max_draft], None
+
+                with patch.object(type(drafter), "draft_block", side_effect=naturally_closed_drafts):
+                    self.assertEqual(generate(8, close, 0, natural_at=1), [think, close] + [answer] * 6)
 
     def test_rolling_suffix_lookup_and_cooldown(self):
         # Prompt repeats a 6-gram span followed by a deterministic continuation
