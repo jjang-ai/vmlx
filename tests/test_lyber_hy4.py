@@ -470,3 +470,32 @@ def test_session_rotation_and_ssd_refault(tmp_path):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_split_attention_keeps_precise_query_and_kv_rows():
+    from vmlx_engine.models.lyber_hy4.language import HyV4Attention, SplitAttentionProjection
+
+    args = _mini_hy4_args()
+    args.fused_attn_in_proj = True
+    args.split_attention_precision = {"start": 1, "stop": 2, "output_group_size": 32}
+    boundary = HyV4Attention(args, 0)
+    interior = HyV4Attention(args, 1)
+    assert not isinstance(boundary.in_proj, SplitAttentionProjection)
+    assert isinstance(interior.in_proj, SplitAttentionProjection)
+    assert interior.in_proj.gate.bits == interior.o_proj.bits == 4
+    assert interior.in_proj.precise.bits == 8
+    x = mx.ones((1, 3, args.hidden_size))
+    combined = interior.in_proj(x)
+    width = args.num_attention_heads * args.v_head_dim
+    assert mx.array_equal(combined[..., :width], interior.in_proj.gate(x)).item()
+    assert mx.array_equal(combined[..., width:], interior.in_proj.precise(x)).item()
+
+
+def test_hy4_native_no_think_resolves_parser_mode(tmp_path):
+    from vmlx_engine.server import _resolve_enable_thinking
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "lyber_hy4_text"}))
+    kwargs = {"reasoning_effort": "no_think"}
+    for tools_present in (False, True):
+        assert _resolve_enable_thinking(None, kwargs, tools_present, str(tmp_path)) is False
+        assert _resolve_enable_thinking(True, kwargs, tools_present, str(tmp_path)) is True

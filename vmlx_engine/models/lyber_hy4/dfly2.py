@@ -55,6 +55,12 @@ _INIT_CYCLE_MS = [
 ]
 
 
+# M5 Ultra short verification costs. Widths 0–6 were measured, 7–12 extrapolated.
+_SHORT_JANGHT_CYCLE_MS = (58.395, 69.031, 76.145, 83.148, 90.24, 98.262, 106.371,
+                         118.55, 125.858, 133.166, 140.474, 146.97, 154.278)
+_SPLIT_JANGHT_CYCLE_MS = (59.978, 60.162, 67.362, 74.267, 81.264, 88.996, 97.281, 108.419, 115.103, 121.786, 128.469, 134.410, 141.094)
+
+
 @mx.compile
 def _fused_swiglu(gate_up: mx.array) -> mx.array:
     gate, up = mx.split(gate_up, 2, axis=-1)
@@ -316,6 +322,7 @@ class Hy4DFly2Drafter(nn.Module):
         self.confidence_head = DFly2ConfidenceHead(cfg["hidden_size"])
         self._draft_lm_head = None
         self._cycle_ms = list(_INIT_CYCLE_MS)
+        self._m5_ultra = mx.device_info().get("device_name") == "Apple M5 Ultra"
 
         bits = int(cfg.get("quant_bits", 0))
         if bits > 0:
@@ -379,12 +386,12 @@ class Hy4DFly2Drafter(nn.Module):
             alpha = 0.18
             self._cycle_ms[k] = (1.0 - alpha) * self._cycle_ms[k] + alpha * measured_ms
 
-    def _choose_adaptive_width(self, probs: list[float], n_avail: int) -> tuple[int, float, float]:
+    def _choose_adaptive_width(self, probs: list[float], n_avail: int, cycle_ms=None) -> tuple[int, float, float]:
         """Expected-TPS optimal width selector using confidence_head + calibrated cycle_ms.
 
         Returns (best_k, best_rate, prod_at_best_k).
         """
-        cycle_ms = self._cycle_ms
+        cycle_ms = self._cycle_ms if cycle_ms is None else cycle_ms
         best_k = 0
         best_rate = 1.0 / cycle_ms[0]
         best_prod = 1.0
@@ -407,9 +414,10 @@ class Hy4DFly2Drafter(nn.Module):
         base_k: int,
         base_cum_exp: float,
         base_prod: float,
+        cycle_ms=None,
     ) -> int:
         """Decide how many Block-2 tokens (0..n_avail2) strictly improve expected TPS."""
-        cycle_ms = self._cycle_ms
+        cycle_ms = self._cycle_ms if cycle_ms is None else cycle_ms
         best_k2 = 0
         best_rate = base_cum_exp / cycle_ms[base_k]
         cum_exp = base_cum_exp
@@ -445,15 +453,29 @@ class Hy4DFly2Drafter(nn.Module):
         draft_probs: Optional[list[mx.array]] = [] if not greedy else None
         last_h_corr = None
 
+        cached = getattr(self, "_correction_cache", None) if greedy else None
+        if cached is not None:
+            project, token_table = cached
+            hidden_parts = project(h_normed[:, 1:n_slots + 1])
         for j in range(1, n_slots + 1):
-            prev_emb = target_model.model.embed_tokens(prev_tok)
-            h_corr = self.hidden_correction.correct_normed(
-                h_draft[:, j : j + 1, :],
-                h_normed[:, j : j + 1, :],
-                prev_emb,
-            )
+            if cached is not None:
+                raw = h_draft[:, j:j+1]
+                projected = hidden_parts[:, j-1:j] + token_table[prev_tok].astype(mx.float32)
+                delta = self.hidden_correction.down_proj(_fused_swiglu(projected.astype(raw.dtype)))
+                h_corr = raw + delta.astype(raw.dtype)
+            else:
+                prev_emb = target_model.model.embed_tokens(prev_tok)
+                h_corr = self.hidden_correction.correct_normed(
+                    h_draft[:, j : j + 1, :],
+                    h_normed[:, j : j + 1, :],
+                    prev_emb,
+                )
             if return_last_h and j == n_slots:
                 last_h_corr = h_corr
+            if greedy and getattr(self, "_select_draft_token", None) is not None:
+                prev_tok = self._select_draft_token(h_corr)
+                draft_ids.append(prev_tok)
+                continue
             lg = lm_head(h_corr)
             if greedy:
                 tok = mx.argmax(lg, axis=-1)
@@ -531,6 +553,11 @@ class Hy4DFly2Drafter(nn.Module):
         h_normed = self.hidden_correction.hidden_norm(h_draft)
         n_avail = B_len - 1
 
+        cycle_ms = None
+        if (greedy and self._m5_ultra and pos + B_len <= self.target_index_topk
+                and getattr(getattr(target_model, "args", None), "jangt", None)):
+            cycle_ms = (_SPLIT_JANGHT_CYCLE_MS if getattr(target_model.args, "split_attention_precision", None)
+                        else _SHORT_JANGHT_CYCLE_MS)
         if adaptive and n_avail >= 1:
             confs = self.confidence_head(h_draft[:, 1:, :])[0]
             if want_chain:
@@ -538,7 +565,7 @@ class Hy4DFly2Drafter(nn.Module):
             else:
                 mx.eval(confs, h_draft, h_normed)
             probs1 = confs.tolist()
-            n_slots, _, prod_best = self._choose_adaptive_width(probs1, n_avail)
+            n_slots, _, prod_best = self._choose_adaptive_width(probs1, n_avail, cycle_ms)
         else:
             probs1 = [1.0] * n_avail
             n_slots = n_avail
@@ -547,7 +574,6 @@ class Hy4DFly2Drafter(nn.Module):
         if n_slots == 0:
             return [], ([] if not greedy else None)
 
-        # Trigger Block-2 chaining ONLY when Block 1 is full (k=6) AND end-of-block survival is high (>= 0.42)
         do_chain = want_chain and n_slots == b1_max and prod_best >= 0.42
 
         draft_ids, draft_probs, last_h_corr = self._run_hidden_correction_loop(
@@ -596,7 +622,7 @@ class Hy4DFly2Drafter(nn.Module):
             p_acc *= probs1[j]
             cum1 += p_acc
 
-        n_slots2 = self._choose_block2_width(confs2.tolist(), rem2, n_slots, cum1, prod_best)
+        n_slots2 = self._choose_block2_width(confs2.tolist(), rem2, n_slots, cum1, prod_best, cycle_ms)
         if n_slots2 <= 0:
             return draft_ids, draft_probs
 
