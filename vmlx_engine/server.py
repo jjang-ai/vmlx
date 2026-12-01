@@ -5517,6 +5517,11 @@ def _resolve_enable_thinking(
         if _template_value is False:
             _reject_unsupported_instruct_mode("chat_template_kwargs")
         return _template_value
+    if _family_l in {"lyber_hy4", "hy_v4_flash"}:
+        # The native no_think template already closed the reasoning rail in the prompt.
+        # The parser must treat untagged completions as visible text or tool calls.
+        if (reasoning_effort or ct_kwargs.get("reasoning_effort")) == "no_think":
+            return False
     _effort = str(reasoning_effort or "").strip().lower()
     _supports_thinking = False
     if _mc is not None:

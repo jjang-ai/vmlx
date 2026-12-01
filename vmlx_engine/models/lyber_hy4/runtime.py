@@ -162,6 +162,16 @@ def attach_lyber_hy4_runtime(llm: "MLXLanguageModel", *, warmup: bool = True) ->
     if not disable_dfly and get_draft_model() is None and os.getenv("VMLX_DSPARK", "1").lower() not in {"0", "false", "off", "no"} and (dfly_dir / "config.json").is_file():
         t0 = time.perf_counter()
         llm._hy4_drafter = load_dfly2_drafter(dfly_dir)
+        if llm._hy4_drafter._m5_ultra and getattr(llm.model.args, "split_attention_precision", None):
+            from .draft_cache import prepare_correction, prepare_selector
+
+            try:
+                llm._hy4_drafter._correction_cache = prepare_correction(llm.model, llm._hy4_drafter)
+                projection = dfly_dir / "vocab_projection.safetensors"
+                if projection.is_file():
+                    llm._hy4_drafter._select_draft_token = prepare_selector(llm.model.lm_head, projection)
+            except (OSError, RuntimeError, ValueError) as err:
+                logger.warning("HY4 draft cache initialization: %s", err)
         logger.info(
             "HY4 DFly2 native drafter loaded in %.2fs (block_size=%d, target_kv_layers=%s)",
             time.perf_counter() - t0,

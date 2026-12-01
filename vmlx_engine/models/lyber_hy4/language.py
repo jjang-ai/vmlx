@@ -2,18 +2,11 @@
 """Optimized text decoder for Lyber HY4 MXFP4, loaded via mlx-lm model_file.
 Parts adapted from mlx-vlm hy_v4 (e8035ae, MIT) and Apple mlx-lm (MIT).
 
-V2 Apple Silicon M5 Ultra optimizations (100% backwards-compatible with BF16, q8, and mixed-precision bundles):
-- Custom Metal kernels:
-  * hy4_hc_pre_exact: single-pass vectorized 4-wide + simd_sum HyperConnection pre-op (5.3x faster prefill, 2.3x decode)
-  * hy4_hc_expand: fused BF16 HyperConnection residual expand (1.5x faster prefill)
-  * hy4_group_router: single-kernel 256-expert 8-group top-4/top-8 router (2.1x faster L=1 decode)
-  * hy4_moe_combine: fused 8-expert weighted reduction + shared residual (1.55x faster prefill)
-  * hy4_indexer_scores: fused 64-head ReLU-weighted sparse indexer scorer for L<=32 (1.43x faster)
-- Causal-trimmed 512-token sub-block indexer scoring for long prefill (1.15x+ faster)
-- Hybrid sparse verify SDPA: bool-mask for S<=8000 (1.94x faster, saves ~26ms at 3-4K ctx),
-  O(2048) per-row gather for S>8000
-- Always-sorted FusedSwitchGLU with zero-scatter L=1 MoE combine
-- Sensitivity-aware mixed-precision module loader (config-driven overrides + protected first/last layers)
+On Apple Silicon, fused Metal kernels handle hyper-connections, expert routing and
+combination, and sparse index scores. Long prefills score the indexer in causal
+sub-blocks. Verification uses a dense attention mask through 8,000 positions
+and gathers selected keys beyond that. Quantization and layer overrides come
+from the bundle configuration.
 """
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -43,6 +36,7 @@ class ModelArgs(DeepseekArgs):
     indexer_types: Optional[list[str]] = None
     # Optimization metadata (auto-detected from config.json)
     fused_attn_in_proj: bool = False
+    split_attention_precision: Optional[dict[str, int]] = None
     fused_mlp_gate_up: bool = False
     dense_quant_bits: int = 0
     dense_quant_group_size: int = 64
@@ -50,6 +44,12 @@ class ModelArgs(DeepseekArgs):
     dense_quant_overrides: Optional[dict[str, dict[str, Any]]] = None
     dense_quant_protected_layers: Optional[list[int]] = None
     lm_head_quantized: bool = False
+    # Optional JANGHT (JANGT trellis + JANGH hadamard32) routed-expert metadata
+    jangt: Optional[dict[str, Any]] = None
+    jangtq: Optional[dict[str, Any]] = None
+    quantization: Optional[dict[str, Any]] = None
+    jangt_fast_decode: bool = False
+    jangt_fused_combine: bool = False
     # Optional DFly2 metadata
     dfly_num_hidden_layers: int = 0
     dfly_block_size: int = 7
@@ -62,58 +62,47 @@ class ModelArgs(DeepseekArgs):
     dfly_attn_causal: bool = True
 
 
-# ---------------------------------------------------------------------------
 # Custom Metal Kernels (compiled lazily on first use)
-# ---------------------------------------------------------------------------
 
 _METAL_OK = mx.metal.is_available()
+
+_HC_WRITE = """
+    float p0 = pre_w[0], p1 = pre_w[1], p2 = pre_w[2], p3 = pre_w[3];
+    uint out_base = n * H;
+    for (uint c = first_col; c < H; c += stride) {
+        float acc = p0 * float(x[base_x + c])
+                  + p1 * float(x[base_x + H + c])
+                  + p2 * float(x[base_x + 2u * H + c])
+                  + p3 * float(x[base_x + 3u * H + c]);
+        h_out[out_base + c] = bfloat16_t(acc);
+    }
+"""
 
 _HC_PRE_EXACT_SRC = """
     uint tid = thread_position_in_threadgroup.x;
     uint n = threadgroup_position_in_grid.x;
-    uint H = x_shape[2];
-    uint D = 4u * H;
-    uint base_x = n * D;
-
-    float local_sq = 0.0f;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-
-    uint D4 = D >> 2;
-    for (uint i = tid; i < D4; i += 256u) {
-        uint off = i << 2;
-        uint xoff = base_x + off;
-        float x0 = float(x[xoff]);
-        float x1 = float(x[xoff + 1u]);
-        float x2 = float(x[xoff + 2u]);
-        float x3 = float(x[xoff + 3u]);
-        local_sq += x0*x0 + x1*x1 + x2*x2 + x3*x3;
-
-        d0 += x0*float(hc_fn[0u*D + off]) + x1*float(hc_fn[0u*D + off + 1u]) + x2*float(hc_fn[0u*D + off + 2u]) + x3*float(hc_fn[0u*D + off + 3u]);
-        d1 += x0*float(hc_fn[1u*D + off]) + x1*float(hc_fn[1u*D + off + 1u]) + x2*float(hc_fn[1u*D + off + 2u]) + x3*float(hc_fn[1u*D + off + 3u]);
-        d2 += x0*float(hc_fn[2u*D + off]) + x1*float(hc_fn[2u*D + off + 1u]) + x2*float(hc_fn[2u*D + off + 2u]) + x3*float(hc_fn[2u*D + off + 3u]);
-        d3 += x0*float(hc_fn[3u*D + off]) + x1*float(hc_fn[3u*D + off + 1u]) + x2*float(hc_fn[3u*D + off + 2u]) + x3*float(hc_fn[3u*D + off + 3u]);
-        d4 += x0*float(hc_fn[4u*D + off]) + x1*float(hc_fn[4u*D + off + 1u]) + x2*float(hc_fn[4u*D + off + 2u]) + x3*float(hc_fn[4u*D + off + 3u]);
-        d5 += x0*float(hc_fn[5u*D + off]) + x1*float(hc_fn[5u*D + off + 1u]) + x2*float(hc_fn[5u*D + off + 2u]) + x3*float(hc_fn[5u*D + off + 3u]);
-        d6 += x0*float(hc_fn[6u*D + off]) + x1*float(hc_fn[6u*D + off + 1u]) + x2*float(hc_fn[6u*D + off + 2u]) + x3*float(hc_fn[6u*D + off + 3u]);
-        d7 += x0*float(hc_fn[7u*D + off]) + x1*float(hc_fn[7u*D + off + 1u]) + x2*float(hc_fn[7u*D + off + 2u]) + x3*float(hc_fn[7u*D + off + 3u]);
+    uint H = x_shape[2], D = 4u * H, base_x = n * D;
+    float sq = 0, dot[8] = {};
+    for (uint i = tid; i < H; i += 256u) {
+        uint off = i * 4u, k = base_x + off;
+        float a = float(x[k]), b = float(x[k+1]), c = float(x[k+2]), d = float(x[k+3]);
+        sq += a*a + b*b + c*c + d*d;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            uint w = j * D + off;
+            dot[j] += a*float(hc_fn[w]) + b*float(hc_fn[w+1]) + c*float(hc_fn[w+2]) + d*float(hc_fn[w+3]);
+        }
     }
-
-    local_sq = simd_sum(local_sq);
-    d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
-    d4 = simd_sum(d4); d5 = simd_sum(d5); d6 = simd_sum(d6); d7 = simd_sum(d7);
-
-    threadgroup float tg_sq[8];
-    threadgroup float tg_d[8][8];
-    uint sg = tid >> 5;
-    uint lane = tid & 31u;
-    if (lane == 0u) {
-        tg_sq[sg] = local_sq;
-        tg_d[0][sg] = d0; tg_d[1][sg] = d1; tg_d[2][sg] = d2; tg_d[3][sg] = d3;
-        tg_d[4][sg] = d4; tg_d[5][sg] = d5; tg_d[6][sg] = d6; tg_d[7][sg] = d7;
+    threadgroup float tg_sq[8], tg_d[8][8];
+    uint sg = tid / 32u, lane = tid % 32u;
+    sq = simd_sum(sq);
+    if (lane == 0) tg_sq[sg] = sq;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        float part = simd_sum(dot[j]);
+        if (lane == 0) tg_d[j][sg] = part;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     threadgroup float pre_w[4];
     if (tid == 0u) {
         float tot_sq = 0.0f;
@@ -136,16 +125,51 @@ _HC_PRE_EXACT_SRC = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float p0 = pre_w[0], p1 = pre_w[1], p2 = pre_w[2], p3 = pre_w[3];
-    uint out_base = n * H;
-    for (uint c = tid; c < H; c += 256u) {
-        float acc = p0 * float(x[base_x + c])
-                  + p1 * float(x[base_x + H + c])
-                  + p2 * float(x[base_x + 2u * H + c])
-                  + p3 * float(x[base_x + 3u * H + c]);
-        h_out[out_base + c] = bfloat16_t(acc);
+    uint first_col = tid, stride = 256u;
+""" + _HC_WRITE
+
+_HC_PARTIAL_SRC = """
+    uint lane = thread_index_in_simdgroup;
+    uint part = threadgroup_position_in_grid.x;
+    uint term = threadgroup_position_in_grid.y;
+    uint row = threadgroup_position_in_grid.z;
+    uint D = x_shape[2] * 4u;
+    float sum = 0;
+    for (uint i = part * 32u + lane; i < D / 4u; i += 256u) {
+        uint off = 4u * i, k = row * D + off;
+        float a = float(x[k]), b = float(x[k + 1]);
+        float c = float(x[k + 2]), d = float(x[k + 3]);
+        if (term < 8u) {
+            uint w = term * D + off;
+            sum += a * float(hc_fn[w]) + b * float(hc_fn[w + 1])
+                 + c * float(hc_fn[w + 2]) + d * float(hc_fn[w + 3]);
+        } else {
+            sum += a*a + b*b + c*c + d*d;
+        }
     }
+    sum = simd_sum(sum);
+    if (lane == 0u) partial[(row * 9u + term) * 8u + part] = sum;
 """
+
+_HC_FINISH_SRC = """
+    uint tid = thread_position_in_threadgroup.x;
+    uint n = threadgroup_position_in_grid.y, block = threadgroup_position_in_grid.x;
+    uint H = x_shape[2], D = 4u * H, base_x = n * D;
+    threadgroup float pre_w[4];
+    if (tid < 8u) {
+        float total = 0, sq = 0;
+        for (uint s = 0; s < 8u; ++s) {
+            total += partial[(n*9u + tid)*8u + s];
+            sq += partial[(n*9u + 8u)*8u + s];
+        }
+        float inv = rsqrt(sq/float(D) + params[2]);
+        float z = total*inv*hc_scale[tid/4u] + hc_base[tid];
+        if (tid < 4u) pre_w[tid] = 1.0f/(1.0f + exp(-z)) + params[0];
+        else if (block == 0u) post_out[n*4u + tid-4u] = params[1]/(1.0f + exp(-z)) + params[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint first_col = block * 256u + tid, stride = H;
+""" + _HC_WRITE
 
 _HC_EXPAND_SRC = """
     uint idx = thread_position_in_grid.x;
@@ -306,62 +330,6 @@ _ROUTER_G1_SRC = """
     }
 """
 
-_INDEXER_SCORE_32_SRC = """
-    // Fused 32-head ReLU-weighted sparse indexer scorer (8 KB TG mem -> high GPU occupancy)
-    uint tid = thread_position_in_threadgroup.x;
-    uint sg = tid >> 5;
-    uint lane = tid & 31u;
-    uint tg_k = threadgroup_position_in_grid.x;
-    uint i = threadgroup_position_in_grid.y;
-    uint S = k_shape[0];
-    uint j_start = tg_k * 64u;
-
-    threadgroup bfloat16_t tg_q[32][128];
-    threadgroup float tg_w[32];
-
-    uint q_base = i * 32u * 128u;
-    for (uint idx = tid; idx < 32u * 128u; idx += 256u) {
-        tg_q[idx >> 7][idx & 127u] = q[q_base + idx];
-    }
-    if (tid < 32u) {
-        tg_w[tid] = float(w[i * 32u + tid]);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    int max_valid_j = mask_params[0] + int(i);
-    bool use_causal = mask_params[1] != 0;
-    uint d0 = lane << 2;
-
-    for (uint r = 0u; r < 8u; ++r) {
-        uint j = j_start + sg * 8u + r;
-        if (j >= S) break;
-        if (use_causal && int(j) > max_valid_j) {
-            if (lane == 0u) scores[i * S + j] = -INFINITY;
-            continue;
-        }
-        uint kb = j * 128u + d0;
-        float k0 = float(k[kb]);
-        float k1 = float(k[kb + 1u]);
-        float k2 = float(k[kb + 2u]);
-        float k3 = float(k[kb + 3u]);
-
-        float acc = 0.0f;
-        for (uint h = 0u; h < 32u; ++h) {
-            float dot = float(tg_q[h][d0]) * k0
-                      + float(tg_q[h][d0 + 1u]) * k1
-                      + float(tg_q[h][d0 + 2u]) * k2
-                      + float(tg_q[h][d0 + 3u]) * k3;
-            float s = simd_sum(dot);
-            if (lane == 0u && s > 0.0f) {
-                acc += s * tg_w[h];
-            }
-        }
-        if (lane == 0u) {
-            scores[i * S + j] = acc;
-        }
-    }
-"""
-
 _INDEXER_SCORE_SRC = """
     uint tid = thread_position_in_threadgroup.x;
     uint sg = tid >> 5;
@@ -371,15 +339,15 @@ _INDEXER_SCORE_SRC = """
     uint S = k_shape[0];
     uint j_start = tg_k * 64u;
 
-    threadgroup bfloat16_t tg_q[64][128];
-    threadgroup float tg_w[64];
+    threadgroup bfloat16_t tg_q[HEADS][128];
+    threadgroup float tg_w[HEADS];
 
-    uint q_base = i * 64u * 128u;
-    for (uint idx = tid; idx < 64u * 128u; idx += 256u) {
+    uint q_base = i * HEADS * 128u;
+    for (uint idx = tid; idx < HEADS * 128u; idx += 256u) {
         tg_q[idx >> 7][idx & 127u] = q[q_base + idx];
     }
-    if (tid < 64u) {
-        tg_w[tid] = float(w[i * 64u + tid]);
+    if (tid < HEADS) {
+        tg_w[tid] = float(w[i * HEADS + tid]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -401,7 +369,7 @@ _INDEXER_SCORE_SRC = """
         float k3 = float(k[kb + 3u]);
 
         float acc = 0.0f;
-        for (uint h = 0u; h < 64u; ++h) {
+        for (uint h = 0u; h < HEADS; ++h) {
             float dot = float(tg_q[h][d0]) * k0
                       + float(tg_q[h][d0 + 1u]) * k1
                       + float(tg_q[h][d0 + 2u]) * k2
@@ -423,6 +391,13 @@ if _METAL_OK:
         input_names=["x", "hc_fn", "hc_base", "hc_scale", "params"],
         output_names=["h_out", "post_out"],
         source=_HC_PRE_EXACT_SRC,
+    )
+    _hc_partial = mx.fast.metal_kernel(
+        name="hy4_hc_partial", input_names=["x", "hc_fn"], output_names=["partial"], source=_HC_PARTIAL_SRC,
+    )
+    _hc_finish = mx.fast.metal_kernel(
+        name="hy4_hc_finish", input_names=["x", "partial", "hc_base", "hc_scale", "params"],
+        output_names=["h_out", "post_out"], source=_HC_FINISH_SRC,
     )
     _hc_expand_kernel = mx.fast.metal_kernel(
         name="hy4_hc_expand",
@@ -452,13 +427,13 @@ if _METAL_OK:
         name="hy4_indexer_scores",
         input_names=["q", "k", "w", "mask_params"],
         output_names=["scores"],
-        source=_INDEXER_SCORE_SRC,
+        source="constexpr uint HEADS = 64u;\n" + _INDEXER_SCORE_SRC,
     )
     _indexer_score_32_kernel = mx.fast.metal_kernel(
         name="hy4_indexer_scores_32",
         input_names=["q", "k", "w", "mask_params"],
         output_names=["scores"],
-        source=_INDEXER_SCORE_32_SRC,
+        source="constexpr uint HEADS = 32u;\n" + _INDEXER_SCORE_SRC,
     )
 else:
     _hc_pre_kernel = None
@@ -470,9 +445,7 @@ else:
     _indexer_score_32_kernel = None
 
 
-# ---------------------------------------------------------------------------
 # Compiled hot-path micro-ops & Metal dispatchers
-# ---------------------------------------------------------------------------
 
 @mx.compile
 def _clipped_swiglu(gate_up: mx.array, limit: float) -> mx.array:
@@ -594,9 +567,7 @@ def _apply_gate_and_reshape(output: mx.array, gate_raw: mx.array) -> mx.array:
     return (output * gate).transpose(0, 2, 1, 3)
 
 
-# ---------------------------------------------------------------------------
 # MoE & MLP modules
-# ---------------------------------------------------------------------------
 
 class PackedExperts(nn.Module):
     """Expert weights stay in E2M1 with E8M0 scales throughout serving."""
@@ -717,11 +688,53 @@ class FloatRouter(MoEGate):
         )
 
 
+@mx.compile
+def _add_routed_shared(routed: mx.array, shared: mx.array) -> mx.array:
+    return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(routed.dtype)
+
+
+@lru_cache(maxsize=1)
+def _shared_expert_stream():
+    if mx.device_info().get("device_name") == "Apple M5 Ultra":
+        return mx.new_thread_local_stream(mx.gpu)
+    return None
+
+
 class RoutedMLP(nn.Module):
-    def __init__(self, config: ModelArgs):
+    def __init__(self, config: ModelArgs, layer_idx: int = -1):
         super().__init__()
         self.gate = FloatRouter(config)
-        self.switch_mlp = FusedSwitchGLU(config)
+        self._is_jangt = False
+        qmap = config.quantization or {}
+        pfx = f"model.layers.{layer_idx}.mlp.switch_mlp" if layer_idx >= 0 else ""
+        gu_spec = qmap.get(f"{pfx}.gate_proj") if pfx else None
+        up_spec = qmap.get(f"{pfx}.up_proj") if pfx else None
+        dn_spec = qmap.get(f"{pfx}.down_proj") if pfx else None
+        if config.jangt and gu_spec and up_spec and dn_spec:
+            if gu_spec.get("mode") == "mxfp4" and up_spec.get("mode") == "mxfp4" and dn_spec.get("mode") == "mxfp4":
+                self.switch_mlp = FusedSwitchGLU(config)
+            else:
+                from vmlx_engine.jangt.switch import JTMixedSwitchGLU
+
+                if gu_spec != up_spec:
+                    raise ValueError(f"jangt: gate_proj and up_proj specs differ on layer {layer_idx}: {gu_spec} vs {up_spec}")
+                outliers = (config.jangt or {}).get("outlier_columns") or {}
+                n_out_gu = int(outliers.get(f"{pfx}.gate_proj", 0))
+                n_out_dn = int(outliers.get(f"{pfx}.down_proj", 0))
+                self.switch_mlp = JTMixedSwitchGLU(
+                    config.hidden_size,
+                    config.moe_intermediate_size,
+                    config.n_routed_experts,
+                    gu_spec,
+                    dn_spec,
+                    n_out_gu,
+                    n_out_dn,
+                    limit=float(config.swiglu_limit),
+                    act="silu",
+                )
+                self._is_jangt = True
+        else:
+            self.switch_mlp = FusedSwitchGLU(config)
         sh_inter = config.moe_intermediate_size * config.n_shared_experts
         if config.fused_mlp_gate_up:
             self.shared_experts = FusedDenseMLP(config.hidden_size, sh_inter)
@@ -729,19 +742,27 @@ class RoutedMLP(nn.Module):
             self.shared_experts = DeepseekV32MLP(config, intermediate_size=sh_inter)
 
     def __call__(self, x: mx.array) -> mx.array:
+        stream = _shared_expert_stream() if self._is_jangt and x.shape[0] == 1 and x.shape[1] <= 12 else None
+        if stream is None:
+            shared = self.shared_experts(x)
+        else:
+            with mx.stream(stream):
+                shared = self.shared_experts(x)
+                mx.async_eval(shared)
         indices, scores = self.gate(x)
-        shared = self.shared_experts(x)
+        if self._is_jangt:
+            routed = self.switch_mlp.routed(x, indices, scores)
+            return _add_routed_shared(routed, shared)
         return self.switch_mlp(x, indices, scores=scores, shared=shared)
 
 
-# ---------------------------------------------------------------------------
 # Identity Hyper-Connections (Custom Metal Kernel)
-# ---------------------------------------------------------------------------
 
 class IdentityHyperConnectionPre(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.hc_mult = config.hc_mult
+        self._split = bool(config.jangt) and _METAL_OK and mx.device_info().get("device_name") == "Apple M5 Ultra"
         self.hc_eps = float(config.hc_eps)
         self.hc_magnitude = float(config.hc_magnitude)
         self.norm_eps = float(config.rms_norm_eps)
@@ -761,11 +782,21 @@ class IdentityHyperConnectionPre(nn.Module):
         ):
             B, L, M, H = x.shape
             N = B * L
-            h_out, post_out = _hc_pre_kernel(
-                inputs=[x.reshape(N, M, H), self.hc_fn, self.hc_base, self.hc_scale, self._hc_params],
+            flat = x.reshape(N, M, H)
+            grid, kernel = (N * 256, 1, 1), _hc_pre_kernel
+            projection = self.hc_fn
+            # Short batches distribute the eight gate dots and the sum of squares across SIMD groups.
+            if self._split and B == 1 and L <= 16:
+                projection = _hc_partial(
+                    inputs=[flat, self.hc_fn], grid=(256, 9, N), threadgroup=(32, 1, 1),
+                    output_shapes=[(N, 9, 8)], output_dtypes=[mx.float32],
+                )[0]
+                grid, kernel = ((H + 255) // 256 * 256, N, 1), _hc_finish
+            h_out, post_out = kernel(
+                inputs=[flat, projection, self.hc_base, self.hc_scale, self._hc_params],
                 output_shapes=[(N, H), (N, M)],
                 output_dtypes=[x.dtype, mx.float32],
-                grid=(N * 256, 1, 1),
+                grid=grid,
                 threadgroup=(256, 1, 1),
             )
             return h_out.reshape(B, L, H), post_out.reshape(B, L, M)
@@ -816,9 +847,7 @@ class IdentityHyperHead(nn.Module):
         )
 
 
-# ---------------------------------------------------------------------------
 # Sparse Indexer (Metal kernel for L<=32 + causal-trimmed 512-block for L>32)
-# ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=None)
 def _partition_scores(top_k, masked):
@@ -933,9 +962,79 @@ class HyV4Indexer(Indexer):
         )[..., -self.index_topk :]
 
 
-# ---------------------------------------------------------------------------
 # Gated MLA Attention (Zero-Copy Unified Latent Cache + Native Causal/Sparse SDPA)
-# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=1)
+def _latent_softmax_kernel():
+    return mx.fast.metal_kernel(
+        name="hy4_latent_native_order",input_names=["score","sink","geometry"],output_names=["prob"],
+        source="""
+            uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup, group = simdgroup_index_in_threadgroup;
+            uint count = geometry[0], rows = geometry[1], visible = count-rows+(row%rows)+1;
+            threadgroup float maxima[32], sums[32];
+            if (group == 0) { maxima[lane] = -INFINITY; sums[lane] = 0; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float val[4], maximum=-INFINITY;
+            for(uint i=0;i<4;++i) {
+                uint col=tid*4+i;
+                val[i]=col==0 ? float(sink[row/rows]) :
+                         (col<=visible ? float(score[row*count+col-1]) : -INFINITY);
+                maximum=max(maximum,val[i]);
+            }
+            maximum=simd_max(maximum);
+            if(lane==0) maxima[group]=maximum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if(group==0) {
+                maximum=simd_max(maxima[lane]);
+                if(lane==0) maxima[0]=maximum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sum=0;
+            for(uint i=0;i<4;++i){ val[i]=fast::exp(val[i]-maxima[0]); sum+=val[i]; }
+            sum=simd_sum(sum);
+            if(lane==0) sums[group]=sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if(group==0) { sum=simd_sum(sums[lane]); if(lane==0) sums[0]=sum; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inverse=1.0f/sums[0];
+            for(uint i=0;i<4;++i) {
+                uint col=tid*4+i;
+                if(col>0 && col<=count) prob[row*count+col-1]=T(val[i]*inverse);
+            }
+        """)
+
+
+def _shared_latent_attention(query, packed_keys, sinks):
+    """Flatten query heads and retain the native sink-first softmax reduction order."""
+    _, heads, rows, width = query.shape
+    keys = packed_keys[0, 0]
+    key_count = keys.shape[0]
+    scores = (query * 0.0625).reshape(heads * rows, width) @ keys.T
+    # Four consecutive logits per thread, with one additional slot for the sink.
+    threads = ((key_count + 128) // 128) * 32
+    probabilities, = _latent_softmax_kernel()(
+        inputs=[scores, sinks, mx.array([key_count, rows], dtype=mx.uint32)],
+        template=[("T", query.dtype)],
+        grid=(heads * rows * threads, 1, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(heads * rows, key_count)],
+        output_dtypes=[query.dtype],
+    )
+    return (probabilities @ keys[:, :512]).reshape(1, heads, rows, 512)
+
+
+class SplitAttentionProjection(nn.Module):
+    """Use a low-bit output gate and retain the native precision of the query and cache projections."""
+
+    def __init__(self, hidden_size, gate_size, precise_size):
+        super().__init__()
+        self.gate = nn.QuantizedLinear(hidden_size, gate_size, bias=False, group_size=32, bits=4)
+        self.precise = nn.QuantizedLinear(hidden_size, precise_size, bias=False, group_size=64, bits=8)
+
+    def __call__(self, x):
+        return mx.concatenate([self.gate(x), self.precise(x)], axis=-1)
+
 
 class HyV4Attention(DeepseekV32Attention):
     def __init__(self, config: ModelArgs, layer_idx: int):
@@ -944,6 +1043,7 @@ class HyV4Attention(DeepseekV32Attention):
         self.q_a_layernorm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
         self.kv_a_layernorm = nn.RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps)
         self.skip_topk = config.indexer_types[layer_idx] == "shared"
+        self._shared_latent = bool(config.jangt) and _METAL_OK and mx.device_info().get("device_name") == "Apple M5 Ultra"
         if self.skip_topk:
             self.indexer = None
         else:
@@ -967,6 +1067,17 @@ class HyV4Attention(DeepseekV32Attention):
                 bias=False,
             )
 
+        precision = config.split_attention_precision
+        self._split_attention = bool(precision and self.fused_in_proj and precision["start"] <= layer_idx < precision["stop"])
+        if self._split_attention:
+            self.in_proj = SplitAttentionProjection(
+                config.hidden_size, self._gate_dim, self.q_lora_rank + self._kv_dim
+            )
+            self.o_proj = nn.QuantizedLinear(
+                self._gate_dim, config.hidden_size, bias=False,
+                group_size=precision["output_group_size"], bits=4,
+            )
+
         self.learnable_sink_param = mx.zeros((self.num_heads,), dtype=mx.float32)
 
     def __call__(
@@ -978,7 +1089,14 @@ class HyV4Attention(DeepseekV32Attention):
     ):
         batch_size, sequence_length, _ = x.shape
 
-        if self.fused_in_proj:
+        if self._split_attention:
+            gate_raw = self.in_proj.gate(x).reshape(
+                batch_size, sequence_length, self.num_heads, self.v_head_dim
+            )
+            precise = self.in_proj.precise(x)
+            qr = self.q_a_layernorm(precise[..., :self.q_lora_rank])
+            kv_raw = precise[..., self.q_lora_rank:]
+        elif self.fused_in_proj:
             proj = self.in_proj(x)
             g_end = self._gate_dim
             q_end = g_end + self.q_lora_rank
@@ -1039,7 +1157,13 @@ class HyV4Attention(DeepseekV32Attention):
             q_abs = self.embed_q(q_nope)  # (B, 64, L, 512)
             q_full = mx.concatenate([q_abs, q_pe], axis=-1)  # (B, 64, L, 576)
 
-            if topk_indices is None:
+            # Larger contexts can select a different native BF16 reduction order.
+            if (self._shared_latent and topk_indices is None and batch_size == 1 and offset > 0
+                    and sequence_length <= 8 and total_len <= 1024 and q_full.shape[1] == 64
+                    and q_full.shape[-1] == 576 and self.kv_lora_rank == 512
+                    and self.scale == 0.0625 and q_full.dtype == mx.bfloat16):
+                output = _shared_latent_attention(q_full, kv_packed, sinks)
+            elif topk_indices is None:
                 sdpa_mask = "causal" if sequence_length > 1 else None
                 output = mx.fast.scaled_dot_product_attention(
                     q_full,
@@ -1156,7 +1280,7 @@ class HyV4DecoderLayer(nn.Module):
             else:
                 self.mlp = DeepseekV32MLP(config)
         else:
-            self.mlp = RoutedMLP(config)
+            self.mlp = RoutedMLP(config, layer_idx=layer_idx)
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hc_attn_layer = IdentityHyperConnection(config)
@@ -1193,6 +1317,7 @@ class HyV4Model(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.config = config
+        self._stream_verify = bool(config.jangt) and mx.device_info().get("device_name") == "Apple M5 Ultra"
         self.layers = [
             HyV4DecoderLayer(config, index) for index in range(config.num_hidden_layers)
         ]
@@ -1227,6 +1352,10 @@ class HyV4Model(nn.Module):
         if capture_dfly_layers:
             self._last_dfly_topk = {}
 
+        stream_verify = (
+            self._stream_verify and capture_dfly_layers and c0 is not None
+            and seq_len <= 16 and total_len <= self.config.index_topk
+        )
         prev_topk_indices = None
         for index in range(self.num_layers):
             layer_idx = self.start_idx + index
@@ -1236,6 +1365,8 @@ class HyV4Model(nn.Module):
                 cache[index],
                 prev_topk_indices,
             )
+            if stream_verify and index % 4 == 3 and index + 1 < self.num_layers:
+                mx.async_eval(h)
             if capture_dfly_layers and layer_idx in capture_dfly_layers:
                 self._last_dfly_topk[layer_idx] = prev_topk_indices
 
@@ -1270,7 +1401,7 @@ def _quantize_dense_modules(model: nn.Module, config: ModelArgs) -> None:
     def pred(path: str, mod: nn.Module):
         if not hasattr(mod, "to_quantized"):
             return False
-        if "embed_tokens" in path or "weights_proj" in path:
+        if "embed_tokens" in path or "weights_proj" in path or "switch_mlp" in path:
             return False
         if path == "lm_head" and not quant_lm:
             return False
@@ -1288,6 +1419,8 @@ def _quantize_dense_modules(model: nn.Module, config: ModelArgs) -> None:
                     mode = str(spec.get("mode", mode))
                     break
 
+        if mode == "mxfp8" and gs != 32:
+            gs = 32
         if w.shape[-1] % gs != 0:
             return False
         return {"group_size": gs, "bits": bits, "mode": mode}
@@ -1310,6 +1443,13 @@ class Model(nn.Module):
         self.model = HyV4Model(args)
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         _quantize_dense_modules(self, args)
+        if args.jangt:
+            from vmlx_engine.jangt.switch import enable_fast_decode_default, enable_fused_combine
+
+            if args.jangt_fast_decode:
+                enable_fast_decode_default(self)
+            if args.jangt_fused_combine:
+                enable_fused_combine(self)
 
     def __call__(
         self,
@@ -1345,6 +1485,8 @@ class Model(nn.Module):
                 or ".hc_attn_layer." in k
                 or ".hc_mlp_layer." in k
                 or ".hc_head." in k
+                or ".jt_" in k
+                or ".tq2_" in k
             )
         return predicate
 
