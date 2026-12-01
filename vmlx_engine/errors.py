@@ -2,6 +2,12 @@
 """Shared runtime errors surfaced by API routes."""
 
 
+class MetalResourceExhausted(RuntimeError):
+    """The loaded engine reached MLX's Metal resource-count limit."""
+
+    code = "metal_resource_exhausted"
+
+
 class PromptTooLongError(ValueError):
     """Raised when an exact tokenized prompt exceeds the configured context cap."""
 

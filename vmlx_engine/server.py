@@ -141,6 +141,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, SimpleEngine
 from .errors import (
+    MetalResourceExhausted,
     PromptTooLongError,
     UnsupportedMediaModalityError,
     MediaControlsUnmeetableError,
@@ -7138,6 +7139,15 @@ async def _prefill_admission_declined_handler(request, exc):
     return _prefill_admission_declined_response(exc)
 
 
+@app.exception_handler(MetalResourceExhausted)
+async def _metal_resource_exhausted_handler(request, exc):
+    from starlette.responses import JSONResponse
+
+    return JSONResponse(status_code=503, content={
+        "error": {"type": "server_error", "code": exc.code, "message": str(exc)}
+    })
+
+
 @app.exception_handler(PromptTooLongError)
 async def _prompt_too_long_handler(request, exc):
     """Same rationale as the admission handler: 413 on every door."""
@@ -8154,6 +8164,8 @@ def get_engine() -> BaseEngine:
     """Get the loaded engine, raising error if not loaded."""
     if _engine is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
+    if isinstance(_engine, SimpleEngine) and isinstance(_engine.metal_resource_error, str):
+        raise MetalResourceExhausted(_engine.metal_resource_error)
     return _engine
 
 
@@ -14817,6 +14829,14 @@ def _native_inkling_dspark_health_status(engine) -> dict | None:
 @app.get("/health")
 async def health():
     """Health check endpoint."""
+    if isinstance(_engine, SimpleEngine) and isinstance(_engine.metal_resource_error, str):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(status_code=503, content={
+            "status": "unhealthy",
+            "model_loaded": bool(_engine._loaded),
+            "error": {"code": MetalResourceExhausted.code, "message": _engine.metal_resource_error},
+        })
     if _standby_state == "deep" and _engine is None:
         await _post_async_engine_teardown_mlx_cleanup("health_standby_deep")
 
@@ -21414,9 +21434,8 @@ async def create_completion(request: CompletionRequest):
     _completion_max_prompt_tokens = _effective_max_prompt_tokens(request)
 
     if request.stream:
-        return StreamingResponse(
-            stream_completions_multi(engine, prompts, request),
-            media_type="text/event-stream",
+        return await _generation_stream_response(
+            engine, stream_completions_multi(engine, prompts, request),
         )
 
     # Non-streaming response with timing and timeout
@@ -21528,6 +21547,8 @@ async def create_completion(request: CompletionRequest):
             raise HTTPException(
                 status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
             )
+        except MetalResourceExhausted:
+            raise
         except PromptTooLongError as e:
             return _prompt_too_long_response_from_error(e)
         except PrefillAdmissionError as e:
@@ -22316,7 +22337,8 @@ async def create_chat_completion(
             chat_kwargs["stop"] = _stop
 
     if request.stream:
-        return StreamingResponse(
+        return await _generation_stream_response(
+            engine,
             _terminal_finish_guard(
                 stream_chat_completion(
                     engine,
@@ -22328,7 +22350,6 @@ async def create_chat_completion(
                 ),
                 required_tool_call=_is_pending_required_tool_choice(request),
             ),
-            media_type="text/event-stream",
         )
 
     # Non-streaming response with timing and timeout (response_id was minted
@@ -22419,6 +22440,8 @@ async def create_chat_completion(
         raise HTTPException(
             status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
         )
+    except MetalResourceExhausted:
+        raise
     except PromptTooLongError as e:
         return _prompt_too_long_response_from_error(e)
     except PrefillAdmissionError as e:
@@ -26022,7 +26045,8 @@ async def create_response(
         raise HTTPException(status_code=500, detail=f"Omni multimodal dispatch failed: {_omni_resp_err}") from _omni_resp_err
 
     if request.stream:
-        return StreamingResponse(
+        return await _generation_stream_response(
+            engine,
             stream_responses_api(
                 engine,
                 messages,
@@ -26032,7 +26056,6 @@ async def create_response(
                 response_id=response_id,
                 **chat_kwargs,
             ),
-            media_type="text/event-stream",
         )
 
     # Non-streaming response (response_id was minted before the effort policy)
@@ -26119,6 +26142,8 @@ async def create_response(
         raise HTTPException(
             status_code=504, detail=f"Request timed out after {timeout:.1f} seconds"
         )
+    except MetalResourceExhausted:
+        raise
     except PromptTooLongError as e:
         return _prompt_too_long_response_from_error(e)
     except PrefillAdmissionError as e:
@@ -27100,10 +27125,12 @@ async def stream_completions_multi(
                 "error": {
                     "message": f"Stream generation failed: {e}",
                     "type": "server_error",
-                    "code": "internal_error",
+                    "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
                 },
             }
             yield f"data: {json.dumps(error_data)}\n\n"
+            if isinstance(e, MetalResourceExhausted):
+                return
 
     yield "data: [DONE]\n\n"
 
@@ -27269,6 +27296,51 @@ async def _stream_with_keepalive(
         # producer already ended. Retrieve completed exceptions too, and wait
         # for cancellation cleanup before abandoning the owned next-item task.
         await asyncio.gather(pending, return_exceptions=True)
+
+
+async def _generation_stream_response(engine, events):
+    """Catch immediate HY4 allocation failures before committing HTTP 200."""
+    if not isinstance(engine, SimpleEngine) or not engine._llm_lyber_lane({}):
+        return StreamingResponse(events, media_type="text/event-stream")
+
+    # Chat and Responses announce the role or response ID before generation.
+    # A token or a prefill keepalive commits the normal streaming response.
+    prefix = []
+    try:
+        async for frame in events:
+            if not prefix and frame.startswith("event: response.created\n"):
+                prefix.append(frame)
+                continue
+            _, _, data = frame.partition("data: ")
+            if data.startswith("{"):
+                payload = json.loads(data)
+                error = payload.get("error") or {}
+                if error.get("type") == "server_error":
+                    from starlette.responses import JSONResponse
+
+                    await events.aclose()
+                    status = 503 if error.get("code") == MetalResourceExhausted.code else 500
+                    return JSONResponse({"error": error}, status_code=status)
+                choices = payload.get("choices") or []
+                if not prefix and choices and choices[0].get("delta") == {"role": "assistant"}:
+                    prefix.append(frame)
+                    continue
+            prefix.append(frame)
+            break
+    except BaseException:
+        await events.aclose()
+        raise
+
+    async def replay():
+        try:
+            for frame in prefix:
+                yield frame
+            async for frame in events:
+                yield frame
+        finally:
+            await events.aclose()
+
+    return StreamingResponse(replay(), media_type="text/event-stream")
 
 
 async def _terminal_finish_guard(
@@ -28759,10 +28831,12 @@ async def stream_chat_completion(
                     e, prefix="Stream generation failed"
                 ),
                 "type": "server_error",
-                "code": "internal_error",
+                "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
             },
         }
         yield f"data: {json.dumps(error_data)}\n\n"
+        if isinstance(e, MetalResourceExhausted):
+            return
         # M8: Send usage even on error so client gets partial token counts
         if include_usage and (prompt_tokens > 0 or completion_tokens > 0):
             _err_usage = Usage(
@@ -31154,7 +31228,7 @@ async def stream_responses_api(
                 "error": {
                     "type": "server_error",
                     "message": f"Stream generation failed: {e}",
-                    "code": "internal_error",
+                    "code": e.code if isinstance(e, MetalResourceExhausted) else "internal_error",
                 },
             },
         )
@@ -31176,7 +31250,10 @@ async def stream_responses_api(
                     "id": response_id,
                     "object": "response",
                     "status": "failed",
-                    "error": {"type": "server_error", "message": str(e)},
+                    "error": {
+                        "type": "server_error", "message": str(e),
+                        **({"code": e.code} if isinstance(e, MetalResourceExhausted) else {}),
+                    },
                     **_err_usage,
                 },
             },
