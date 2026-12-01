@@ -635,3 +635,111 @@ def ScaledNVFP4SwitchLinear(input_dims: int, output_dims: int, num_experts: int,
     if _SCALED_NVFP4_SWITCH_CLS is None:
         _SCALED_NVFP4_SWITCH_CLS = _build_scaled_nvfp4_switch_linear_cls()
     return _SCALED_NVFP4_SWITCH_CLS(input_dims, output_dims, num_experts, bias=bias)
+
+
+class ScaledNVFP4Embedding(nn.QuantizedEmbedding):
+    """Native MLX NVFP4 Embedding + tied `as_linear` with global float scale."""
+
+    def __init__(self, num_embeddings: int, dims: int):
+        super().__init__(num_embeddings, dims, group_size=16, bits=4, mode="nvfp4")
+        self.global_scale = mx.ones((), dtype=mx.float32)
+        self.freeze()
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = super().__call__(x)
+        return (y * self.global_scale).astype(y.dtype)
+
+    def as_linear(self, x: mx.array) -> mx.array:
+        y = super().as_linear(x)
+        return (y * self.global_scale).astype(y.dtype)
+
+
+class FP8Embedding(nn.Module):
+    """Compact FP8 Embedding supporting both token lookup and tied `as_linear` on M5 NAX."""
+
+    is_fp8_embedding = True
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        dims: int,
+        *,
+        mode: int = 3,
+        block_n: int = 128,
+        block_k: int = 128,
+        is_e5m2: bool = False,
+    ):
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.dims = int(dims)
+        self.fp8_mode = int(mode)
+        self.block_n = int(block_n)
+        self.block_k = int(block_k)
+        self.is_e5m2 = bool(is_e5m2)
+        self.weight = mx.zeros((num_embeddings, dims // 4), dtype=mx.uint32)
+        if mode == 0:
+            s_shape = (1,)
+        elif mode == 1:
+            s_shape = (num_embeddings, 1)
+        elif mode == 2:
+            s_shape = (num_embeddings, math.ceil(dims / max(1, block_k)))
+        else:
+            s_shape = (math.ceil(num_embeddings / max(1, block_n)), math.ceil(dims / max(1, block_k)))
+        self.scales = mx.ones(s_shape, dtype=mx.float32)
+        self._mxfp8_scales: Optional[mx.array] = None
+        self._use_native_fp8 = False
+        self._checked = False
+        self.freeze()
+
+    def finalize_weights(self) -> None:
+        if self.weight.dtype == mx.uint8:
+            self.weight = mx.view(self.weight, mx.uint32)
+        if self.fp8_mode == 3 and self.block_n == 128 and self.block_k == 128 and not self.is_e5m2:
+            e8m0 = try_repack_block128_scales_to_e8m0(self.scales, self.num_embeddings, self.dims)
+            if e8m0 is not None:
+                self._mxfp8_scales = e8m0
+            else:
+                self._use_native_fp8 = (self.dims % 128 == 0) and mlx_supports_native_fp8_block()
+        self._checked = True
+
+    def __call__(self, x: mx.array) -> mx.array:
+        w = mx.view(self.weight, mx.uint32) if self.weight.dtype == mx.uint8 else self.weight
+        w_rows = w[x]
+        u8 = mx.view(w_rows, mx.uint8).reshape(*x.shape, self.dims)
+        if not self.is_e5m2 and hasattr(mx, "from_fp8"):
+            emb = mx.from_fp8(u8, dtype=mx.float32)
+        else:
+            emb = _cpu_decode_fp8(u8, is_e5m2=self.is_e5m2)
+        sc = self.scales.astype(mx.float32)
+        if self.fp8_mode == 0:
+            emb = emb * sc.reshape(())
+        elif self.fp8_mode == 1:
+            emb = emb * sc.reshape(self.num_embeddings)[x][..., None]
+        elif self.fp8_mode == 2:
+            s_g = sc[x]
+            emb = emb * mx.repeat(s_g, self.block_k, axis=-1)[..., : self.dims]
+        else:
+            s_g = sc[x // max(1, self.block_n)]
+            emb = emb * mx.repeat(s_g, self.block_k, axis=-1)[..., : self.dims]
+        return emb.astype(mx.bfloat16)
+
+    def as_linear(self, x: mx.array) -> mx.array:
+        if not self._checked:
+            self.finalize_weights()
+        if self._mxfp8_scales is not None:
+            return mx.quantized_matmul(
+                x, self.weight, self._mxfp8_scales, None, transpose=True, group_size=32, bits=8, mode="mxfp8"
+            )
+        if self._use_native_fp8:
+            return mx.quantized_matmul(
+                x, self.weight, self.scales, None, transpose=True, group_size=128, bits=8, mode="fp8"
+            )
+        return fp8_scaled_matmul(
+            x,
+            self.weight,
+            self.scales.astype(mx.float32),
+            mode=self.fp8_mode,
+            block_n=self.block_n,
+            block_k=self.block_k,
+            is_e5m2=self.is_e5m2,
+        )

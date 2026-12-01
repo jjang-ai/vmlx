@@ -409,11 +409,11 @@ class JTMixedSwitchGLU(nn.Module):
         y = y_s.astype(mx.float32)[mx.argsort(order)].reshape(T, k, -1)
         return (y * w2[..., None]).sum(axis=1)
 
-    def routed(self, x, indices, scores):
+    def routed(self, x, indices, scores, *, force_decode: bool = False):
         lead, kk = x.shape[:-1], indices.shape[-1]
         x2 = x.reshape(-1, self.D); idx2 = indices.reshape(-1, kk).astype(mx.int32); w2 = scores.reshape(-1, kk).astype(mx.float32)
         sort_thresh = 136 if self.act == "inkling" else SORT_THRESHOLD
-        if idx2.size < sort_thresh or not nax_prefill():
+        if force_decode or idx2.size < sort_thresh or not nax_prefill():
             if self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
                 from vmlx_engine.jangt import fast_decode as FD
 

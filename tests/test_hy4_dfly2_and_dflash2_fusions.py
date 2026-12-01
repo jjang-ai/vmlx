@@ -307,3 +307,58 @@ def test_hy4_single_pass_row_exact_verify_bit_equal_to_serial_decode():
         f"logits mismatch: max_diff={float(mx.max(mx.abs(got_logits.astype(mx.float32) - want_logits.astype(mx.float32))).item())}"
     )
 
+
+def test_hy4_dfly2_cycle_ms_proportional_scale_calibration_and_wide_jangtq2_exactness():
+    """Verify cycle_ms rescales on first real target measurement and wide (>8 row) jangtq2 stays bit-exact."""
+    args = _mini_hy4_args()
+    drafter = Hy4DFly2Drafter(_mini_dfly_cfg(args))
+    drafter._cycle_ms = [60.0, 65.0, 72.0, 80.0, 88.0, 96.0, 108.0]
+    drafter._scale_calibrated = False
+    # Simulate first cycle on a 215 GiB trunk where k=4 took 264 ms (3.0x the 88 ms fixture prior)
+    drafter.update_cycle_ms(4, 264.0)
+    assert drafter._scale_calibrated is True
+    assert abs(drafter._cycle_ms[0] - 180.0) < 1e-3
+    assert abs(drafter._cycle_ms[4] - 264.0) < 1e-3
+
+    if not mx.metal.is_available():
+        return
+    from vmlx_engine.jangt import fast_decode as FD
+    from vmlx_engine.jangt.switch import JTMixedSwitchGLU
+    from vmlx_engine.models.lyber_hy4.language import _hy4_blocks
+
+    sw = JTMixedSwitchGLU(
+        512,
+        512,
+        8,
+        {"mode": "jangt", "kbits": 2},
+        {"mode": "jangtq2", "bits": 3, "rotation": "hadamard32"},
+        4,
+        0,
+        limit=10.0,
+        act="silu",
+    )
+    object.__setattr__(sw, FD.DEFAULT_ATTR, True)
+    for p in (sw.gate_proj, sw.up_proj):
+        p.jt_packed = mx.random.randint(0, 2**31, p.jt_packed.shape, dtype=mx.uint32)
+        p.jt_scale = (mx.random.uniform(shape=p.jt_scale.shape) * 0.1 + 0.01).astype(mx.float32)
+        p.jt_su = mx.where(mx.random.uniform(shape=p.jt_su.shape) > 0.5, 1.0, -1.0).astype(mx.float32)
+        p.jt_ocol = mx.broadcast_to(mx.array([[0, 3, 7, 11]], dtype=mx.int32), p.jt_ocol.shape)
+        p.jt_wout = (mx.random.normal(p.jt_wout.shape) * 0.05).astype(mx.float16)
+    sw.down_proj.tq2_packed = mx.random.randint(0, 2**31, sw.down_proj.tq2_packed.shape, dtype=mx.uint32)
+    sw.down_proj.tq2_scales = (mx.random.uniform(shape=sw.down_proj.tq2_scales.shape) * 0.1 + 0.01).astype(mx.float16)
+    object.__setattr__(sw.down_proj, "_cb", mx.array([-2.14, -1.36, -0.75, -0.24, 0.24, 0.75, 1.36, 2.14], dtype=mx.float32))
+    mx.eval(sw.parameters())
+
+    rows = 11
+    x = (mx.random.normal((1, rows, 512)) * 2.0).astype(mx.bfloat16)
+    idx = mx.random.randint(0, 8, (1, rows, 8), dtype=mx.uint32)
+    sc = mx.softmax(mx.random.normal((1, rows, 8)), axis=-1).astype(mx.bfloat16)
+    mx.eval(x, idx, sc)
+    want = mx.concatenate([sw.routed(x[:, r : r + 1], idx[:, r : r + 1], sc[:, r : r + 1], force_decode=True) for r in range(rows)], axis=1)
+    got = mx.concatenate(
+        [sw.routed(x[:, s : s + n], idx[:, s : s + n], sc[:, s : s + n], force_decode=True) for s, n in _hy4_blocks(rows, 8)],
+        axis=1,
+    )
+    mx.eval(want, got)
+    assert bool(mx.array_equal(want, got).item())
+

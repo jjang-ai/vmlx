@@ -722,6 +722,34 @@ def _hy4_linear_exact(module: nn.Module, x: mx.array) -> mx.array:
     return mx.concatenate([module(mx.contiguous(x[:, r : r + 1])) for r in range(rows)], axis=1)
 
 
+def _hy4_multilinear_exact(module: nn.Module, x: mx.array) -> mx.array:
+    """Evaluate MultiLinear / QuantizedMultiLinear ``(1, H, T, K)`` bit-equal to ``M=1`` decode."""
+    rows = int(x.shape[2])
+    if rows <= 1 or x.shape[0] != 1:
+        return module(x)
+    if hasattr(module, "scales") and hasattr(module, "bits"):
+        from vmlx_engine.metal.row_exact_qmv import row_exact_multilinear_qmv
+
+        y = row_exact_multilinear_qmv(
+            x,
+            module["weight"],
+            module["scales"],
+            module["biases"] if "biases" in module else None,
+            group_size=int(module.group_size),
+            bits=int(module.bits),
+            mode=str(getattr(module, "mode", "affine") or "affine"),
+        )
+        if y is not None:
+            return y
+    elif hasattr(module, "weight") and module["weight"].ndim == 3 and module["weight"].dtype == x.dtype:
+        w = module["weight"]
+        heads, out_d, in_d = (int(d) for d in w.shape)
+        xb = mx.contiguous(x.reshape(heads, rows, 1, in_d))
+        wb = mx.broadcast_to(w[:, None], (heads, rows, out_d, in_d))
+        return mx.matmul(xb, wb.swapaxes(-1, -2)).reshape(1, heads, rows, out_d)
+    return mx.concatenate([module(mx.contiguous(x[:, :, r : r + 1, :])) for r in range(rows)], axis=2)
+
+
 def _hy4_mlp_exact(mlp: nn.Module, x: mx.array) -> mx.array:
     if isinstance(mlp, FusedDenseMLP):
         return mlp(x, row_exact=True)
@@ -876,18 +904,20 @@ class RoutedMLP(nn.Module):
         indices, scores = self.gate(x, row_exact=row_exact)
         if self._is_jangt:
             if row_exact and rows > 1:
-                from vmlx_engine.jangt.switch import SORT_THRESHOLD
-
-                max_rows = max(1, (SORT_THRESHOLD - 1) // max(1, int(indices.shape[-1])))
-                if rows <= max_rows:
-                    routed = self.switch_mlp.routed(x, indices, scores)
+                if getattr(self.switch_mlp, "dn_fmt", "") == "jangt":
+                    routed = self.switch_mlp.routed(x, indices, scores, force_decode=True)
+                elif rows <= 8:
+                    routed = self.switch_mlp.routed(x, indices, scores, force_decode=True)
                 else:
                     routed = mx.concatenate(
                         [
                             self.switch_mlp.routed(
-                                x[:, s : s + n], indices[:, s : s + n], scores[:, s : s + n]
+                                x[:, s : s + n],
+                                indices[:, s : s + n],
+                                scores[:, s : s + n],
+                                force_decode=True,
                             )
-                            for s, n in _hy4_blocks(rows, max_rows)
+                            for s, n in _hy4_blocks(rows, 8)
                         ],
                         axis=1,
                     )
@@ -1379,12 +1409,13 @@ class HyV4Attention(DeepseekV32Attention):
         total_len = kv_packed.shape[2]
 
         if row_exact and batch_size == 1 and sequence_length > 1:
+            q_abs_all = _hy4_multilinear_exact(self.embed_q, q_nope)
+            q_full_all = mx.concatenate([q_abs_all, q_pe], axis=-1)
             outs = []
             for r in range(sequence_length):
                 end_r = offset + r + 1
                 kv_r = kv_packed[:, :, :end_r, :]
-                q_abs_r = self.embed_q(mx.contiguous(q_nope[:, :, r : r + 1, :]))
-                q_full_r = mx.concatenate([q_abs_r, q_pe[:, :, r : r + 1, :]], axis=-1)
+                q_full_r = q_full_all[:, :, r : r + 1, :]
                 tk_r = topk_indices[r] if isinstance(topk_indices, list) else None
                 if (
                     self._shared_latent
@@ -1418,8 +1449,8 @@ class HyV4Attention(DeepseekV32Attention):
                         mask=None,
                         sinks=sinks,
                     )
-                outs.append(self.unembed_out(out_r))
-            output = mx.concatenate(outs, axis=2)
+                outs.append(out_r)
+            output = _hy4_multilinear_exact(self.unembed_out, mx.concatenate(outs, axis=2))
             output = _apply_gate_and_reshape(output, gate_raw).reshape(batch_size, sequence_length, -1)
             return lin(self.o_proj, output), topk_indices
 

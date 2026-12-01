@@ -533,8 +533,27 @@ class Hy4DFly2Drafter(nn.Module):
             self._draft_lm_head = None
 
     def update_cycle_ms(self, k: int, measured_ms: float) -> None:
-        """Online EWMA calibration of cycle latency for width k."""
-        if 0 <= k < len(self._cycle_ms) and 20.0 <= measured_ms <= 600.0:
+        """Online EWMA calibration of cycle latency for width k.
+
+        On the first measured cycle of a target session, proportionally rescales the
+        seeded curve so ``cycle_ms[0..12]`` immediately reflects the loaded model's true
+        millisecond regime (whether an 8-layer fixture at ~60 ms or a 78-layer 215 GiB
+        trunk at ~165-340 ms), preventing scale mismatch from collapsing ``best_k`` to 0
+        or over-chaining Block 2.
+        """
+        if 0 <= k < len(self._cycle_ms) and 5.0 <= measured_ms <= 3000.0:
+            if not getattr(self, "_scale_calibrated", False) and k >= 1:
+                seen = int(getattr(self, "_calib_samples", 0)) + 1
+                self._calib_samples = seen
+                seed_k = max(1.0, float(self._cycle_ms[k]))
+                raw_ratio = measured_ms / seed_k
+                if seen == 1 and raw_ratio > 3.5:
+                    # First-round Metal JIT compile outlier (e.g. cold NAX prefill tiles):
+                    # ignore this single compile spike and calibrate on the next warm round.
+                    return
+                ratio = max(0.25, min(6.0, raw_ratio))
+                self._cycle_ms = [c * ratio for c in self._cycle_ms]
+                self._scale_calibrated = True
             alpha = 0.18
             self._cycle_ms[k] = (1.0 - alpha) * self._cycle_ms[k] + alpha * measured_ms
 

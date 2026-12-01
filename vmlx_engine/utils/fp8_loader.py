@@ -36,7 +36,9 @@ import mlx.nn as nn
 from ..metal.fp8_scaled import (
     FP8BlockLinear,
     FP8BlockSwitchLinear,
+    FP8Embedding,
     FP8ScaledLinear,
+    ScaledNVFP4Embedding,
     ScaledNVFP4Linear,
     ScaledNVFP4SwitchLinear,
 )
@@ -280,7 +282,8 @@ def _install_quantized_module_and_rewrite_weights(
     g_arr = weights.pop(spec.global_scale_key, None) if spec.global_scale_key else None
     has_bias = (f"{base}.bias" in weights) or hasattr(mod, "bias")
 
-    is_switch = spec.is_stacked_moe or (w_arr.ndim == 3)
+    is_embed = isinstance(mod, (nn.Embedding, nn.QuantizedEmbedding))
+    is_switch = (spec.is_stacked_moe or (w_arr.ndim == 3)) and not is_embed
     if is_switch:
         num_experts = int(w_arr.shape[0])
         out_dims = int(w_arr.shape[1])
@@ -302,7 +305,9 @@ def _install_quantized_module_and_rewrite_weights(
     if scheme == "ocp_mxfp8":
         weights[f"{base}.weight"] = _view_as_u32(w_arr)
         weights[f"{base}.scales"] = s_arr.astype(mx.uint8) if s_arr.dtype != mx.uint8 else s_arr
-        if is_switch:
+        if is_embed:
+            new_mod = nn.QuantizedEmbedding(out_dims, in_dims, group_size=32, bits=8, mode="mxfp8")
+        elif is_switch:
             from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
             new_mod = QuantizedSwitchLinear(
@@ -316,7 +321,9 @@ def _install_quantized_module_and_rewrite_weights(
     if scheme == "mxfp4":
         weights[f"{base}.weight"] = _view_as_u32(w_arr)
         weights[f"{base}.scales"] = s_arr.astype(mx.uint8) if s_arr.dtype != mx.uint8 else s_arr
-        if is_switch:
+        if is_embed:
+            new_mod = nn.QuantizedEmbedding(out_dims, in_dims, group_size=32, bits=4, mode="mxfp4")
+        elif is_switch:
             from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
             new_mod = QuantizedSwitchLinear(
@@ -334,7 +341,12 @@ def _install_quantized_module_and_rewrite_weights(
             g_f32 = g_arr.astype(mx.float32)
             if spec.global_scale_mode == "inv_div":
                 g_f32 = 1.0 / g_f32
-            if is_switch:
+            if is_embed:
+                new_mod = ScaledNVFP4Embedding(out_dims, in_dims)
+                weights[f"{base}.weight"] = w_u32
+                weights[f"{base}.scales"] = s_u8
+                weights[f"{base}.global_scale"] = g_f32.reshape(())
+            elif is_switch:
                 new_mod = ScaledNVFP4SwitchLinear(in_dims, out_dims, num_experts, bias=has_bias)
                 weights[f"{base}.weight"] = w_u32
                 weights[f"{base}.scales"] = s_u8
@@ -347,7 +359,9 @@ def _install_quantized_module_and_rewrite_weights(
         else:
             weights[f"{base}.weight"] = w_u32
             weights[f"{base}.scales"] = s_u8
-            if is_switch:
+            if is_embed:
+                new_mod = nn.QuantizedEmbedding(out_dims, in_dims, group_size=16, bits=4, mode="nvfp4")
+            elif is_switch:
                 from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
                 new_mod = QuantizedSwitchLinear(
@@ -361,7 +375,9 @@ def _install_quantized_module_and_rewrite_weights(
     if scheme == "fp8_block128" and spec.encoding == "e4m3":
         weights[f"{base}.weight"] = _view_as_u32(w_arr)
         weights[f"{base}.scales"] = s_arr.astype(mx.float32) if s_arr.dtype not in (mx.float32, mx.bfloat16) else s_arr
-        if is_switch:
+        if is_embed:
+            new_mod = FP8Embedding(out_dims, in_dims, mode=3, block_n=128, block_k=128, is_e5m2=False)
+        elif is_switch:
             new_mod = FP8BlockSwitchLinear(in_dims, out_dims, num_experts, bias=has_bias)
         else:
             new_mod = FP8BlockLinear(in_dims, out_dims, bias=has_bias)
@@ -381,6 +397,19 @@ def _install_quantized_module_and_rewrite_weights(
     else:
         fp8_mode = 3
         s_clean = s_arr.astype(mx.float32)
+
+    if is_embed:
+        weights[f"{base}.weight"] = _view_as_u32(w_arr)
+        weights[f"{base}.scales"] = s_clean
+        new_mod = FP8Embedding(
+            out_dims,
+            in_dims,
+            mode=fp8_mode,
+            block_n=spec.block_n,
+            block_k=spec.block_k,
+            is_e5m2=is_e5m2,
+        )
+        return _set_submodule(model, base, new_mod)
 
     if is_switch:
         # Stacked non-128 FP8 experts: keep compact and wrap with FP8BlockSwitchLinear if block128-like,
@@ -429,6 +458,59 @@ def apply_universal_fp8_weights(
         if _install_quantized_module_and_rewrite_weights(model, out, spec):
             installed += 1
 
+    # Also quantize any coexisting MLX-affine (`*.biases` + `*.scales` + U32 `*.weight`) modules
+    # when a hybrid checkpoint mixes raw FP8/NVFP4 modules with MLX affine overrides.
+    for key in list(out.keys()):
+        if not key.endswith(".biases"):
+            continue
+        base = key[: -len(".biases")]
+        w_arr = out.get(f"{base}.weight")
+        s_arr = out.get(f"{base}.scales")
+        b_arr = out.get(key)
+        if w_arr is None or s_arr is None or b_arr is None or w_arr.dtype != mx.uint32 or s_arr.shape[-1] == 0:
+            continue
+        mod = _resolve_module(model, base)
+        if mod is None and base.startswith("language_model."):
+            alt = base[len("language_model.") :]
+            mod = _resolve_module(model, alt)
+            if mod is not None:
+                for sfx in (".weight", ".scales", ".biases", ".bias"):
+                    if f"{base}{sfx}" in out:
+                        out[f"{alt}{sfx}"] = out.pop(f"{base}{sfx}")
+                base = alt
+        if mod is None or hasattr(mod, "biases"):
+            continue
+        has_bias = (f"{base}.bias" in out) or hasattr(mod, "bias")
+        is_embed = isinstance(mod, (nn.Embedding, nn.QuantizedEmbedding))
+        is_switch = (w_arr.ndim == 3) and not is_embed
+        out_dims = int(w_arr.shape[1] if is_switch else w_arr.shape[0])
+        stored_k = int(w_arr.shape[-1])
+        n_groups = int(b_arr.shape[-1])
+        # Determine logical in_dims from existing unquantized module weight when available
+        orig_w = getattr(mod, "weight", None)
+        if orig_w is not None and orig_w.ndim >= 2:
+            in_dims = int(orig_w.shape[-1])
+        else:
+            in_dims = n_groups * 64
+        if in_dims <= 0 or in_dims % n_groups != 0 or (stored_k * 32) % in_dims != 0:
+            continue
+        gs = in_dims // n_groups
+        bits = (stored_k * 32) // in_dims
+        if bits not in (2, 3, 4, 5, 6, 8):
+            continue
+        if is_embed:
+            new_mod = nn.QuantizedEmbedding(out_dims, in_dims, group_size=gs, bits=bits, mode="affine")
+        elif is_switch:
+            from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+            new_mod = QuantizedSwitchLinear(
+                in_dims, out_dims, int(w_arr.shape[0]), bias=has_bias, group_size=gs, bits=bits, mode="affine"
+            )
+        else:
+            new_mod = nn.QuantizedLinear(in_dims, out_dims, bias=has_bias, group_size=gs, bits=bits, mode="affine")
+        if _set_submodule(model, base, new_mod):
+            installed += 1
+
     setattr(model, "_vmlx_fp8_profile", profile)
     logger.info(
         "Universal FP8/mixed loader prepared %d module(s) (scheme=%s, fp8_kv=%s)",
@@ -443,7 +525,7 @@ def finalize_fp8_modules(model: nn.Module) -> dict[str, int]:
     """Post-load finalizer: promotes exact power-of-2 block-128 FP8 to zero-copy MXFP8 and caches dispatch."""
     counts = {"mxfp8_promoted": 0, "native_fp8_block": 0, "metal_fp8_scaled": 0}
     for _, mod in model.named_modules():
-        if isinstance(mod, (FP8BlockLinear, FP8BlockSwitchLinear)):
+        if isinstance(mod, (FP8BlockLinear, FP8BlockSwitchLinear, FP8Embedding)):
             mod.finalize_weights()
             if mod._mxfp8_scales is not None:
                 counts["mxfp8_promoted"] += 1
@@ -474,13 +556,34 @@ def load_universal_fp8_llm(
     if model_config_override:
         config.update(model_config_override)
 
+    try:
+        from .jang_loader import _ensure_jang_family_runtime_supported
+
+        _ensure_jang_family_runtime_supported(root, config)
+    except Exception as _reg_err:
+        logger.debug("Optional family runtime registration skipped on FP8 load: %s", _reg_err)
+
     # Strip non-MLX quantization_config keys before constructing skeleton so mlx_lm doesn't reject "fp8"/"modelopt".
     clean_cfg = dict(config)
     qcfg = clean_cfg.get("quantization_config")
     if isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() not in ("", "mlx"):
         clean_cfg.pop("quantization_config", None)
 
-    model_class, model_args_class = _get_classes(clean_cfg)
+    unwrapped_vlm_text = False
+    try:
+        model_class, model_args_class = _get_classes(clean_cfg)
+    except ValueError:
+        tcfg = clean_cfg.get("text_config")
+        if isinstance(tcfg, dict) and tcfg.get("model_type"):
+            merged_tcfg = dict(tcfg)
+            merged_tcfg.pop("quantization_config", None)
+            if "tie_word_embeddings" not in merged_tcfg and "tie_word_embeddings" in clean_cfg:
+                merged_tcfg["tie_word_embeddings"] = clean_cfg["tie_word_embeddings"]
+            model_class, model_args_class = _get_classes(merged_tcfg)
+            clean_cfg = merged_tcfg
+            unwrapped_vlm_text = True
+        else:
+            raise
     model_args = model_args_class.from_dict(clean_cfg)
     model = model_class(model_args)
 
@@ -489,6 +592,43 @@ def load_universal_fp8_llm(
     weights: dict[str, mx.array] = {}
     for shard in shard_paths:
         weights.update(mx.load(str(shard)))
+
+    if unwrapped_vlm_text:
+        mm_prefixes = ("vision_tower.", "visual.", "vision_model.", "audio_tower.", "mlp_AR.", "multi_modal_projector.", "aligner.")
+        remapped_w: dict[str, mx.array] = {}
+        for wk, wv in weights.items():
+            if wk.startswith(mm_prefixes):
+                continue
+            if wk.startswith("language_model."):
+                remapped_w[wk[len("language_model.") :]] = wv
+            else:
+                remapped_w[wk] = wv
+        weights = remapped_w
+        remapped_mods: dict[str, ModuleQuantSpec] = {}
+        for mp, sp in profile.modules.items():
+            if mp.startswith(mm_prefixes):
+                continue
+            if mp.startswith("language_model."):
+                nmp = mp[len("language_model.") :]
+                remapped_mods[nmp] = ModuleQuantSpec(
+                    module_path=nmp,
+                    scheme=sp.scheme,
+                    encoding=sp.encoding,
+                    weight_key=sp.weight_key[len("language_model.") :] if sp.weight_key.startswith("language_model.") else sp.weight_key,
+                    scale_key=(sp.scale_key[len("language_model.") :] if sp.scale_key and sp.scale_key.startswith("language_model.") else sp.scale_key),
+                    global_scale_key=(sp.global_scale_key[len("language_model.") :] if sp.global_scale_key and sp.global_scale_key.startswith("language_model.") else sp.global_scale_key),
+                    global_scale_mode=sp.global_scale_mode,
+                    block_n=sp.block_n,
+                    block_k=sp.block_k,
+                    weight_shape=sp.weight_shape,
+                    scale_shape=sp.scale_shape,
+                    scale_dtype=sp.scale_dtype,
+                    activation_scale_keys=sp.activation_scale_keys,
+                    is_stacked_moe=sp.is_stacked_moe,
+                )
+            else:
+                remapped_mods[mp] = sp
+        profile.modules = remapped_mods
 
     if hasattr(model, "sanitize"):
         # Only run sanitize on non-FP8 companion keys if sanitize tries to dequantize FP8 weights;
@@ -542,6 +682,13 @@ def load_universal_fp8_vlm(
     root = Path(model_path)
     profile = inspect_fp8_and_mixed_checkpoint(root)
     config = load_config(root)
+
+    try:
+        from .jang_loader import _ensure_jang_family_runtime_supported
+
+        _ensure_jang_family_runtime_supported(root, config)
+    except Exception as _reg_err:
+        logger.debug("Optional family runtime registration skipped on FP8 VLM load: %s", _reg_err)
 
     clean_cfg = dict(config)
     for sub_key in (None, "text_config"):

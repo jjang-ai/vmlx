@@ -46,14 +46,16 @@ class _Fp8KVView(tuple):
 
     def __new__(
         cls,
-        u8: mx.array,
-        scales: mx.array,
+        u8: Any,
+        scales: Optional[mx.array] = None,
         *,
         dtype: mx.Dtype = mx.bfloat16,
         window_size: int = 0,
         left_padding: Optional[mx.array] = None,
         exact_tensor: Optional[mx.array] = None,
     ):
+        if scales is None and isinstance(u8, (tuple, list)) and len(u8) == 2:
+            u8, scales = u8[0], u8[1]
         obj = super().__new__(cls, (u8, scales))
         obj._dtype = dtype
         obj.window_size = int(window_size)
@@ -98,6 +100,8 @@ class Fp8KVCache:
         k_scale: Optional[mx.array] = None,
         v_scale: Optional[mx.array] = None,
     ):
+        if not _FP8_SDPA_HOOK_INSTALLED:
+            install_fp8_sdpa_hook()
         self.k_u8: Optional[mx.array] = None
         self.k_scales: Optional[mx.array] = None
         self.v_u8: Optional[mx.array] = None
@@ -859,6 +863,25 @@ def install_fp8_sdpa_hook() -> bool:
 
     hooked = False
     replaced_pairs = []
+
+    def _wrap_quantized_sdpa(orig_qfn):
+        if getattr(orig_qfn, "_vmlx_fp8_qsdpa_wrapped", False):
+            return orig_qfn
+
+        def _fp8_aware_qsdpa(queries, q_keys, q_values, scale: float, mask, group_size: int = 64, bits: int = 8, mode: str = "affine", sinks=None):
+            if getattr(q_keys, "is_fp8_kv_tuple", False) or (
+                isinstance(q_keys, tuple) and len(q_keys) == 2 and getattr(q_keys[0], "dtype", None) == mx.uint8
+            ):
+                return _dispatch_fp8_tuple_sdpa(
+                    queries, q_keys, q_values, scale=scale, mask=mask, sinks=sinks
+                )
+            if sinks is not None:
+                return orig_qfn(queries, q_keys, q_values, scale=scale, mask=mask, group_size=group_size, bits=bits, mode=mode, sinks=sinks)
+            return orig_qfn(queries, q_keys, q_values, scale=scale, mask=mask, group_size=group_size, bits=bits, mode=mode)
+
+        _fp8_aware_qsdpa._vmlx_fp8_qsdpa_wrapped = True
+        return _fp8_aware_qsdpa
+
     for mod_name in ("mlx_lm.models.base", "mlx_vlm.models.base"):
         try:
             import importlib
@@ -871,22 +894,23 @@ def install_fp8_sdpa_hook() -> bool:
                     setattr(mod, "scaled_dot_product_attention", wrapped)
                     replaced_pairs.append((orig, wrapped))
                 hooked = True
+            orig_q = getattr(mod, "quantized_scaled_dot_product_attention", None)
+            if callable(orig_q):
+                wrapped_q = _wrap_quantized_sdpa(orig_q)
+                if wrapped_q is not orig_q:
+                    setattr(mod, "quantized_scaled_dot_product_attention", wrapped_q)
         except Exception:
             continue
 
-    # Sweep already-imported model modules that bound `from .base import scaled_dot_product_attention`
+    # Sweep ALL already-imported modules (including jang.*, mlx_lm.*, mlx_vlm.*, dynamic model_file modules)
+    # that bound `from ...base import scaled_dot_product_attention` prior to hook installation.
     if replaced_pairs:
         for m in list(sys.modules.values()):
             if m is None:
                 continue
-            mname = getattr(m, "__name__", "") or ""
-            if not (
-                mname.startswith("mlx_lm.models.")
-                or mname.startswith("mlx_vlm.models.")
-                or mname.startswith("vmlx_engine.")
-            ):
-                continue
             cur = getattr(m, "scaled_dot_product_attention", None)
+            if cur is None:
+                continue
             for orig, wrapped in replaced_pairs:
                 if cur is orig:
                     try:

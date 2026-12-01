@@ -156,12 +156,15 @@ def _traversal_matches(impl: str) -> bool:
         "constexpr int results_per_simdgroup = 4;",
         "constexpr int pack_factor = get_pack_factor<bits, 32>();",
         "constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();",
-        "U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);",
+        "sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);",
         "result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);",
         "result[row] = simd_sum(result[row]);",
-        "y[row] = static_cast<T>(result[row]);",
     )
-    return all(needle in compact for needle in needles)
+    out_cast_ok = (
+        "y[row] = static_cast<T>(result[row]);" in compact
+        or "y[row] = static_cast<O>(result[row]);" in compact
+    )
+    return all(needle in compact for needle in needles) and out_cast_ok
 
 
 def _generic_traversal_matches(impl: str) -> bool:
@@ -1423,8 +1426,14 @@ def row_exact_qmv_rowsplit(x, weight, scales, biases, *, group_size: int, bits: 
     vpt = _values_per_thread(bits)
     if in_dim % (vpt * 32) or out_dim % 8 or group_size % vpt or in_dim % group_size:
         return None
-    if x.dtype not in (mx.float16, mx.bfloat16, mx.float32) or scales.dtype != x.dtype or biases.dtype != x.dtype:
+    if x.dtype not in (mx.float16, mx.bfloat16, mx.float32):
         return None
+    if scales.dtype != x.dtype or biases.dtype != x.dtype:
+        if x.dtype != mx.float32:
+            return None
+    ref_scales, ref_biases = scales, biases
+    if scales.dtype != x.dtype:
+        scales, biases = scales.astype(x.dtype), biases.astype(x.dtype)
     rb = -(-rows // 4)
     per = -(-rows // rb)                                   # balanced block (<= 4 rows)
     reg = _register_weights(per)
@@ -1442,13 +1451,13 @@ def row_exact_qmv_rowsplit(x, weight, scales, biases, *, group_size: int, bits: 
             output_shapes=[(rb * per, out_dim)], output_dtypes=[x2d.dtype])
         return y[:n]
 
-    key = (rows, in_dim, out_dim, bits, group_size, str(x.dtype))
+    key = (rows, in_dim, out_dim, bits, group_size, str(x.dtype), str(ref_scales.dtype))
     ok = _ROWSPLIT_ADMITTED.get(key)
     if ok is None:
         ok = True
         for probe in _admission_probes(rows, in_dim, x.dtype):
             want = mx.concatenate([
-                mx.quantized_matmul(probe[r:r + 1], weight, scales, biases, transpose=True, group_size=group_size,
+                mx.quantized_matmul(probe[r:r + 1], weight, ref_scales, ref_biases, transpose=True, group_size=group_size,
                                     bits=bits, mode="affine") for r in range(rows)], axis=0)
             ok = ok and bool(mx.array_equal(launch(probe), want).item())
         _ROWSPLIT_ADMITTED[key] = ok
@@ -1458,3 +1467,183 @@ def row_exact_qmv_rowsplit(x, weight, scales, biases, *, group_size: int, bits: 
         return None
     STATS["rowsplit_calls"] = STATS.get("rowsplit_calls", 0) + 1
     return launch(mx.contiguous(x.reshape(rows, in_dim))).reshape(*x.shape[:-1], out_dim)
+
+
+_MULTILINEAR_ADMITTED: dict = {}
+
+
+def _multilinear_source(variant: str) -> str:
+    if variant == "quad":
+        src = _SOURCE_QUAD
+        src = src.replace(
+            "  const device uint32_t* wp = w + out_row * in_vec_size_w + quad_lid * packs_per_thread;\n"
+            "  const device T* sc = scales + out_row * in_vec_size_g + quad_lid / scale_step_per_thread;\n"
+            "  const device T* bi = biases + out_row * in_vec_size_g + quad_lid / scale_step_per_thread;",
+            "  const size_t head = size_t(tid.z);\n"
+            "  const device uint32_t* wp = w + (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_w) + quad_lid * packs_per_thread;\n"
+            "  const device T* sc = scales + (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_g) + quad_lid / scale_step_per_thread;\n"
+            "  const device T* bi = biases + (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_g) + quad_lid / scale_step_per_thread;",
+        )
+        src = src.replace(
+            "x + r * in_vec_size + quad_lid * values_per_thread",
+            "x + (head * size_t(ROWS) + size_t(r)) * size_t(in_vec_size) + quad_lid * values_per_thread",
+        )
+        src = src.replace(
+            "y[r * out_vec_size + out_row + row * quads_per_simd]",
+            "y[(head * size_t(ROWS) + size_t(r)) * size_t(out_vec_size) + out_row + row * quads_per_simd]",
+        )
+        return src
+    src = _SOURCE
+    src = src.replace(
+        "  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;\n"
+        "  sc += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;\n"
+        "  bi += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;\n"
+        "  const device T* xs = x + (BATCH ? tid.x * in_vec_size : 0) + simd_lid * values_per_thread;",
+        "  const size_t head = size_t(tid.z);\n"
+        "  ws += (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_w) + simd_lid * packs_per_thread * bytes_per_pack;\n"
+        "  sc += (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_g) + simd_lid / scale_step_per_thread;\n"
+        "  bi += (head * size_t(out_vec_size) + size_t(out_row)) * size_t(in_vec_size_g) + simd_lid / scale_step_per_thread;\n"
+        "  const device T* xs = x + head * size_t(ROWS) * size_t(in_vec_size) + simd_lid * values_per_thread;",
+    )
+    src = src.replace(
+        "y[(BATCH ? tid.x : r) * out_vec_size + out_row + row] = static_cast<T>(v);",
+        "y[(head * size_t(ROWS) + size_t(r)) * size_t(out_vec_size) + out_row + row] = static_cast<T>(v);",
+    )
+    return src
+
+
+@lru_cache(maxsize=8)
+def _multilinear_kernel(variant: str, reg: bool):
+    header = _mlx_qmv_header()
+    if header is None:
+        return None
+    multi = variant == "fast_multi"
+    base = "quad" if variant == "quad" else "fast"
+    return mx.fast.metal_kernel(
+        name=f"vmlx_row_exact_multilinear_{variant}{'_reg' if reg else ''}",
+        input_names=["w", "scales", "biases", "x"],
+        output_names=["y"],
+        header=header,
+        source=(
+            f"#define REG {1 if reg else 0}\n#define MULTI {1 if multi else 0}\n"
+            f"#define BATCH 0\n#define ROWOUTER 0\n" + _multilinear_source(base)
+        ),
+    )
+
+
+def row_exact_multilinear_qmv(x, weight, scales, biases, *, group_size: int, bits: int, mode: str = "affine"):
+    """Evaluate QuantizedMultiLinear ``x`` ``(1, H, rows, K)`` with every ``(h, r)`` bit-equal to ``M=1``."""
+    if x.ndim != 4 or x.shape[0] != 1 or weight.ndim != 3:
+        return None
+    _, heads, rows, in_dim = (int(d) for d in x.shape)
+    out_dim = int(weight.shape[1])
+    if rows <= 1:
+        return None
+
+    def _m1_broadcast(x_sub):
+        r_sub = int(x_sub.shape[2])
+        xb = mx.contiguous(x_sub.reshape(heads, r_sub, 1, in_dim))
+        wb = mx.broadcast_to(weight[:, None], (heads, r_sub, *weight.shape[1:]))
+        sb = mx.broadcast_to(scales[:, None], (heads, r_sub, *scales.shape[1:]))
+        bb = mx.broadcast_to(biases[:, None], (heads, r_sub, *biases.shape[1:])) if biases is not None else None
+        return mx.quantized_matmul(
+            xb, wb, sb, bb, transpose=True, group_size=group_size, bits=bits, mode=mode
+        ).reshape(1, heads, r_sub, out_dim)
+
+    if (
+        mode != "affine"
+        or biases is None
+        or _mlx_qmv_header() is None
+        or weight.dtype != mx.uint32
+        or bits not in (2, 3, 4, 5, 6, 8)
+        or group_size not in (32, 64, 128)
+        or x.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+        or ((scales.dtype != x.dtype or biases.dtype != x.dtype) and x.dtype != mx.float32)
+    ):
+        return _m1_broadcast(x)
+
+    if rows > _efficient_rows(bits):
+        n_blocks = -(-rows // 4)
+        base_sz, extra = divmod(rows, n_blocks)
+        outs, pos = [], 0
+        for b in range(n_blocks):
+            sz = base_sz + (1 if b < extra else 0)
+            outs.append(
+                row_exact_multilinear_qmv(
+                    x[:, :, pos : pos + sz, :],
+                    weight,
+                    scales,
+                    biases,
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                )
+            )
+            pos += sz
+        return mx.concatenate(outs, axis=2)
+
+    vpt = _values_per_thread(bits)
+    fast_ok = in_dim % (vpt * 32) == 0 and out_dim % 8 == 0 and group_size % vpt == 0
+    quad_ok = in_dim in (64, 128) and bits in (2, 4, 8) and group_size % (in_dim // 4) == 0 and rows * in_dim // 4 <= 128
+    cands = (("quad",) if quad_ok else ()) + (("fast_multi", "fast") if fast_ok else ())
+    if not cands:
+        return _m1_broadcast(x)
+
+    ref_scales, ref_biases = scales, biases
+    s_run = scales.astype(x.dtype) if scales.dtype != x.dtype else scales
+    b_run = biases.astype(x.dtype) if biases.dtype != x.dtype else biases
+
+    def _run_cand(x3d, cand):
+        reg = False if cand == "quad" else _register_weights(rows)
+        grid = (32, (out_dim + 63) // 64, heads) if cand == "quad" else (32, 2 * ((out_dim + 7) // 8), heads)
+        tg = (32, 1, 1) if cand == "quad" else (32, 2, 1)
+        (y,) = _multilinear_kernel(cand, reg)(
+            inputs=[weight, s_run, b_run, x3d],
+            template=[("T", x3d.dtype), ("BITS", bits), ("GS", group_size), ("K", in_dim), ("N", out_dim), ("ROWS", rows)],
+            grid=grid,
+            threadgroup=tg,
+            output_shapes=[(heads, rows, out_dim)],
+            output_dtypes=[x3d.dtype],
+        )
+        return y[None]
+
+    key = (heads, rows, in_dim, out_dim, bits, group_size, str(x.dtype), str(ref_scales.dtype))
+    chosen = _MULTILINEAR_ADMITTED.get(key, "__unset__")
+    if chosen == "__unset__":
+        probe = mx.random.normal((1, heads, rows, in_dim), key=mx.random.key(5678)).astype(x.dtype)
+        want = mx.concatenate(
+            [
+                mx.quantized_matmul(
+                    mx.contiguous(probe[:, :, r : r + 1, :]),
+                    weight,
+                    ref_scales,
+                    ref_biases,
+                    transpose=True,
+                    group_size=group_size,
+                    bits=bits,
+                    mode="affine",
+                )
+                for r in range(rows)
+            ],
+            axis=2,
+        )
+        chosen = None
+        for cand in cands:
+            got = _run_cand(mx.contiguous(probe[0]), cand)
+            if bool(mx.array_equal(got, want).item()):
+                chosen = cand
+                break
+        _MULTILINEAR_ADMITTED[key] = chosen
+        logger.info(
+            "row-exact verify MultiLinear %s heads=%d rows=%d K=%d N=%d bits=%d dtype=%s",
+            f"admitted({chosen})" if chosen else "fallback(m1_broadcast)",
+            heads,
+            rows,
+            in_dim,
+            out_dim,
+            bits,
+            x.dtype,
+        )
+    if chosen is None:
+        return _m1_broadcast(x)
+    return _run_cand(mx.contiguous(x[0]), chosen)

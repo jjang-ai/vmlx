@@ -315,3 +315,64 @@ def test_apply_universal_fp8_weights_binds_kv_scales_and_rewrites_modules(tmp_pa
     y = model.self_attn.o_proj(model.self_attn.q_proj(x))
     mx.eval(y)
     assert y.shape == (2, 128) and bool(mx.all(mx.isfinite(y)).item())
+
+
+def test_mlx_native_mixed_mxfp8_plus_affine_defers_to_mlx_loader_and_fp8_embedding(tmp_path: Path):
+    """Mixed MLX-packed mxfp8 + affine bundles expose ocp_mxfp8 profile while letting mlx_lm load overrides."""
+    from vmlx_engine.metal.fp8_scaled import FP8Embedding, ScaledNVFP4Embedding
+
+    mlx_bundle = tmp_path / "lfm_mxfp8_affine_mix"
+    mlx_bundle.mkdir()
+    (mlx_bundle / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "lfm2_moe",
+                "quantization": {
+                    "group_size": 32,
+                    "bits": 8,
+                    "mode": "mxfp8",
+                    "model.layers.2.feed_forward.gate": {"group_size": 64, "bits": 8},
+                },
+            }
+        )
+    )
+    _write_fake_safetensors(
+        mlx_bundle / "model.safetensors",
+        {
+            "model.embed_tokens.weight": ("U32", [1024, 64]),
+            "model.embed_tokens.scales": ("U8", [1024, 8]),
+            "model.layers.2.feed_forward.gate.weight": ("U32", [32, 64]),
+            "model.layers.2.feed_forward.gate.scales": ("BF16", [32, 4]),
+            "model.layers.2.feed_forward.gate.biases": ("BF16", [32, 4]),
+            "model.layers.2.feed_forward.switch_mlp.gate_proj.weight": ("U32", [32, 128, 64]),
+            "model.layers.2.feed_forward.switch_mlp.gate_proj.scales": ("U8", [32, 128, 8]),
+        },
+    )
+    prof = inspect_fp8_and_mixed_checkpoint(mlx_bundle)
+    assert prof.weight_scheme == "ocp_mxfp8"
+    assert prof.has_ocp_mxfp8 is True
+    assert prof.is_mlx_native_checkpoint is True
+    assert prof.needs_universal_fp8_loader is False
+
+    # Also verify FP8Embedding & ScaledNVFP4Embedding lookup + tied as_linear
+    emb = FP8Embedding(64, 128, mode=3, block_n=128, block_k=128)
+    emb.weight = mx.view(mx.random.randint(0, 90, (64, 128), dtype=mx.uint8), mx.uint32)
+    emb.scales = mx.array([[0.05]], dtype=mx.float32)
+    emb.finalize_weights()
+    ids = mx.array([[1, 5, 19]], dtype=mx.int32)
+    h = emb(ids)
+    logits = emb.as_linear(h)
+    mx.eval(h, logits)
+    assert h.shape == (1, 3, 128)
+    assert logits.shape == (1, 3, 64)
+
+    nv_emb = ScaledNVFP4Embedding(64, 128)
+    wq, ws = mx.quantize(mx.random.normal((64, 128)).astype(mx.bfloat16), group_size=16, bits=4, mode="nvfp4")
+    nv_emb.weight = wq
+    nv_emb.scales = ws
+    nv_emb.global_scale = mx.array(0.5, dtype=mx.float32)
+    h_nv = nv_emb(ids)
+    lg_nv = nv_emb.as_linear(h_nv)
+    mx.eval(h_nv, lg_nv)
+    assert h_nv.shape == (1, 3, 128)
+    assert lg_nv.shape == (1, 3, 64)

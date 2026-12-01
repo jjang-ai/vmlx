@@ -102,10 +102,13 @@ class FP8CheckpointProfile:
     modules: dict[str, ModuleQuantSpec] = field(default_factory=dict)
     scheme_counts: dict[str, int] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
+    is_mlx_native_checkpoint: bool = False
 
     @property
     def needs_universal_fp8_loader(self) -> bool:
         """True when standard mlx_lm / mlx_vlm load would fail or dequantize FP8/mixed weights."""
+        if self.is_mlx_native_checkpoint:
+            return False
         if self.has_fp8_weights or self.has_ocp_mxfp8 or self.has_fp8_attention_kv:
             return True
         if self.has_nvfp4_weights and any(
@@ -662,6 +665,34 @@ def inspect_fp8_and_mixed_checkpoint(model_path: str | Path) -> FP8CheckpointPro
         profile.weight_scheme = "mxfp4"
     elif profile.has_fp8_attention_kv:
         profile.weight_scheme = "fp8_kv_only"
+
+    # 4. Identify checkpoints that are ALREADY native MLX-packed (`config["quantization"]` with
+    #    mode in {"mxfp8", "mxfp4", "nvfp4", "affine"} + U32 `.weight` + `.scales`/`.biases`,
+    #    no raw F8_* weights, no HF/ModelOpt scale suffixes, and no KV/activation scale tensors)
+    #    so mlx_lm / mlx_vlm's native nn.quantize handles per-layer affine/mxfp8 overrides directly
+    #    while vMLX still exposes the full FP8/MXFP8 profile to inspector & FP8 KV cache policy.
+    mlx_qdict = config.get("quantization")
+    if not isinstance(mlx_qdict, dict) and isinstance(config.get("text_config"), dict):
+        mlx_qdict = config["text_config"].get("quantization")
+    if (
+        isinstance(mlx_qdict, dict)
+        and "bits" in mlx_qdict
+        and "group_size" in mlx_qdict
+        and str(mlx_qdict.get("mode", "affine")).lower() in ("mxfp8", "mxfp4", "nvfp4", "affine")
+        and not profile.kv_scale_keys
+        and not profile.activation_scale_keys
+        and profile.modules
+        and all(
+            tensors[m.weight_key].dtype == "U32"
+            and m.weight_key.endswith(".weight")
+            and (m.scale_key is None or m.scale_key.endswith(".scales"))
+            and m.global_scale_key is None
+            and m.scheme in ("ocp_mxfp8", "mxfp4", "nvfp4")
+            for m in profile.modules.values()
+        )
+        and not any(t.dtype in FP8_DTYPES for t in tensors.values())
+    ):
+        profile.is_mlx_native_checkpoint = True
 
     if profile.activation_scale_keys:
         profile.diagnostics.append(

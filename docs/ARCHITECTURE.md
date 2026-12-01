@@ -93,10 +93,10 @@
 │  │       ▼                                                        │  │
 │  │  extract .state ──► float KV arrays                            │  │
 │  │       │                                                        │  │
-│  │       ├──► Paged blocks (float, for multi-turn reuse)          │  │
-│  │       ├──► SSM companion store (hybrid models)                 │  │
-│  │       ├──► KV quantize to q8/q4 (if enabled)                   │  │
-│  │       └──► Disk L2 write (background thread)                   │  │
+│  │       ├──► Paged blocks (float or native E4M3FN FP8)           │  │
+│  │       ├──► SSM companion store (hybrid models; untouched)      │  │
+│  │       ├──► Native FP8 KV (--fp8-kv-cache) or q8/q4 quantize    │  │
+│  │       └──► Disk L2 + 4-array delta-chain write (async)         │  │
 │  └────────────────────────────────────────────────────────────────┘  │
 │                                                                     │
 │  mx.clear_cache() when batch empties (reclaim Metal memory)         │

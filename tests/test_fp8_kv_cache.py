@@ -289,3 +289,40 @@ def test_fp8_kv_attention_32k_benchmark_prints_speedup():
             f"BF16={dt_bf16*1e6:.1f}us ({bf16_mb:.1f}MB) vs FP8={dt_fp8*1e6:.1f}us ({fp8_mb:.1f}MB) "
             f"=> {dt_bf16/dt_fp8:.2f}x speed, {bf16_mb/fp8_mb:.2f}x smaller"
         )
+
+
+def test_fp8_kv_cache_hooks_already_imported_mlx_lm_models_and_tree_map():
+    """Ensure Fp8KVCache() hooks already-imported mlx_lm model modules and survives mlx.utils.tree_map."""
+    import mlx_lm.models.qwen3 as qwen3_mod
+    from mlx.utils import tree_map
+    from vmlx_engine.cache.fp8_kv_cache import Fp8KVCache, _Fp8KVView
+
+    args = qwen3_mod.ModelArgs(
+        model_type="qwen3",
+        hidden_size=128,
+        num_hidden_layers=2,
+        intermediate_size=256,
+        num_attention_heads=4,
+        rms_norm_eps=1e-6,
+        vocab_size=256,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=512,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+    )
+    m = qwen3_mod.Model(args)
+    mx.eval(m.parameters())
+
+    caches = [Fp8KVCache() for _ in range(2)]
+    # Verify tree_map compatibility on _Fp8KVView
+    view = _Fp8KVView(mx.zeros((1, 2, 4, 32), dtype=mx.uint8), mx.ones((1, 2, 4), dtype=mx.float32))
+    mapped = tree_map(lambda a: a, view)
+    assert isinstance(mapped, _Fp8KVView) and len(mapped) == 2
+
+    out = m(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=caches)
+    mx.eval(out)
+    assert out.shape == (1, 4, 256)
+    out_dec = m(mx.array([[5]], dtype=mx.int32), cache=caches)
+    mx.eval(out_dec)
+    assert out_dec.shape == (1, 1, 256)
