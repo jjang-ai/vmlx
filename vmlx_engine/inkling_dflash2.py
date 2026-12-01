@@ -95,7 +95,49 @@ def _grouped_dyn_conv_k2_kernel(dtype_name: str, group_size: int):
     )
 
 
-def _fused_grouped_dynamic_convolve(hidden: mx.array, dynamic: mx.array, base: mx.array, group_size: int) -> mx.array:
+_GROUPED_DYN_CONV_K2_RES_SRC = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint B = uint(hidden_shape[0]);
+    const uint L = uint(hidden_shape[1]);
+    const uint H = uint(hidden_shape[2]);
+    if (idx >= B * L * H) return;
+    const uint c = idx % H;
+    const uint t = (idx / H) % L;
+    const uint b = idx / (H * L);
+    const uint g = c / uint(G_SZ);
+    const uint G = H / uint(G_SZ);
+
+    const float v0 = float(hidden[idx]);
+    const float k0 = float(base[c]) + float(dynamic[((b * L + t) * 2u + 0u) * G + g]);
+    float acc = k0 * v0;
+    if (t > 0u) {
+        const float v1 = float(hidden[((b * L + (t - 1u)) * H) + c]);
+        const float k1 = float(base[H + c]) + float(dynamic[((b * L + t) * 2u + 1u) * G + g]);
+        acc += k1 * v1;
+    }
+    out[idx] = T(float(residual[idx]) + acc);
+"""
+
+
+@lru_cache(maxsize=4)
+def _grouped_dyn_conv_k2_res_kernel(dtype_name: str, group_size: int):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dflash2_gdconv_k2_res_{dtype_name}_g{group_size}",
+        input_names=["hidden", "dynamic", "base", "residual"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_GROUPED_DYN_CONV_K2_RES_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def _fused_grouped_dynamic_convolve(
+    hidden: mx.array,
+    dynamic: mx.array,
+    base: mx.array,
+    group_size: int,
+    residual: Optional[mx.array] = None,
+) -> mx.array:
     if (
         mx.default_device() == mx.gpu
         and mx.metal.is_available()
@@ -107,6 +149,16 @@ def _fused_grouped_dynamic_convolve(hidden: mx.array, dynamic: mx.array, base: m
         b_cast = base if base.dtype == hidden.dtype else base.astype(hidden.dtype)
         d_cast = dynamic if dynamic.dtype == hidden.dtype else dynamic.astype(hidden.dtype)
         n = int(hidden.size)
+        if residual is not None and residual.shape == hidden.shape:
+            r_cast = residual if residual.dtype == hidden.dtype else residual.astype(hidden.dtype)
+            return _grouped_dyn_conv_k2_res_kernel(dname, int(group_size))(
+                inputs=[hidden, d_cast, b_cast, r_cast],
+                template=[("T", hidden.dtype), ("G_SZ", int(group_size))],
+                grid=(((n + 255) // 256) * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[hidden.shape],
+                output_dtypes=[hidden.dtype],
+            )[0]
         return _grouped_dyn_conv_k2_kernel(dname, int(group_size))(
             inputs=[hidden, d_cast, b_cast],
             template=[("T", hidden.dtype), ("G_SZ", int(group_size))],
@@ -116,16 +168,20 @@ def _fused_grouped_dynamic_convolve(hidden: mx.array, dynamic: mx.array, base: m
             output_dtypes=[hidden.dtype],
         )[0]
     from dflash.model_mlx import _grouped_dynamic_convolve
-    return _grouped_dynamic_convolve(hidden, dynamic, base, group_size)
+    out = _grouped_dynamic_convolve(hidden, dynamic, base, group_size)
+    return residual + out if residual is not None else out
 
 
 def install_fused_dflash2_convs(draft: Any) -> int:
-    """Patch GroupedDynamicCausalConv modules on a DFlash2 drafter with the 1-dispatch Metal kernel."""
+    """Patch GroupedDynamicCausalConv modules + DFlash2DecoderLayer residual adds into 1-dispatch Metal kernels."""
     count = 0
     for layer in getattr(draft, "layers", ()):
+        layer_convs = 0
         for attr in ("attention_conv", "mlp_conv"):
             conv = getattr(layer, attr, None)
             if conv is None or getattr(conv, "_vmlx_fused", False):
+                if conv is not None and getattr(conv, "_vmlx_fused", False):
+                    layer_convs += 1
                 continue
             if int(getattr(conv, "kernel_size", 0)) != 2:
                 continue
@@ -141,11 +197,142 @@ def install_fused_dflash2_convs(draft: Any) -> int:
             def _finish(self_c, hidden, dyn):
                 return _fused_grouped_dynamic_convolve(hidden, dyn, self_c.base_kernel[1], self_c.group_size)
 
+            def _finish_add(self_c, hidden, dyn, residual):
+                return _fused_grouped_dynamic_convolve(
+                    hidden, dyn, self_c.base_kernel[1], self_c.group_size, residual=residual
+                )
+
             conv.prepare = _prepare.__get__(conv, type(conv))
             conv.finish = _finish.__get__(conv, type(conv))
+            conv.finish_add = _finish_add.__get__(conv, type(conv))
             conv._vmlx_fused = True
+            layer_convs += 1
             count += 1
+
+        if layer_convs == 2 and not getattr(layer, "_vmlx_fused_conv_res", False):
+            cls = type(layer)
+            if cls.__name__ == "DFlash2DecoderLayer":
+
+                class _FusedConvResLayer(cls):
+                    def __call__(self, x, x_ctx, rope, cache):
+                        residual = x
+                        x, kernel = self.attention_conv.prepare(self.input_layernorm(x))
+                        x = self.attention_conv.finish_add(
+                            self.self_attn(x, x_ctx, rope, cache), kernel, residual
+                        )
+                        residual = x
+                        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(x))
+                        return self.mlp_conv.finish_add(self.mlp(x), kernel, residual)
+
+                layer.__class__ = _FusedConvResLayer
+                layer._vmlx_fused_conv_res = True
     return count
+
+
+def install_fused_dflash2_selector(draft: Any) -> bool:
+    """Install 2-stage Metal top-K + single-dispatch Markov path selector on any DFlash2DraftModel.
+
+    Supports both floating `nn.Embedding` and quantized `nn.QuantizedEmbedding` (4/8-bit affine)
+    codebooks with zero extra resident RAM. Skips Inkling-2 post-softcap selectors (handled by
+    `configure_inkling_dflash2`).
+    """
+    sel = getattr(draft, "candidate_selector", None)
+    if (
+        sel is None
+        or getattr(sel, "_vmlx_inkling_post_softcap_patched", False)
+        or getattr(sel, "_vmlx_fused_selector", False)
+    ):
+        return False
+
+    from dflash.model_mlx import _sample_probs, _sampling_probs
+    from .models.inkling2.dflash2_kernels import (
+        dflash2_markov_select_greedy,
+        dflash2_markov_select_greedy_quant,
+        dflash2_markov_step_scores,
+        dflash2_topk,
+    )
+
+    def _select_universal(self_s, hidden, logits, anchor_ids, temperature):
+        tk = dflash2_topk(logits, int(self_s.top_k))
+        if tk is not None:
+            unary, candidates = tk
+        else:
+            candidates = mx.argpartition(logits, -self_s.top_k, axis=-1)[..., -self_s.top_k:]
+            unary = mx.take_along_axis(logits, candidates, axis=-1)
+        hidden_proj = self_s.hidden_projection(hidden)
+        pred_cb = self_s.predecessor_codebook
+        succ_cb = self_s.successor_codebook
+        is_quant = hasattr(pred_cb, "scales") and hasattr(pred_cb, "bits")
+        if temperature <= 0:
+            if not is_quant and not (hasattr(succ_cb, "scales") and hasattr(succ_cb, "bits")):
+                fast_path = dflash2_markov_select_greedy(
+                    unary,
+                    candidates,
+                    hidden_proj,
+                    pred_cb.weight,
+                    succ_cb.weight,
+                    anchor_ids,
+                    0.0,
+                )
+                if fast_path is not None:
+                    return fast_path, candidates, None
+            elif is_quant:
+                succ_gat = succ_cb(candidates)
+                fast_path = dflash2_markov_select_greedy_quant(
+                    unary,
+                    candidates,
+                    hidden_proj,
+                    pred_cb,
+                    succ_gat,
+                    anchor_ids,
+                    0.0,
+                )
+                if fast_path is not None:
+                    return fast_path, candidates, None
+
+        # Pre-gather all candidate successor embeddings in 1 quantized/floating call outside the loop!
+        succ_all = succ_cb(candidates)
+        predecessor = anchor_ids
+        path, q_rows = [], []
+        for position in range(hidden_proj.shape[1]):
+            scores = None
+            if not is_quant and not (hasattr(succ_cb, "scales") and hasattr(succ_cb, "bits")):
+                scores = dflash2_markov_step_scores(
+                    unary[:, position],
+                    candidates[:, position],
+                    hidden_proj[:, position],
+                    pred_cb.weight,
+                    succ_cb.weight,
+                    predecessor,
+                    0.0,
+                )
+            if scores is None:
+                edges = mx.sum(
+                    pred_cb(predecessor)[:, None]
+                    * hidden_proj[:, position, None]
+                    * succ_all[:, position],
+                    axis=-1,
+                )
+                scores = unary[:, position] + edges
+            if temperature > 0:
+                q = _sampling_probs(scores[:, None], temperature)[:, 0]
+                selected = _sample_probs(q)
+                q_rows.append(q)
+            else:
+                selected = mx.argmax(scores, axis=-1)
+            predecessor = mx.take_along_axis(
+                candidates[:, position], selected[:, None], axis=-1
+            )[:, 0]
+            path.append(predecessor)
+        return (
+            mx.stack(path, axis=1),
+            candidates,
+            mx.stack(q_rows, axis=1) if q_rows else None,
+        )
+
+    sel.select = _select_universal.__get__(sel, type(sel))
+    sel._vmlx_fused_selector = True
+    return True
 
 
 def configure_inkling_dflash2(draft: Any, target_lm: Any) -> None:

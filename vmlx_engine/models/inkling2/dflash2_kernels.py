@@ -366,6 +366,163 @@ def dflash2_markov_select_greedy(
     return path.reshape(1, P)
 
 
+_MARKOV_SELECT_GREEDY_QUANT_SRC = r"""
+  // Quantized pred_cb (affine BITS in {4, 8}, GS in {32, 64, 128}) + pre-gathered succ_gathered [P, TOPK, 256].
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+
+  const uint P = uint(unary_shape[0]);
+  const float cap = cap_buf[0];
+  constexpr uint ELEMS_PER_U32 = 32u / uint(BITS);
+  constexpr uint MASK = (uint(BITS) == 8u) ? 0xFFu : 0xFu;
+  constexpr uint WORDS_PER_ROW = 256u / ELEMS_PER_U32;
+  constexpr uint GROUPS_PER_ROW = 256u / uint(GS);
+
+  threadgroup float ph_sh[256];
+  threadgroup float sc_sh[32];
+  threadgroup uint  cur_pred_sh;
+
+  if (tid == 0u) {
+    cur_pred_sh = uint(anchor[0]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint p = 0u; p < P; ++p) {
+    const uint pred_id = cur_pred_sh;
+    const uint word = pred_w[size_t(pred_id) * WORDS_PER_ROW + (tid / ELEMS_PER_U32)];
+    const uint q = (word >> ((tid % ELEMS_PER_U32) * uint(BITS))) & MASK;
+    const size_t g_idx = size_t(pred_id) * GROUPS_PER_ROW + (tid / uint(GS));
+    const float pv = float(q) * float(pred_s[g_idx]) + float(pred_b[g_idx]);
+    const float hv = float(h_proj[size_t(p) * 256u + tid]);
+    ph_sh[tid] = pv * hv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint d0 = lane * 8u;
+    float4 ph_lo = float4(ph_sh[d0 + 0u], ph_sh[d0 + 1u], ph_sh[d0 + 2u], ph_sh[d0 + 3u]);
+    float4 ph_hi = float4(ph_sh[d0 + 4u], ph_sh[d0 + 5u], ph_sh[d0 + 6u], ph_sh[d0 + 7u]);
+
+    for (uint k = sg; k < uint(TOPK); k += 8u) {
+      const device ST* sp = succ_gat + (size_t(p) * uint(TOPK) + k) * 256u + d0;
+      float4 s_lo = float4(float(sp[0]), float(sp[1]), float(sp[2]), float(sp[3]));
+      float4 s_hi = float4(float(sp[4]), float(sp[5]), float(sp[6]), float(sp[7]));
+      float edge = simd_sum(dot(ph_lo, s_lo) + dot(ph_hi, s_hi));
+      if (lane == 0u) {
+        float sc = float(unary[size_t(p) * uint(TOPK) + k]) + edge;
+        if (HAS_CAP) {
+          sc = cap * metal::tanh(sc / cap);
+        }
+        sc_sh[k] = sc;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      float best_s = sc_sh[0];
+      uint  best_k = 0u;
+      for (uint k = 1u; k < uint(TOPK); ++k) {
+        if (sc_sh[k] > best_s) {
+          best_s = sc_sh[k];
+          best_k = k;
+        }
+      }
+      uint winner = uint(cands[size_t(p) * uint(TOPK) + best_k]);
+      path[p] = int(winner);
+      cur_pred_sh = winner;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+"""
+
+
+@lru_cache(maxsize=16)
+def _markov_select_greedy_quant_kernel(
+    top_k: int, bits: int, gs: int, has_cap: bool, s_dn: str, h_dn: str, q_dn: str
+):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dflash2_mkv_qsel_k{top_k}_b{bits}_g{gs}_c{int(has_cap)}_{s_dn}_{h_dn}_{q_dn}",
+        input_names=["unary", "cands", "h_proj", "pred_w", "pred_s", "pred_b", "succ_gat", "anchor", "cap_buf"],
+        output_names=["path"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_MARKOV_SELECT_GREEDY_QUANT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dflash2_markov_select_greedy_quant(
+    unary: mx.array,
+    candidates: mx.array,
+    hidden_proj: mx.array,
+    pred_codebook,
+    succ_gathered: mx.array,
+    anchor_ids: mx.array,
+    cap: float = 0.0,
+) -> Optional[mx.array]:
+    """Single-dispatch greedy Markov selector for affine-quantized predecessor codebooks (bits in {4, 8})."""
+    bits = int(getattr(pred_codebook, "bits", 0) or 0)
+    gs = int(getattr(pred_codebook, "group_size", 0) or 0)
+    mode = str(getattr(pred_codebook, "mode", "affine") or "affine")
+    pred_w = getattr(pred_codebook, "weight", None)
+    pred_s = getattr(pred_codebook, "scales", None)
+    pred_b = getattr(pred_codebook, "biases", None)
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or mode != "affine"
+        or bits not in (4, 8)
+        or gs not in (32, 64, 128)
+        or pred_w is None
+        or pred_s is None
+        or pred_b is None
+        or pred_w.dtype != mx.uint32
+        or pred_s.dtype != pred_b.dtype
+        or pred_s.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or unary.ndim != 3
+        or unary.shape[0] != 1
+        or hidden_proj.shape[-1] != 256
+        or succ_gathered.shape[-1] != 256
+        or succ_gathered.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or hidden_proj.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    P = int(unary.shape[1])
+    K = int(unary.shape[2])
+    if P < 1 or not (1 <= K <= 32):
+        return None
+    dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}
+    has_cap = bool(cap and float(cap) > 0.0)
+    cap_buf = mx.array([float(cap) if has_cap else 1.0], dtype=mx.float32)
+    path = _markov_select_greedy_quant_kernel(
+        K, bits, gs, has_cap, dn[succ_gathered.dtype], dn[hidden_proj.dtype], dn[pred_s.dtype]
+    )(
+        inputs=[
+            unary.reshape(P, K).astype(mx.float32),
+            candidates.reshape(P, K).astype(mx.int32),
+            hidden_proj.reshape(P, 256),
+            pred_w,
+            pred_s,
+            pred_b,
+            succ_gathered.reshape(P * K, 256),
+            anchor_ids.reshape(1).astype(mx.int32),
+            cap_buf,
+        ],
+        template=[
+            ("ST", succ_gathered.dtype),
+            ("HT", hidden_proj.dtype),
+            ("QT", pred_s.dtype),
+            ("TOPK", K),
+            ("BITS", bits),
+            ("GS", gs),
+            ("HAS_CAP", has_cap),
+        ],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(P,)],
+        output_dtypes=[mx.int32],
+    )[0]
+    return path.reshape(1, P)
+
+
 # ---------------------------------------------------------------------------
 # 3. Single-Dispatch Sampled Step Edge Scorer (for temperature > 0)
 # ---------------------------------------------------------------------------

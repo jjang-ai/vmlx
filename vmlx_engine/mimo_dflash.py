@@ -442,6 +442,7 @@ def mimo_rounds(target: Target, drafter: MiMoDFlashDrafter, mask_vec, prompt_ids
     st = stats if stats is not None else LaneStats()
     W = drafter.window if drafter is not None else 0
     bs0 = int(block_size or drafter.block) if drafter is not None else 1
+    bmax_adaptive = bs0 if block_size is not None else max(bs0, min(2 * bs0, 16))
     t0 = time.perf_counter()
     prompt_ids = [int(t) for t in prompt_ids]
     if resume is not None:
@@ -481,7 +482,7 @@ def mimo_rounds(target: Target, drafter: MiMoDFlashDrafter, mask_vec, prompt_ids
     try:
         yield from _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eos, temperature, top_p,
                                   top_k, st, adaptive, bs0, controls, propose, window, t0, runtime, _rejection_sample,
-                                  _sampling_probs, _sample_probs, AdaptiveSpec, cache)
+                                  _sampling_probs, _sample_probs, AdaptiveSpec, cache, bmax_adaptive=bmax_adaptive)
     finally:
         if session is not None:
             session["target_cache"], session["taps"] = cache, window.rows() if window is not None else None
@@ -496,7 +497,7 @@ AR_ONLY_BURST = 8
 
 def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eos, temperature, top_p, top_k, st,
                    adaptive, bs0, controls, propose, window, t0, runtime, _rejection_sample, _sampling_probs,
-                   _sample_probs, AdaptiveSpec, cache):
+                   _sample_probs, AdaptiveSpec, cache, bmax_adaptive=None):
     fwd = len(prompt_ids)
 
     def proc(lg, hist, d_tok=None):                     # (S, V) -> (1, S, V), the requested TARGET distribution
@@ -518,7 +519,13 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
         return
     from vmlx_engine.glm_dflash2 import adaptive_costs
 
-    policy = AdaptiveSpec(bs0, costs=adaptive_costs(target, bs0)) if adaptive and drafter is not None else None
+    # Rule 0: trained block_size is a starting scale, never a hard ceiling; allow AdaptiveSpec to explore up to 2x (<=16).
+    bmax_eff = int(bmax_adaptive or bs0)
+    policy = (
+        AdaptiveSpec(bmax_eff, costs=adaptive_costs(target, bmax_eff))
+        if adaptive and drafter is not None
+        else None
+    )
     if policy is not None:
         # measured costs for the request's stats line: why a text kept drafting or fell back to AR
         st.policy = {"_policy": policy}

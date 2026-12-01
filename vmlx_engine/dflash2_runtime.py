@@ -309,6 +309,8 @@ class _TargetAdapter:
             gdn_sink=sink,
             return_unnormed=True,
         )
+        if getattr(self, "skip_logits", False):
+            return None
         hidden = self.model.norm(hidden)
         if self.last_row_logits and hidden.shape[1] > 1:
             hidden = hidden[:, -1:]
@@ -318,6 +320,7 @@ class _TargetAdapter:
         self.capture_gdn_states = False
         self.gdn_states.clear()
         self.last_row_logits = False
+        self.skip_logits = False
         self.media_embeds = None
         self.media_positions = None
         self.rope_delta = 0
@@ -423,12 +426,16 @@ def _prefill_last_logits(runtime: Any, adapter: Any, prompt, cache, hidden_limit
     if step_size <= 0:
         raise ValueError("prefill_step_size must be positive.")
     previous = getattr(adapter, "last_row_logits", False)
+    previous_skip = getattr(adapter, "skip_logits", False)
+    is_target_adapter = isinstance(adapter, _TargetAdapter)
     try:
         adapter.last_row_logits = True
         hidden_chunks = []
         start = 0
         while start < prompt.size:
             end = min(start + step_size, prompt.size)
+            if is_target_adapter:
+                adapter.skip_logits = end < prompt.size
             logits = adapter(prompt[None, start:end], cache)
             hidden = mx.concatenate(adapter._hidden_states, axis=-1)
             if hidden_limit is None:
@@ -438,7 +445,10 @@ def _prefill_last_logits(runtime: Any, adapter: Any, prompt, cache, hidden_limit
                     hidden = mx.concatenate((hidden_chunks[0], hidden), axis=1)
                 hidden_chunks = [hidden[:, -hidden_limit:]]
             if end < prompt.size:
-                mx.eval([c.state for c in cache], hidden_chunks[-1])
+                from .utils.prefill_fastpath import eval_prefill_cache_in_place
+
+                eval_prefill_cache_in_place(cache)
+                mx.eval(hidden_chunks[-1])
                 mx.clear_cache()
             start = end
         hidden = (
@@ -448,6 +458,8 @@ def _prefill_last_logits(runtime: Any, adapter: Any, prompt, cache, hidden_limit
         return logits[:, -1:], hidden, prompt.size - hidden.shape[1]
     finally:
         adapter.last_row_logits = previous
+        if is_target_adapter:
+            adapter.skip_logits = previous_skip
 
 
 def _snapshot_draft_state(runtime, draft, resume, parts, cut, start, hidden_limit, gap_limit=None):

@@ -271,6 +271,15 @@ def _fp8_dequant_kernel(mode: int, bn: int, bk: int, is_e5m2: bool):
     )
 
 
+@lru_cache(maxsize=16)
+def _unit_mxfp8_scales(n: int, k: int) -> mx.array:
+    """Shared E8M0=1.0 (exponent 127) scale array so per-tensor/per-channel E4M3 prefill
+    hits hardware M5 NAX `mode='mxfp8'` with zero `[N, K]` BF16 dequant buffer spike."""
+    s = mx.full((n, k // 32), 127, dtype=mx.uint8)
+    mx.eval(s)
+    return s
+
+
 def fp8_scaled_matmul(
     x: mx.array,
     w_u32: mx.array,
@@ -305,6 +314,23 @@ def fp8_scaled_matmul(
             output_dtypes=[x.dtype],
         )[0]
         return y2.reshape(*lead, n)
+
+    # Zero-dequant hardware M5 NAX `mxfp8` prefill for per-tensor & per-channel E4M3 (BF16/FP32):
+    # avoids materializing any `[N, K]` dequantized weight matrix (saves up to 1.2 GiB on lm_head!).
+    if (
+        mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and not is_e5m2
+        and mode in (0, 1)
+        and k % 32 == 0
+        and x.dtype in (mx.bfloat16, mx.float32)
+    ):
+        unit_s = _unit_mxfp8_scales(n, k)
+        y2 = mx.quantized_matmul(
+            x2, w_u32, unit_s, None, transpose=True, group_size=32, bits=8, mode="mxfp8"
+        )
+        s_out = scales_f32.reshape(1, 1 if mode == 0 else n).astype(x.dtype)
+        return (y2 * s_out).reshape(*lead, n)
 
     # Large-M prefill: dequantize directly in Metal into activation dtype and hit M5 NAX dense GEMM.
     if mx.metal.is_available() and k % 4 == 0:

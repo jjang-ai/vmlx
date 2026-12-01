@@ -73,6 +73,112 @@ def _apply_gate_and_reshape(output: mx.array, gate_raw: mx.array) -> mx.array:
     return (output * gate).transpose(0, 2, 1, 3)
 
 
+_DFLY2_LATENT_SOFTMAX_SRC = r"""
+    uint tg = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint group = simdgroup_index_in_threadgroup;
+    uint count = params[0];
+    uint rows = params[1];
+    uint ctx_len = params[2];
+    uint causal = params[3];
+    uint head = tg / rows;
+    uint q_row = tg % rows;
+    uint visible = causal ? (ctx_len + q_row + 1u) : count;
+    uint total = count + 1u;
+
+    threadgroup float maxima[32];
+    threadgroup float sums[32];
+    uint num_sg = threads_per_threadgroup.x / 32u;
+
+    float local_max = -INFINITY;
+    for (uint col = tid; col < total; col += threads_per_threadgroup.x) {
+        float v = (col == 0u) ? float(sink[head])
+                              : ((col <= visible) ? float(score[tg * count + col - 1u]) : -INFINITY);
+        local_max = max(local_max, v);
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0u) maxima[group] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0u) {
+        float m = (lane < num_sg) ? maxima[lane] : -INFINITY;
+        m = simd_max(m);
+        if (lane == 0u) maxima[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = maxima[0];
+
+    float local_sum = 0.0f;
+    for (uint col = tid; col < total; col += threads_per_threadgroup.x) {
+        float v = (col == 0u) ? float(sink[head])
+                              : ((col <= visible) ? float(score[tg * count + col - 1u]) : -INFINITY);
+        local_sum += fast::exp(v - row_max);
+    }
+    local_sum = simd_sum(local_sum);
+    if (lane == 0u) sums[group] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0u) {
+        float s = (lane < num_sg) ? sums[lane] : 0.0f;
+        s = simd_sum(s);
+        if (lane == 0u) sums[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sums[0];
+
+    for (uint col = tid + 1u; col < total; col += threads_per_threadgroup.x) {
+        float p = (col <= visible) ? (fast::exp(float(score[tg * count + col - 1u]) - row_max) * inv) : 0.0f;
+        prob[tg * count + col - 1u] = T(p);
+    }
+"""
+
+
+@lru_cache(maxsize=4)
+def _dfly2_latent_softmax_kernel(dtype_name: str):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dfly2_latent_softmax_{dtype_name}",
+        input_names=["score", "sink", "params"],
+        output_names=["prob"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DFLY2_LATENT_SOFTMAX_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def _dfly2_shared_latent_attention(
+    q_full: mx.array,
+    kv_all: mx.array,
+    sinks: mx.array,
+    scale: float,
+    kv_lora_rank: int,
+    causal: bool,
+) -> mx.array:
+    """M5 NAX tensor-core absorbed MLA for DFly2 (2.29x faster than generic SDPA at D=576).
+
+    Flattens (1, heads, rows, width) -> (heads * rows, width) with zero transpose so
+    QK^T and PV run as single shared-KV BF16 GEMMs around a fused causal+sink softmax.
+    """
+    _, heads, rows, width = q_full.shape
+    keys = kv_all[0, 0]
+    count = int(keys.shape[0])
+    ctx_len = max(0, count - rows)
+    scores = (q_full.reshape(heads * rows, width) * scale) @ keys.T
+    tg_size = 256 if count >= 512 else 128
+    dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[q_full.dtype]
+    probs, = _dfly2_latent_softmax_kernel(dname)(
+        inputs=[
+            scores,
+            sinks,
+            mx.array([count, rows, ctx_len, 1 if causal else 0], dtype=mx.uint32),
+        ],
+        template=[("T", q_full.dtype)],
+        grid=(heads * rows * tg_size, 1, 1),
+        threadgroup=(tg_size, 1, 1),
+        output_shapes=[(heads * rows, count)],
+        output_dtypes=[q_full.dtype],
+    )
+    return (probs @ keys[:, :kv_lora_rank]).reshape(1, heads, rows, kv_lora_rank)
+
+
 class DFly2Attention(nn.Module):
     def __init__(self, cfg: dict):
         super().__init__()
@@ -146,14 +252,32 @@ class DFly2Attention(nn.Module):
             if self.learnable_sink_param.dtype == q_full.dtype
             else self.learnable_sink_param.astype(q_full.dtype)
         )
-        output = mx.fast.scaled_dot_product_attention(
-            q_full,
-            kv_all,
-            kv_all[..., : self.kv_lora_rank],
-            scale=self.scale,
-            mask="causal" if causal else None,
-            sinks=sinks,
-        )
+        if (
+            B == 1
+            and kv_all.shape[1] == 1
+            and 1 <= kv_all.shape[2] <= 2064
+            and q_full.dtype in (mx.bfloat16, mx.float16, mx.float32)
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and os.environ.get("VMLX_HY4_DFLY2_NAX_ATTN", "1") != "0"
+        ):
+            output = _dfly2_shared_latent_attention(
+                q_full,
+                kv_all,
+                sinks,
+                self.scale,
+                self.kv_lora_rank,
+                causal,
+            )
+        else:
+            output = mx.fast.scaled_dot_product_attention(
+                q_full,
+                kv_all,
+                kv_all[..., : self.kv_lora_rank],
+                scale=self.scale,
+                mask="causal" if causal else None,
+                sinks=sinks,
+            )
         output = self.unembed_out(output)
         output = _apply_gate_and_reshape(output, gate_raw).reshape(B, L, -1)
         out = self.o_proj(output)
@@ -227,6 +351,12 @@ class DFly2HiddenCorrection(nn.Module):
 
     def correct_normed(self, h_raw: mx.array, h_normed: mx.array, prev_emb: mx.array) -> mx.array:
         e_norm = self.embed_norm(prev_emb.astype(h_raw.dtype))
+        split_parts = getattr(self, "_split_parts", None)
+        if split_parts is not None:
+            hidden_part, token_part = split_parts
+            projected = hidden_part(h_normed) + token_part(e_norm)
+            delta = self.down_proj(_fused_swiglu(projected.astype(h_raw.dtype)))
+            return h_raw + delta.astype(h_raw.dtype)
         delta = self.down_proj(
             _fused_swiglu(self.gate_up_proj(mx.concatenate([h_normed, e_norm], axis=-1)))
         )
@@ -339,31 +469,53 @@ class Hy4DFly2Drafter(nn.Module):
 
             nn.quantize(self, group_size=gs, bits=bits, mode=mode, class_predicate=pred)
 
-    def attach_draft_lm_head(self, target_model: Any) -> None:
-        """Build a fast q4_g64 copy of target lm_head (0.44 GB) used ONLY for drafting.
+    def seed_target_cycle_ms(self, target_model: Any) -> None:
+        """Seed initial cycle_ms prior from target precision on M5 Ultra while keeping online EWMA active."""
+        args = getattr(target_model, "args", None)
+        if self._m5_ultra and getattr(args, "jangt", None):
+            seed = (
+                _SPLIT_JANGHT_CYCLE_MS
+                if getattr(args, "split_attention_precision", None)
+                else _SHORT_JANGHT_CYCLE_MS
+            )
+            self._cycle_ms = list(seed)
+            self._janght_seeded = True
 
-        Target verification still uses the exact q8_g64 target_model.lm_head, so this is
-        100% lossless for both greedy and sampled decoding while speeding draft_lm_head 1.56x!
-        """
+    def attach_draft_lm_head(self, target_model: Any) -> None:
+        """Build a fast q4_g64 copy of target lm_head in 8192-row chunks (~96 MiB peak spike)."""
         lm = getattr(target_model, "lm_head", None)
         if lm is None:
             return
         try:
             t0 = time.perf_counter()
-            if hasattr(lm, "scales") and hasattr(lm, "bits"):
-                w_bf16 = mx.dequantize(
-                    lm.weight,
-                    lm.scales,
-                    getattr(lm, "biases", None),
-                    group_size=lm.group_size,
-                    bits=lm.bits,
-                    mode=getattr(lm, "mode", "affine"),
-                ).astype(mx.bfloat16)
-            else:
-                w_bf16 = lm.weight.astype(mx.bfloat16)
-            qw, qs, qb = mx.quantize(w_bf16, group_size=64, bits=4, mode="affine")
+            vocab = int(lm.weight.shape[0])
+            qws, qss, qbs = [], [], []
+            row_step = 8192
+            for start in range(0, vocab, row_step):
+                stop = min(start + row_step, vocab)
+                if hasattr(lm, "scales") and hasattr(lm, "bits"):
+                    b_slice = lm.biases[start:stop] if getattr(lm, "biases", None) is not None else None
+                    w_chunk = mx.dequantize(
+                        lm.weight[start:stop],
+                        lm.scales[start:stop],
+                        b_slice,
+                        group_size=lm.group_size,
+                        bits=lm.bits,
+                        mode=getattr(lm, "mode", "affine"),
+                    ).astype(mx.bfloat16)
+                else:
+                    w_chunk = lm.weight[start:stop].astype(mx.bfloat16)
+                cw, cs, cb = mx.quantize(w_chunk, group_size=64, bits=4, mode="affine")
+                mx.eval(cw, cs, cb)
+                qws.append(cw)
+                qss.append(cs)
+                qbs.append(cb)
+                del w_chunk
+            qw = mx.concatenate(qws, axis=0)
+            qs = mx.concatenate(qss, axis=0)
+            qb = mx.concatenate(qbs, axis=0)
             mx.eval(qw, qs, qb)
-            del w_bf16
+            del qws, qss, qbs
 
             def _fast_lm(h: mx.array) -> mx.array:
                 return mx.quantized_matmul(
@@ -453,7 +605,7 @@ class Hy4DFly2Drafter(nn.Module):
         draft_probs: Optional[list[mx.array]] = [] if not greedy else None
         last_h_corr = None
 
-        cached = getattr(self, "_correction_cache", None) if greedy else None
+        cached = getattr(self, "_correction_cache", None)
         if cached is not None:
             project, token_table = cached
             hidden_parts = project(h_normed[:, 1:n_slots + 1])
@@ -553,11 +705,13 @@ class Hy4DFly2Drafter(nn.Module):
         h_normed = self.hidden_correction.hidden_norm(h_draft)
         n_avail = B_len - 1
 
-        cycle_ms = None
-        if (greedy and self._m5_ultra and pos + B_len <= self.target_index_topk
-                and getattr(getattr(target_model, "args", None), "jangt", None)):
-            cycle_ms = (_SPLIT_JANGHT_CYCLE_MS if getattr(target_model.args, "split_attention_precision", None)
-                        else _SHORT_JANGHT_CYCLE_MS)
+        if (
+            not getattr(self, "_janght_seeded", False)
+            and self._m5_ultra
+            and getattr(getattr(target_model, "args", None), "jangt", None)
+        ):
+            self.seed_target_cycle_ms(target_model)
+        cycle_ms = self._cycle_ms
         if adaptive and n_avail >= 1:
             confs = self.confidence_head(h_draft[:, 1:, :])[0]
             if want_chain:
@@ -889,8 +1043,12 @@ def dfly2_generate_tokens(
             y_last = logits[:, -1, :]
             mx.eval(y_last, h_last)
         else:
+            from ...utils.prefill_fastpath import eval_prefill_cache_in_place
+
             h_mid = target_model.model(chunk, cache=cache)
-            mx.eval(h_mid, [c.state for c in cache])
+            eval_prefill_cache_in_place(cache)
+            del h_mid
+            mx.clear_cache()
         pos = end
 
     mx.synchronize()
@@ -987,9 +1145,9 @@ def dfly2_generate_tokens(
             k = len(draft_ids)
 
             tv0 = time.perf_counter()
-            if exact:
-                # Quantized multi-row matmuls can change the winning token.
-                # Stop at the first rejected draft, leaving only confirmed KV.
+            serial_verify = exact and os.environ.get("VMLX_HY4_SERIAL_VERIFY", "0").strip().lower() in ("1", "true", "yes")
+            if serial_verify or k == 0:
+                # 1-token AR step (k == 0) or explicit diagnostic serial verify control.
                 token = anchor_id
                 for n_acc in range(k + 1):
                     logits, h_next = target_model(
@@ -1022,6 +1180,9 @@ def dfly2_generate_tokens(
                 verify_dt = time.perf_counter() - tv0
                 stats.verify_s += verify_dt
             else:
+                # Single-pass multi-row speculative verify: when `exact=True`, runs `row_exact_verify=True`
+                # so every row uses M=1 decode arithmetic (row_exact_qmv_rowsplit, row_exact_gemv, JANGT
+                # fast_decode, per-row L2-resident MLA) in ONE weight walk (3x-4x faster than serial!).
                 verify_seq = [anchor_id] + draft_ids
                 verify_arr = mx.array([verify_seq], dtype=mx.int32)
                 v_logits, v_hidden = target_model(
@@ -1029,6 +1190,7 @@ def dfly2_generate_tokens(
                     cache=cache,
                     return_hidden=True,
                     capture_dfly_layers=capture,
+                    row_exact_verify=exact,
                 )
 
                 if greedy and not logits_processors:

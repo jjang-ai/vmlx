@@ -1244,7 +1244,9 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
         yield [tokens[-1]], 0
         if tokens[-1] in eos:
             return
-        policy = AdaptiveSpec(bs0, costs=adaptive_costs(target, bs0)) if adaptive else None
+        # Rule 0: trained block_size is a starting scale, never a hard ceiling; allow AdaptiveSpec to explore up to 2x (<=16).
+        bmax_adaptive = bs0 if block_size is not None else max(bs0, min(2 * bs0, 16))
+        policy = AdaptiveSpec(bmax_adaptive, costs=adaptive_costs(target, bmax_adaptive)) if adaptive else None
 
         def sample_row(lg, hist):
             last = lg[:, -1:]

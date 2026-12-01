@@ -1,39 +1,80 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inference caches for short-context greedy drafting on Apple M5 Ultra."""
+"""Zero-duplicate-RAM inference caches for DFly2 drafting on Apple Silicon."""
+import os
 import mlx.core as mx
+
+
+class _OnDemandTokenProjection:
+    """Lazy GPU token-side projection for DFly2 hidden correction (0 extra RAM, 0 CPU syncs).
+
+    Replaces the 2.77-4.58 GiB dense float16 [vocab_size, 2 * hidden_size] table that
+    pushed 218.5 GiB Hy4-JANGHT2.4 above M5 Ultra's 222.72 GiB wired working-set limit.
+    Supports `token_table[prev_tok]` directly on lazy GPU `[1, 1]` token ID tensors.
+    """
+
+    def __init__(self, embed_tokens, embed_norm, token_part):
+        self._embed_tokens = embed_tokens
+        self._embed_norm = embed_norm
+        self._token_part = token_part
+
+    def __getitem__(self, token_ids):
+        normalized = self._embed_norm(self._embed_tokens(token_ids))
+        return self._token_part(normalized)
+
 
 def prepare_correction(model, drafter):
     correction = drafter.hidden_correction
-    linear = correction.gate_up_proj
-    dim = drafter.cfg["hidden_size"]
-    if linear.bits != 8 or dim * 2 != linear.scales.shape[-1] * linear.group_size:
-        raise ValueError("Unsupported DFly2 correction layout")
+    existing = getattr(correction, "_split_parts", None)
+    if existing is not None:
+        hidden_part, token_part = existing
+    else:
+        linear = correction.gate_up_proj
+        dim = drafter.cfg["hidden_size"]
+        if linear is None or getattr(linear, "bits", None) != 8 or dim * 2 != linear.scales.shape[-1] * linear.group_size:
+            raise ValueError("Unsupported DFly2 correction layout")
 
-    def split_projection(start, stop):
-        group = linear.group_size
-        weight = mx.contiguous(linear.weight[:, start // 4:stop // 4])
-        scales = mx.contiguous(linear.scales[:, start // group:stop // group].astype(mx.float32))
-        biases = mx.contiguous(linear.biases[:, start // group:stop // group].astype(mx.float32))
-        mx.eval(weight, scales, biases)
-        def project(x):
-            return mx.quantized_matmul(x.astype(mx.float32), weight, scales=scales,
-                                       biases=biases, group_size=group, bits=8)
-        return project
+        def split_projection(start, stop):
+            group = linear.group_size
+            weight = mx.contiguous(linear.weight[:, start // 4:stop // 4])
+            scales = mx.contiguous(linear.scales[:, start // group:stop // group].astype(mx.float32))
+            biases = mx.contiguous(linear.biases[:, start // group:stop // group].astype(mx.float32))
+            mx.eval(weight, scales, biases)
 
-    hidden_part = split_projection(0, dim)
-    token_part = split_projection(dim, 2 * dim)
-    chunks = []
-    for start in range(0, model.args.vocab_size, 512):
-        ids = mx.arange(start, min(start + 512, model.args.vocab_size), dtype=mx.int32)
-        normalized = correction.embed_norm(model.model.embed_tokens(ids))
-        chunk = token_part(normalized).astype(mx.float16)
-        mx.eval(chunk)
-        chunks.append(chunk)
-    table = mx.concatenate(chunks)
-    mx.eval(table)
-    if not mx.all(mx.isfinite(table)).item():
-        raise ValueError("DFly2 token projection exceeds float16 range")
-    return hidden_part, table
+            def project(x):
+                return mx.quantized_matmul(
+                    x.astype(mx.float32), weight, scales=scales,
+                    biases=biases, group_size=group, bits=8,
+                )
+
+            return project
+
+        hidden_part = split_projection(0, dim)
+        token_part = split_projection(dim, 2 * dim)
+        correction._split_parts = (hidden_part, token_part)
+        # RAM rule: replace the original [2*dim, 2*dim] linear so split weights
+        # hold zero duplicate bytes in unified memory.
+        correction.gate_up_proj = None
+
+    # Diagnostic opt-in only: never materialize a multi-GiB FP16 table by default.
+    if os.environ.get("VMLX_HY4_DENSE_TOKEN_TABLE", "0").strip().lower() in ("1", "true", "yes"):
+        chunks = []
+        for start in range(0, model.args.vocab_size, 512):
+            ids = mx.arange(start, min(start + 512, model.args.vocab_size), dtype=mx.int32)
+            normalized = correction.embed_norm(model.model.embed_tokens(ids))
+            chunk = token_part(normalized).astype(mx.float16)
+            mx.eval(chunk)
+            chunks.append(chunk)
+        table = mx.concatenate(chunks)
+        mx.eval(table)
+        if not mx.all(mx.isfinite(table)).item():
+            raise ValueError("DFly2 token projection exceeds float16 range")
+        return hidden_part, table
+
+    return hidden_part, _OnDemandTokenProjection(
+        model.model.embed_tokens,
+        correction.embed_norm,
+        token_part,
+    )
 
 def prepare_selector(head, path):
     state = mx.load(str(path))

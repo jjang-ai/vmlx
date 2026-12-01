@@ -363,6 +363,17 @@ def load_draft_model(config: SpeculativeConfig) -> tuple[Any, Any]:
                 _counts = lane_qmm.install(draft_model, tile=True)
                 logger.info("DFlash2 drafter lane matmul: %d projections (%d tiled), kept on MLX: %s",
                             _counts["lane"], _counts["tiled"], _counts["skipped"] or "none")
+            if target_type not in ("inkling2", "inkling2_loop") and os.environ.get("VMLX_DFLASH2_FUSED_KERNELS", "1") != "0":
+                from .inkling_dflash2 import install_fused_dflash2_convs, install_fused_dflash2_selector
+
+                _n_convs = install_fused_dflash2_convs(draft_model)
+                _sel_ok = install_fused_dflash2_selector(draft_model)
+                if _n_convs or _sel_ok:
+                    logger.info(
+                        "DFlash2 drafter Metal fusions active: %d dynamic convs, fused Markov selector=%s",
+                        _n_convs,
+                        _sel_ok,
+                    )
             if stored_quant:
                 logger.info("DFlash2 drafter loaded with stored quantization: %s (target %s)", stored_quant, target_type or "unknown")
             else:

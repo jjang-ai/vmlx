@@ -636,13 +636,111 @@ class FusedSwitchGLU(nn.Module):
         return out
 
 
+def _hy4_blocks(rows: int, width: int = 4):
+    n = -(-rows // width)
+    base, extra = divmod(rows, n)
+    start = 0
+    for b in range(n):
+        size = base + (1 if b < extra else 0)
+        yield start, size
+        start += size
+
+
+def _hy4_linear_exact(module: nn.Module, x: mx.array) -> mx.array:
+    """Evaluate ``module(x)`` for ``(1, T, K)`` with every row bit-equal to its ``M=1`` decode call."""
+    rows = int(x.shape[1])
+    if rows <= 1 or x.shape[0] != 1:
+        return module(x)
+    if isinstance(module, nn.QuantizedLinear):
+        mode = str(getattr(module, "mode", "affine") or "affine")
+        gs, bits = int(module.group_size), int(module.bits)
+        if mode == "affine" and "biases" in module:
+            from vmlx_engine.metal.row_exact_qmv import (
+                row_exact_qmv,
+                row_exact_qmv_rowsplit,
+                rowsplit_enabled,
+            )
+
+            if rows > 4 and rowsplit_enabled():
+                y = row_exact_qmv_rowsplit(
+                    x, module["weight"], module["scales"], module["biases"],
+                    group_size=gs, bits=bits,
+                )
+                if y is not None:
+                    return y + module["bias"] if "bias" in module else y
+            outs = []
+            for start, size in _hy4_blocks(rows, 4):
+                xb = x[:, start : start + size]
+                yb = (
+                    row_exact_qmv(
+                        xb, module["weight"], module["scales"], module["biases"],
+                        group_size=gs, bits=bits, mode="affine",
+                    )
+                    if size > 1
+                    else None
+                )
+                if yb is None:
+                    yb = mx.concatenate([module(mx.contiguous(xb[:, r : r + 1])) for r in range(size)], axis=1)
+                elif "bias" in module:
+                    yb = yb + module["bias"]
+                outs.append(yb)
+            return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+        if mode in ("mxfp8", "mxfp4"):
+            from vmlx_engine.metal.row_exact_fp_qmv import row_exact_fp_qmv
+
+            outs = []
+            for start, size in _hy4_blocks(rows, 4):
+                xb = x[:, start : start + size]
+                yb = (
+                    row_exact_fp_qmv(
+                        xb, module["weight"], module["scales"],
+                        group_size=gs, bits=bits, mode=mode,
+                    )
+                    if size > 1
+                    else None
+                )
+                if yb is None:
+                    yb = mx.concatenate([module(mx.contiguous(xb[:, r : r + 1])) for r in range(size)], axis=1)
+                elif "bias" in module:
+                    yb = yb + module["bias"]
+                outs.append(yb)
+            return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+    if type(module) is nn.Linear:
+        w = module["weight"]
+        bias = module["bias"] if "bias" in module else None
+        if bias is None and w.dtype == mx.float32:
+            from vmlx_engine.metal.row_exact_gemv import row_exact_gemv
+
+            y = row_exact_gemv(x, w)
+            if y is not None:
+                return y.astype(x.dtype) if w.dtype != x.dtype else y
+        from vmlx_engine.metal.row_exact_qmv import row_exact_linear
+
+        y = row_exact_linear(x, w, bias)
+        if y is not None:
+            return y
+    return mx.concatenate([module(mx.contiguous(x[:, r : r + 1])) for r in range(rows)], axis=1)
+
+
+def _hy4_mlp_exact(mlp: nn.Module, x: mx.array) -> mx.array:
+    if isinstance(mlp, FusedDenseMLP):
+        return mlp(x, row_exact=True)
+    if all(hasattr(mlp, a) for a in ("gate_proj", "up_proj", "down_proj")):
+        g = _hy4_linear_exact(mlp.gate_proj, x)
+        u = _hy4_linear_exact(mlp.up_proj, x)
+        return _hy4_linear_exact(mlp.down_proj, nn.silu(g) * u)
+    return mx.concatenate([mlp(mx.contiguous(x[:, r : r + 1])) for r in range(int(x.shape[1]))], axis=1)
+
+
 class FusedDenseMLP(nn.Module):
     def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
         self.gate_up_proj = nn.Linear(hidden_size, 2 * intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, row_exact: bool = False) -> mx.array:
+        if row_exact and x.shape[0] == 1 and x.shape[1] > 1:
+            return _hy4_linear_exact(self.down_proj, _fused_swiglu(_hy4_linear_exact(self.gate_up_proj, x)))
         return self.down_proj(_fused_swiglu(self.gate_up_proj(x)))
 
 
@@ -658,9 +756,19 @@ class FloatRouter(MoEGate):
                 self._metal_router_kernel = _router_kernel
         self._router_params = mx.array([float(self.routed_scaling_factor)], dtype=mx.float32)
 
-    def __call__(self, x):
+    def __call__(self, x, *, row_exact: bool = False):
         w = self.weight if self.weight.dtype == mx.float32 else self.weight.astype(mx.float32)
-        logits = x.astype(mx.float32) @ w.T
+        if row_exact and x.shape[0] == 1 and x.shape[1] > 1:
+            from vmlx_engine.metal.row_exact_gemv import row_exact_gemv
+
+            logits = row_exact_gemv(x.astype(mx.float32), w)
+            if logits is None:
+                logits = mx.concatenate(
+                    [mx.contiguous(x[:, r : r + 1]).astype(mx.float32) @ w.T for r in range(int(x.shape[1]))],
+                    axis=1,
+                )
+        else:
+            logits = x.astype(mx.float32) @ w.T
         if self._metal_router_kernel is not None:
             orig = logits.shape[:-1]
             N = logits.size // 256
@@ -677,6 +785,21 @@ class FloatRouter(MoEGate):
                 threadgroup=(256, 1, 1),
             )
             return idx.reshape(*orig, 8), sc.reshape(*orig, 8)
+        if row_exact and logits.shape[0] == 1 and logits.shape[1] > 1:
+            idxs, scs = [], []
+            for r in range(int(logits.shape[1])):
+                ir, sr = group_expert_select(
+                    logits[:, r : r + 1],
+                    self.e_score_correction_bias,
+                    self.top_k,
+                    self.n_group,
+                    self.topk_group,
+                    self.routed_scaling_factor,
+                    self.norm_topk_prob,
+                )
+                idxs.append(ir)
+                scs.append(sr)
+            return mx.concatenate(idxs, axis=1), mx.concatenate(scs, axis=1)
         return group_expert_select(
             logits,
             self.e_score_correction_bias,
@@ -741,18 +864,49 @@ class RoutedMLP(nn.Module):
         else:
             self.shared_experts = DeepseekV32MLP(config, intermediate_size=sh_inter)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        stream = _shared_expert_stream() if self._is_jangt and x.shape[0] == 1 and x.shape[1] <= 12 else None
+    def __call__(self, x: mx.array, *, row_exact: bool = False) -> mx.array:
+        rows = int(x.shape[1])
+        stream = _shared_expert_stream() if self._is_jangt and x.shape[0] == 1 and rows <= 16 else None
         if stream is None:
-            shared = self.shared_experts(x)
+            shared = _hy4_mlp_exact(self.shared_experts, x) if (row_exact and rows > 1) else self.shared_experts(x)
         else:
             with mx.stream(stream):
-                shared = self.shared_experts(x)
+                shared = _hy4_mlp_exact(self.shared_experts, x) if (row_exact and rows > 1) else self.shared_experts(x)
                 mx.async_eval(shared)
-        indices, scores = self.gate(x)
+        indices, scores = self.gate(x, row_exact=row_exact)
         if self._is_jangt:
-            routed = self.switch_mlp.routed(x, indices, scores)
+            if row_exact and rows > 1:
+                from vmlx_engine.jangt.switch import SORT_THRESHOLD
+
+                max_rows = max(1, (SORT_THRESHOLD - 1) // max(1, int(indices.shape[-1])))
+                if rows <= max_rows:
+                    routed = self.switch_mlp.routed(x, indices, scores)
+                else:
+                    routed = mx.concatenate(
+                        [
+                            self.switch_mlp.routed(
+                                x[:, s : s + n], indices[:, s : s + n], scores[:, s : s + n]
+                            )
+                            for s, n in _hy4_blocks(rows, max_rows)
+                        ],
+                        axis=1,
+                    )
+            else:
+                routed = self.switch_mlp.routed(x, indices, scores)
             return _add_routed_shared(routed, shared)
+        if row_exact and x.shape[0] == 1 and rows > 1:
+            return mx.concatenate(
+                [
+                    self.switch_mlp(
+                        mx.contiguous(x[:, r : r + 1]),
+                        indices[:, r : r + 1],
+                        scores=scores[:, r : r + 1],
+                        shared=mx.contiguous(shared[:, r : r + 1]),
+                    )
+                    for r in range(rows)
+                ],
+                axis=1,
+            )
         return self.switch_mlp(x, indices, scores=scores, shared=shared)
 
 
@@ -773,7 +927,7 @@ class IdentityHyperConnectionPre(nn.Module):
         self.hc_scale = mx.ones((2,), dtype=mx.float32)
         self._hc_params = mx.array([self.hc_eps, self.hc_magnitude, self.norm_eps], dtype=mx.float32)
 
-    def __call__(self, x: mx.array):
+    def __call__(self, x: mx.array, *, row_exact: bool = False):
         if (
             _hc_pre_kernel is not None
             and self.hc_mult == 4
@@ -800,6 +954,21 @@ class IdentityHyperConnectionPre(nn.Module):
                 threadgroup=(256, 1, 1),
             )
             return h_out.reshape(B, L, H), post_out.reshape(B, L, M)
+        if row_exact and x.shape[0] == 1 and x.shape[1] > 1:
+            hs, ps = [], []
+            for r in range(int(x.shape[1])):
+                hr, pr = _hc_pre_op(
+                    mx.contiguous(x[:, r : r + 1]),
+                    self.hc_fn,
+                    self.hc_base,
+                    self.hc_scale,
+                    self.hc_eps,
+                    self.hc_magnitude,
+                    self.norm_eps,
+                )
+                hs.append(hr)
+                ps.append(pr)
+            return mx.concatenate(hs, axis=1), mx.concatenate(ps, axis=1)
         return _hc_pre_op(
             x,
             self.hc_fn,
@@ -816,8 +985,8 @@ class IdentityHyperConnection(nn.Module):
         super().__init__()
         self.hc_pre = IdentityHyperConnectionPre(config)
 
-    def __call__(self, x: mx.array):
-        return self.hc_pre(x)
+    def __call__(self, x: mx.array, *, row_exact: bool = False):
+        return self.hc_pre(x, row_exact=row_exact)
 
 
 def hc_expand(x: mx.array, residual: mx.array, post: mx.array) -> mx.array:
@@ -882,9 +1051,63 @@ class HyV4Indexer(Indexer):
         qr: mx.array,
         mask: Optional[mx.array],
         cache: Optional[Any] = None,
+        *,
+        row_exact: bool = False,
     ):
         b, s, _ = x.shape
         offset = cache.offset if cache is not None else 0
+
+        if row_exact and b == 1 and s > 1:
+            k = self.k_norm(_hy4_linear_exact(self.wk, x)).reshape(1, 1, s, self.head_dim)
+            k = self._rotate_tail(k, offset)
+            if cache is not None:
+                k, _ = cache.update_and_fetch(k, mx.zeros([1, 1, s, 0], dtype=k.dtype))
+            k_len = k.shape[2]
+            if k_len <= self.index_topk:
+                return None
+            q = _hy4_linear_exact(self.wq_b, qr).reshape(1, s, self.n_heads, self.head_dim).swapaxes(1, 2)
+            q = self._rotate_tail(q, offset)
+            weights = _hy4_linear_exact(self.weights_proj, x) * self._weight_scale
+            idx_kern = (
+                _indexer_score_32_kernel if self.n_heads == 32
+                else (_indexer_score_kernel if self.n_heads == 64 else None)
+            )
+            row_topks: list[Optional[mx.array]] = []
+            for r in range(s):
+                end_r = offset + r + 1
+                if end_r <= self.index_topk:
+                    row_topks.append(None)
+                    continue
+                q_r = q[:, :, r : r + 1, :]
+                k_r = k[:, :, :end_r, :]
+                w_r = weights[:, r : r + 1, :]
+                if (
+                    idx_kern is not None
+                    and self.head_dim == 128
+                    and q_r.dtype == mx.bfloat16
+                    and k_r.dtype == mx.bfloat16
+                ):
+                    q_lhd = mx.contiguous(q_r[0].transpose(1, 0, 2))
+                    k_sd = k_r[0, 0]
+                    w_lh = w_r[0].astype(mx.bfloat16)
+                    mp = mx.array([offset + r, 0], dtype=mx.int32)
+                    n_tg_k = (end_r + 63) // 64
+                    scores_r = idx_kern(
+                        inputs=[q_lhd, k_sd, w_lh, mp],
+                        output_shapes=[(1, end_r)],
+                        output_dtypes=[mx.float32],
+                        grid=(n_tg_k * 256, 1, 1),
+                        threadgroup=(256, 1, 1),
+                    )[0]
+                    tk_r = mx.argpartition(scores_r, kth=-self.index_topk, axis=-1)[
+                        None, None, :, -self.index_topk :
+                    ]
+                else:
+                    tk_r = _partition_scores(self.index_topk, False)(q_r, k_r, w_r, None)[
+                        ..., -self.index_topk :
+                    ]
+                row_topks.append(tk_r)
+            return row_topks
 
         k = self.k_norm(self.wk(x)).reshape(b, 1, s, self.head_dim)
         k = self._rotate_tail(k, offset)
@@ -1085,19 +1308,22 @@ class HyV4Attention(DeepseekV32Attention):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
-        prev_topk_indices: Optional[mx.array] = None,
+        prev_topk_indices: Optional[Any] = None,
+        *,
+        row_exact: bool = False,
     ):
         batch_size, sequence_length, _ = x.shape
+        lin = _hy4_linear_exact if (row_exact and batch_size == 1 and sequence_length > 1) else (lambda m, inp: m(inp))
 
         if self._split_attention:
-            gate_raw = self.in_proj.gate(x).reshape(
+            gate_raw = lin(self.in_proj.gate, x).reshape(
                 batch_size, sequence_length, self.num_heads, self.v_head_dim
             )
-            precise = self.in_proj.precise(x)
+            precise = lin(self.in_proj.precise, x)
             qr = self.q_a_layernorm(precise[..., :self.q_lora_rank])
             kv_raw = precise[..., self.q_lora_rank:]
         elif self.fused_in_proj:
-            proj = self.in_proj(x)
+            proj = lin(self.in_proj, x)
             g_end = self._gate_dim
             q_end = g_end + self.q_lora_rank
             gate_raw = proj[..., :g_end].reshape(
@@ -1106,13 +1332,13 @@ class HyV4Attention(DeepseekV32Attention):
             qr = self.q_a_layernorm(proj[..., g_end:q_end])
             kv_raw = proj[..., q_end:]
         else:
-            gate_raw = self.linear_gate(x).reshape(
+            gate_raw = lin(self.linear_gate, x).reshape(
                 batch_size, sequence_length, self.num_heads, self.v_head_dim
             )
-            qr = self.q_a_layernorm(self.q_a_proj(x))
-            kv_raw = self.kv_a_proj_with_mqa(x)
+            qr = self.q_a_layernorm(lin(self.q_a_proj, x))
+            kv_raw = lin(self.kv_a_proj_with_mqa, x)
 
-        q = self.q_b_proj(qr).reshape(
+        q = lin(self.q_b_proj, qr).reshape(
             batch_size, sequence_length, self.num_heads, self.q_head_dim
         ).transpose(0, 2, 1, 3)
         q_nope = q[..., : self.qk_nope_head_dim]
@@ -1138,7 +1364,7 @@ class HyV4Attention(DeepseekV32Attention):
             cache = [None] * 2
 
         if self.indexer is not None:
-            topk_indices = self.indexer(x, qr, mask, cache=cache[1])
+            topk_indices = self.indexer(x, qr, mask, cache=cache[1], row_exact=row_exact)
         else:
             topk_indices = prev_topk_indices
 
@@ -1151,6 +1377,51 @@ class HyV4Attention(DeepseekV32Attention):
             else self.learnable_sink_param.astype(q_nope.dtype)
         )
         total_len = kv_packed.shape[2]
+
+        if row_exact and batch_size == 1 and sequence_length > 1:
+            outs = []
+            for r in range(sequence_length):
+                end_r = offset + r + 1
+                kv_r = kv_packed[:, :, :end_r, :]
+                q_abs_r = self.embed_q(mx.contiguous(q_nope[:, :, r : r + 1, :]))
+                q_full_r = mx.concatenate([q_abs_r, q_pe[:, :, r : r + 1, :]], axis=-1)
+                tk_r = topk_indices[r] if isinstance(topk_indices, list) else None
+                if (
+                    self._shared_latent
+                    and tk_r is None
+                    and (offset + r) > 0
+                    and end_r <= 1024
+                    and q_full_r.shape[1] == 64
+                    and q_full_r.shape[-1] == 576
+                    and self.kv_lora_rank == 512
+                    and self.scale == 0.0625
+                    and q_full_r.dtype == mx.bfloat16
+                ):
+                    out_r = _shared_latent_attention(q_full_r, kv_r, sinks)
+                elif tk_r is None:
+                    out_r = mx.fast.scaled_dot_product_attention(
+                        q_full_r,
+                        kv_r,
+                        kv_r[..., : self.kv_lora_rank],
+                        scale=self.scale,
+                        mask=None,
+                        sinks=sinks,
+                    )
+                else:
+                    idx_r = tk_r[:, :, 0, :]
+                    k_sel_r = mx.take(kv_r[0, 0], idx_r[0, 0], axis=0)[None, None]
+                    out_r = mx.fast.scaled_dot_product_attention(
+                        q_full_r,
+                        k_sel_r,
+                        k_sel_r[..., : self.kv_lora_rank],
+                        scale=self.scale,
+                        mask=None,
+                        sinks=sinks,
+                    )
+                outs.append(self.unembed_out(out_r))
+            output = mx.concatenate(outs, axis=2)
+            output = _apply_gate_and_reshape(output, gate_raw).reshape(batch_size, sequence_length, -1)
+            return lin(self.o_proj, output), topk_indices
 
         # Regime A: Decode, speculative verify, or short multi-turn append over long KV -> Absorbed MLA
         if sequence_length <= 16 or (sequence_length <= 64 and total_len > 4 * sequence_length):
@@ -1291,21 +1562,31 @@ class HyV4DecoderLayer(nn.Module):
         h: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
-        prev_topk_indices: Optional[mx.array] = None,
+        prev_topk_indices: Optional[Any] = None,
+        *,
+        row_exact: bool = False,
     ):
         residual = h
-        x, post = self.hc_attn_layer(h)
+        x, post = self.hc_attn_layer(h, row_exact=row_exact)
         x, topk_indices = self.self_attn(
             self.input_layernorm(x),
             mask,
             cache,
             prev_topk_indices,
+            row_exact=row_exact,
         )
         h = _hc_expand(x, residual, post)
 
         residual = h
-        x, post = self.hc_mlp_layer(h)
-        x = self.mlp(self.post_attention_layernorm(x))
+        x, post = self.hc_mlp_layer(h, row_exact=row_exact)
+        xn = self.post_attention_layernorm(x)
+        if row_exact and xn.shape[0] == 1 and xn.shape[1] > 1:
+            if isinstance(self.mlp, RoutedMLP):
+                x = self.mlp(xn, row_exact=True)
+            else:
+                x = _hy4_mlp_exact(self.mlp, xn)
+        else:
+            x = self.mlp(xn)
         return _hc_expand(x, residual, post), topk_indices
 
 
@@ -1330,6 +1611,8 @@ class HyV4Model(nn.Module):
         cache: Optional[Any] = None,
         inputs_embeds: Optional[mx.array] = None,
         capture_dfly_layers: Optional[set[int]] = None,
+        *,
+        row_exact_verify: bool = False,
     ) -> mx.array:
         h = self.embed_tokens(x) if inputs_embeds is None else inputs_embeds
         h = mx.broadcast_to(
@@ -1342,9 +1625,10 @@ class HyV4Model(nn.Module):
             cache = [None] * self.num_layers
 
         seq_len = h.shape[1]
+        row_exact = bool(row_exact_verify and h.shape[0] == 1 and seq_len > 1)
         c0 = cache[0][0] if cache[0] else None
         total_len = (c0.offset if c0 is not None else 0) + seq_len
-        if seq_len == 1 or total_len <= self.config.index_topk:
+        if row_exact or seq_len == 1 or total_len <= self.config.index_topk:
             mask = None
         else:
             mask = create_attention_mask(h[:, :, 0, :], c0, return_array=True)
@@ -1352,10 +1636,7 @@ class HyV4Model(nn.Module):
         if capture_dfly_layers:
             self._last_dfly_topk = {}
 
-        stream_verify = (
-            self._stream_verify and capture_dfly_layers and c0 is not None
-            and seq_len <= 16 and total_len <= self.config.index_topk
-        )
+        stream_verify = self._stream_verify and c0 is not None and seq_len <= 16
         prev_topk_indices = None
         for index in range(self.num_layers):
             layer_idx = self.start_idx + index
@@ -1364,12 +1645,30 @@ class HyV4Model(nn.Module):
                 mask,
                 cache[index],
                 prev_topk_indices,
+                row_exact=row_exact,
             )
             if stream_verify and index % 4 == 3 and index + 1 < self.num_layers:
                 mx.async_eval(h)
             if capture_dfly_layers and layer_idx in capture_dfly_layers:
-                self._last_dfly_topk[layer_idx] = prev_topk_indices
+                if isinstance(prev_topk_indices, list):
+                    if all(t is None for t in prev_topk_indices):
+                        self._last_dfly_topk[layer_idx] = None
+                    else:
+                        sample_dt = next(t.dtype for t in prev_topk_indices if t is not None)
+                        dummy = mx.zeros((1, 1, 1, self.config.index_topk), dtype=sample_dt)
+                        self._last_dfly_topk[layer_idx] = mx.concatenate(
+                            [dummy if t is None else t for t in prev_topk_indices],
+                            axis=2,
+                        )
+                else:
+                    self._last_dfly_topk[layer_idx] = prev_topk_indices
 
+        if row_exact:
+            hc_out = mx.concatenate(
+                [self.hc_head(mx.contiguous(h[:, r : r + 1])) for r in range(seq_len)],
+                axis=1,
+            )
+            return self.norm(hc_out)
         return self.norm(self.hc_head(h))
 
 
@@ -1458,16 +1757,27 @@ class Model(nn.Module):
         input_embeddings=None,
         last_only: bool = False,
         return_hidden: bool = False,
+        return_logits: bool = True,
         capture_dfly_layers: Optional[set[int]] = None,
+        *,
+        row_exact_verify: bool = False,
     ):
         hidden = self.model(
             inputs,
             cache=cache,
             inputs_embeds=input_embeddings,
             capture_dfly_layers=capture_dfly_layers,
+            row_exact_verify=row_exact_verify,
         )
+        if not return_logits:
+            if return_hidden:
+                return None, hidden
+            return None
         h_out = hidden[:, -1:, :] if last_only else hidden
-        logits = self.lm_head(h_out)
+        if row_exact_verify and h_out.shape[0] == 1 and h_out.shape[1] > 1:
+            logits = _hy4_linear_exact(self.lm_head, h_out)
+        else:
+            logits = self.lm_head(h_out)
         if return_hidden:
             return logits, hidden
         return logits
