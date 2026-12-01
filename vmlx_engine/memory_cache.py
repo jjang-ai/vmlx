@@ -607,7 +607,7 @@ class MemoryAwarePrefixCache:
             # this it fell through to the stored-reference return below and decode
             # rotated/appended into the shared buffer → polluted reuse → gemma-4
             # divergence + dropped tool calls after ~3 identical requests.
-            if type(layer).__name__ == "RotatingKVCache":
+            if type(layer).__name__ in {"RotatingKVCache", "RotatingFp8KVCache", "Fp8KVCache"}:
                 return True
             # TurboQuantKVCache (M2.7 all-layer, Qwen3.6 every-4th, gemma-4 mixed-SWA
             # full-attention slots). It is NOT a KVCache subclass, so it used to fall
@@ -1043,6 +1043,16 @@ class MemoryAwarePrefixCache:
             # (target < logical offset — only via the direct reverse-match
             # _truncate_cache call), rotating truncation is lossy → return None to
             # force a clean cache miss instead of downcasting to a plain KVCache.
+            if type(layer_cache).__name__ == "Fp8KVCache":
+                safe_target = logical_truncate_target(layer_cache, target_len, int(getattr(layer_cache, "offset", 0) or 0))
+                truncated.append(layer_cache.clone_sliced(safe_target))
+                continue
+            if type(layer_cache).__name__ == "RotatingFp8KVCache":
+                offset = int(getattr(layer_cache, "offset", 0) or 0)
+                if target_len < offset:
+                    return None
+                truncated.append(layer_cache.clone_full())
+                continue
             if type(layer_cache).__name__ == "RotatingKVCache":
                 try:
                     from mlx_lm.models.cache import RotatingKVCache

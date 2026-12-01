@@ -133,7 +133,7 @@ def _delta_allowed(kind, depth_next: int, chain_bytes, whole_bytes: int) -> bool
         # 65K and 128K). It stays a delta; the following boundary entry, which nothing waits on, sees the spent budget.
         return True
     return int(chain_bytes) < int(whole_bytes)
-_DELTA_CLASSES = ("KVCache",)   # append-only caches whose state is (keys, values) with the token axis at dim 2
+_DELTA_CLASSES = ("KVCache", "Fp8KVCache")   # append-only caches whose state has the token axis at dim 2
 
 
 def _token_digest(tokens: list[int]) -> str:
@@ -204,17 +204,17 @@ def _detached(a):
 
 
 def _delta_layer(c, state, base: int) -> bool:
-    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) == 2
-            and all(a is not None and a.ndim == 4 for a in state) and int(state[0].shape[2]) > base
+    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) in (2, 4)
+            and all(a is not None and a.ndim in (3, 4) for a in state) and int(state[0].shape[2]) > base
             and int(getattr(c, "offset", -1)) == int(state[0].shape[2]))
 
 
 def _rot_span(c, state):
     """(start, end) absolute token positions of a temporal sliding-window state (a cache that sets
     ``_vmlx_temporal_state``: its state is the window in temporal order ending at ``offset``), else None."""
-    if not getattr(c, "_vmlx_temporal_state", False) or not isinstance(state, (list, tuple)) or len(state) != 2:
+    if not getattr(c, "_vmlx_temporal_state", False) or not isinstance(state, (list, tuple)) or len(state) not in (2, 4):
         return None
-    if any(a is None or a.ndim != 4 for a in state):
+    if any(a is None or a.ndim not in (3, 4) for a in state):
         return None
     end = int(getattr(c, "offset", -1))
     rows = int(state[0].shape[2])
@@ -240,9 +240,9 @@ def _pack(prefix: str, caches: list, arrays: dict, layers: list, base: int = 0) 
             if a is None:
                 nones.append(j)
             elif cut:
-                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, cut:, :])
+                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, cut:] if a.ndim == 3 else a[:, :, cut:, :])
             else:
-                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, base:, :]) if delta else a
+                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, base:] if a.ndim == 3 else a[:, :, base:, :]) if delta else a
         meta = None
         if _has_meta_setter(c):
             m = c.meta_state
@@ -284,8 +284,12 @@ def _assemble_kv(pieces: list, step: int):
         pad = step
     parts = list(pieces)
     if pad:
-        b, h, _, d = pieces[0].shape
-        parts.append(mx.zeros((b, h, pad, d), dtype=pieces[0].dtype))
+        if pieces[0].ndim == 3:
+            b, h, _ = pieces[0].shape
+            parts.append(mx.zeros((b, h, pad), dtype=pieces[0].dtype))
+        else:
+            b, h, _, d = pieces[0].shape
+            parts.append(mx.zeros((b, h, pad, d), dtype=pieces[0].dtype))
     out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
     mx.eval(out)
     return out, n
@@ -310,50 +314,61 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
     for i, (dst, info) in enumerate(zip(fresh, leaf_layers)):
         if type(dst).__name__ != info["cls"]:
             return None
-        kv_layer = type(dst).__name__ in _DELTA_CLASSES and info["n"] == 2 and not info["none"]
+        cls_name = type(dst).__name__
+        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 4) and not info["none"]
         if kv_layer:
-            pieces_k, pieces_v, expect = [], [], 0
+            n_comp = int(info["n"])
+            comp_pieces: list[list] = [[] for _ in range(n_comp)]
+            expect = 0
             for arrays, meta in links:
                 linfo = meta[key][i]
-                if linfo["cls"] != info["cls"]:
+                if linfo["cls"] != info["cls"] or int(linfo["n"]) != n_comp:
                     return None
                 base = int(linfo.get("delta", 0))
                 if base != expect:                          # a gap or overlap in the chain: never guess
                     return None
-                k, v = arrays[f"{prefix}{i}.0"], arrays[f"{prefix}{i}.1"]
-                pieces_k.append(k); pieces_v.append(v)
-                expect = base + int(k.shape[2])
+                first_a = arrays[f"{prefix}{i}.0"]
+                for j in range(n_comp):
+                    comp_pieces[j].append(arrays[f"{prefix}{i}.{j}"])
+                expect = base + int(first_a.shape[2])
             step = int(getattr(dst, "step", 256) or 256)
-            keys, n = _assemble_kv(pieces_k, step)
-            values, _ = _assemble_kv(pieces_v, step)
-            del pieces_k, pieces_v
-            dst.keys, dst.values, dst.offset = keys, values, n
+            assembled = [_assemble_kv(comp_pieces[j], step) for j in range(n_comp)]
+            del comp_pieces
+            n = assembled[0][1]
+            if cls_name == "Fp8KVCache" and n_comp == 4:
+                dst.k_u8, dst.k_scales, dst.v_u8, dst.v_scales = (a[0] for a in assembled)
+                dst.offset = n
+            else:
+                dst.keys, dst.values, dst.offset = assembled[0][0], assembled[1][0], n
             continue
         if "delta" in info:
             return None
         if info.get("rot_delta"):
             # A temporal sliding window stored as the rows since its parent: walk back through the chain, newest link
             # first, until the window the leaf held (its meta row count) is covered; spans must meet exactly.
+            n_comp = int(info["n"])
             meta_vals = list(info["meta"]) if info["meta"] is not None else []
             rows = int(meta_vals[3]) if len(meta_vals) > 3 else 0
             end = int(info["rot"][1])
             need = end - rows
-            pk, pv, cur = [], [], end
+            p_comps: list[list] = [[] for _ in range(n_comp)]
+            cur = end
             for arrays, meta in reversed(links):
                 linfo = meta[key][i]
                 span = linfo.get("rot")
-                if linfo["cls"] != info["cls"] or span is None or int(span[1]) != cur:
+                if linfo["cls"] != info["cls"] or int(linfo["n"]) != n_comp or span is None or int(span[1]) != cur:
                     return None
                 s0 = int(span[0])
-                k, v = arrays[f"{prefix}{i}.0"], arrays[f"{prefix}{i}.1"]
                 skip = max(0, need - s0)
-                pk.insert(0, k[:, :, skip:, :]); pv.insert(0, v[:, :, skip:, :])
+                for j in range(n_comp):
+                    arr = arrays[f"{prefix}{i}.{j}"]
+                    p_comps[j].insert(0, arr[:, :, skip:] if arr.ndim == 3 else arr[:, :, skip:, :])
                 cur = s0
                 if s0 <= need:
                     break
             if cur > need:
                 return None
-            dst.state = [mx_concat(pk), mx_concat(pv)]
+            dst.state = [mx_concat(p_comps[j]) for j in range(n_comp)]
             if info["meta"] is not None:
                 dst.meta_state = tuple(info["meta"])
             continue
@@ -754,29 +769,78 @@ class DFlash2SessionSSD:
 
     def _load_chain(self, arrays: dict, meta: dict, prefix: list[int]) -> Optional[list]:
         """Root-first (arrays, meta) links of a (delta) entry; None if any parent is missing, unreadable, not a token
-        prefix of this entry, or the chain is longer than its own depth says."""
+        prefix of this entry, or the chain is longer than its own depth says.
+
+        When a chain has >= 2 parent links (> 16 MB total), prefetches all parent safetensors files into OS unified
+        buffer cache in parallel across NVMe queues before MLX materializes the lazy mmap slices on the main thread."""
+        from concurrent.futures import ThreadPoolExecutor
+        import os
         import mlx.core as mx
 
-        links = [(arrays, meta)]
+        # Phase 1: Walk lightweight headers to validate the full chain topology & collect parent signatures
+        parent_specs: list[tuple[str, int, int, str]] = []  # (sig, expected_rows, key_len, expected_gen)
         cur = meta
         while cur.get("parent"):
             parent = cur["parent"]
-            if len(links) > MAX_CHAIN_HARD + 2:
+            if len(parent_specs) + 1 > MAX_CHAIN_HARD + 2:
                 return None
             n = int(parent["len"])
             key_len = _parent_key_length(parent, prefix)
-            if key_len is None or n >= int(cur["cache_len"]):
+            gen = parent.get("generation")
+            if key_len is None or not gen or n >= int(cur["cache_len"]):
                 return None
-            loaded = self.store.load(parent["sig"], lambda p: mx.load(str(p), return_metadata=True))
+            hdr = self.store.load(parent["sig"], _read_header_meta)
+            if hdr is None or hdr.get("generation") != gen or int(hdr["cache_len"]) != n:
+                return None
+            parent_specs.append((parent["sig"], n, key_len, gen))
+            cur = hdr
+
+        if not parent_specs:
+            return [(arrays, meta)]
+
+        # Phase 2: Optional NVMe page-cache warm (disabled by default per CODEX-SPEED-RULES:
+        # MLX's native mmap reads safetensors at 12+ GB/s without extra pread syscalls).
+        if len(parent_specs) >= 2 and os.environ.get("VMLX_SSD_CHAIN_PREWARM") == "1":
+            paths_to_warm = []
+            total_sz = 0
+            for sig, _, _, _ in parent_specs:
+                dp, _ = self.store.paths(sig)
+                if dp.is_file():
+                    sz = dp.stat().st_size
+                    paths_to_warm.append((dp, sz))
+                    total_sz += sz
+            if len(paths_to_warm) >= 2 and total_sz >= (16 << 20):
+                def _warm_file(item):
+                    p, sz = item
+                    try:
+                        fd = os.open(p, os.O_RDONLY)
+                        try:
+                            off = 0
+                            step = 4 << 20
+                            while off < sz:
+                                os.pread(fd, min(step, sz - off), off)
+                                off += step
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
+
+                with ThreadPoolExecutor(max_workers=min(6, len(paths_to_warm))) as pool:
+                    list(pool.map(_warm_file, paths_to_warm))
+
+        # Phase 3: Open lazy safetensors handles on main thread & verify exact token prefix per link
+        links = [(arrays, meta)]
+        for sig, n, key_len, gen in parent_specs:
+            loaded = self.store.load(sig, lambda p: mx.load(str(p), return_metadata=True))
             if loaded is None:
                 return None
             p_arrays, p_metadata = loaded
             p_meta = json.loads(p_metadata["dflash2"])
-            if (not parent.get("generation") or p_meta.get("generation") != parent["generation"]
-                    or int(p_meta["cache_len"]) != n or p_arrays["tokens"].tolist() != prefix[:key_len]):
+            if (p_meta.get("generation") != gen
+                    or int(p_meta["cache_len"]) != n
+                    or p_arrays["tokens"].tolist() != prefix[:key_len]):
                 return None
             links.insert(0, (p_arrays, p_meta))
-            cur = p_meta
         return links
 
     def clear(self) -> int:

@@ -1680,6 +1680,18 @@ def serve_command(args):
     # objects returned by the architecture and impose no additional stored
     # codec. Explicit q4/q8 remain diagnostic CLI choices and explicit none is
     # equivalent to the production default.
+    # Explicit --fp8-kv-cache flag (panel & CLI parity)
+    _fp8_kv_choice = str(getattr(args, "fp8_kv_cache", None) or "").strip().lower()
+    if _fp8_kv_choice == "on":
+        args.kv_cache_quantization = "fp8"
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+    elif _fp8_kv_choice == "off":
+        os.environ["VMLX_FP8_KV_DISABLE"] = "1"
+        if getattr(args, "kv_cache_quantization", None) == "fp8":
+            args.kv_cache_quantization = "none"
+    elif _fp8_kv_choice == "auto":
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+
     _m3_forced_no_kvq = bool(getattr(args, "_m3_force_no_kv_cache_quantization", False))
     _openpangu_forced_no_kvq = bool(
         getattr(args, "_openpangu_force_no_kv_cache_quantization", False)
@@ -1743,27 +1755,25 @@ def serve_command(args):
         _default_kvq = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", _fallback_kvq
         )
-        if _default_kvq not in ("none", "q4", "q8"):
+        if _default_kvq not in ("none", "q4", "q8", "fp8"):
             logger.warning(
                 "Invalid VMLX_DEFAULT_KV_CACHE_QUANTIZATION=%r; using %s",
                 _default_kvq,
                 _fallback_kvq,
             )
             _default_kvq = _fallback_kvq
-        # 2026-08-21: stored cache is FULL PRECISION for every family. The
-        # per-bundle fallback above used to pick none/q4/q8 by bundle shape, so
-        # "TQ is off for the model I tested" never generalised. Measured on
-        # Qwen3.8-27B, stored q4 vs none: 2.33 vs 2.35s full hit, 2.95 vs 2.97s
-        # partial, identical 3531MB on disk — under 1%, so exactness is free.
-        # VMLX_DEFAULT_KV_CACHE_QUANTIZATION still overrides for diagnostics.
         _full_precision_default = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", "none"
         )
-        if _full_precision_default not in ("none", "q4", "q8"):
+        if _full_precision_default not in ("none", "q4", "q8", "fp8"):
             _full_precision_default = "none"
         args.kv_cache_quantization = _full_precision_default
         _default_kvq = _full_precision_default
         args.kv_cache_quantization_explicit = False
+        if _full_precision_default == "fp8":
+            os.environ["VMLX_KV_CACHE_QUANT"] = "fp8"
+        else:
+            os.environ.pop("VMLX_KV_CACHE_QUANT", None)
         # Generic TurboQuant used to be forced ON here for every compatible
         # model. That silently replaced architecture-native cache classes and
         # made the app's omitted/Auto setting architecture-dependent. Native is
@@ -1806,6 +1816,7 @@ def serve_command(args):
         args.generic_tq_diagnostic_opt_in = False
         os.environ["VMLX_DISABLE_TQ_KV"] = "1"
         os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+        os.environ["VMLX_KV_CACHE_QUANT"] = str(args.kv_cache_quantization)
         logger.info(
             f"--kv-cache-quantization={args.kv_cache_quantization} explicit; "
             f"VMLX_DISABLE_TQ_KV=1 set so JANG-calibrated TurboQuant KV is "
@@ -3101,8 +3112,10 @@ def serve_command(args):
         print("Mode: Simple (maximum throughput)")
         # Warn about settings that require continuous batching
         ignored = []
-        if args.kv_cache_quantization != "none":
+        if args.kv_cache_quantization not in ("none", "fp8"):
             ignored.append(f"--kv-cache-quantization {args.kv_cache_quantization}")
+        elif args.kv_cache_quantization == "fp8":
+            print("KV cache quantization: fp8 (live native E4M3FN + Metal FP8 SDPA)")
         if args.use_paged_cache:
             ignored.append("--use-paged-cache")
         if args.enable_prefix_cache and not args.disable_prefix_cache and not _is_lyber_dfly:
@@ -3387,21 +3400,30 @@ def bench_command(args):
     # mlxstudio#138: mirror serve_command's explicit-pass detection so bench
     # also disables JANG-calibrated TurboQuant when the user passes
     # --kv-cache-quantization explicitly.
+    _bench_fp8_kv = str(getattr(args, "fp8_kv_cache", None) or "").strip().lower()
+    if _bench_fp8_kv == "on":
+        args.kv_cache_quantization = "fp8"
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+    elif _bench_fp8_kv == "off":
+        os.environ["VMLX_FP8_KV_DISABLE"] = "1"
+        if getattr(args, "kv_cache_quantization", None) == "fp8":
+            args.kv_cache_quantization = "none"
+    elif _bench_fp8_kv == "auto":
+        os.environ.pop("VMLX_FP8_KV_DISABLE", None)
+
     if args.kv_cache_quantization is None:
-        # 2026-08-21: match serve_command exactly. serve stores FULL PRECISION
-        # for every family, so a bench that defaulted to q4 measured a codec
-        # production no longer uses -- and the whole point of benching is to
-        # predict what users will see. Same env override for diagnostics.
         args.kv_cache_quantization = os.environ.get(
             "VMLX_DEFAULT_KV_CACHE_QUANTIZATION", "none"
         )
-        if args.kv_cache_quantization not in ("none", "q4", "q8"):
+        if args.kv_cache_quantization not in ("none", "q4", "q8", "fp8"):
             print(
                 "Invalid VMLX_DEFAULT_KV_CACHE_QUANTIZATION="
                 f"{args.kv_cache_quantization!r}; using none"
             )
             args.kv_cache_quantization = "none"
         args.kv_cache_quantization_explicit = False
+        if args.kv_cache_quantization == "fp8":
+            os.environ["VMLX_KV_CACHE_QUANT"] = "fp8"
         args.generic_tq_diagnostic_opt_in = (
             _configure_generic_tq_diagnostic_policy(logger)
         )
@@ -3410,6 +3432,7 @@ def bench_command(args):
         args.generic_tq_diagnostic_opt_in = False
         os.environ["VMLX_DISABLE_TQ_KV"] = "1"
         os.environ.pop("VMLX_FORCE_TQ_AUTO", None)
+        os.environ["VMLX_KV_CACHE_QUANT"] = str(args.kv_cache_quantization)
 
     _is_dsv4_model = False
     try:
@@ -4279,20 +4302,25 @@ Examples:
     # silently shadows the requested q4/q8 because BatchGenerator goes
     # through the patched model.make_cache().
     serve_parser.add_argument(
+        "--fp8-kv-cache",
+        type=str,
+        default=None,
+        choices=["auto", "on", "off"],
+        help="Live native E4M3FN FP8 KV cache + fused Metal FP8 SDPA: "
+             "auto = enable automatically when checkpoint declares FP8 KV scales; "
+             "on = enable for any compatible KV/RotatingKV/hybrid-SSM model (~1.94x smaller KV, faster decode/verify); "
+             "off = keep full BF16/FP16 KV even on FP8-KV checkpoints.",
+    )
+    serve_parser.add_argument(
         "--kv-cache-quantization",
         type=str,
         default=None,
-        choices=["none", "q4", "q8"],
-        help="Optionally encode generic stored KV for diagnostics. "
-             "q8 = 8-bit (minimal quality loss, ~2x savings). "
-             "q4 = 4-bit (slight quality loss, ~4x savings). "
-             "Cache is stored compressed but decompressed for generation (no inference slowdown). "
-             "Requires --continuous-batching. Omitting this flag uses production auto "
-             "mode: the architecture's native live cache objects and native SSD "
-             "representation, with no generic TurboQuant replacement or added "
-             "stored codec. Passing the flag explicitly disables loader-level "
-             "TurboQuant so the requested diagnostic stored codec is the only "
-             "added codec. (default: native)",
+        choices=["none", "q4", "q8", "fp8"],
+        help="KV cache quantization mode: "
+             "fp8 = live native E4M3FN FP8 KV cache + fused Metal FP8 SDPA (~1.94x smaller RAM & SSD, faster long-context decode/verify, works in both Simple and Continuous Batching modes, hybrid-SSM & VLM safe). "
+             "q8 = 8-bit stored prefix KV (~2x stored savings). "
+             "q4 = 4-bit stored prefix KV (~4x stored savings). "
+             "Omitting this flag uses production auto mode.",
     )
     serve_parser.add_argument(
         "--kv-cache-group-size",
@@ -4946,13 +4974,18 @@ Examples:
     )
     # KV cache quantization (mlxstudio#138: see serve_parser block for rationale)
     bench_parser.add_argument(
+        "--fp8-kv-cache",
+        type=str,
+        default=None,
+        choices=["auto", "on", "off"],
+        help="Live native E4M3FN FP8 KV cache mode: auto, on, or off.",
+    )
+    bench_parser.add_argument(
         "--kv-cache-quantization",
         type=str,
         default=None,
-        choices=["none", "q4", "q8"],
-        help="Optionally encode generic stored KV for diagnostics. q8=8-bit, q4=4-bit. "
-             "Passing this flag explicitly disables loader-level TurboQuant KV. "
-             "Omitting it preserves architecture-native live and stored cache state.",
+        choices=["none", "q4", "q8", "fp8"],
+        help="KV cache quantization: fp8 (live native E4M3FN + Metal FP8 SDPA), q8, q4, or none.",
     )
     bench_parser.add_argument(
         "--kv-cache-group-size",

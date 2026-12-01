@@ -33,6 +33,7 @@ export interface JitSuppressionInput {
   m3Active: boolean
   zayaCcaActive: boolean
   turboQuantActive: boolean
+  fp8KvActive?: boolean
   lagunaMixedSwaTurboQuantActive: boolean
   hybridCacheActive: boolean
 }
@@ -49,6 +50,7 @@ export function jitSuppressionReason(
   if (input.m3Active) return "m3"
   if (input.zayaCcaActive) return "zaya_cca"
   if (input.turboQuantActive) return "turboquant"
+  if (input.fp8KvActive) return "fp8_kv"
   if (input.lagunaMixedSwaTurboQuantActive) return "laguna_mixed_swa_turboquant"
   if (input.hybridCacheActive) return "hybrid_cache"
   return null

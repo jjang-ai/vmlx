@@ -42,6 +42,7 @@ export const ADDITIONAL_ARG_VALUE_FLAGS = new Set([
   '--flash-moe-io-split',
   '--flash-moe-prefetch',
   '--flash-moe-slot-bank',
+  '--fp8-kv-cache',
   '--host',
   '--inference-endpoints',
   '--image-mode',

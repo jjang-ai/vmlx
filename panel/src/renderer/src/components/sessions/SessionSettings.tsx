@@ -39,6 +39,7 @@ import {
   cacheTypeRequiresPaged,
 } from '../../../../shared/cacheTypeCapabilities'
 import { computeEffectiveJit, resolveRequestedJit } from '../../../../shared/jitPolicy'
+import { buildFp8KvCacheLaunchArgs, isFp8KvCacheEffective } from '../../../../shared/fp8KvCachePolicy'
 import {
   filterAdditionalArgs,
   finitePositiveInteger,
@@ -125,6 +126,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -210,6 +212,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -325,6 +328,12 @@ export function buildCommandPreview(
         : false
   const zayaCcaActive = isZayaCcaFamily(detectedFamily)
   const turboQuantActive = !!detected?.isTurboQuant
+  const fp8KvActive = isFp8KvCacheEffective({
+    mode: config.fp8KvCache,
+    family: detectedFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv: !!(detected as any)?.fp8AttentionKv,
+  })
   const hybridCacheActive = cacheTypeRequiresPaged(detected?.cacheType)
   const effectiveDistributed = requestedDistributed && !dsv4Active
   const effectiveFlashMoe = requestedFlashMoe && !effectiveDistributed && !dsv4Active
@@ -349,6 +358,7 @@ export function buildCommandPreview(
       m3Active,
       zayaCcaActive,
       turboQuantActive,
+      fp8KvActive,
       lagunaMixedSwaTurboQuantActive,
       hybridCacheActive,
     })
@@ -458,6 +468,12 @@ export function buildCommandPreview(
   // the command preview therefore never advertises a generic stored codec.
 
   // Performance
+  parts.push(...buildFp8KvCacheLaunchArgs({
+    mode: config.fp8KvCache,
+    family: detectedFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv: !!(detected as any)?.fp8AttentionKv,
+  }))
   const streamInterval = finitePositiveInteger(config.streamInterval)
   if (streamInterval != null) parts.push('--stream-interval', streamInterval.toString())
   const maxTokens = finitePositiveInteger(config.maxTokens)
@@ -905,7 +921,7 @@ export function SessionSettings({ sessionId, onBack }: SessionSettingsProps) {
         )}
 
         {/* Config Form */}
-        <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedConfig?.cacheType} detectedUsePagedCache={detectedConfig?.usePagedCache} detectedCacheSubtype={detectedConfig?.cacheSubtype} detectedFamily={detectedConfig?.family} detectedNativeGlmSsd={detectedConfig?.nativeGlmSsd} detectedArchitectureHints={detectedConfig?.architectureHints} detectedToolParser={detectedConfig?.toolParser} detectedReasoningParser={detectedConfig?.reasoningParser} detectedEnableAutoToolChoice={detectedConfig?.enableAutoToolChoice} detectedIsTurboQuant={detectedConfig?.isTurboQuant} detectedIsMultimodal={detectedConfig?.isMultimodal} detectedForceTextOnly={detectedConfig?.forceTextOnly} detectedRuntimeModalities={detectedConfig?.runtimeModalities} detectedMaxContext={detectedConfig?.maxContextLength} detectedNativeMtp={(detectedConfig as any)?.nativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} sessionId={sessionId} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
+        <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedConfig?.cacheType} detectedUsePagedCache={detectedConfig?.usePagedCache} detectedCacheSubtype={detectedConfig?.cacheSubtype} detectedFamily={detectedConfig?.family} detectedNativeGlmSsd={detectedConfig?.nativeGlmSsd} detectedArchitectureHints={detectedConfig?.architectureHints} detectedToolParser={detectedConfig?.toolParser} detectedReasoningParser={detectedConfig?.reasoningParser} detectedEnableAutoToolChoice={detectedConfig?.enableAutoToolChoice} detectedIsTurboQuant={detectedConfig?.isTurboQuant} detectedFp8AttentionKv={(detectedConfig as any)?.fp8AttentionKv} detectedFp8WeightScheme={(detectedConfig as any)?.fp8WeightScheme} detectedIsMultimodal={detectedConfig?.isMultimodal} detectedForceTextOnly={detectedConfig?.forceTextOnly} detectedRuntimeModalities={detectedConfig?.runtimeModalities} detectedMaxContext={detectedConfig?.maxContextLength} detectedNativeMtp={(detectedConfig as any)?.nativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} sessionId={sessionId} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
 
         {/* Command Preview */}
         <div className="mt-4">

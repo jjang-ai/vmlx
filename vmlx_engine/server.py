@@ -7492,6 +7492,11 @@ def _apply_jit_compilation():
                     "Use --kv-cache-quantization none if you need JIT for this model."
                 )
                 return
+            if getattr(_eng_model, "_vmlx_fp8_kv_active", False) or getattr(_lm_for_tq, "_vmlx_fp8_kv_active", False):
+                logger.info(
+                    "JIT: Skipping mx.compile — native Fp8KVCache is active."
+                )
+                return
     except Exception as _tq_check_err:
         logger.debug(f"JIT: TQ-presence check failed ({_tq_check_err}) — proceeding")
 
@@ -13925,6 +13930,13 @@ def _kv_cache_quantization_status(
                 "live_encode_enabled": bool(tq.get("live_encode_enabled")),
             }
         return {"enabled": False}
+    if getattr(scheduler, "_kv_cache_mode", None) == "fp8":
+        return {
+            "enabled": True,
+            "mode": "fp8",
+            "bits": 8,
+            "group_size": 0,
+        }
     return {
         "enabled": True,
         "mode": "live",
@@ -16038,6 +16050,15 @@ async def cache_stats():
         )
         if native_cache.get("native_checkpoint_ssd") is True:
             result["native_cache"] = native_cache
+        _raw_m = getattr(getattr(_engine, "_model", None), "model", None) or getattr(_engine, "model", None)
+        if getattr(_raw_m, "_vmlx_fp8_kv_active", False):
+            result["kv_cache_quantization"] = {"enabled": True, "mode": "fp8", "bits": 8, "group_size": 0}
+
+    if _engine is not None:
+        _raw_m2 = getattr(getattr(_engine, "_model", None), "model", None) or getattr(_engine, "model", None)
+        _fp8_prof = getattr(_raw_m2, "_vmlx_fp8_profile", None)
+        if _fp8_prof is not None and hasattr(_fp8_prof, "to_dict"):
+            result["fp8_profile"] = _fp8_prof.to_dict()
 
     # Disk cache (L2) stats — prompt-level
     if scheduler and getattr(scheduler, "disk_cache", None) is not None:

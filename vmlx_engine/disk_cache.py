@@ -905,6 +905,12 @@ class DiskCacheManager:
                                     kv.keys, kv.values = state[0], state[1]
                                     kv.offset = int(meta_state[0]) if meta_state else 0
                                 cache.append(kv)
+                            elif c in ("Fp8KVCache", "RotatingFp8KVCache"):
+                                from .cache.fp8_kv_cache import Fp8KVCache, RotatingFp8KVCache, install_fp8_sdpa_hook
+
+                                install_fp8_sdpa_hook()
+                                cls_fp8 = RotatingFp8KVCache if c == "RotatingFp8KVCache" else Fp8KVCache
+                                cache.append(cls_fp8.from_state(state, meta_state))
                             elif c == "MiniMaxM3SparseCache":
                                 if not isinstance(state, (tuple, list)) or len(state) != 3:
                                     logger.warning(

@@ -361,11 +361,36 @@ def _align_attention_state_dict(
     if int(target) <= 0:
         return None
     state = state_dict.get("state")
+    cls_name = state_dict.get("class_name", "")
+    safe = int(target)
+    if isinstance(state, (tuple, list)) and len(state) == 4 and cls_name in ("Fp8KVCache", "RotatingFp8KVCache"):
+        k_u8, k_sc, v_u8, v_sc = state
+        if (
+            hasattr(k_u8, "shape")
+            and hasattr(v_u8, "shape")
+            and len(k_u8.shape) == 4
+            and len(v_u8.shape) == 4
+            and int(k_u8.shape[2]) == int(v_u8.shape[2])
+            and int(k_u8.shape[2]) >= safe
+        ):
+            new_meta = _rebuild_meta_state_after_truncation(
+                cls_name, state_dict.get("meta_state", ()), safe
+            )
+            if new_meta is None:
+                return None
+            out = dict(state_dict)
+            out["state"] = (
+                k_u8[:, :, :safe, :],
+                k_sc[:, :, :safe],
+                v_u8[:, :, :safe, :],
+                v_sc[:, :, :safe],
+            )
+            out["meta_state"] = new_meta
+            return out
+        return None
     if not (isinstance(state, tuple) and len(state) == 2):
         return None
     keys, values = state
-    cls_name = state_dict.get("class_name", "")
-    safe = int(target)
 
     if (
         hasattr(keys, "shape")
@@ -1538,6 +1563,16 @@ class Scheduler:
                 "KV cache auto mode: native TurboQuant owns stored attention KV; "
                 "generic q4/q8 prefix quantization is suppressed"
             )
+        elif self.config.kv_cache_quantization == "fp8":
+            from .cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+            if install_fp8_kv_cache_on_model(self.model, force=True):
+                self._fp8_kv_active = True
+                self._kv_cache_mode = "fp8"
+                self._kv_cache_bits = 0
+                logger.info("KV cache quantization enabled: live native E4M3FN FP8 + Metal FP8 SDPA")
+            else:
+                self.config.kv_cache_quantization = "none"
         elif self.config.kv_cache_quantization != "none":
             if self.config.enable_prefix_cache:
                 bits = 4 if self.config.kv_cache_quantization == "q4" else 8
@@ -2088,6 +2123,7 @@ class Scheduler:
             return type(cache_obj).__name__ in {
                 "RotatingKVCache",
                 "BatchRotatingKVCache",
+                "RotatingFp8KVCache",
             }
 
         candidates = []
@@ -5469,6 +5505,9 @@ class Scheduler:
             if cls_name == "TurboQuantKVCache":
                 flags.add("turboquant_kv")
                 return
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache", "BatchFp8KVCache"):
+                flags.add("fp8_kv")
+                return
             if self._is_dsv4_cache_object(obj):
                 local = getattr(obj, "local", None)
                 if type(local).__name__ == "QuantizedKVCache":
@@ -5497,6 +5536,7 @@ class Scheduler:
             return next(iter(flags))
         order = (
             "turboquant_kv",
+            "fp8_kv",
             "quantized_kv",
             "dsv4_quantized_local",
             "dsv4_composite",
@@ -5523,6 +5563,9 @@ class Scheduler:
                 return
 
             cls_name = type(obj).__name__
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache", "BatchFp8KVCache"):
+                bits_seen.append(8)
+                return
             if cls_name == "QuantizedKVCache":
                 raw_bits = getattr(obj, "bits", None) or getattr(
                     self,
@@ -6329,6 +6372,16 @@ class Scheduler:
                 if new_cache is None:
                     return None
                 truncated.append(new_cache)
+                continue
+            if cls_name in ("Fp8KVCache", "RotatingFp8KVCache"):
+                avail = int(getattr(layer_cache, "stored_len", layer_cache.offset))
+                safe_target = logical_truncate_target(layer_cache, target_len, avail)
+                if safe_target <= 0:
+                    return None
+                cloned = layer_cache.clone_sliced(safe_target)
+                if cloned is None:
+                    return None
+                truncated.append(cloned)
                 continue
             if cls_name == "TurboQuantKVCache":
                 # Preserve the native TQ identity and exact codec policy across
@@ -11737,7 +11790,7 @@ class Scheduler:
             {
                 type(layer).__name__
                 for layer in live_cache
-                if type(layer) not in (KVCache, RotatingKVCache)
+                if type(layer).__name__ not in ("KVCache", "RotatingKVCache", "Fp8KVCache", "RotatingFp8KVCache")
             }
         )
         if exotic:
@@ -11759,11 +11812,19 @@ class Scheduler:
             # boundary-sized arrays rather than views of the live buffers.
             import mlx.core as mx
 
+            to_eval = []
             for layer in assembled:
-                if type(layer).__name__ == "KVCache":
+                cname = type(layer).__name__
+                if cname == "KVCache":
                     layer.keys = mx.contiguous(layer.keys)
                     layer.values = mx.contiguous(layer.values)
-            mx.eval(*[a for layer in assembled for a in (layer.keys, layer.values)])
+                    to_eval.extend((layer.keys, layer.values))
+                elif cname in ("Fp8KVCache", "RotatingFp8KVCache") and getattr(layer, "k_u8", None) is not None:
+                    to_eval.extend((layer.k_u8, layer.k_scales, layer.v_u8, layer.v_scales))
+                elif getattr(layer, "keys", None) is not None and not hasattr(layer, "k_u8"):
+                    to_eval.extend((layer.keys, layer.values))
+            if to_eval:
+                mx.eval(*to_eval)
         logger.info(
             "Mixed-SWA %s store for %s: exact prompt-boundary cache assembled "
             "inline (%d layers, boundary=%d) — skipped the clean re-prefill",
@@ -11835,7 +11896,7 @@ class Scheduler:
             if seed is None:
                 return None, 0
             if len(seed) != len(self.model.layers) or any(
-                type(layer) not in (KVCache, RotatingKVCache)
+                type(layer).__name__ not in ("KVCache", "RotatingKVCache", "Fp8KVCache", "RotatingFp8KVCache")
                 or int(layer.offset) != boundary
                 for layer in seed
             ):

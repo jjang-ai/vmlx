@@ -5528,6 +5528,22 @@ def _serialize_block(
             if hasattr(keys, "dtype"):
                 meta.setdefault("__orig_dtypes__", {})[str(i)] = str(keys.dtype)
 
+        elif tag == "fp8_kv":
+            _, keys_tuple, values_tuple, layer_meta = layer_data
+            tensors[f"layer_{i}_fp8_ku8"] = keys_tuple[0]
+            tensors[f"layer_{i}_fp8_ksc"] = keys_tuple[1]
+            tensors[f"layer_{i}_fp8_vu8"] = values_tuple[0]
+            tensors[f"layer_{i}_fp8_vsc"] = values_tuple[1]
+            meta[str(i)] = {"fp8_meta": _json_safe(layer_meta)}
+
+        elif tag == "rotating_fp8_kv":
+            _, keys_tuple, values_tuple, layer_meta = layer_data
+            tensors[f"layer_{i}_rot_fp8_ku8"] = keys_tuple[0]
+            tensors[f"layer_{i}_rot_fp8_ksc"] = keys_tuple[1]
+            tensors[f"layer_{i}_rot_fp8_vu8"] = values_tuple[0]
+            tensors[f"layer_{i}_rot_fp8_vsc"] = values_tuple[1]
+            meta[str(i)] = {"rot_fp8_meta": _json_safe(layer_meta)}
+
         elif tag == "quantized_kv":
             _, keys_tuple, values_tuple, layer_meta = layer_data
             tensors[f"layer_{i}_keys_data"] = keys_tuple[0]
@@ -6094,6 +6110,24 @@ def _deserialize_block(
             else:
                 cache_data.append(("skip",))
 
+        elif layer_type == "fp8_kv":
+            try:
+                keys_tuple = (data[f"layer_{i}_fp8_ku8"], data[f"layer_{i}_fp8_ksc"])
+                values_tuple = (data[f"layer_{i}_fp8_vu8"], data[f"layer_{i}_fp8_vsc"])
+                layer_meta = meta.get(str(i), {}).get("fp8_meta", ())
+                cache_data.append(("fp8_kv", keys_tuple, values_tuple, tuple(layer_meta) if isinstance(layer_meta, list) else layer_meta))
+            except KeyError:
+                cache_data.append(("skip",))
+
+        elif layer_type == "rotating_fp8_kv":
+            try:
+                keys_tuple = (data[f"layer_{i}_rot_fp8_ku8"], data[f"layer_{i}_rot_fp8_ksc"])
+                values_tuple = (data[f"layer_{i}_rot_fp8_vu8"], data[f"layer_{i}_rot_fp8_vsc"])
+                layer_meta = meta.get(str(i), {}).get("rot_fp8_meta", ())
+                cache_data.append(("rotating_fp8_kv", keys_tuple, values_tuple, tuple(layer_meta) if isinstance(layer_meta, list) else layer_meta))
+            except KeyError:
+                cache_data.append(("skip",))
+
         elif layer_type == "quantized_kv":
             try:
                 keys_tuple = (
@@ -6388,6 +6422,8 @@ def _infer_layer_type(data: Dict[str, Any], layer_idx: int, fallback_dtype: str)
     """Infer a layer's type from its tensor keys (backward compat for old blocks)."""
     prefix = f"layer_{layer_idx}_"
     has_keys_data = f"{prefix}keys_data" in data
+    has_fp8_kv = f"{prefix}fp8_ku8" in data
+    has_rot_fp8_kv = f"{prefix}rot_fp8_ku8" in data
     has_tq = f"{prefix}tq_ck_indices_packed" in data
     has_cumulative = f"{prefix}cumulative_0" in data
     has_dsv4 = f"{prefix}dsv4_state_0" in data
@@ -6400,6 +6436,10 @@ def _infer_layer_type(data: Dict[str, Any], layer_idx: int, fallback_dtype: str)
 
     if has_sub:
         return "cache_list"
+    if has_fp8_kv:
+        return "fp8_kv"
+    if has_rot_fp8_kv:
+        return "rotating_fp8_kv"
     if has_tq:
         return "turboquant_kv"
     if has_keys_data:

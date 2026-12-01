@@ -4884,6 +4884,12 @@ class MLXMultimodalLM:
                 log=logger,
             )
             _set_vlm_inference_mode(self.model)
+            try:
+                from ..cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+                install_fp8_kv_cache_on_model(self.model)
+            except Exception as _fp8_vlm_kv_err:
+                logger.debug("MLLM FP8 KV cache setup skipped: %s", _fp8_vlm_kv_err)
             # The text route runs the model's post-hydration acceleration hook
             # (projection grouping, fused-MoE registration) after inference
             # mode is set; the mllm route never did, so a VL GLM-5.3 session

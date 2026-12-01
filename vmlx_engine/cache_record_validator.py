@@ -328,6 +328,13 @@ def validate_quantized_cache_chain(blocks: list[Any]) -> tuple[bool, str]:
         elif tag == "zaya_cca":
             yield path, (tag,), contains_quantized(entry)
             yield from visit(entry[1], path + ("cca_kv",))
+        elif tag == "fp8_kv":
+            layout = (
+                tuple(entry[1][0].shape[:2]),
+                int(entry[1][0].shape[-1]),
+                int(entry[2][0].shape[-1]),
+            )
+            yield path, (tag, layout), True
         elif tag == "quantized_kv":
             _, group, bits = parse_quantized_kv_meta(entry[3])
             layout = tuple(
@@ -569,6 +576,18 @@ def validate_cache_record(
                         return False, (
                             f"layer {i} 'rotating_kv'.keep: {keep} > {max_size}"
                         ), total_bytes
+
+        elif tag in ("fp8_kv", "rotating_fp8_kv"):
+            if len(entry) != 4:
+                return False, f"layer {i} '{tag}': len={len(entry)} != 4", total_bytes
+            for tup_label, tup in (("keys", entry[1]), ("values", entry[2])):
+                if not isinstance(tup, (tuple, list)) or len(tup) != 2:
+                    return False, f"layer {i} '{tag}' {tup_label}: expected 2-tuple", total_bytes
+                for j, sub in enumerate(tup):
+                    ok, nb, reason = _validate_tensor(sub, label=f"{tup_label}[{j}]", layer_idx=i)
+                    if not ok:
+                        return False, reason, total_bytes
+                    total_bytes += nb
 
         elif tag == "quantized_kv":
             # The explicit codec is required; a guessed default can interpret

@@ -1272,7 +1272,16 @@ class MLLMScheduler:
                 "preserved; gemma SWA q4 parity verified).",
                 self.config.kv_cache_quantization,
             )
-        if self.config.kv_cache_quantization != "none":
+        if self.config.kv_cache_quantization == "fp8":
+            from .cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+            if install_fp8_kv_cache_on_model(self.model, force=True):
+                self._fp8_kv_active = True
+                self._kv_cache_bits = 0
+                logger.info("VLM KV cache quantization enabled: live native E4M3FN FP8 + Metal FP8 SDPA")
+            else:
+                self.config.kv_cache_quantization = "none"
+        elif self.config.kv_cache_quantization != "none":
             if self.config.enable_prefix_cache:
                 bits = 4 if self.config.kv_cache_quantization == "q4" else 8
                 self._wrap_make_cache_quantized(bits, self.config.kv_cache_group_size)
@@ -2093,6 +2102,16 @@ class MLLMScheduler:
                     return None
                 truncated.append(new_cache)
                 continue
+            if type(layer_cache).__name__ in ("Fp8KVCache", "RotatingFp8KVCache"):
+                avail = int(getattr(layer_cache, "stored_len", layer_cache.offset))
+                safe_target = logical_truncate_target(layer_cache, target_len, avail)
+                if safe_target <= 0:
+                    return None
+                cloned = layer_cache.clone_sliced(safe_target)
+                if cloned is None:
+                    return None
+                truncated.append(cloned)
+                continue
             if type(layer_cache).__name__ == "TurboQuantKVCache":
                 # Keep the architecture-selected TQ type/config through the
                 # prompt-boundary truncation.  Demoting this object to KVCache
@@ -2497,6 +2516,20 @@ class MLLMScheduler:
         Returns the state with inflated heads sliced down to n_kv.
         Handles both plain tensors and quantized tuples (data, scales, zeros).
         """
+        if isinstance(state, (tuple, list)) and len(state) == 4 and n_kv > 0:
+            k_u8, k_sc, v_u8, v_sc = state
+            if hasattr(k_u8, "shape") and len(k_u8.shape) == 4:
+                actual_h = int(k_u8.shape[1])
+                if allowed_n_kv_heads and actual_h in allowed_n_kv_heads:
+                    return state
+                if actual_h > n_kv:
+                    return (
+                        k_u8[:, :n_kv, :, :],
+                        k_sc[:, :n_kv, :],
+                        v_u8[:, :n_kv, :, :],
+                        v_sc[:, :n_kv, :],
+                    )
+            return state
         if not (isinstance(state, tuple) and len(state) == 2 and n_kv > 0):
             return state
         keys, values = state
@@ -6744,7 +6777,7 @@ def _assemble_mixed_swa_boundary_cache(
     def _rotating_offsets_prove_boundary() -> bool:
         saw_rotating = False
         for layer in live_cache:
-            if type(layer).__name__ == "RotatingKVCache":
+            if type(layer).__name__ in ("RotatingKVCache", "RotatingFp8KVCache"):
                 saw_rotating = True
                 if int(getattr(layer, "offset", -1) or -1) != int(boundary):
                     return False
@@ -6847,6 +6880,11 @@ def _assemble_mixed_swa_boundary_cache(
                 type(layer).__name__,
             )
             return None
+        if type(layer).__name__ == "Fp8KVCache" and getattr(layer, "k_u8", None) is not None:
+            if int(layer.offset) < boundary or int(layer.k_u8.shape[2]) < boundary:
+                return None
+            assembled.append(layer.clone_sliced(boundary))
+            continue
         if (
             isinstance(layer, KVCache)
             and not isinstance(layer, QuantizedKVCache)

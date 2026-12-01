@@ -50,6 +50,8 @@ declare global {
           forceTextOnly?: boolean;
           runtimeModalities?: string[];
           isTurboQuant?: boolean;
+          fp8AttentionKv?: boolean;
+          fp8WeightScheme?: string;
           quantizationLabel?: string;
           nativeMtp?: {
             supported?: boolean;

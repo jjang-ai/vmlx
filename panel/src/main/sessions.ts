@@ -96,6 +96,7 @@ import {
 } from './engine-manager'
 import { app as electronApp } from 'electron'
 import { computeEffectiveJit, resolveRequestedJit } from '../shared/jitPolicy'
+import { buildFp8KvCacheLaunchArgs, isFp8KvCacheEffective } from '../shared/fp8KvCachePolicy'
 import {
   GENERIC_DEFAULT_TIMEOUT_SECONDS,
   SLOW_FAMILY_TIMEOUTS,
@@ -557,6 +558,7 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -642,6 +644,7 @@ const DSV4_ADDITIONAL_ARG_BLOCKLIST = new Set([
   '--max-cache-blocks',
   '--kv-cache-quantization',
   '--kv-cache-group-size',
+  '--fp8-kv-cache',
   '--max-num-seqs',
   '--prefill-batch-size',
   '--prefill-step-size',
@@ -3880,7 +3883,7 @@ export class SessionManager extends EventEmitter {
     'port', 'host', 'modelPath', 'continuousBatching', 'enablePrefixCache',
     'usePagedCache', 'pagedCacheBlockSize', 'maxCacheBlocks',
     'noMemoryAwareCache', 'cacheMemoryMb', 'cacheMemoryPercent',
-    'kvCacheQuantization', 'kvCacheGroupSize',
+    'kvCacheQuantization', 'kvCacheGroupSize', 'fp8KvCache',
     'enableDiskCache', 'diskCacheMaxGb', 'diskCacheDir',
     'enableBlockDiskCache', 'blockDiskCacheMaxGb', 'blockDiskCacheMaxPercent', 'blockDiskCacheDir',
     'prefixCacheSize', 'prefixCacheMaxBytes', 'cacheTtlMinutes', 'isMultimodal',
@@ -5439,6 +5442,12 @@ export class SessionManager extends EventEmitter {
     const zayaCcaActive = isZayaCcaFamily(detectedFamily)
     const hybridCacheActive = cacheTypeRequiresPaged(detected.cacheType)
     const turboQuantActive = !!(detected as any).isTurboQuant
+    const fp8KvActive = isFp8KvCacheEffective({
+      mode: (config as any).fp8KvCache,
+      family: detectedFamily,
+      isTurboQuant: turboQuantActive,
+      detectedFp8AttentionKv: !!(detected as any).fp8AttentionKv,
+    })
     const lagunaMixedSwaTurboQuantActive = isLagunaMixedSwaTurboQuantEffective({
       detected,
       kvCacheQuantization: config.kvCacheQuantization,
@@ -5458,9 +5467,16 @@ export class SessionManager extends EventEmitter {
       m3Active,
       zayaCcaActive,
       turboQuantActive,
+      fp8KvActive,
       lagunaMixedSwaTurboQuantActive,
       hybridCacheActive,
     })
+    args.push(...buildFp8KvCacheLaunchArgs({
+      mode: (config as any).fp8KvCache,
+      family: detectedFamily,
+      isTurboQuant: turboQuantActive,
+      detectedFp8AttentionKv: !!(detected as any).fp8AttentionKv,
+    }))
     if (dsv4Active && ((config as any).smelt || requestedFlashMoe || requestedDistributed || config.speculativeModel)) {
       console.warn('[SESSION] DSV4-Flash detected: ignoring stale Smelt/Flash MoE/distributed/speculative flags; native DSV4 cache and expert hydration own this runtime')
     }

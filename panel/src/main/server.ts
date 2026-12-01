@@ -44,6 +44,7 @@ export interface ServerConfig {
   // KV cache quantization
   kvCacheQuantization?: string
   kvCacheGroupSize?: number
+  fp8KvCache?: 'auto' | 'on' | 'off'
   cacheStackStartupDefaultsVersion?: number
   modelParserDefaultsVersion?: number
 

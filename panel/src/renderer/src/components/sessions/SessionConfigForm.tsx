@@ -28,6 +28,7 @@ import {
 } from '../../../../shared/detectedFamilyNames'
 import { isRuntimeVideoCapable } from '../../../../shared/videoCapableFamilies'
 import { computeEffectiveJit, isJitSuppressedByRuntime, resolveRequestedJit } from '../../../../shared/jitPolicy'
+import { isFp8KvCacheCompatible, isFp8KvCacheEffective, normalizeFp8KvCacheMode } from '../../../../shared/fp8KvCachePolicy'
 import { isMixedSwaBundle } from '../../../../shared/storedKvQuantPolicy'
 export interface SessionConfig {
   host: string
@@ -52,6 +53,7 @@ export interface SessionConfig {
   maxCacheBlocks: number
   kvCacheQuantization: string
   kvCacheGroupSize: number
+  fp8KvCache?: 'auto' | 'on' | 'off'
   // Nemotron-Omni multimodal backend. 'stage1' = bit-exact PyTorch+MPS
   // bridge (default, slower). 'stage2' = native MLX RADIO + Parakeet,
   // ~15–21× faster encoders + ~82 tok/s decode (the JANGQ-AI banner
@@ -163,6 +165,7 @@ export const DEFAULT_CONFIG: SessionConfig = {
   maxCacheBlocks: 4097,
   kvCacheQuantization: 'auto',
   kvCacheGroupSize: 64,
+  fp8KvCache: 'auto',
   omniBackend: 'stage1',
   enableDiskCache: false,
   diskCacheMaxGb: 10,
@@ -312,6 +315,10 @@ interface SessionConfigFormProps {
   detectedEnableAutoToolChoice?: boolean
   /** True for JANGTQ/MXTQ models whose live TurboQuant KV cache cannot be mx.compile traced */
   detectedIsTurboQuant?: boolean
+  /** True when config.json / safetensors headers declare calibrated FP8 KV scales */
+  detectedFp8AttentionKv?: boolean
+  /** Header/config-detected FP8/mixed weight quantization scheme */
+  detectedFp8WeightScheme?: string
   /** True for VLM/MLLM models detected from config/capabilities */
   detectedIsMultimodal?: boolean
   /** True when a model has media metadata but must use the text runtime */
@@ -346,7 +353,7 @@ interface SessionConfigFormProps {
   modelPath?: string
 }
 
-export function SessionConfigForm({ config, onChange, onReset, detectedCacheType, detectedCacheSubtype, detectedFamily, detectedArchitectureHints, detectedNativeGlmSsd, detectedToolParser, detectedReasoningParser, detectedEnableAutoToolChoice, detectedIsTurboQuant, detectedIsMultimodal, detectedForceTextOnly, detectedRuntimeModalities, liveRuntimeModalities, detectedMaxContext, detectedNativeMtp, modelType, imageMode, sessionId, modelIdentity, modelPath }: SessionConfigFormProps) {
+export function SessionConfigForm({ config, onChange, onReset, detectedCacheType, detectedCacheSubtype, detectedFamily, detectedArchitectureHints, detectedNativeGlmSsd, detectedToolParser, detectedReasoningParser, detectedEnableAutoToolChoice, detectedIsTurboQuant, detectedFp8AttentionKv, detectedFp8WeightScheme, detectedIsMultimodal, detectedForceTextOnly, detectedRuntimeModalities, liveRuntimeModalities, detectedMaxContext, detectedNativeMtp, modelType, imageMode, sessionId, modelIdentity, modelPath }: SessionConfigFormProps) {
   const { t } = useTranslation()
   const isImage = modelType === 'image'
   const isImageEdit = isImage && (imageMode === 'edit' || config.imageMode === 'edit')
@@ -361,6 +368,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   })
 
   const [showCachingHelp, setShowCachingHelp] = useState(false)
+  const [showFp8KvHelp, setShowFp8KvHelp] = useState(false)
   // Clearing the SSD cache for THIS session. The engine owns the block store
   // while it is running, so this goes through the engine rather than deleting
   // files underneath it; the button says so when the session is stopped.
@@ -503,6 +511,19 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       !!config.kvCacheQuantization &&
       config.kvCacheQuantization !== 'auto',
   })
+  const fp8KvCompatible = isFp8KvCacheCompatible({
+    mode: config.fp8KvCache,
+    family: normalizedEffectiveFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv,
+  })
+  const fp8KvMode = normalizeFp8KvCacheMode(config.fp8KvCache)
+  const fp8KvActive = isFp8KvCacheEffective({
+    mode: config.fp8KvCache,
+    family: normalizedEffectiveFamily,
+    isTurboQuant: turboQuantActive,
+    detectedFp8AttentionKv,
+  })
   const jitSuppressedByRuntime = isJitSuppressedByRuntime({
     isMultimodal: multimodalActive,
     flashMoeActive,
@@ -511,6 +532,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     m3Active,
     zayaCcaActive,
     turboQuantActive,
+    fp8KvActive,
     lagunaMixedSwaTurboQuantActive,
     hybridCacheActive,
   })
@@ -1150,6 +1172,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 m3Active,
                 zayaCcaActive,
                 turboQuantActive,
+                fp8KvActive,
                 lagunaMixedSwaTurboQuantActive,
                 hybridCacheActive,
               })}
@@ -1175,12 +1198,58 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             ? t('sessions.config.jitDisabledHybrid')
             : turboQuantActive
             ? t('sessions.config.jitDisabledTurboQuant')
+            : fp8KvActive
+            ? t('sessions.config.jitDisabledFp8Kv')
             : lagunaMixedSwaTurboQuantActive
             ? t('sessions.config.jitDisabledLaguna')
             : flashMoeActive
             ? t('sessions.config.jitDisabledFlashMoe')
             : t('sessions.config.jitDisabledDistributed')} />
         )}
+        <div className="block" data-vmlx-setting="fp8KvCache">
+          <span className="text-xs font-medium text-muted-foreground">
+            {t('sessions.config.fp8KvCache')}
+            <Tooltip text={t('sessions.config.fp8KvCacheTooltip')} />
+            <button
+              type="button"
+              onClick={(e) => { e.preventDefault(); e.stopPropagation(); setShowFp8KvHelp(!showFp8KvHelp) }}
+              className="ml-1 inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold cursor-help select-none hover:bg-accent"
+              title={t('sessions.config.fp8KvCompatTitle')}
+              data-vmlx-control="fp8-kv-help"
+            >
+              ?
+            </button>
+          </span>
+          <select
+            value={fp8KvCompatible ? fp8KvMode : 'auto'}
+            onChange={e => onChange('fp8KvCache', e.target.value as 'auto' | 'on' | 'off')}
+            disabled={!fp8KvCompatible}
+            className="cfg-input"
+            data-vmlx-control="setting-fp8KvCache"
+          >
+            <option value="auto">
+              {detectedFp8AttentionKv ? t('sessions.config.fp8KvCacheAutoDetected') : t('sessions.config.fp8KvCacheAuto')}
+            </option>
+            <option value="on">{t('sessions.config.fp8KvCacheOn')}</option>
+            <option value="off">{t('sessions.config.fp8KvCacheOff')}</option>
+          </select>
+          {!fp8KvCompatible && (
+            <InfoNote text={turboQuantActive ? t('sessions.config.fp8KvDisabledTurboQuant') : t('sessions.config.fp8KvDisabledComposite')} />
+          )}
+          {fp8KvCompatible && detectedFp8WeightScheme && (
+            <InfoNote text={t('sessions.config.fp8WeightsDetectedNote', { scheme: detectedFp8WeightScheme })} />
+          )}
+          {showFp8KvHelp && (
+            <div className="mt-1.5 bg-background border border-border rounded p-2.5 text-xs space-y-2 leading-relaxed text-muted-foreground">
+              <div className="font-medium text-foreground">{t('sessions.config.fp8KvCompatTitle')}</div>
+              <p>{t('sessions.config.fp8KvCompatOverview')}</p>
+              <p>{t('sessions.config.fp8KvCompatHybrid')}</p>
+              <p>{t('sessions.config.fp8KvCompatSliding')}</p>
+              <p>{t('sessions.config.fp8KvCompatTiers')}</p>
+              <p className="text-[11px] italic">{t('sessions.config.fp8KvCompatComposite')}</p>
+            </div>
+          )}
+        </div>
         {dsv4Active && (
           <PerformanceHint text={t('sessions.config.dsv4CompiledDecodeHint')} />
         )}
@@ -1822,7 +1891,8 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'hunyuan', label: 'Hy3 / Hunyuan — Tencent XML tools', format: '<tool_calls><tool_call>fn<tool_sep><arg_key>arg</arg_key><arg_value>val</arg_value></tool_call></tool_calls>', models: [
+    value: 'hunyuan', label: 'Hy3 / Lyber-HY4 / Hunyuan — Tencent XML tools', format: '<tool_calls><tool_call>fn<tool_sep><arg_key>arg</arg_key><arg_value>val</arg_value></tool_call></tool_calls>', models: [
+      'Lyber-HY4 (770B JANGHT / MXFP4 + DFly2)',
       'Hy3-preview / Hunyuan model_type=hy_v3 bundles',
       'Hunyuan/Tencent XML tool-call contract',
     ]
@@ -2014,9 +2084,10 @@ const REASONING_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'hy4', label: 'Hy4-flash — opensource think rail', format: '<think:opensource>...reasoning...</think:opensource>content', models: [
+    value: 'hy4', label: 'HY4 / Hy4-flash — opensource think rail', format: '<think:opensource>...reasoning...</think:opensource>content', models: [
+      'Lyber-HY4 (770B JANGHT / MXFP4 + DFly2)',
       'Hy4-flash (MXFP4 / FP8 with disk-backed Engram + DFly2)',
-      'Auto-detected for hy_v4_flash bundles.',
+      'Auto-detected for lyber_hy4_text and hy_v4_flash bundles.',
     ]
   },
   {

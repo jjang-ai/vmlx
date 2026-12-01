@@ -46,7 +46,11 @@ function bundleConfig(root: string): any | null {
 
 function bundleModelType(root: string): string | null {
   const cfg = bundleConfig(root)
-  return cfg ? String(cfg.model_type || '').toLowerCase() : null
+  if (!cfg) return null
+  const outer = String(cfg.model_type || '').toLowerCase()
+  const inner = String(cfg.text_config?.model_type || '').toLowerCase()
+  if (outer === 'lyber_hy4' || inner === 'lyber_hy4_text') return 'lyber_hy4_text'
+  return outer
 }
 
 /**
@@ -176,9 +180,10 @@ export function findBundledDsparkDrafter(modelPath: string | undefined | null): 
   if (modelType && DSPARK_DSV41_MODEL_TYPES.has(modelType)) return findDsv41Draft(root, cfg)
   if (modelType === 'ernie5_5_moe') return findErnieDraft(root, cfg)
   if (modelType === 'hy_v4_flash') return findHy4Draft(root, cfg)
-  if (modelType === 'lyber_hy4_text') {
+  if (modelType === 'lyber_hy4_text' || modelType === 'lyber_hy4' || String(cfg?.text_config?.model_type || '').toLowerCase() === 'lyber_hy4_text') {
     const dir = resolve(root, 'dfly2')
-    return bundleConfig(dir)?.model_type === 'hy4_dfly2' && existsSync(join(dir, 'model.safetensors')) ? dir : null
+    const hasWeights = existsSync(join(dir, 'model.safetensors')) || existsSync(join(dir, 'model.safetensors.index.json'))
+    return bundleConfig(dir)?.model_type === 'hy4_dfly2' && hasWeights ? dir : null
   }
   if (!modelType || !(DSPARK_SINGLE_REQUEST_MODEL_TYPES.has(modelType) || DSPARK_TEXT_LANE_MODEL_TYPES.has(modelType))) return null
   let spec: any = {}

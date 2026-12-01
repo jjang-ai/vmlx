@@ -8477,6 +8477,10 @@ def _merge_caches(caches: List[List[Any]]) -> List[Any]:
                         kv.offset = qkv.offset
                         dequantized.append(kv)
                 batch_cache.append(BatchKVCache.merge(dequantized))
+            elif type(layer_cache).__name__ == "Fp8KVCache":
+                from .cache.fp8_kv_cache import BatchFp8KVCache
+
+                batch_cache.append(BatchFp8KVCache.merge(layer_caches))
             elif isinstance(layer_cache, RotatingKVCache):
                 if BatchRotatingKVCache is not None:
                     batch_cache.append(BatchRotatingKVCache.merge(layer_caches))
@@ -8576,6 +8580,12 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
             converted.append(c)
         elif isinstance(c, MiniMaxM3SparseCache):
             converted.append(BatchMiniMaxM3SparseCache.merge([c]))
+        elif type(c).__name__ == "BatchFp8KVCache":
+            converted.append(c)
+        elif type(c).__name__ == "Fp8KVCache":
+            from .cache.fp8_kv_cache import BatchFp8KVCache
+
+            converted.append(BatchFp8KVCache.merge([c]))
         elif isinstance(c, BatchKVCache):
             converted.append(c)  # Already batch-aware
         elif QuantizedKVCache is not None and isinstance(c, QuantizedKVCache):
@@ -10396,7 +10406,52 @@ class MLLMBatchGenerator:
             from copy import copy as _shallow_copy
 
             for layer_idx, layer in enumerate(cache):
-                if type(layer).__name__ != "RotatingKVCache":
+                cname = type(layer).__name__
+                if cname not in ("RotatingKVCache", "RotatingFp8KVCache"):
+                    continue
+                if cname == "RotatingFp8KVCache":
+                    k_u8 = getattr(layer, "k_u8", None)
+                    v_u8 = getattr(layer, "v_u8", None)
+                    k_sc = getattr(layer, "k_scales", None)
+                    v_sc = getattr(layer, "v_scales", None)
+                    if k_u8 is None or v_u8 is None or k_sc is None or v_sc is None:
+                        return False
+                    offset = int(getattr(layer, "offset", 0) or 0)
+                    max_size = int(getattr(layer, "max_size", 0) or 0)
+                    keep = int(getattr(layer, "keep", 0) or 0)
+                    physical = int(getattr(layer, "stored_len", k_u8.shape[2]))
+                    trim = offset - boundary
+                    required = min(boundary, max_size)
+                    if trim < 0 or max_size <= 0 or required <= keep or physical - trim < required:
+                        return False
+                    avail = physical - trim
+                    _resume_block_size = max(
+                        1,
+                        int(getattr(getattr(self, "block_aware_cache", None), "block_size", 64) or 64),
+                    )
+                    retained = min(avail, required + 2 * _resume_block_size)
+                    if retained == avail:
+                        sk, sks = k_u8[..., :avail, :], k_sc[..., :avail]
+                        sv, svs = v_u8[..., :avail, :], v_sc[..., :avail]
+                    elif keep > 0:
+                        recent = retained - keep
+                        if recent <= 0:
+                            return False
+                        sk = mx.concatenate([k_u8[..., :keep, :], k_u8[..., avail - recent : avail, :]], axis=2)
+                        sks = mx.concatenate([k_sc[..., :keep], k_sc[..., avail - recent : avail]], axis=2)
+                        sv = mx.concatenate([v_u8[..., :keep, :], v_u8[..., avail - recent : avail, :]], axis=2)
+                        svs = mx.concatenate([v_sc[..., :keep], v_sc[..., avail - recent : avail]], axis=2)
+                    else:
+                        sk, sks = k_u8[..., avail - retained : avail, :], k_sc[..., avail - retained : avail]
+                        sv, svs = v_u8[..., avail - retained : avail, :], v_sc[..., avail - retained : avail]
+                    sk, sks, sv, svs = mx.contiguous(sk), mx.contiguous(sks), mx.contiguous(sv), mx.contiguous(svs)
+                    materialize.extend((sk, sks, sv, svs))
+                    snap = _shallow_copy(layer)
+                    snap.k_u8, snap.k_scales = sk, sks
+                    snap.v_u8, snap.v_scales = sv, svs
+                    snap.offset = boundary
+                    snap.stored_len = int(sk.shape[2])
+                    snap_map[layer_idx] = snap
                     continue
                 keys = getattr(layer, "keys", None)
                 values = getattr(layer, "values", None)

@@ -14,7 +14,7 @@ const SERVER_SETTINGS = [
   'maxContextLength', 'maxTokens', 'defaultMaxNewTokens', 'defaultTemperature',
   'defaultTopP', 'defaultTopK', 'defaultMinP', 'defaultRepetitionPenalty',
   'reasoningParser', 'toolCallParser', 'enableAutoToolChoice', 'kvCacheQuantization',
-  'kvCacheGroupSize', 'pagedCacheBlockSize', 'maxCacheBlocks', 'enablePrefixCache',
+  'kvCacheGroupSize', 'fp8KvCache', 'pagedCacheBlockSize', 'maxCacheBlocks', 'enablePrefixCache',
   'enableBlockDiskCache', 'blockDiskCacheMaxPercent', 'blockDiskCacheMaxGb',
   'usePagedCache', 'prefillBatchSize', 'prefillStepSize', 'maxNumSeqs', 'streamInterval',
   'enableThinking', 'thinkingMode', 'reasoningEffort', 'imageTokenBudget', 'videoFps', 'videoMaxFrames',

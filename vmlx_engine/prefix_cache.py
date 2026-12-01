@@ -7233,7 +7233,7 @@ class BlockAwarePrefixCache:
         if class_name:
             positional = {"KVCache", "BatchKVCache", "RotatingKVCache",
                           "BatchRotatingKVCache", "QuantizedKVCache",
-                          "TurboQuantKVCache"}
+                          "TurboQuantKVCache", "Fp8KVCache", "RotatingFp8KVCache"}
             cumulative = {"MambaCache", "BatchMambaCache", "ArraysCache"}
             if any(cls in class_name for cls in positional):
                 return True
@@ -7530,6 +7530,31 @@ class BlockAwarePrefixCache:
                 continue
 
             state = layer_state["state"]
+
+            # Native E4M3FN Fp8KVCache / RotatingFp8KVCache (4-array state: k_u8, k_sc, v_u8, v_sc)
+            if class_name == "Fp8KVCache" and isinstance(state, (tuple, list)) and len(state) == 4:
+                k_u8, k_sc, v_u8, v_sc = state
+                seq_len = int(k_u8.shape[2])
+                actual_end = min(end_idx, seq_len)
+                if start_idx >= actual_end:
+                    block_slices.append(("skip",))
+                    continue
+                keys_slice = (k_u8[:, :, start_idx:actual_end, :], k_sc[:, :, start_idx:actual_end])
+                values_slice = (v_u8[:, :, start_idx:actual_end, :], v_sc[:, :, start_idx:actual_end])
+                block_slices.append(("fp8_kv", keys_slice, values_slice, layer_state.get("meta_state", ())))
+                continue
+            if class_name == "RotatingFp8KVCache":
+                if is_last_block and isinstance(state, (tuple, list)) and len(state) == 4:
+                    meta_seq = layer_state.get("meta_state", ())
+                    block_slices.append((
+                        "rotating_fp8_kv",
+                        (_copy_mlx_tree(state[0]), _copy_mlx_tree(state[1])),
+                        (_copy_mlx_tree(state[2]), _copy_mlx_tree(state[3])),
+                        meta_seq,
+                    ))
+                else:
+                    block_slices.append(("rotating_kv_pending", "RotatingFp8KVCache"))
+                continue
 
             # Detect if this is a positional (KVCache) or cumulative (MambaCache) layer
             if self._is_positional_cache(state, class_name):
@@ -8802,6 +8827,9 @@ class BlockAwarePrefixCache:
                 quantized_kv_slices_keys = []  # list of tuples of (data, scales, zeros)
                 quantized_kv_slices_values = []
                 quantized_meta = None
+                fp8_kv_slices_keys = []        # list of tuples of (u8, scales)
+                fp8_kv_slices_values = []
+                rotating_fp8_terminal = None
                 tq_block_entries = []
 
                 cache_list_entries = []  # sub-slice lists from CacheList blocks
@@ -8823,6 +8851,17 @@ class BlockAwarePrefixCache:
                         quantized_kv_slices_values.append(entry[2])  # tuple of 3
                         if len(entry) > 3 and quantized_meta is None:
                             quantized_meta = entry[3]
+                    elif tag == "fp8_kv":
+                        fp8_kv_slices_keys.append(entry[1])  # tuple of 2 (u8, scales)
+                        fp8_kv_slices_values.append(entry[2])
+                    elif tag == "rotating_fp8_kv":
+                        meta_r = entry[3] if len(entry) > 3 else ()
+                        if isinstance(meta_r, (tuple, list)) and len(meta_r) >= 3:
+                            try:
+                                if int(meta_r[2]) == int(block_table.num_tokens):
+                                    rotating_fp8_terminal = entry
+                            except (TypeError, ValueError):
+                                pass
                     elif tag == "turboquant_kv":
                         tq_block_entries.append(tuple(entry))
                         tq_native_entry_count += 1
@@ -9032,6 +9071,39 @@ class BlockAwarePrefixCache:
                     cache.keys = concat_keys
                     cache.values = concat_values
                     cache.offset = concat_keys.shape[2]
+                    reconstructed_caches.append(cache)
+                    reconstructed_indices.add(layer_idx)
+                    kv_count += 1
+
+                elif fp8_kv_slices_keys:
+                    from .cache.fp8_kv_cache import Fp8KVCache, install_fp8_sdpa_hook
+
+                    install_fp8_sdpa_hook()
+                    k_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_keys], axis=2)
+                    k_sc = mx.concatenate([s[1] for s in fp8_kv_slices_keys], axis=2)
+                    v_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_values], axis=2)
+                    v_sc = mx.concatenate([s[1] for s in fp8_kv_slices_values], axis=2)
+                    if len(fp8_kv_slices_keys) == 1:
+                        k_u8, k_sc = k_u8 * 1, k_sc * 1
+                        v_u8, v_sc = v_u8 * 1, v_sc * 1
+                    mx.eval(k_u8, k_sc, v_u8, v_sc)
+                    cache = Fp8KVCache()
+                    cache.k_u8, cache.k_scales = k_u8, k_sc
+                    cache.v_u8, cache.v_scales = v_u8, v_sc
+                    cache.offset = int(k_u8.shape[2])
+                    reconstructed_caches.append(cache)
+                    reconstructed_indices.add(layer_idx)
+                    kv_count += 1
+
+                elif rotating_fp8_terminal is not None:
+                    from .cache.fp8_kv_cache import RotatingFp8KVCache, install_fp8_sdpa_hook
+
+                    install_fp8_sdpa_hook()
+                    _, kt, vt, meta_r = rotating_fp8_terminal
+                    cache = RotatingFp8KVCache.from_state(
+                        [kt[0] * 1, kt[1] * 1, vt[0] * 1, vt[1] * 1], meta_r
+                    )
+                    mx.eval(cache.k_u8, cache.k_scales, cache.v_u8, cache.v_scales)
                     reconstructed_caches.append(cache)
                     reconstructed_indices.add(layer_idx)
                     kv_count += 1

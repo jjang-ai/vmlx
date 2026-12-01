@@ -33,6 +33,9 @@ _CLASS_NAME_MAP = {
     "RotatingKVCache": CacheType.ROTATING_KV_CACHE,
     "BatchRotatingKVCache": CacheType.ROTATING_KV_CACHE,
     "QuantizedKVCache": CacheType.QUANTIZED_KV_CACHE,
+    "Fp8KVCache": CacheType.QUANTIZED_KV_CACHE,
+    "BatchFp8KVCache": CacheType.QUANTIZED_KV_CACHE,
+    "RotatingFp8KVCache": CacheType.ROTATING_KV_CACHE,
     "MambaCache": CacheType.MAMBA_CACHE,
     "BatchMambaCache": CacheType.MAMBA_CACHE,
     "ArraysCache": CacheType.ARRAYS_CACHE,
@@ -63,7 +66,14 @@ CUMULATIVE_CACHE_CLASS_NAMES = frozenset(
 
 # Cache class names that hold position-indexed attention KV.
 ATTENTION_CACHE_CLASS_NAMES = frozenset(
-    {"KVCache", "RotatingKVCache", "QuantizedKVCache", "TurboQuantKVCache"}
+    {
+        "KVCache",
+        "RotatingKVCache",
+        "QuantizedKVCache",
+        "TurboQuantKVCache",
+        "Fp8KVCache",
+        "RotatingFp8KVCache",
+    }
 )
 
 DSV4_CACHE_CLASS_NAMES = frozenset(

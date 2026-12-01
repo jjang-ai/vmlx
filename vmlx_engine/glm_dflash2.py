@@ -459,6 +459,9 @@ class PrefixStore:
             self.last_persistence = self.disk.put(key, snap)
             snap.receipt = self.last_persistence
             self.release_durable_ram()
+            # When the snapshot remains in RAM, tool-result continuations hit
+            # RAM directly and do not need an admission wait on the SSD flush!
+            self.last_persistence.vmlx_lookup_served_from_ram = bool(key in self.entries)
 
     def _evict(self):
         while len(self.entries) > self.max_entries or (len(self.entries) > 1 and self.nbytes() > self.max_bytes):

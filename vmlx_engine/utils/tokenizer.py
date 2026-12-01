@@ -1332,6 +1332,12 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
         from .minicpm5_qkv import prepare_minicpm5_qkv
 
         prepare_minicpm5_qkv(model, local_model_path)
+        try:
+            from ..cache.fp8_kv_cache import install_fp8_kv_cache_on_model
+
+            install_fp8_kv_cache_on_model(model)
+        except Exception as _fp8_kv_err:
+            logger.debug("FP8 KV cache setup skipped: %s", _fp8_kv_err)
         if _glm5_next_runtime_expected:
             _warm_glm5_next_first_forward(model)
             logger.info(

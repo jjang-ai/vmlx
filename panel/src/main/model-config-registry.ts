@@ -226,6 +226,8 @@ export interface DetectedConfig {
   // child env so images are preprocessed on the text-routed path.
   m3VlRoute?: boolean
   isTurboQuant?: boolean
+  fp8AttentionKv?: boolean
+  fp8WeightScheme?: string
   quantizationLabel?: string
   nativeMtp?: {
     supported: boolean
@@ -666,6 +668,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   // ── Tencent Hy3 / Hy4-flash ──
   'hy_v3': 'hy3',
   'hy_v4_flash': 'hy4-flash',
+  'lyber_hy4': 'lyber-hy4',
   'lyber_hy4_text': 'lyber-hy4',
   // ── GLM family ──
   'chatglm': 'glm4',
@@ -1433,6 +1436,17 @@ function detectNativeMtpCapability(
     'qwen3_5_text',
     'qwen3_5_moe',
     'qwen3_5_moe_text',
+    'qwen3_5_vl',
+    'qwen3_6',
+    'qwen3_6_text',
+    'qwen3_6_moe',
+    'qwen3_6_moe_text',
+    'qwen3_6_vl',
+    'qwen3_8',
+    'qwen3_8_text',
+    'qwen3_8_moe',
+    'qwen3_8_moe_text',
+    'qwen3_8_vl',
     'qwen4_exp',
     'qwen4_exp_text',
     'hy_v3',
@@ -2168,6 +2182,80 @@ function bundleTemplateRendersReasoningEffort(modelPath: string): boolean {
   }
 }
 
+function detectFp8CheckpointMetadata(
+  parsedConfig: any,
+  modelPath: string,
+): { fp8AttentionKv?: boolean; fp8WeightScheme?: string } {
+  if (!parsedConfig || typeof parsedConfig !== 'object') return {}
+  const qcfg =
+    (parsedConfig.quantization_config && typeof parsedConfig.quantization_config === 'object'
+      ? parsedConfig.quantization_config
+      : undefined) ??
+    (parsedConfig.text_config?.quantization_config && typeof parsedConfig.text_config.quantization_config === 'object'
+      ? parsedConfig.text_config.quantization_config
+      : undefined) ??
+    (parsedConfig.quantization && typeof parsedConfig.quantization === 'object'
+      ? parsedConfig.quantization
+      : undefined)
+
+  let fp8AttentionKv = false
+  for (const sub of [qcfg, parsedConfig, parsedConfig.text_config]) {
+    if (!sub || typeof sub !== 'object') continue
+    const kvRaw = sub.kv_cache_scheme ?? sub.kv_cache_dtype ?? sub.kv_cache_quant ?? sub.kv_cache_quant_algo
+    if (typeof kvRaw === 'string' && /fp8|e4m3|e5m2/i.test(kvRaw)) {
+      fp8AttentionKv = true
+      break
+    }
+    if (kvRaw && typeof kvRaw === 'object' && Number(kvRaw.num_bits ?? kvRaw.bits) === 8) {
+      fp8AttentionKv = true
+      break
+    }
+  }
+
+  let fp8WeightScheme: string | undefined
+  if (qcfg && typeof qcfg === 'object') {
+    const qm = String(qcfg.quant_method ?? qcfg.format ?? qcfg.mode ?? '').toLowerCase()
+    if (qm === 'fp8' || qm.includes('fp8') || qm === 'mxfp8') {
+      fp8WeightScheme = qm === 'mxfp8' ? 'ocp_mxfp8' : 'fp8'
+    } else if (qm === 'nvfp4' || qm.includes('nvfp4')) {
+      fp8WeightScheme = 'nvfp4'
+    }
+    const groups = qcfg.config_groups
+    if (groups && typeof groups === 'object') {
+      let sawFp8 = false
+      let sawMxfp4 = false
+      let sawNvfp4 = false
+      for (const g of Object.values(groups) as any[]) {
+        if (!g || typeof g !== 'object') continue
+        const fmt = String(g.format ?? '').toLowerCase()
+        const bits = Number(g.weights?.num_bits ?? 0)
+        const wtype = String(g.weights?.type ?? '').toLowerCase()
+        if (fmt.includes('fp8') || (bits === 8 && wtype === 'float')) sawFp8 = true
+        if (fmt.includes('mxfp4')) sawMxfp4 = true
+        if (fmt.includes('nvfp4') || (bits === 4 && wtype === 'float' && !fmt.includes('mxfp4'))) sawNvfp4 = true
+      }
+      if (sawFp8 && sawMxfp4) fp8WeightScheme = 'mixed_fp8_mxfp4'
+      else if (sawFp8 && sawNvfp4) fp8WeightScheme = 'mixed_fp8_nvfp4'
+      else if (sawFp8) fp8WeightScheme = fp8WeightScheme ?? 'fp8'
+      else if (sawNvfp4) fp8WeightScheme = fp8WeightScheme ?? 'nvfp4'
+    }
+  }
+
+  const keys = bundleArtifactWeightKeys(modelPath)
+  if (keys) {
+    if (keys.some(k => k.endsWith('.k_scale') || k.endsWith('.v_scale') || k.endsWith('.kv_scale') || k.endsWith('.key_scale') || k.endsWith('.value_scale'))) {
+      fp8AttentionKv = true
+    }
+    if (!fp8WeightScheme && keys.some(k => k.endsWith('.weight_scale_inv') || k.endsWith('.weight_scale'))) {
+      fp8WeightScheme = 'fp8'
+    }
+  }
+  return {
+    ...(fp8AttentionKv ? { fp8AttentionKv: true } : {}),
+    ...(fp8WeightScheme ? { fp8WeightScheme } : {}),
+  }
+}
+
 export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
   try {
     // HF repo id fallback: if `modelPath` isn't a local directory, try
@@ -2350,6 +2438,12 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
           }
           detected = applyLagunaVariantHint(detected, parsed, parsedJangConfig)
           detected = applyConfigMetadataOverrides(detected, parsed)
+          const fp8Meta = detectFp8CheckpointMetadata(parsed, modelPath)
+          if (fp8Meta.fp8AttentionKv) detected.fp8AttentionKv = true
+          if (fp8Meta.fp8WeightScheme) detected.fp8WeightScheme = fp8Meta.fp8WeightScheme
+          if (!detected.quantizationLabel && fp8Meta.fp8WeightScheme) {
+            detected.quantizationLabel = fp8Meta.fp8WeightScheme.toUpperCase()
+          }
           if (isNemotronImageOnlyArtifact(parsed, modelPath)) {
             detected.architectureHints = { ...detected.architectureHints, nemotronImageOnly: true }
             detected.runtimeModalities = ['text', 'vision']
