@@ -3556,7 +3556,7 @@ class MLLMScheduler:
             if finish_response is not None:
                 # A terminal verified-token burst needs the same request-owned
                 # phase receipt as the single-response path below.
-                _mtp = getattr(getattr(self.batch_generator, "_stats", None), "last_native_mtp", None)
+                _mtp = getattr(getattr(getattr(self, "batch_generator", None), "_stats", None), "last_native_mtp", None)
                 if (
                     output.spec_stats is None and isinstance(_mtp, dict)
                     and str(_mtp.get("request_id")) == str(request_id)
@@ -3802,7 +3802,7 @@ class MLLMScheduler:
             if response.finish_reason is not None:
                 # This request's native-MTP record (written by the batch generator
                 # while it built this final response) -> last_request.speculative.
-                _mtp = getattr(getattr(self.batch_generator, "_stats", None), "last_native_mtp", None)
+                _mtp = getattr(getattr(getattr(self, "batch_generator", None), "_stats", None), "last_native_mtp", None)
                 if (
                     output.spec_stats is None and isinstance(_mtp, dict)
                     and str(_mtp.get("request_id")) == str(request_id)

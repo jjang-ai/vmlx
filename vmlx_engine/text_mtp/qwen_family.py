@@ -602,6 +602,7 @@ def _hook_wrapper_model(qwen3_5: Any) -> None:
         cache=None,
         input_embeddings=None,
         return_hidden: bool = False,
+        return_logits: bool = True,
         gdn_sink: Optional[list] = None,
         n_confirmed: int = 0,
     ):
@@ -610,6 +611,7 @@ def _hook_wrapper_model(qwen3_5: Any) -> None:
             cache=cache,
             input_embeddings=input_embeddings,
             return_hidden=return_hidden,
+            return_logits=return_logits,
             gdn_sink=gdn_sink,
             n_confirmed=n_confirmed,
         )

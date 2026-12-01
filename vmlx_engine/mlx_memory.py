@@ -584,7 +584,23 @@ def apply_serving_cache_limit(
             active_log.warning("Unable to import MLX to bound allocator cache: %s", exc)
             return None
 
-    limit = configured_serving_cache_limit_bytes(model_resident_bytes)
+    max_default = None
+    try:
+        metal = getattr(mx, "metal", None)
+        if metal is not None and callable(getattr(metal, "device_info", None)):
+            info = metal.device_info() or {}
+            max_ws = int(info.get("max_recommended_working_set_size", 0) or 0)
+            res = max(0, int(model_resident_bytes or 0))
+            if max_ws > 0 and res > 0 and 0 <= (max_ws - res) < (12 * 1024**3):
+                # Tight working-set headroom (e.g. 215 GiB model on 256 GiB M5 Ultra):
+                # clamp free-list cache so resident memory stays strictly within model + active KV.
+                max_default = max(128 * 1024**2, (max_ws - res) // 8)
+    except Exception:  # noqa: BLE001
+        max_default = None
+
+    limit = configured_serving_cache_limit_bytes(
+        model_resident_bytes, max_default_bytes=max_default
+    )
     if limit is not None and floor_bytes and os.environ.get("VMLX_MLX_CACHE_LIMIT_MB") is None:
         limit = max(int(limit), int(floor_bytes))
     if limit is None:

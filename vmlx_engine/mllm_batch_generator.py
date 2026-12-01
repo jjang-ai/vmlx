@@ -5572,6 +5572,19 @@ _NATIVE_MTP_D1_UNFENCED_MODEL_TYPES = frozenset(
         "qwen3_5_vl",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        "qwen3_6",
+        "qwen3_6_text",
+        "qwen3_6_vl",
+        "qwen3_6_moe",
+        "qwen3_6_moe_text",
+        "qwen3_8",
+        "qwen3_8_text",
+        "qwen3_8_vl",
+        "qwen3_8_moe",
+        "qwen3_8_moe_text",
+        "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_exp_vl",
     }
 )
 
@@ -5946,6 +5959,18 @@ def _append_prefill_cache_materialization_items(
     # Those arrays can own large backing buffers even after cache replacement.
     if cache_obj is None:
         return
+    if getattr(cache_obj, "is_fp8_kv", False):
+        items.extend(
+            arr
+            for arr in (
+                getattr(cache_obj, "k_u8", None),
+                getattr(cache_obj, "k_scales", None),
+                getattr(cache_obj, "v_u8", None),
+                getattr(cache_obj, "v_scales", None),
+            )
+            if arr is not None
+        )
+        return
     keys = getattr(cache_obj, "keys", None)
     values = getattr(cache_obj, "values", None)
     if keys is not None or values is not None:
@@ -6078,6 +6103,13 @@ def _native_mtp_should_snapshot_layer(layer: Any, advance_len: int = 0) -> bool:
             not_compressed = int(getattr(layer, "_compressed_tokens", 0) or 0) == 0
             offset = int(getattr(layer, "offset", 0) or 0)
             if threshold > 0 and not_compressed and offset + advance_len >= threshold:
+                return True
+        except (TypeError, ValueError):
+            return True
+    max_sz = getattr(layer, "max_size", None)
+    if max_sz is not None and advance_len > 0:
+        try:
+            if int(getattr(layer, "offset", 0) or 0) + advance_len > int(max_sz):
                 return True
         except (TypeError, ValueError):
             return True

@@ -1290,16 +1290,22 @@ def _patch_prompt_cache_sync():
             if max_padding > 0 or len(tokens) > 1:
                 for c in self.prompt_cache:
                     c.prepare(lengths=lengths, right_padding=padding)
+            from .prefill_fastpath import (
+                eval_prefill_cache_in_place,
+                forward_prefill_discard_logits,
+            )
+
             while tokens_arr.shape[1] > 0:
                 n_to_process = min(self.prefill_step_size, tokens_arr.shape[1])
-                self.model(tokens_arr[:, :n_to_process], cache=self.prompt_cache)
-                # Drain on the active stream — caller is inside a
-                # `with mx.stream(self._stream)` context (mlx_lm sets one)
-                # OR in the worker-thread default stream when called from
-                # vmlx scheduler. Either way, synchronize() with no
-                # explicit stream blocks until the active stream's queue
-                # is empty. No cross-thread stream lookup, no Stream(gpu, N)
-                # error on DSV4 / JANGTQ bundles.
+                forward_prefill_discard_logits(
+                    self.model,
+                    tokens_arr[:, :n_to_process],
+                    self.prompt_cache,
+                )
+                # Materialize updated KV/SSM cache buffers on this stream BEFORE
+                # synchronize/clear_cache; otherwise MLX builds one giant multi-chunk
+                # lazy graph across the entire prompt and clear_cache frees 0 bytes.
+                eval_prefill_cache_in_place(self.prompt_cache)
                 if hasattr(mx, "synchronize"):
                     mx.synchronize()
                 if hasattr(mx, "clear_cache"):

@@ -999,7 +999,7 @@ class SingleBatchGenerator:
         return self.insert([sum(seg, []) for seg in segments], *args, **kwargs)
 
     def _model_call(self, tokens: list[int], req: _Request, lookahead: Optional[list[int]] = None,
-                    prompt_end: Optional[int] = None):
+                    prompt_end: Optional[int] = None, *, discard_logits: bool = False):
         arr = mx.array([tokens], dtype=mx.int32)
         # DeepSeek-V4.1 prefill: prompt_end (absolute cache position where this prefill ends) lets the
         # late layers skip prompt rows the prefill's last token no longer reads (jang_tools.dsv41
@@ -1067,6 +1067,10 @@ class SingleBatchGenerator:
             # DeepSeek-V4.1: the next prefill chunk's Engram rows (random SSD
             # reads) are fetched while this chunk computes.
             return self.model(arr, cache=req.cache, engram_lookahead=lookahead or None, **dsv41_kw)
+        if discard_logits:
+            from .prefill_fastpath import forward_prefill_discard_logits
+
+            return forward_prefill_discard_logits(self.model, arr, req.cache)
         return self.model(arr, cache=req.cache)
 
     @staticmethod
@@ -1174,6 +1178,7 @@ class SingleBatchGenerator:
                     req,
                     lookahead=tokens[pos + n : pos + n + self.prefill_step_size],
                     prompt_end=_prompt_end,
+                    discard_logits=True,
                 )
                 if getattr(self.model, "model_type", None) == "naive_n05_flash":
                     # synchronize only waits for submitted work; it does not
@@ -1188,6 +1193,10 @@ class SingleBatchGenerator:
                     from jang_tools.dsv41.dspark import _session_arrays
 
                     mx.eval(_session_arrays(req.cache[0]._seq) if req.cache else [])
+                else:
+                    from .prefill_fastpath import eval_prefill_cache_in_place
+
+                    eval_prefill_cache_in_place(req.cache)
                 req.context_tokens.extend(chunk)
                 if req.logits_processors:
                     req.token_context.update_and_fetch(mx.array(chunk, dtype=mx.int32))

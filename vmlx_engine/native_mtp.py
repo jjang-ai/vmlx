@@ -72,10 +72,20 @@ _DISABLE_ENV_VALUES = {"0", "false", "FALSE", "no", "NO", "off", "OFF"}
 
 _FAMILY_ALIAS = {
     "qwen3_5_text": "qwen3_5",
+    "qwen3_5_vl": "qwen3_5",
     "qwen3_6": "qwen3_5",
     "qwen3_6_text": "qwen3_5",
+    "qwen3_6_vl": "qwen3_5",
+    "qwen3_6_moe": "qwen3_5_moe",
+    "qwen3_6_moe_text": "qwen3_5_moe",
+    "qwen3_8": "qwen3_5",
+    "qwen3_8_text": "qwen3_5",
+    "qwen3_8_vl": "qwen3_5",
+    "qwen3_8_moe": "qwen3_5_moe",
+    "qwen3_8_moe_text": "qwen3_5_moe",
     "qwen3_5_moe_text": "qwen3_5_moe",
     "qwen4_exp_text": "qwen4_exp",
+    "qwen4_exp_vl": "qwen4_exp",
 }
 
 # Keep this narrow. vmlx_engine/text_mtp wires these families through mlx-lm's
@@ -249,17 +259,13 @@ def _normalize_family(name: str | None) -> str | None:
 
 
 def _bundle_name_declares_mtp(bundle_path: str | Path | None) -> bool:
-    """Return whether the user-facing bundle name explicitly opts into MTP.
+    """Never infer MTP capability from folder/model naming (strictly zero name regex).
 
-    Some upstream architecture configs retain ``mtp_num_hidden_layers`` even
-    when a converted runtime bundle intentionally does not ship an MTP head.
-    Treat that nested field as an architecture hint unless the bundle name,
-    JANG runtime sidecar, or tensor index independently declares MTP.
+    Authoritative MTP declaration comes exclusively from ``config.json``,
+    ``jang_config.json``, ``model.safetensors.index.json``, and safetensors headers.
     """
-    if not bundle_path:
-        return False
-    name = Path(bundle_path).name
-    return bool(re.search(r"(?:^|[-_.])mtp(?:$|[-_.])", name, re.IGNORECASE))
+    _ = bundle_path
+    return False
 
 
 def _bundle_family(cfg: dict[str, Any], jang_cfg: dict[str, Any]) -> str | None:

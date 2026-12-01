@@ -559,6 +559,31 @@ def load_universal_fp8_vlm(
     for shard in shard_paths:
         weights.update(mx.load(str(shard)))
 
+    if hasattr(model, "sanitize"):
+        protected_suffixes = (
+            ".weight_scale_inv",
+            ".weight_scale",
+            ".scale_inv",
+            ".weight_scale_2",
+            ".weight_global_scale",
+            ".weight_packed",
+            ".input_scale",
+            ".input_global_scale",
+            ".activation_scale",
+            ".k_scale",
+            ".v_scale",
+            ".q_scale",
+            ".kv_scale",
+        )
+        preserved = {k: v for k, v in weights.items() if k.endswith(protected_suffixes)}
+        base_only = {k: v for k, v in weights.items() if not k.endswith(protected_suffixes)}
+        try:
+            sanitized = model.sanitize(base_only)
+            sanitized.update(preserved)
+            weights = sanitized
+        except Exception as exc:
+            logger.debug("Skipping model.sanitize on universal FP8 VLM load (%s); using raw weights", exc)
+
     weights = apply_universal_fp8_weights(model, weights, profile)
     model.load_weights(list(weights.items()), strict=strict)
     finalize_fp8_modules(model)
