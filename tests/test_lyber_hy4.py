@@ -360,12 +360,14 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
         drafter.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
         mx.eval(drafter.parameters())
         prompt = [10, 20, 30, 40]
-        think, close, answer = 51, 52, 53
+        think, close, answer, stop = 51, 52, 53, 60
 
-        def generate(cap, native_close, temperature, natural_at=None):
+        def generate(cap, native_close, temperature, natural_at=None, stop_at=None):
             def distribution(history, logits):
                 generated = history.tolist()[len(prompt):]
-                if close in generated:
+                if len(generated) == stop_at:
+                    token = stop
+                elif close in generated:
                     token = answer
                 elif len(generated) == natural_at:
                     token = close
@@ -375,7 +377,7 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
 
             return list(dfly2_generate_tokens(
                 model, drafter, prompt, max_tokens=cap, thinking_end_id=native_close,
-                temperature=temperature, logits_processors=[distribution],
+                temperature=temperature, logits_processors=[distribution], stop_token_ids={stop},
             ))
 
         for verify in ("fast", "exact"):
@@ -386,6 +388,8 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
                         self.assertEqual(generate(2, close, temp), [close, answer])
                         self.assertEqual(generate(8, close, temp, natural_at=1), [think, close] + [answer] * 6)
                         self.assertEqual(generate(8, None, temp), [think] * 8)
+                        self.assertEqual(generate(2, close, temp, stop_at=0), [stop])
+                        self.assertEqual(generate(8, close, temp, stop_at=5), [think] * 5 + [stop])
 
                 def accepted_drafts(*, max_draft, **kwargs):
                     return [think] * max_draft, None

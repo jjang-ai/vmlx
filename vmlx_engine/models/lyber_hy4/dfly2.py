@@ -946,7 +946,7 @@ def dfly2_generate_tokens(
             logger.warning("Invalid HY4_MAX_THINKING_TOKENS; using 2048")
             limit = 2048
         thinking_limit = min(max(0, limit), max_tokens - reserve - 1)
-        if thinking_limit == 0:
+        if thinking_limit == 0 and first_tok not in stop_ids:
             first_tok = thinking_end_id
         if first_tok == thinking_end_id:
             thinking_limit = None
@@ -1156,7 +1156,7 @@ def dfly2_generate_tokens(
             if thinking_limit is not None:
                 if thinking_end_id in accepted or bonus_tok == thinking_end_id:
                     thinking_limit = None
-                elif emitted + n_acc == thinking_limit:
+                elif emitted + n_acc == thinking_limit and bonus_tok not in stop_ids:
                     logger.info("HY4 closed the reasoning block after %d tokens", thinking_limit)
                     bonus_tok = thinking_end_id
                     thinking_limit = None
