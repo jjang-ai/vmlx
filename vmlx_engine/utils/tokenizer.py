@@ -1668,6 +1668,35 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
             ", ".join(sorted(_model_config_override)),
         )
 
+    # Universal wide FP8 / OCP MXFP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 loader
+    # (strictly derived from config.json + safetensors headers — no model-name regex).
+    try:
+        from .fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+        _fp8_profile = inspect_fp8_and_mixed_checkpoint(local_model_path)
+    except Exception as _fp8_det_err:
+        logger.debug("FP8/mixed checkpoint detection skipped: %s", _fp8_det_err)
+        _fp8_profile = None
+
+    if _fp8_profile is not None and _fp8_profile.needs_universal_fp8_loader:
+        logger.info(
+            "Detected native FP8/mixed checkpoint (scheme=%s, fp8_kv=%s) — loading without BF16 dequantization",
+            _fp8_profile.weight_scheme,
+            _fp8_profile.has_fp8_attention_kv,
+        )
+        from .fp8_loader import load_universal_fp8_llm
+
+        model, tokenizer = load_universal_fp8_llm(
+            local_model_path,
+            tokenizer_config=tokenizer_config,
+            model_config_override=_glm5_next_model_config_override or _model_config_override,
+            strict=False,
+        )
+        if not skip_turboquant:
+            _apply_turboquant_to_model(model, local_model_path)
+        _inject_chat_template_if_missing(tokenizer, local_model_path)
+        return _finalize_loaded_model(model, tokenizer)
+
     # Check if model needs tokenizer fallback (e.g., Nemotron).
     # Pass resolved local path so _get_model_type_from_config can read config.json.
     if _needs_tokenizer_fallback(local_model_path):

@@ -5104,6 +5104,31 @@ class MLXMultimodalLM:
                 logger.info("Inkling Mini native packed target loaded: %s", self.model_name)
                 return
 
+            # Universal wide FP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 VLM path
+            try:
+                from ..utils.fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+                _fp8_vlm_profile = inspect_fp8_and_mixed_checkpoint(resolved_name)
+            except Exception as _fp8_vlm_err:
+                logger.debug("MLLM FP8/mixed detection skipped: %s", _fp8_vlm_err)
+                _fp8_vlm_profile = None
+
+            if _fp8_vlm_profile is not None and _fp8_vlm_profile.needs_universal_fp8_loader:
+                from ..utils.fp8_loader import load_universal_fp8_vlm
+
+                logger.info(
+                    "Loading MLLM via universal FP8/mixed loader (scheme=%s, fp8_kv=%s)",
+                    _fp8_vlm_profile.weight_scheme,
+                    _fp8_vlm_profile.has_fp8_attention_kv,
+                )
+                self._patch_video_processor()
+                self.model, self.processor, self.config = load_universal_fp8_vlm(
+                    resolved_name, strict=False
+                )
+                _finalize_loaded_model()
+                logger.info("Universal FP8/mixed MLLM loaded: %s", self.model_name)
+                return
+
             # Bundled Python doesn't include torch/torchvision (~2GB). Preemptively
             # patch video processor loading and suppress warnings so models with
             # video_processor sub-components (Qwen3.5-VL, InternVL, etc.) load cleanly.

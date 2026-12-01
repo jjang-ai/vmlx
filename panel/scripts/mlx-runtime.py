@@ -137,9 +137,45 @@ def prepare(directory, spec, target, build_root):
     verify(directory, spec, target)
 
 
+def sync_check(spec):
+    """Compare the pinned MLX backend against upstream ml-explore/mlx main and PR #5017."""
+    import urllib.request
+
+    source = spec["source"]
+    upstream_repo = source.get("upstream_repository") or "https://github.com/ml-explore/mlx.git"
+    upstream_commit = source.get("upstream_commit") or (source["commit"] if "ml-explore/mlx" in source.get("repository", "") else "")
+    report = {
+        "pinned_version": spec["version"],
+        "repository": source.get("repository"),
+        "pinned_commit": source.get("commit"),
+        "upstream_repository": upstream_repo,
+        "upstream_commit": upstream_commit,
+    }
+    try:
+        out = subprocess.check_output(["git", "ls-remote", upstream_repo, "refs/heads/main"], text=True).strip()
+        latest = out.split()[0] if out else ""
+        report["upstream_latest_main"] = latest
+        report["upstream_up_to_date"] = bool(latest and upstream_commit and latest.startswith(upstream_commit[:12]))
+    except Exception as exc:
+        report["upstream_check_error"] = str(exc)
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/ml-explore/mlx/pulls/5017",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "vmlx-mlx-runtime"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            pr = json.loads(resp.read().decode("utf-8"))
+        report["pr_5017_state"] = pr.get("state")
+        report["pr_5017_merged"] = bool(pr.get("merged"))
+        report["pr_5017_head_sha"] = (pr.get("head") or {}).get("sha")
+    except Exception as exc:
+        report["pr_5017_check_error"] = str(exc)
+    print(json.dumps(report, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['version', 'minimum-os', 'prepare', 'verify'])
+    parser.add_argument('command', choices=['version', 'minimum-os', 'prepare', 'verify', 'sync-check'])
     parser.add_argument('--platform')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--build-root', type=Path)
@@ -147,6 +183,9 @@ def main():
     spec = json.loads(SPEC_PATH.read_text())
     if args.command == 'version':
         print(spec['version'])
+        return
+    if args.command == 'sync-check':
+        sync_check(spec)
         return
     if args.platform not in spec['platforms']:
         parser.error('Select a platform from mlx-runtime.json')

@@ -260,6 +260,10 @@ class ModelInfo:
     weight_files: list[str] = field(default_factory=list)
     total_weight_size_gb: float = 0.0
     config: dict[str, Any] = field(default_factory=dict)
+    fp8_weight_scheme: str = "none"
+    has_fp8_attention_kv: bool = False
+    kv_cache_scheme: Optional[str] = None
+    fp8_scheme_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def is_moe(self) -> bool:
@@ -435,6 +439,32 @@ def inspect_model(model_path: str) -> ModelInfo:
             except (json.JSONDecodeError, OSError):
                 pass
 
+    # Wide FP8 / OCP MXFP8 / FP8-attention / mixed FP8+MXFP4 / FP8+NVFP4 detection
+    # strictly from config.json + safetensors headers (NO model-name regex).
+    fp8_weight_scheme = "none"
+    has_fp8_attention_kv = False
+    kv_cache_scheme = None
+    fp8_scheme_counts: dict[str, int] = {}
+    try:
+        from .fp8_format_detector import inspect_fp8_and_mixed_checkpoint
+
+        fp8_prof = inspect_fp8_and_mixed_checkpoint(path)
+        fp8_weight_scheme = fp8_prof.weight_scheme
+        has_fp8_attention_kv = fp8_prof.has_fp8_attention_kv
+        kv_cache_scheme = fp8_prof.kv_cache_scheme
+        fp8_scheme_counts = dict(fp8_prof.scheme_counts)
+        if fp8_prof.has_fp8_weights or fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights:
+            is_quantized = True
+            if quant_mode is None:
+                quant_mode = fp8_weight_scheme
+            if quant_bits is None:
+                if fp8_prof.has_fp8_weights and not (fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights):
+                    quant_bits = 8
+                elif (fp8_prof.has_nvfp4_weights or fp8_prof.has_mxfp4_weights) and not fp8_prof.has_fp8_weights:
+                    quant_bits = 4
+    except Exception:
+        pass
+
     return ModelInfo(
         model_path=str(path.resolve()),
         model_type=model_type,
@@ -464,6 +494,10 @@ def inspect_model(model_path: str) -> ModelInfo:
         weight_files=weight_files,
         total_weight_size_gb=total_size_gb,
         config=config,
+        fp8_weight_scheme=fp8_weight_scheme,
+        has_fp8_attention_kv=has_fp8_attention_kv,
+        kv_cache_scheme=kv_cache_scheme,
+        fp8_scheme_counts=fp8_scheme_counts,
     )
 
 

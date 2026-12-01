@@ -1,9 +1,26 @@
 # Bundled MLX dependency
 
-`mlx-runtime.json` selects the upstream MLX source, package version, build tools,
-and deployment targets. The engine does not carry a fork of MLX's kernels.
-The source-build overlay changes only the Python distribution version so a
-rebuild does not acquire today's date or impersonate an official release.
+`mlx-runtime.json` selects the MLX source (`ml-explore/mlx` upstream or the
+upstream-synced `osaurus-ai/mlx` fork carrying `ml-explore/mlx#5017` block-scaled
+FP8 with full Apple M5 NAX & `fp_qmv_fast` acceleration), package version, build
+tools, and deployment targets. The source-build overlay changes only the Python
+distribution version so a rebuild does not acquire today's date or impersonate an
+official release.
+
+## Keeping Up To Date With Upstream `ml-explore/mlx`
+
+Run `python3 panel/scripts/mlx-runtime.py sync-check` to compare the pinned
+`source.upstream_commit` against live `ml-explore/mlx` `main` and check the merge
+status of `ml-explore/mlx#5017`. When upstream lands new fixes or merges PR #5017
+with NAX support:
+
+1. Merge `ml-explore/mlx` `main` into `osaurus-ai/mlx` (or switch `source.repository`
+   directly back to `https://github.com/ml-explore/mlx.git` / `{"kind": "pypi"}` once
+   upstream ships every required `upstream_prs` entry including M5 NAX FP8).
+2. Update `source.commit`, `source.upstream_commit`, `source.epoch`, and `version`
+   in `mlx-runtime.json`.
+3. Rebuild both `macosx_14_0_arm64` and `macosx_26_0_arm64` wheel pairs via
+   `mlx-runtime.py prepare` and validate with `mlx-runtime.py verify`.
 
 Build both `mlx` and `mlx-metal` from the same source and install them together.
 `mlx-runtime.py prepare` records the source commit, target, toolchain, wheel
