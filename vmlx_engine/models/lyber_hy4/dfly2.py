@@ -825,6 +825,23 @@ def _categorical_draw(probs: mx.array) -> int:
     return int(mx.random.categorical(log_p).item())
 
 
+def _repeated_thinking_suffix(history: list[int], prompt_length: int) -> bool:
+    """Identify four disjoint copies of the same recent 32-token passage."""
+    width = 32
+    suffix = history[-width:]
+    start = max(prompt_length, len(history) - 1024)
+    matches = 1
+    while start <= len(history) - 2 * width:
+        if history[start:start + width] == suffix:
+            matches += 1
+            if matches == 4:
+                return True
+            start += width
+        else:
+            start += 1
+    return False
+
+
 def dfly2_generate_tokens(
     target_model: Any,
     drafter: Hy4DFly2Drafter,
@@ -837,6 +854,7 @@ def dfly2_generate_tokens(
     min_p: float = 0.0,
     prefill_step_size: int = 2048,
     stop_token_ids: Optional[set[int]] = None,
+    thinking_end_id: Optional[int] = None,
     logits_processors: Optional[list[Callable]] = None,
     prefix_cache: Optional[HY4PrefixCache] = None,
     stats: Optional[DFly2Stats] = None,
@@ -916,6 +934,23 @@ def dfly2_generate_tokens(
         p0 = _sample_probs_from_logits(y_last[0], temperature, top_p, top_k, min_p)
         first_tok = _categorical_draw(p0)
 
+    # Apply the limit only to a chat prompt ending in the native open-thinking marker.
+    # Reserve space for the delimiter and the model's own visible answer.
+    thinking_limit = None
+    next_repeat_check = 256
+    if thinking_end_id is not None and max_tokens >= 2:
+        reserve = max(1, min(1024, max_tokens // 4))
+        try:
+            limit = int(os.environ.get("HY4_MAX_THINKING_TOKENS", "2048"))
+        except ValueError:
+            logger.warning("Invalid HY4_MAX_THINKING_TOKENS; using 2048")
+            limit = 2048
+        thinking_limit = min(max(0, limit), max_tokens - reserve - 1)
+        if thinking_limit == 0 and first_tok not in stop_ids:
+            first_tok = thinking_end_id
+        if first_tok == thinking_end_id:
+            thinking_limit = None
+
     history.append(first_tok)
     emitted = 1
     first_is_terminal = emitted >= max_tokens or first_tok in stop_ids
@@ -950,12 +985,21 @@ def dfly2_generate_tokens(
             if max_draft <= 0:
                 break
 
+            if thinking_limit is not None:
+                # The target bonus is the only token whose KV has not been committed.
+                # Land the forced close there, even when every draft is accepted.
+                if emitted >= next_repeat_check:
+                    if _repeated_thinking_suffix(history, n_prompt):
+                        thinking_limit = emitted
+                    next_repeat_check = emitted + 64
+                max_draft = min(max_draft, thinking_limit - emitted)
+
             # 2. Draft via zero-cost SAM lookup (when exact >=5-gram suffix hits) OR DFly2 (1-2 blocks)
             td0 = time.perf_counter()
             used_sam = False
-            draft_ids = None
+            draft_ids = None if max_draft else []
             draft_probs = None
-            if sam is not None:
+            if max_draft and sam is not None:
                 sam.update(history)
                 sam_cand = sam.lookup(history, max_draft)
                 if sam_cand is not None:
@@ -1099,7 +1143,7 @@ def dfly2_generate_tokens(
 
             if used_sam and sam is not None:
                 sam.record_outcome(k, n_acc)
-            else:
+            elif max_draft:
                 drafter.update_cycle_ms(k, (draft_dt + verify_dt) * 1e3)
 
             stats.rounds += 1
@@ -1108,7 +1152,15 @@ def dfly2_generate_tokens(
 
             ctx_len += 1 + n_acc
 
-            new_tokens = draft_ids[:n_acc] + [bonus_tok]
+            accepted = draft_ids[:n_acc]
+            if thinking_limit is not None:
+                if thinking_end_id in accepted or bonus_tok == thinking_end_id:
+                    thinking_limit = None
+                elif emitted + n_acc == thinking_limit and bonus_tok not in stop_ids:
+                    logger.info("HY4 closed the reasoning block after %d tokens", thinking_limit)
+                    bonus_tok = thinking_end_id
+                    thinking_limit = None
+            new_tokens = accepted + [bonus_tok]
             stopped = False
             for tok in new_tokens:
                 if emitted >= max_tokens:
