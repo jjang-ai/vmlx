@@ -506,17 +506,46 @@ const api = {
   },
 }
 
-// Use `contextBridge` APIs to expose Electron APIs to renderer only if context isolation is enabled
-if (process.contextIsolated) {
-  try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
-    contextBridge.exposeInMainWorld('api', api)
-  } catch (error) {
-    console.error(error)
+function isTrustedPreloadOrigin(
+  loc: Pick<Location, 'protocol' | 'origin'>,
+  devRendererUrl?: string
+): boolean {
+  if (loc.protocol === 'file:') return true
+  if (devRendererUrl) {
+    try {
+      const allowed = new URL(devRendererUrl)
+      if (
+        (allowed.protocol === 'http:' || allowed.protocol === 'https:') &&
+        loc.origin === allowed.origin
+      ) {
+        return true
+      }
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+// Expose Electron/vMLX IPC bridges strictly to the trusted renderer origin.
+// Defense-in-depth: even if an unexpected navigation ever occurred, remote
+// origins never receive `window.api` or `window.electron`.
+if (isTrustedPreloadOrigin(window.location, process.env['ELECTRON_RENDERER_URL'])) {
+  if (process.contextIsolated) {
+    try {
+      contextBridge.exposeInMainWorld('electron', electronAPI)
+      contextBridge.exposeInMainWorld('api', api)
+    } catch (error) {
+      console.error(error)
+    }
+  } else {
+    // @ts-ignore (define in dts)
+    window.electron = electronAPI
+    // @ts-ignore (define in dts)
+    window.api = api
   }
 } else {
-  // @ts-ignore (define in dts)
-  window.electron = electronAPI
-  // @ts-ignore (define in dts)
-  window.api = api
+  console.error(
+    `[SECURITY] Refusing to expose preload bridge to untrusted origin: ${window.location.origin}`
+  )
 }

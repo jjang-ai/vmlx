@@ -39,6 +39,8 @@ _CLASS_NAME_MAP = {
     "MambaCache": CacheType.MAMBA_CACHE,
     "BatchMambaCache": CacheType.MAMBA_CACHE,
     "ArraysCache": CacheType.ARRAYS_CACHE,
+    "Ling32KDACache": CacheType.ARRAYS_CACHE,
+    "Glm5KDACache": CacheType.ARRAYS_CACHE,
     "CacheList": CacheType.CACHE_LIST,
     "TurboQuantKVCache": CacheType.KV_CACHE,  # TQ behaves like KVCache (positional, sliceable)
 }
@@ -61,7 +63,7 @@ _CUMULATIVE_TYPES = {
 # than being indexed by position. These can never be sliced to a shorter token
 # boundary, so they are stored in a typed companion or re-derived instead.
 CUMULATIVE_CACHE_CLASS_NAMES = frozenset(
-    {"MambaCache", "BatchMambaCache", "ArraysCache"}
+    {"MambaCache", "BatchMambaCache", "ArraysCache", "Ling32KDACache", "Glm5KDACache"}
 )
 
 # Cache class names that hold position-indexed attention KV.

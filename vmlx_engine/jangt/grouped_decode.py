@@ -143,8 +143,8 @@ def _gu_grouped(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: 
         {{ const device uint32_t* wr = up + r * {W}u; {ld_g} half2 pv[8]; {_decode_pv(K, L)} {upr} }}
       }}"""
     advance = f"wp += {adv}u; up += {adv}u;" + "".join(f" xp{j} += 512u;" for j in R)
-    clamp = MK.act_clamp_metal(limit)
-    hval = MK.act_value_metal(act, alpha)
+    clamp = MK.act_clamp_metal(limit, act=act)
+    hval = MK.act_value_metal(act, alpha, limit=limit)
     epi = []
     for j in R:
         outl_pre = "" if n_out == 0 else f"""
@@ -337,8 +337,8 @@ def _gu_tiles(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: st
     ld = MK._window_load(K, L, lambda i: f"wr[{i}]")
     per_sg = 16 // NS                                   # lane chunks each simdgroup decodes per block
     full, tail = kin // 512 * 512, kin % 512
-    clamp = MK.act_clamp_metal(limit)
-    hval = MK.act_value_metal(act, alpha)
+    clamp = MK.act_clamp_metal(limit, act=act)
+    hval = MK.act_value_metal(act, alpha, limit=limit)
     outl_pre = "" if n_out == 0 else f"""
       float og[8], ou[8];
       {MK._UNROLL} for (uint r = 0; r < 8u; r++) {{ og[r] = 0.0f; ou[r] = 0.0f; }}

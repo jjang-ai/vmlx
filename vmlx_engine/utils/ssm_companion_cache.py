@@ -722,6 +722,19 @@ class SSMCompanionCache:
                         _mx_materialize(*arrays)
                     cloned_states.append(c)
                     continue
+                if type(s).__name__ == "Ling32KDACache":
+                    from ..models.bailing_moe_v3_vl.language import (
+                        clone_ling32_layer_cache,
+                    )
+
+                    c = clone_ling32_layer_cache(
+                        s, copy_fn=lambda value: mx.contiguous(mx.array(value))
+                    )
+                    arrays = [value for value in c.cache if value is not None]
+                    if arrays:
+                        _mx_materialize(*arrays)
+                    cloned_states.append(c)
+                    continue
                 src_dict = getattr(s, "__dict__", None)
                 if src_dict is None:
                     c = deepcopy(s)
@@ -1225,6 +1238,7 @@ _HYBRID_MODEL_TYPES = frozenset({
     "qwen3_next",
     "bailing_hybrid",
     "bailing_moe_v2_5",
+    "bailing_moe_v3_vl",
     "jamba",
     # IBM Granite MoE Hybrid (mlx_lm/granitemoehybrid.py) — explicit
     # ArraysCache+KVCache mix; layer_types declares "mamba"+"attention" so

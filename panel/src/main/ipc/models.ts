@@ -28,6 +28,7 @@ import {
   resolveImageModelRepo as _resolveImageModelRepo,
 } from "../../shared/imageModels";
 import { formatJangQuantizationLabel } from "../../shared/jangQuantization";
+import { isSafeHfRepoId } from "../ipc-security";
 import { hubRepoIdFromSnapshotPath } from "../../shared/hfHubLayout";
 import {
   buildHfAuthHeaders,
@@ -2363,6 +2364,7 @@ export function registerModelHandlers(): void {
   // Fetch model README from HuggingFace
   ipcMain.handle("models:fetchReadme", async (_, repoId: string) => {
     try {
+      if (!isSafeHfRepoId(repoId)) return null;
       const readmeHeaders = buildHfAuthHeaders(getConfiguredHfToken());
       // ms#75: mirror-aware base URL for the README fetch + relative-URL rewrites
       const { response: res, baseUrl: hfBase } = await fetchHfPath(

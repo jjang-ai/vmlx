@@ -9,6 +9,7 @@ import { validateMcpConfigText } from '../../shared/mcpConfigValidation'
 import { defaultManagedMcpConfigDir, importMcpConfigFile } from '../mcp-config-store'
 import { sessionMatchesModelPath } from '../../shared/sessionUtils'
 import { validateModelBundleDirectory } from '../session-model-path'
+import { redactSessionSecrets } from '../ipc-security'
 
 function connectHost(host: string): string {
   return host === '0.0.0.0' ? '127.0.0.1' : host
@@ -137,7 +138,7 @@ export function registerSessionHandlers(getWindow: () => BrowserWindow | null): 
 
     ipcMain.handle('sessions:get', async (_, id: string) => {
       try {
-        return sessionManager.getSession(id)
+        return redactSessionSecrets(sessionManager.getSession(id))
       } catch (error) {
         console.error('[SESSION] Failed to get session:', error)
         return null
@@ -147,7 +148,7 @@ export function registerSessionHandlers(getWindow: () => BrowserWindow | null): 
     ipcMain.handle('sessions:create', async (_, modelPath: string, config: Partial<ServerConfig>) => {
       try {
         const session = await sessionManager.createSession(modelPath, config)
-        return { success: true, session }
+        return { success: true, session: redactSessionSecrets(session) }
       } catch (error) {
         return { success: false, error: formatSessionLifecycleError(error) }
       }
@@ -296,7 +297,7 @@ export function registerSessionHandlers(getWindow: () => BrowserWindow | null): 
     ipcMain.handle('sessions:createRemote', async (_, params: { remoteUrl: string; remoteApiKey?: string; remoteModel: string; remoteOrganization?: string }) => {
       try {
         const session = await sessionManager.createRemoteSession(params)
-        return { success: true, session }
+        return { success: true, session: redactSessionSecrets(session) }
       } catch (error) {
         return { success: false, error: (error as Error).message }
       }

@@ -3976,16 +3976,34 @@ class Scheduler:
         end = len(prompt) - 1
         return sorted({c for c in (heads[0], heads[-1]) if cached < c < end and end - c <= max_tail})
 
+    def _terminal_wait_ssd_generation_end_enabled(self) -> bool:
+        """Default per-tool-call terminal-wait SSD generation-end cache for
+        append-only KVCache/Fp8KVCache text models (VMLX_TERMINAL_WAIT_SSD_CACHE=1)."""
+        if os.environ.get("VMLX_TERMINAL_WAIT_SSD_CACHE", "1").strip().lower() in (
+            "0",
+            "false",
+            "off",
+            "no",
+        ):
+            return False
+        return bool(
+            self.block_aware_cache is not None
+            and getattr(self.config, "enable_block_disk_cache", False)
+            and not getattr(self, "_is_hybrid", False)
+            and not getattr(self, "_mixed_attention_cache_model", False)
+            and not getattr(self, "_uses_zaya_cache", False)
+            and int(getattr(self, "_kv_cache_bits", 0) or 0) <= 0
+        )
+
     def _dsv41_generation_end_entry(self, request, response):
-        """(key tokens, live cache) of a finished DeepSeek-V4.1 request: the cache as decode left it, keyed by the
-        prompt + generated tokens it holds.
+        """(key tokens, live cache) of a finished DeepSeek-V4.1, MiniMax-M3, or standard KVCache/Fp8KVCache request:
+        the cache as decode left it, keyed by the prompt + generated tokens it holds.
 
         The next request of a tool loop renders this turn back (reasoning included: a tools render keeps it) plus
         the tool result; when the rendered turn is token-identical to what was generated, a hit on this entry
-        prefills only the tool result instead of the whole turn again. The request no longer writes to its cache,
-        so the entry is the live cache itself (no copy). Every layer must sit at one position ``pos`` with
-        ``prompt < pos <= prompt + output`` (decode feeds each token but the last; the one-token lookahead may feed
-        that one too). ``VMLX_DSV41_GENERATION_END_CACHE=0`` disables."""
+        prefills only the tool result instead of the whole turn again. Every layer must sit at one position ``pos``
+        with ``prompt < pos <= prompt + output``. ``VMLX_DSV41_GENERATION_END_CACHE=0`` or
+        ``VMLX_TERMINAL_WAIT_SSD_CACHE=0`` disables."""
         if os.environ.get("VMLX_DSV41_GENERATION_END_CACHE", "1").strip().lower() in ("0", "false", "off", "no"):
             return None
         try:
@@ -3993,7 +4011,15 @@ class Scheduler:
         except Exception:  # noqa: BLE001
             return None
         kinds = {type(c).__name__ for c in raw or ()}
-        if kinds != {"DeepseekV41Cache"} and not ("MiniMaxM3SparseCache" in kinds and kinds <= {"MiniMaxM3SparseCache", "KVCache"}):
+        is_dsv41_or_m3 = kinds == {"DeepseekV41Cache"} or (
+            "MiniMaxM3SparseCache" in kinds and kinds <= {"MiniMaxM3SparseCache", "KVCache"}
+        )
+        is_plain_kv_ssd = (
+            bool(kinds)
+            and kinds <= {"KVCache", "Fp8KVCache"}
+            and self._terminal_wait_ssd_generation_end_enabled()
+        )
+        if not is_dsv41_or_m3 and not is_plain_kv_ssd:
             return None
         offsets = {int(getattr(c, "offset", -1)) for c in raw}
         prompt = list(getattr(request, "prompt_token_ids", None) or [])
@@ -4003,6 +4029,27 @@ class Scheduler:
         pos = offsets.pop()
         if not (len(prompt) < pos <= len(seq)):
             return None
+        if is_plain_kv_ssd:
+            # Build non-mutating slice views so prompt-boundary trim() below
+            # does not shrink the generation-end cache's offset before publish.
+            from copy import deepcopy
+            from mlx_lm.models.cache import KVCache
+
+            views = []
+            for c in raw:
+                keys = getattr(c, "keys", None)
+                values = getattr(c, "values", None)
+                if keys is None or values is None or int(keys.shape[2]) < pos:
+                    return None
+                if type(c) is KVCache:
+                    v = KVCache()
+                else:
+                    v = deepcopy(c)
+                v.keys = keys[..., :pos, :]
+                v.values = values[..., :pos, :]
+                v.offset = pos
+                views.append(v)
+            return (seq[:pos], views)
         return (seq[:pos], raw)
 
     def _m3_generation_end_enabled(self, request) -> bool:
@@ -4018,7 +4065,11 @@ class Scheduler:
         its token limit is in history the same as one that finished."""
         if finish_reason not in ("stop", "length"):
             return False
-        return bool(getattr(self, "_uses_dsv41_cache", False) or self._m3_generation_end_enabled(request))
+        return bool(
+            getattr(self, "_uses_dsv41_cache", False)
+            or self._m3_generation_end_enabled(request)
+            or self._terminal_wait_ssd_generation_end_enabled()
+        )
 
     def _salvage_stopped_request(self, uid, request_id: str, request) -> bool:
         """Keep a stopped MiniMax-M3 or DeepSeek-V4.1 request's work, so the next turn does not prefill it again: its
@@ -4123,10 +4174,26 @@ class Scheduler:
                         kwargs["minimax_m3_boundary"] = pos
                         kwargs["minimax_m3_generation_end"] = True
                     cid = f"{request_id}:dsv41-{cache_type}-{pos}"
+                    stored_bt = None
                     try:
-                        self.block_aware_cache.store_cache(cid, key, self._extract_cache_states(snap), **kwargs)
+                        stored_bt = self.block_aware_cache.store_cache(cid, key, self._extract_cache_states(snap), **kwargs)
                     finally:
-                        self.block_aware_cache.release_cache(cid)
+                        paged_entry = self.block_aware_cache._request_tables.pop(cid, None)
+                        for _d in self.block_aware_cache._entries_by_type.values():
+                            _d.pop(cid, None)
+                        self.block_aware_cache._hit_credits.pop(cid, None)
+                        bt = getattr(paged_entry, "block_table", None) if paged_entry is not None else stored_bt
+                        if bt is not None:
+                            self.block_aware_cache.paged_cache.release_request_refs(bt)
+                        self.block_aware_cache.paged_cache.detach_request(cid)
+                        if (
+                            bool(getattr(self.block_aware_cache.paged_cache, "disk_only", False))
+                            and getattr(self.block_aware_cache, "_write_behind_entries", None)
+                        ):
+                            try:
+                                self.block_aware_cache.settle_write_behind(wait=True)
+                            except Exception:
+                                pass
                 elif self.memory_aware_cache is not None:
                     # The RAM tier evicts every "assistant" entry before any "user" one. A reply belongs to its chat, so
                     # it is stored next to that chat's prompt and the oldest chat goes first.
@@ -12828,7 +12895,11 @@ class Scheduler:
                                 _terminal_store_kwargs = dict(_paged_store_kwargs)
                                 if _defer_final_store_gc:
                                     _terminal_store_kwargs["defer_post_fence_gc"] = True
-                                if getattr(self, "_uses_dsv41_cache", False) or getattr(self, "_m3_aligned_prefix", False):
+                                if (
+                                    getattr(self, "_uses_dsv41_cache", False)
+                                    or getattr(self, "_m3_aligned_prefix", False)
+                                    or getattr(request, "_dsv41_generation_end", None) is not None
+                                ):
                                     self._store_dsv41_cut_checkpoints(request, request_id, _terminal_store_kwargs)
                                 for _bkey, _bstates in (getattr(request, "_naive_boundary_checkpoints", None) or []):
                                     checkpoint_id = f"{request_id}:native-boundary-{len(_bkey)}"

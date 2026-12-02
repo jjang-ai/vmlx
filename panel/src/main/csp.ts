@@ -16,6 +16,11 @@ export function buildContentSecurityPolicy(options: { devRenderer?: boolean } = 
     // Chat audio/video attachments are persisted and rendered as local data
     // URLs. Keep remote media blocked while allowing those local payloads and
     // object URLs created by the renderer.
-    " media-src 'self' data: blob:;"
+    " media-src 'self' data: blob:;" +
+    " base-uri 'none';" +
+    " form-action 'none';" +
+    " frame-ancestors 'none';" +
+    " frame-src 'none';" +
+    " object-src 'none';"
   )
 }

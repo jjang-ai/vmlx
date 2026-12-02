@@ -1152,6 +1152,17 @@ class ModelConfigRegistry:
                             self._match_cache[model_name] = next_config
                             return next_config
 
+                # Ling-3.2-Air (`bailing_moe_v3_vl`) wraps an inner `text_config`
+                # whose `model_type` is stamped `"bailing_hybrid"`, yet its chat
+                # template, `<think>` rail, and GLM-4.7 `<tool_call>` XML format
+                # belong to `ling3_vl` even on text-only extracts.
+                if model_type == "bailing_moe_v3_vl":
+                    for config in self._configs:
+                        if "bailing_moe_v3_vl" in config.model_types:
+                            next_config = replace(config, is_mllm=bool(has_media_config))
+                            self._match_cache[model_name] = next_config
+                            return next_config
+
                 # Some VLM wrappers use a text-only inner `text_config`
                 # model_type (Gemma 4: outer gemma4 + inner gemma4_text).
                 # If the top-level type is itself a registered multimodal

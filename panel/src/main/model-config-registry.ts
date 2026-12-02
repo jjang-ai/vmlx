@@ -522,6 +522,12 @@ registerFamily('dots3_note', { cacheType: 'kv', cacheSubtype: 'dots3_hybrid_full
 // content. Keep DeepSeek tool parsing, but do not advertise a reasoning parser
 // or thinking capability even when stale JANG sidecars claim deepseek_r1.
 registerFamily('ling', { cacheType: 'hybrid', toolParser: 'deepseek', supportsThinking: false, thinkInTemplate: false, usePagedCache: false, enableAutoToolChoice: true, description: 'Ling / Bailing hybrid', priority: 20 })
+// Ling-3.2-Air / BailingMoeV3-VL (`bailing_moe_v3_vl`): 35 KDA + 7 absorbed MLA
+// + 27-layer `qwen3_moe_vit` vision tower + Layer-42 Native MTP head.
+// Template opens `<think>` by default (`enable_thinking=true` -> `detailed thinking on`,
+// `enable_thinking=false` -> `detailed thinking off` + `<think></think>`) and uses
+// GLM-4.7 XML `<tool_call>` tags.
+registerFamily('ling3-vl', { cacheType: 'hybrid', toolParser: 'glm47', reasoningParser: 'qwen3', supportsThinking: true, supportsInstructMode: true, honorsEnableThinking: true, thinkInTemplate: true, defaultEnableThinking: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Ling-3.2-Air Vision-Language (KDA + MLA + Layer-42 MTP)', priority: 3 })
 
 // Tencent Hy3-preview: text-only dense GQA KV + MoE. The chat template uses
 // reasoning_effort=no_think|low|high, so Python normalizes the UI thinking
@@ -665,6 +671,8 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'bailing_moe_v2_5': 'ling',
   'bailing_moe_linear': 'ling',
   'bailing_moe': 'ling',
+  'bailing_moe_v3_vl': 'ling3-vl',
+  'ling3_vl': 'ling3-vl',
   // ── Tencent Hy3 / Hy4-flash ──
   'hy_v3': 'hy3',
   'hy_v4_flash': 'hy4-flash',
@@ -1453,16 +1461,20 @@ function detectNativeMtpCapability(
     'dots3_note',
     'glm5_next',
     'glm5_next_text',
+    'bailing_moe_v3_vl',
+    'ling3_vl',
   ])
   const modelTypes = [
     parsedConfig.model_type,
     parsedConfig.text_config?.model_type,
     jangCfg?.capabilities?.family,
+    jangCfg?.architecture,
   ].map(value => String(value || '').toLowerCase())
   const nemotronImageOnly = isNemotronImageOnlyArtifact(parsedConfig, modelPath)
   if (!nemotronImageOnly && !modelTypes.some(value => supportedFamilies.has(value))) return undefined
   const hy3 = modelTypes.includes('hy_v3')
   const glm5Next = modelTypes.includes('glm5_next') || modelTypes.includes('glm5_next_text')
+  const bailingMoeV3Vl = modelTypes.includes('bailing_moe_v3_vl') || modelTypes.includes('ling3_vl')
   const tuningDepth = readNativeMtpTuningDepth(modelPath)
   const hy3OutputEquivalent = hy3
     ? nativeMtpOutputEquivalent(modelPath)
@@ -1515,11 +1527,11 @@ function detectNativeMtpCapability(
       parsedConfig?.text_config?.num_hidden_layers
       ?? parsedConfig?.num_hidden_layers,
     )
-    const hasAppendedGlmMtp = glm5Next
+    const hasAppendedLayerMtp = (glm5Next || bailingMoeV3Vl)
       && Number.isInteger(baseLayerCount)
       && baseLayerCount > 0
-      && keys.some(key => key.startsWith(`model.layers.${baseLayerCount}.`))
-    const hasMtp = keys.some(key => /(^|\.)mtp(\.|$)/.test(key)) || hasAppendedGlmMtp
+      && keys.some(key => key.startsWith(`model.layers.${baseLayerCount}.`) || key.startsWith(`language_model.model.layers.${baseLayerCount}.`))
+    const hasMtp = keys.some(key => /(^|\.)mtp(\.|$)/.test(key)) || hasAppendedLayerMtp
     if (!hasMtp) return undefined
     const hasVisionWeights = keys.some(key =>
       /(^|\.)(vision_tower|vision_model|visual|patch_embed|multi_modal_projector|mm_projector|image_newline)(\.|$)/.test(key),

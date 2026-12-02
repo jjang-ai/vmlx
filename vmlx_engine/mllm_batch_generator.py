@@ -487,6 +487,7 @@ _MLLM_MEDIA_PREFIX_CACHE_DEFAULT_FAMILIES = frozenset(
         "step3p7",
         "dots3_note",
         "minicpmv4_7",
+        "bailing_moe_v3_vl",
     }
 )
 
@@ -5315,6 +5316,11 @@ def _native_mtp_rollback_to_confirmed_impl(
     for layer in cache:
         if layer is None:
             continue
+        if callable(getattr(layer, "rollback_speculative", None)):
+            can_rb = getattr(layer, "can_rollback_speculative", None)
+            if callable(can_rb) and not can_rb(reject_tokens):
+                return False
+            continue
         has_point = (getattr(layer, "rollback_state", None) is not None
                      or getattr(layer, "rollback_to", None) is not None)
         if has_point:
@@ -5328,6 +5334,11 @@ def _native_mtp_rollback_to_confirmed_impl(
     kv_to_trim = []
     for layer in cache:
         if layer is None:
+            continue
+        partial_rb = getattr(layer, "rollback_speculative", None)
+        if callable(partial_rb):
+            if not partial_rb(reject_tokens):
+                return False
             continue
         rollback = getattr(layer, "rollback_state", None)
         rollback_to = getattr(layer, "rollback_to", None)
@@ -6019,6 +6030,9 @@ def _materialize_prefill_cache_state(cache: Optional[List[Any]]) -> None:
 
 def _native_mtp_clear_rollback(cache: List[Any]) -> None:
     for layer in cache:
+        commit_spec = getattr(layer, "commit_speculative", None)
+        if callable(commit_spec):
+            commit_spec()
         if hasattr(layer, "rollback_state") and layer.rollback_state is not None:
             layer.rollback_state = None
         if getattr(layer, "rollback_to", None) is not None:
@@ -6851,6 +6865,7 @@ _NATIVE_MTP_MEASURED_COLD_START_TYPES = frozenset(
         "qwen3_5_text",
         "qwen3_5_moe",
         "qwen3_5_moe_text",
+        "bailing_moe_v3_vl",
     }
 )
 
@@ -8200,6 +8215,11 @@ class MLLMBatchResponse:
     # scheduler also derives usage.prompt_tokens from its length and
     # shortening it would misreport the request to the user.
     clean_store_token_ids: Optional[List[int]] = None
+    # Generation-end cache + token sequence (prompt + gen_prefix + generated
+    # tokens) for default per-tool-call terminal-wait SSD persistence.
+    generation_end_cache: Optional[Callable[[], List[Any]]] = None
+    generation_end_token_ids: Optional[List[int]] = None
+    last_block_aligned_ssm: Optional[Tuple[int, List[Any]]] = None
     # Optional human-readable error message attached when finish_reason="error".
     # Scheduler and server.py lift this into an HTTP error response so users
     # can see the actual mlx / mlx_vlm traceback instead of an empty 200.
@@ -8541,6 +8561,8 @@ def _merge_caches(caches: List[List[Any]]) -> List[Any]:
                     batch_cache.append(BatchKVCache.merge(converted))
                 else:
                     batch_cache.append(BatchKVCache.merge(layer_caches))
+            elif type(layer_cache).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                batch_cache.append(type(layer_cache).merge(layer_caches))
             elif isinstance(layer_cache, (_MambaCache, ArraysCache)):
                 from .utils.mamba_cache import BatchMambaCache
                 batch_cache.append(BatchMambaCache.merge(layer_caches))
@@ -8648,6 +8670,8 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
                 converted.append(BatchKVCache.merge([kv]))
             else:
                 converted.append(BatchKVCache.merge([c]))
+        elif type(c).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+            converted.append(type(c).merge([c]))
         elif isinstance(c, ArraysCache):
             from .utils.mamba_cache import BatchMambaCache
             converted.append(BatchMambaCache.merge([c]))
@@ -11476,7 +11500,7 @@ class MLLMBatchGenerator:
         # + 1 image = 12 s TTFT, cached 0). The conditioned-tail runner still
         # validates ids/embeddings/positions and falls back to a full prefill.
         return str(getattr(self, "_model_type", "") or "").lower() in {
-            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7",
+            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7", "bailing_moe_v3_vl",
         }
 
     def _decline_unsupported_hybrid_media_tail(
@@ -19458,6 +19482,177 @@ class MLLMBatchGenerator:
         state.draft_ids = list(copied)
         state.copy_cycle = True
 
+    def _maybe_capture_decode_block_aligned_ssm(
+        self,
+        request: MLLMBatchRequest,
+        cache: List[Any],
+        *,
+        batch_index: int = 0,
+        verify_depth: int = 0,
+        accepted_drafts: int = 0,
+    ) -> None:
+        """Record rolling 64-token block-aligned SSM state during decode so
+        SSD-only generation-end caches survive process restarts."""
+        if (
+            not getattr(self, "_is_hybrid", False)
+            or getattr(self, "_ssm_state_cache", None) is None
+            or getattr(request, "_bypass_prefix_cache", False)
+        ):
+            return
+        block_size = int(
+            getattr(getattr(self, "_block_aware_cache", None), "block_size", 64)
+            or 64
+        )
+        if block_size <= 0:
+            return
+        kv_positions = getattr(self, "_hybrid_kv_positions", None) or []
+        if not kv_positions:
+            return
+        first_kv = cache[kv_positions[0]] if kv_positions[0] < len(cache) else None
+        if first_kv is None:
+            return
+        raw_off = getattr(first_kv, "offset", None)
+        if hasattr(raw_off, "tolist"):
+            off_list = raw_off.tolist()
+            post_verify_off = int(
+                off_list[batch_index] if isinstance(off_list, list) else off_list
+            )
+        elif isinstance(raw_off, (int, float)):
+            post_verify_off = int(raw_off)
+        else:
+            return
+        prompt_full_len = len(getattr(request, "_original_token_ids", None) or []) + len(
+            getattr(request, "_gen_prefix_tokens", None) or []
+        )
+        if verify_depth > 0:
+            prev_off = post_verify_off - (1 + verify_depth)
+            confirmed_off = prev_off + 1 + max(0, accepted_drafts)
+            if prev_off < 0 or (prev_off // block_size) >= (confirmed_off // block_size):
+                return
+            aligned_pos = (confirmed_off // block_size) * block_size
+            if aligned_pos <= prompt_full_len:
+                return
+            step_idx = aligned_pos - prev_off - 1
+            kv_set = set(kv_positions)
+            ssm_layers: List[Any] = []
+            to_eval: List[Any] = []
+            for layer_idx, layer in enumerate(cache):
+                if layer_idx in kv_set or _companion_exempt_cache(layer):
+                    continue
+                spec_states = getattr(layer, "_speculative_states", None)
+                clone_fn = getattr(type(layer), "clone_from_states", None)
+                if (
+                    spec_states is not None
+                    and callable(clone_fn)
+                    and 0 <= step_idx < len(spec_states)
+                ):
+                    cloned = clone_fn(spec_states[step_idx])
+                    for arr in cloned.cache:
+                        if arr is not None:
+                            to_eval.append(arr)
+                    ssm_layers.append(cloned)
+                else:
+                    return
+            if ssm_layers:
+                if to_eval:
+                    mx.eval(*to_eval)
+                request._last_block_aligned_ssm = (aligned_pos, ssm_layers)  # type: ignore[attr-defined]
+            return
+
+        # Standard 1-token AR step: post_verify_off IS the new committed offset.
+        if post_verify_off <= prompt_full_len or (post_verify_off % block_size) != 0:
+            return
+        kv_set = set(kv_positions)
+        ssm_layers = []
+        to_eval = []
+        from copy import deepcopy
+
+        for layer_idx, layer in enumerate(cache):
+            if layer_idx in kv_set or _companion_exempt_cache(layer):
+                continue
+            single = (
+                layer.extract(batch_index)
+                if hasattr(layer, "extract") and callable(layer.extract)
+                else deepcopy(layer)
+            )
+            if hasattr(single, "cache") and isinstance(single.cache, list):
+                single.cache = [
+                    mx.contiguous(arr) if arr is not None else None
+                    for arr in single.cache
+                ]
+                for arr in single.cache:
+                    if arr is not None:
+                        to_eval.append(arr)
+            ssm_layers.append(single)
+        if ssm_layers:
+            if to_eval:
+                mx.eval(*to_eval)
+            request._last_block_aligned_ssm = (post_verify_off, ssm_layers)  # type: ignore[attr-defined]
+
+    def _snapshot_graceful_stop_terminal_cache(
+        self,
+        request: MLLMBatchRequest,
+        batch: Any,
+        batch_index: int,
+    ) -> None:
+        """Snapshot exact generation-end KV + SSM state before a graceful-stop
+        drain step feeds an unexposed trailing token."""
+        if getattr(request, "_bypass_prefix_cache", False):
+            return
+        if getattr(request, "_graceful_stop_gen_end_snapshot", None) is not None:
+            return
+        try:
+            mtp_state = getattr(request, "_native_mtp_state", None)
+            if mtp_state is not None and len(batch.requests) == 1:
+                self._rewind_native_mtp_terminal_boundary(
+                    request, batch.cache, mtp_state
+                )
+            extracted = batch.extract_cache(batch_index)
+            if not extracted:
+                return
+            from copy import deepcopy
+            from mlx_lm.models.cache import KVCache
+
+            kv_set = set(getattr(self, "_hybrid_kv_positions", None) or [])
+            cloned_layers: List[Any] = []
+            to_eval: List[Any] = []
+            for idx_l, layer in enumerate(extracted):
+                if isinstance(layer, KVCache) and type(layer) is KVCache:
+                    off = int(getattr(layer, "offset", 0) or 0)
+                    kv_copy = KVCache()
+                    if layer.keys is not None and layer.values is not None and off > 0:
+                        kv_copy.keys = mx.contiguous(layer.keys[..., :off, :])
+                        kv_copy.values = mx.contiguous(layer.values[..., :off, :])
+                        kv_copy.offset = off
+                        to_eval.extend((kv_copy.keys, kv_copy.values))
+                    cloned_layers.append(kv_copy)
+                elif idx_l not in kv_set and hasattr(layer, "cache") and isinstance(layer.cache, list):
+                    c_copy = deepcopy(layer)
+                    c_copy.cache = [
+                        mx.contiguous(a) if a is not None else None
+                        for a in c_copy.cache
+                    ]
+                    for a in c_copy.cache:
+                        if a is not None:
+                            to_eval.append(a)
+                    cloned_layers.append(c_copy)
+                else:
+                    return
+            if to_eval:
+                mx.eval(*to_eval)
+            seq = (
+                list(getattr(request, "_original_token_ids", None) or [])
+                + list(getattr(request, "_gen_prefix_tokens", None) or [])
+                + list(getattr(request, "output_tokens", None) or [])
+            )
+            request._graceful_stop_gen_end_snapshot = (cloned_layers, seq)  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.debug(
+                "Graceful-stop generation-end snapshot skipped for %s: %s",
+                getattr(request, "request_id", "?"),
+                exc,
+            )
+
     def _finish_native_mtp_verify_outcome(
         self,
         request: MLLMBatchRequest,
@@ -19478,6 +19673,12 @@ class MLLMBatchGenerator:
         """Commit one verified window (head or copied drafts): queue tokens,
         roll back on rejection, align the head cache and draft the next window.
         ``copy`` only keeps copied windows out of the head's accept/reject counts."""
+        self._maybe_capture_decode_block_aligned_ssm(
+            request,
+            cache,
+            verify_depth=depth,
+            accepted_drafts=accepted,
+        )
         if accepted == depth:
             if not copy:
                 state.stats.accepts += 1
@@ -20150,13 +20351,14 @@ class MLLMBatchGenerator:
         if batch is None:
             return prefill_errors
 
-        if getattr(self, "native_glm_cache", None) is not None:
-            for index, request in enumerate(batch.requests):
-                if getattr(request, "_vmlx_graceful_stop_requested", False):
-                    # The parser has accepted the previously emitted native
-                    # tool call. Preserve that consumed boundary before the
-                    # pending, unexposed next token advances recurrent state.
+        for index, request in enumerate(batch.requests):
+            if getattr(request, "_vmlx_graceful_stop_requested", False):
+                # The parser has accepted the previously emitted native
+                # tool call. Preserve that consumed boundary before the
+                # pending, unexposed next token advances recurrent state.
+                if getattr(self, "native_glm_cache", None) is not None:
                     self._store_glm_native_terminal(request, batch.extract_cache(index))
+                self._snapshot_graceful_stop_terminal_cache(request, batch, index)
 
         mtp_state = inkling_state = None
         if len(batch.requests) == 1:
@@ -20350,6 +20552,13 @@ class MLLMBatchGenerator:
                 _async_t0 = time.perf_counter() if _next_trace else 0.0
                 _submit_decode_token_eval(batch.y, batch.cache)
                 _async_s = time.perf_counter() - _async_t0 if _next_trace else 0.0
+                for _ar_idx, _ar_req in enumerate(batch.requests):
+                    if not getattr(_ar_req, "_vmlx_graceful_stop_requested", False):
+                        self._maybe_capture_decode_block_aligned_ssm(
+                            _ar_req,
+                            batch.cache,
+                            batch_index=_ar_idx,
+                        )
                 _materialize_t0 = time.perf_counter() if _next_trace else 0.0
 
         if hasattr(y, "tolist"):
@@ -20402,6 +20611,9 @@ class MLLMBatchGenerator:
             # scheduler surfaced as "1 requests failed permanently", i.e. the
             # whole turn died and every ctx/cached reading came back 0.
             _clean_store_tokens: Optional[List[int]] = None
+            _gen_end_cache_fn: Optional[Callable[[], List[Any]]] = None
+            _gen_end_tokens: Optional[List[int]] = None
+            _last_aligned_ssm: Optional[Tuple[int, List[Any]]] = None
             num_tok += 1
             batch.num_tokens[i] = num_tok
             req.num_tokens = num_tok
@@ -20474,7 +20686,8 @@ class MLLMBatchGenerator:
                         for name in (
                             "_native_mtp_state", "_native_mtp_ar_tier",
                             "_media_clean_prefix_cache", "_media_clean_prefix_len",
-                            "_mixed_swa_boundary",
+                            "_mixed_swa_boundary", "_last_block_aligned_ssm",
+                            "_graceful_stop_gen_end_snapshot",
                         ):
                             if hasattr(req, name):
                                 delattr(req, name)
@@ -20557,6 +20770,7 @@ class MLLMBatchGenerator:
                         and not getattr(req, "_vmlx_graceful_stop_requested", False)):
                     self._store_glm_native_terminal(req, batch.extract_cache(i))
                 captured_cache = getattr(req, "_media_clean_prefix_cache", None)
+                finish_cache = None
                 if captured_cache is None:
                     finish_cache = batch.extract_cache(i)
                     dots3_boundary = self._assemble_dots3_media_boundary(
@@ -20567,6 +20781,30 @@ class MLLMBatchGenerator:
                         req._media_clean_prefix_len = _clean_len  # type: ignore[attr-defined]
                     else:
                         captured_cache = finish_cache
+                if finish_reason in ("stop", "length") and not getattr(
+                    req, "_bypass_prefix_cache", False
+                ):
+                    _gs_snap = getattr(req, "_graceful_stop_gen_end_snapshot", None)
+                    req._graceful_stop_gen_end_snapshot = None  # type: ignore[attr-defined]
+                    if _gs_snap is not None:
+                        _gs_cache, _gs_seq = _gs_snap
+                        _gen_end_cache_fn = lambda c=_gs_cache: c
+                        _gen_end_tokens = _gs_seq
+                    else:
+                        _live_gen_cache = (
+                            finish_cache
+                            if finish_cache is not None
+                            else batch.extract_cache(i)
+                        )
+                        if _live_gen_cache is not None:
+                            _gen_end_cache_fn = lambda c=_live_gen_cache: c
+                            _gen_end_tokens = (
+                                list(getattr(req, "_original_token_ids", None) or [])
+                                + list(getattr(req, "_gen_prefix_tokens", None) or [])
+                                + list(getattr(req, "output_tokens", None) or [])
+                            )
+                    _last_aligned_ssm = getattr(req, "_last_block_aligned_ssm", None)
+                req._last_block_aligned_ssm = None  # type: ignore[attr-defined]
                 if captured_cache is not None:
                     # The clean media cache covers a BLOCK-ALIGNED prefix, not
                     # N-1, so the store must be keyed by that prefix + 1 (the
@@ -20628,6 +20866,9 @@ class MLLMBatchGenerator:
                     cache_extra_keys=getattr(req, '_cache_extra_keys', None),
                     gen_prefix_tokens=getattr(req, '_gen_prefix_tokens', None),
                     clean_store_token_ids=_clean_store_tokens,
+                    generation_end_cache=_gen_end_cache_fn,
+                    generation_end_token_ids=_gen_end_tokens,
+                    last_block_aligned_ssm=_last_aligned_ssm,
                     spec_stats=spec_stats,
                 )
             )

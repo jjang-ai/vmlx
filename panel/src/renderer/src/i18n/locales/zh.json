@@ -1009,7 +1009,7 @@
       "ramCacheTradeoffNotice": "下方前缀缓存有两个选项：SSD 缓存（默认开启，以磁盘百分比为上限）和 RAM 缓存（默认关闭，以 RAM 百分比为上限）。两者都开启时从 RAM 应答，SSD 副本在重启后仍保留。媒体预处理张量会在每次请求后释放。",
       "blockCacheMaxPercent": "SSD 缓存大小（磁盘的 %）",
       "ssdCache": "SSD 缓存",
-      "ssdCacheTooltip": "把处理过的提示保存到 SSD，后续消息和重启后无需重新读取。最多使用下方设定的磁盘比例；占满时先删除最旧的条目。",
+      "ssdCacheTooltip": "将已处理的提示词和已完成的助手/工具调用轮次（包括每次工具调用终端等待期间的持久化以及混合 KDA/SSM/Mamba 检查点）零常驻内存开销保存到 SSD，使工具返回续写、多轮对话和重启后无需重新预填充。最多使用下方设定的磁盘比例；占满时优先淘汰最旧的条目。",
       "ramCache": "RAM 缓存",
       "ramCacheTooltip": "把处理过的提示保留在内存中。缓存随对话的每一轮增长，达到下方设定的 RAM 比例后先删除最旧的条目。若同时开启 SSD 缓存，命中直接来自 RAM，SSD 副本在重启后仍保留。",
       "ramCacheMaxPercent": "RAM 缓存大小（RAM 的 %）",

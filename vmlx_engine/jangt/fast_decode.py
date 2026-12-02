@@ -391,8 +391,8 @@ def gen_gate_up(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: 
       if (lane == 0u) {{
         float gg = (G - cst) * sg[(size_t)e * {N}u + row0 + r];
         float uu = (U - cst) * su_[(size_t)e * {N}u + row0 + r];
-        {MK.act_clamp_metal(limit, "gg", "uu")}
-        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu")});
+        {MK.act_clamp_metal(limit, "gg", "uu", act)}
+        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu", limit)});
       }}
     }}"""
     else:
@@ -412,8 +412,8 @@ def gen_gate_up(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: 
       if (lane == 0u) {{
         float gg = ((G0 - {_lit(mu[0])} * SE) * {_lit(isd[0])} + (G1 - {_lit(mu[1])} * SO) * {_lit(isd[1])}) * sg[(size_t)e * {N}u + row0 + r];
         float uu = ((U0 - {_lit(mu[0])} * SE) * {_lit(isd[0])} + (U1 - {_lit(mu[1])} * SO) * {_lit(isd[1])}) * su_[(size_t)e * {N}u + row0 + r];{outl}
-        {MK.act_clamp_metal(limit, "gg", "uu")}
-        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu")});
+        {MK.act_clamp_metal(limit, "gg", "uu", act)}
+        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu", limit)});
       }}
     }}"""
     lut_src = "" if hashop != "lut" else f"""
@@ -705,8 +705,8 @@ def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str,
       if (lane == 0u) {{
         float gg = (G[r] - cst) * sg[(size_t)e * {N}u + row0 + r];
         float uu = (U[r] - cst) * su_[(size_t)e * {N}u + row0 + r];
-        {MK.act_clamp_metal(limit, "gg", "uu")}
-        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu")});
+        {MK.act_clamp_metal(limit, "gg", "uu", act)}
+        out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu", limit)});
       }}
     }}
     """
@@ -1037,8 +1037,8 @@ def gen_grouped4(part: str, kin: int, N: int, K, L: int, n_out: int, W: int, xdt
         if (lane == 0u) {{
           float gg = (G - cst) * sg[(size_t)e * {N}u + row0 + r];
           float uu = (U - cst) * su_[(size_t)e * {N}u + row0 + r];
-          {MK.act_clamp_metal(limit, "gg", "uu")}
-          out[(size_t)ts{j} * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu")});
+          {MK.act_clamp_metal(limit, "gg", "uu", act)}
+          out[(size_t)ts{j} * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu", limit)});
         }}
       }} }}"""
         else:
@@ -1118,6 +1118,18 @@ def down4g(packed, h, idx, rw, U, O: int = 2, NOG: int = 4, RP: int = 4, wload: 
 # verify are bit-identical (tests/test_jangt_fast_decode.py).
 GU_CFG = {"O": 4, "NOG": 2, "KSPLIT": 1, "wload": "scalar"}
 DN_CFG = {"O": 4, "NOG": 2, "wload": "scalar"}
+
+
+def supported_gate_up(U, D: int, I: int) -> bool:
+    """Gate/up JANGT with input width in whole 512-value blocks (e.g. Ling-3.2-Air: D=2560, I=768)."""
+    return (
+        U.get("gate") is not None
+        and D % 512 == 0
+        and D // 512 <= 32
+        and I % (GU_CFG["NOG"] * GU_CFG["O"]) == 0
+        and D % 8 == 0
+        and I % 8 == 0
+    )
 
 
 def supported(U, D: int, I: int) -> bool:

@@ -89,7 +89,23 @@ def _impl(K, W: int, act: str = "silu", alpha=0.0) -> str:
     for a, b in reps:
         assert s.count(a) >= 1, a
         s = s.replace(a, b, 1)
-    if MK.check_act(act) != "silu":
+    if MK.check_act(act) == "bailing":
+        old_fn = (
+            "METAL_FUNC float tq_act(float g, float u, float lim) {\n"
+            "  if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return (g / (1.0f + metal::fast::exp(-g))) * u;\n"
+            "}"
+        )
+        new_fn = (
+            "METAL_FUNC float tq_act(float g, float u, float lim) {\n"
+            "  float sg = g / (1.0f + metal::fast::exp(-g));\n"
+            "  if (lim > 0.0f) { sg = metal::min(sg, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return sg * u;\n"
+            "}"
+        )
+        assert s.count(old_fn) == 1, "tq_act bailing anchor"
+        s = s.replace(old_fn, new_fn, 1)
+    elif MK.check_act(act) != "silu":
         assert s.count(_ACT_SILU) == 1, "tq_act anchor"
         s = s.replace(_ACT_SILU, f"  return {MK.act_value_metal(act, alpha)};\n}}")
     # keep only the gather function (the radix helper + act are reused under new names to avoid symbol clashes)

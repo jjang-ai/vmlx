@@ -1036,6 +1036,29 @@ def register_all(registry=None):
         )
     )
 
+    # ── Ling-3.2-Air / BailingMoeV3-VL (`bailing_moe_v3_vl`) ──
+    # Hybrid 35 KDA + 7 absorbed MLA + 27-layer `qwen3_moe_vit` vision tower +
+    # Layer-42 Native MTP head (`model.layers.42.*`).
+    # Chat template (`chat_template.jinja`) opens `<think>` by default when
+    # `enable_thinking=True` (`detailed thinking on`), emits `<think></think>`
+    # when `enable_thinking=False` (`detailed thinking off`), preserves assistant
+    # `<think>...</think>` across multi-step tool continuations (`preserve_thinking=True`),
+    # and formats tool calls in GLM-4.7 XML (`<tool_call>fn\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>`).
+    _register(
+        ModelConfig(
+            family_name="ling3_vl",
+            model_types=["bailing_moe_v3_vl"],
+            cache_type="hybrid",
+            is_mllm=True,
+            eos_tokens=["<|role_end|>", "<|endoftext|>"],
+            tool_parser="glm47",
+            reasoning_parser="qwen3",
+            think_in_template=True,
+            supports_thinking=True,
+            priority=5,
+        )
+    )
+
     # ── GLM family (CRITICAL: different reasoning parsers per variant) ──
 
     # GPT-OSS: Harmony <|channel|> protocol reasoning

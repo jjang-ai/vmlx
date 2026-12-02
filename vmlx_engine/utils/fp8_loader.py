@@ -189,7 +189,9 @@ def _stack_unfused_moe_experts(
         weights.pop(k, None)
 
     stacked_specs: dict[str, ModuleQuantSpec] = {}
-    for (prefix, proj), per_expert in grouped.items():
+    proj_counter = 0
+    for (prefix, proj) in list(grouped.keys()):
+        per_expert = grouped.pop((prefix, proj))
         n_exp = len(per_expert)
         if sorted(per_expert.keys()) != list(range(n_exp)):
             raise ValueError(f"Non-contiguous expert IDs under {prefix}.experts for {proj}")
@@ -202,23 +204,39 @@ def _stack_unfused_moe_experts(
         )
         g_field = next((f for f in ("weight_scale_2", "weight_global_scale") if f in sample), None)
 
+        to_eval = []
         w_stack = mx.stack([per_expert[e][w_field] for e in range(n_exp)])
         weights[f"{base}.{w_field}"] = w_stack
+        to_eval.append(w_stack)
         if s_field is not None:
             s_stack = mx.stack([per_expert[e][s_field] for e in range(n_exp)])
             weights[f"{base}.{s_field}"] = s_stack
+            to_eval.append(s_stack)
         if g_field is not None:
             g_stack = mx.stack([per_expert[e][g_field].reshape(()) for e in range(n_exp)]).astype(mx.float32)
             weights[f"{base}.{g_field}"] = g_stack
+            to_eval.append(g_stack)
         if "bias" in sample:
-            weights[f"{base}.bias"] = mx.stack([per_expert[e]["bias"] for e in range(n_exp)])
+            b_stack = mx.stack([per_expert[e]["bias"] for e in range(n_exp)])
+            weights[f"{base}.bias"] = b_stack
+            to_eval.append(b_stack)
+        del per_expert
+        mx.eval(*to_eval)
+        proj_counter += 1
+        if proj_counter % 6 == 0:
+            mx.clear_cache()
 
         # Inherit per-expert scheme from expert 0 in profile
+        unprefixed = prefix[len("language_model.") :] if prefix.startswith("language_model.") else prefix
         orig_base_candidates = (
             f"{prefix}.experts.0.{proj}",
+            f"{unprefixed}.experts.0.{proj}",
             f"{prefix}.experts.0.w1" if proj == "gate_proj" else "",
             f"{prefix}.experts.0.w3" if proj == "up_proj" else "",
             f"{prefix}.experts.0.w2" if proj == "down_proj" else "",
+            f"{unprefixed}.experts.0.w1" if proj == "gate_proj" else "",
+            f"{unprefixed}.experts.0.w3" if proj == "up_proj" else "",
+            f"{unprefixed}.experts.0.w2" if proj == "down_proj" else "",
         )
         orig_spec = next((profile.modules[c] for c in orig_base_candidates if c in profile.modules), None)
         if orig_spec is not None:
@@ -439,7 +457,7 @@ def apply_universal_fp8_weights(
     profile: FP8CheckpointProfile,
 ) -> dict[str, mx.array]:
     """Rewrite ``model`` modules and ``weights`` in place for FP8 / mixed FP8+FP4 / FP8-KV checkpoints."""
-    out = dict(weights)
+    out = weights
     _bind_kv_scales(model, out, profile)
     stripped_act = _strip_activation_scales(out)
     if stripped_act:
@@ -524,9 +542,14 @@ def apply_universal_fp8_weights(
 def finalize_fp8_modules(model: nn.Module) -> dict[str, int]:
     """Post-load finalizer: promotes exact power-of-2 block-128 FP8 to zero-copy MXFP8 and caches dispatch."""
     counts = {"mxfp8_promoted": 0, "native_fp8_block": 0, "metal_fp8_scaled": 0}
+    step = 0
     for _, mod in model.named_modules():
         if isinstance(mod, (FP8BlockLinear, FP8BlockSwitchLinear, FP8Embedding)):
             mod.finalize_weights()
+            mx.eval(mod.parameters())
+            step += 1
+            if step % 8 == 0:
+                mx.clear_cache()
             if mod._mxfp8_scales is not None:
                 counts["mxfp8_promoted"] += 1
             elif mod._use_native_fp8:
@@ -534,7 +557,9 @@ def finalize_fp8_modules(model: nn.Module) -> dict[str, int]:
             else:
                 counts["metal_fp8_scaled"] += 1
         elif isinstance(mod, FP8ScaledLinear):
+            mx.eval(mod.parameters())
             counts["metal_fp8_scaled"] += 1
+    mx.clear_cache()
     if any(counts.values()):
         logger.info("FP8 module finalization: %s", counts)
     return counts
@@ -657,10 +682,18 @@ def load_universal_fp8_llm(
         except Exception as exc:
             logger.debug("Skipping model.sanitize on universal FP8 load (%s); using raw weights", exc)
 
+    import gc as _gc
+
     weights = apply_universal_fp8_weights(model, weights, profile)
-    model.load_weights(list(weights.items()), strict=strict)
+    _items = list(weights.items())
+    weights.clear()
+    model.load_weights(_items, strict=strict)
+    del _items
+    _gc.collect()
+    mx.clear_cache()
     finalize_fp8_modules(model)
     mx.eval(model.parameters())
+    mx.clear_cache()
     model.eval()
 
     tokenizer = load_tokenizer(
@@ -698,10 +731,164 @@ def load_universal_fp8_vlm(
             if isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() not in ("", "mlx"):
                 target.pop("quantization_config", None)
 
-    model_class, model_args_class = get_model_and_args(clean_cfg)
+    arch, _ = get_model_and_args(clean_cfg)
+    model_class = arch.Model
+    model_args_class = arch.ModelConfig
     model = model_class(model_args_class.from_dict(clean_cfg))
 
-    shard_paths = sorted(root.glob("*.safetensors"))
+    shard_paths = [p for p in sorted(root.glob("*.safetensors")) if not p.name.startswith("._")]
+    if str(clean_cfg.get("model_type", "")).lower() == "bailing_moe_v3_vl" and len(shard_paths) > 1:
+        # Stream shard-by-shard so 120+ GiB FP8 MoE bundles never hold 2x weights in unified memory.
+        import gc as _gc
+
+        remapped_vlm_mods: dict[str, ModuleQuantSpec] = {}
+        for mp, sp in profile.modules.items():
+            if ".mlp.experts." in mp:
+                remapped_vlm_mods[mp] = sp
+                continue
+            nmp = (
+                "vision_tower." + mp[len("model.visual.") :]
+                if mp.startswith("model.visual.")
+                else ("language_model." + mp if mp.startswith(("model.", "lm_head.")) else mp)
+            )
+            remapped_vlm_mods[nmp] = ModuleQuantSpec(
+                module_path=nmp,
+                scheme=sp.scheme,
+                encoding=sp.encoding,
+                weight_key=(
+                    "vision_tower." + sp.weight_key[len("model.visual.") :]
+                    if sp.weight_key.startswith("model.visual.")
+                    else ("language_model." + sp.weight_key if sp.weight_key.startswith(("model.", "lm_head.")) else sp.weight_key)
+                ),
+                scale_key=(
+                    (
+                        "vision_tower." + sp.scale_key[len("model.visual.") :]
+                        if sp.scale_key.startswith("model.visual.")
+                        else ("language_model." + sp.scale_key if sp.scale_key.startswith(("model.", "lm_head.")) else sp.scale_key)
+                    )
+                    if sp.scale_key
+                    else None
+                ),
+                global_scale_key=sp.global_scale_key,
+                global_scale_mode=sp.global_scale_mode,
+                block_n=sp.block_n,
+                block_k=sp.block_k,
+                weight_shape=sp.weight_shape,
+                scale_shape=sp.scale_shape,
+                scale_dtype=sp.scale_dtype,
+                activation_scale_keys=sp.activation_scale_keys,
+                is_stacked_moe=sp.is_stacked_moe,
+            )
+        profile.modules = remapped_vlm_mods
+        n_experts = int(model.config.text_config.num_experts)
+        mtp_layers = (
+            int(model.config.text_config.num_nextn_predict_layers or 0)
+            if getattr(model.language_model, "mtp", None) is not None
+            else 0
+        )
+        max_layer = int(model.config.text_config.num_hidden_layers) + mtp_layers
+        protected_suffixes = (
+            ".weight_scale_inv",
+            ".weight_scale",
+            ".scale_inv",
+            ".weight_scale_2",
+            ".weight_global_scale",
+            ".weight_packed",
+            ".input_scale",
+            ".input_global_scale",
+            ".activation_scale",
+            ".k_scale",
+            ".v_scale",
+            ".q_scale",
+            ".kv_scale",
+        )
+        # Map weight_key/scale_key -> spec so non-expert FP8 pairs split across shards wait for both halves
+        pair_partner: dict[str, str] = {}
+        for sp in profile.modules.values():
+            if sp.weight_key and sp.scale_key and ".mlp.experts." not in sp.module_path:
+                pair_partner[sp.weight_key] = sp.scale_key
+                pair_partner[sp.scale_key] = sp.weight_key
+        pending_pairs: dict[str, mx.array] = {}
+        expert_buf: dict[tuple[str, str], dict[int, dict[str, mx.array]]] = {}
+        for shard in shard_paths:
+            raw = mx.load(str(shard))
+            base_only: dict[str, mx.array] = {}
+            preserved: dict[str, mx.array] = {}
+            for k, v in raw.items():
+                if k.startswith("model.layers."):
+                    try:
+                        if int(k.split(".", 3)[2]) >= max_layer:
+                            continue
+                    except (IndexError, ValueError):
+                        pass
+                if ".mlp.experts." in k:
+                    lhs, rhs = k.split(".mlp.experts.", 1)
+                    parts = rhs.split(".")
+                    if len(parts) == 3:
+                        eid, proj, field = int(parts[0]), parts[1], parts[2]
+                        expert_buf.setdefault((lhs, proj), {}).setdefault(eid, {})[field] = v
+                        continue
+                if k.endswith(protected_suffixes):
+                    nk = (
+                        "vision_tower." + k[len("model.visual.") :]
+                        if k.startswith("model.visual.")
+                        else ("language_model." + k if k.startswith(("model.", "lm_head.")) else k)
+                    )
+                    preserved[nk] = v
+                else:
+                    base_only[k] = v
+            del raw
+
+            chunk_weights = model.sanitize(base_only) if base_only else {}
+            del base_only
+            chunk_weights.update(preserved)
+            del preserved
+            if pending_pairs:
+                chunk_weights.update(pending_pairs)
+                pending_pairs.clear()
+            for pk in list(chunk_weights.keys()):
+                partner = pair_partner.get(pk)
+                if partner and partner not in chunk_weights:
+                    pending_pairs[pk] = chunk_weights.pop(pk)
+
+            # Move any complete 256-expert groups into chunk_weights for immediate stacking
+            ready_groups = [
+                gkey
+                for gkey, per_exp in expert_buf.items()
+                if len(per_exp) == n_experts
+                and all(
+                    any(wf in d for wf in ("weight", "weight_packed"))
+                    and any(sf in d for sf in ("weight_scale_inv", "weight_scale", "scale_inv", "scales"))
+                    for d in per_exp.values()
+                )
+            ]
+            for lhs, proj in ready_groups:
+                per_exp = expert_buf.pop((lhs, proj))
+                for eid, fields in per_exp.items():
+                    for fname, farr in fields.items():
+                        chunk_weights[f"language_model.{lhs}.mlp.experts.{eid}.{proj}.{fname}"] = farr
+                del per_exp
+
+            if chunk_weights:
+                chunk_weights = apply_universal_fp8_weights(model, chunk_weights, profile)
+                items = list(chunk_weights.items())
+                chunk_weights.clear()
+                if items:
+                    mx.eval(*(v for _, v in items))
+                    model.load_weights(items, strict=False)
+                del items
+            _gc.collect()
+            mx.clear_cache()
+
+        finalize_fp8_modules(model)
+        mx.eval(model.parameters())
+        mx.clear_cache()
+        model.eval()
+        from .jang_loader import _build_bailing_moe_v3_vl_processor
+
+        processor = _build_bailing_moe_v3_vl_processor(root, model=model)
+        return model, processor, config
+
     weights: dict[str, mx.array] = {}
     for shard in shard_paths:
         weights.update(mx.load(str(shard)))
@@ -724,6 +911,59 @@ def load_universal_fp8_vlm(
         )
         preserved = {k: v for k, v in weights.items() if k.endswith(protected_suffixes)}
         base_only = {k: v for k, v in weights.items() if not k.endswith(protected_suffixes)}
+        if str(clean_cfg.get("model_type", "")).lower() == "bailing_moe_v3_vl":
+            # Keep `.mlp.experts.*` intact (both `.weight` and `.weight_scale_inv` / `.weight_packed`)
+            # for `_stack_unfused_moe_experts` so `model.sanitize` doesn't split pairs across dicts!
+            for ek in [k for k in base_only if ".mlp.experts." in k]:
+                preserved[ek] = base_only.pop(ek)
+            remapped_preserved: dict[str, mx.array] = {}
+            for pk, pv in preserved.items():
+                if pk.startswith("model.visual."):
+                    remapped_preserved["vision_tower." + pk[len("model.visual.") :]] = pv
+                elif pk.startswith(("model.", "lm_head.")):
+                    remapped_preserved["language_model." + pk] = pv
+                else:
+                    remapped_preserved[pk] = pv
+            preserved = remapped_preserved
+            remapped_vlm_mods: dict[str, ModuleQuantSpec] = {}
+            for mp, sp in profile.modules.items():
+                if ".mlp.experts." in mp:
+                    remapped_vlm_mods[mp] = sp
+                    continue
+                nmp = (
+                    "vision_tower." + mp[len("model.visual.") :]
+                    if mp.startswith("model.visual.")
+                    else ("language_model." + mp if mp.startswith(("model.", "lm_head.")) else mp)
+                )
+                remapped_vlm_mods[nmp] = ModuleQuantSpec(
+                    module_path=nmp,
+                    scheme=sp.scheme,
+                    encoding=sp.encoding,
+                    weight_key=(
+                        "vision_tower." + sp.weight_key[len("model.visual.") :]
+                        if sp.weight_key.startswith("model.visual.")
+                        else ("language_model." + sp.weight_key if sp.weight_key.startswith(("model.", "lm_head.")) else sp.weight_key)
+                    ),
+                    scale_key=(
+                        (
+                            "vision_tower." + sp.scale_key[len("model.visual.") :]
+                            if sp.scale_key.startswith("model.visual.")
+                            else ("language_model." + sp.scale_key if sp.scale_key.startswith(("model.", "lm_head.")) else sp.scale_key)
+                        )
+                        if sp.scale_key
+                        else None
+                    ),
+                    global_scale_key=sp.global_scale_key,
+                    global_scale_mode=sp.global_scale_mode,
+                    block_n=sp.block_n,
+                    block_k=sp.block_k,
+                    weight_shape=sp.weight_shape,
+                    scale_shape=sp.scale_shape,
+                    scale_dtype=sp.scale_dtype,
+                    activation_scale_keys=sp.activation_scale_keys,
+                    is_stacked_moe=sp.is_stacked_moe,
+                )
+            profile.modules = remapped_vlm_mods
         try:
             sanitized = model.sanitize(base_only)
             sanitized.update(preserved)
@@ -731,11 +971,24 @@ def load_universal_fp8_vlm(
         except Exception as exc:
             logger.debug("Skipping model.sanitize on universal FP8 VLM load (%s); using raw weights", exc)
 
+    import gc as _gc
+
     weights = apply_universal_fp8_weights(model, weights, profile)
-    model.load_weights(list(weights.items()), strict=strict)
+    _items = list(weights.items())
+    weights.clear()
+    model.load_weights(_items, strict=strict)
+    del _items
+    _gc.collect()
+    mx.clear_cache()
     finalize_fp8_modules(model)
     mx.eval(model.parameters())
+    mx.clear_cache()
     model.eval()
 
-    processor = load_processor(root)
+    if str(clean_cfg.get("model_type", "")).lower() == "bailing_moe_v3_vl":
+        from .jang_loader import _build_bailing_moe_v3_vl_processor
+
+        processor = _build_bailing_moe_v3_vl_processor(root, model=model)
+    else:
+        processor = load_processor(root)
     return model, processor, config

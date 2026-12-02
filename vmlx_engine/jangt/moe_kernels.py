@@ -481,7 +481,7 @@ def pad_rows(U: dict, align_words: int) -> dict:
 # The variant's compile-time parameter ("alpha" in every signature) is act_param(act, alpha): 0.0 for "silu", the float
 # alpha for "oai", the float pair (cg, cu) for "inkling". "silu" generates exactly the source (and kernel names) these
 # kernels had before the variants existed.
-ACTS = ("silu", "oai", "inkling")
+ACTS = ("silu", "oai", "inkling", "bailing")
 
 
 def check_act(act: str) -> str:
@@ -491,7 +491,7 @@ def check_act(act: str) -> str:
 
 
 def act_param(act: str, alpha=0.0):
-    """The normalized (hashable) compile-time parameter of a variant: 0.0 (silu), float alpha (oai), (cg, cu) (inkling).
+    """The normalized (hashable) compile-time parameter of a variant: 0.0 (silu/bailing), float alpha (oai), (cg, cu) (inkling).
     Fails closed on an inkling parameter that is not two finite positive caps."""
     if check_act(act) == "oai":
         return float(alpha)
@@ -516,46 +516,62 @@ def _f32_hex(v: float) -> str:
     return format(int(np.array(v, np.float32).view(np.uint32)), "x")
 
 
-def act_clamp_metal(limit: float, g: str = "g", u: str = "u") -> str:
-    """Metal statements clamping g / u in place (empty when limit <= 0)."""
+def act_clamp_metal(limit: float, g: str = "g", u: str = "u", act: str = "silu") -> str:
+    """Metal statements clamping g / u in place (empty when limit <= 0).
+    For 'bailing' (BailingMoeV3), gate is clamped AFTER SiLU while up is clamped in [-limit, limit]."""
     if not limit > 0:
         return ""
+    if check_act(act) == "bailing":
+        return f" {u} = metal::clamp({u}, {-float(limit)}f, {float(limit)}f);"
     return f" {g} = metal::min({g}, {float(limit)}f); {u} = metal::clamp({u}, {-float(limit)}f, {float(limit)}f);"
 
 
-def act_value_metal(act: str, alpha=0.0, g: str = "g", u: str = "u") -> str:
+def act_value_metal(act: str, alpha=0.0, g: str = "g", u: str = "u", limit: float = 0.0) -> str:
     """Metal float expression h(g, u) of the (already clamped) pre-activations."""
-    if check_act(act) == "oai":
+    variant = check_act(act)
+    if variant == "oai":
         return f"({g} / (1.0f + metal::fast::exp(-({f32_literal(alpha)} * {g})))) * ({u} + 1.0f)"
-    if act == "inkling":
+    if variant == "inkling":
         # precise tanh / exp, caps by their float32 bit patterns (vmlx-swift JANGTActivation.inkling, the same source)
         gc, uc = (f32_literal(c) for c in act_param(act, alpha))
         return (f"((metal::precise::tanh({g} / {gc}) * {gc}) * (1.0f / (1.0f + metal::precise::exp(-{g})))"
                 f" * (metal::precise::tanh({u} / {uc}) * {uc}))")
+    if variant == "bailing" and limit > 0:
+        return f"metal::min(({g} / (1.0f + metal::fast::exp(-{g}))), {float(limit)}f) * {u}"
     return f"({g} / (1.0f + metal::fast::exp(-{g}))) * {u}"
 
 
 def act_tag(act: str, limit: float, alpha=0.0) -> str:
     """Kernel-name suffix of an activation: '' (plain SiLU) and '_lim10p0' (clamped SiLU) as before; '_oai1p702_lim7p0';
-    '_ink<cg bits>_<cu bits>' (hex float32 bit patterns). Every generated source variant needs its own name: MLX caches
-    compiled kernels by name."""
+    '_ink<cg bits>_<cu bits>' (hex float32 bit patterns); '_bailing_lim4p0'. Every generated source variant needs its
+    own name: MLX caches compiled kernels by name."""
     lim = "" if not limit > 0 else f"_lim{str(float(limit)).replace('.', 'p')}"
-    if check_act(act) == "oai":
+    variant = check_act(act)
+    if variant == "oai":
         return f"_oai{str(float(alpha)).replace('.', 'p').replace('-', 'm')}{lim}"
-    if act == "inkling":
+    if variant == "inkling":
         gc, uc = act_param(act, alpha)
         return f"_ink{_f32_hex(gc)}_{_f32_hex(uc)}{lim}"
+    if variant == "bailing":
+        return f"_bailing{lim}" if lim else "_bailing"
     return lim
 
 
 def act_mlx(g: mx.array, u: mx.array, act: str = "silu", limit: float = 0.0, alpha=0.0) -> mx.array:
     """The same activation in MLX ops (unfused fallbacks and references); computes in the inputs' dtype."""
+    variant = check_act(act)
+    if variant == "bailing":
+        sg = g * mx.sigmoid(g)
+        if limit > 0:
+            sg = mx.minimum(sg, limit)
+            u = mx.clip(u, -limit, limit)
+        return sg * u
     if limit > 0:
         g = mx.minimum(g, limit)
         u = mx.clip(u, -limit, limit)
-    if check_act(act) == "oai":
+    if variant == "oai":
         return g * mx.sigmoid(alpha * g) * (u + 1)
-    if act == "inkling":
+    if variant == "inkling":
         gc, uc = act_param(act, alpha)
         return mx.tanh(g / gc) * gc * mx.sigmoid(g) * (mx.tanh(u / uc) * uc)
     return g * mx.sigmoid(g) * u
@@ -639,8 +655,8 @@ def _gu_v3(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str, 
     mu, isd = VL.code_stats(L, K); PL, adv, _ = _lane_geom(K, L)
     # SwiGLU variant (act_value_metal): plain / clamped SiLU (GLM-5.3: silu(min(g, L)) * clip(u, -L, L), the JANGH tq_act
     # rule; limit 0 = plain SwiGLU, N0.5) or SwiGLU-OAI (MiniMax-M3) or ERNIE/Inkling SiTU ("inkling").
-    clamp = act_clamp_metal(limit)
-    hval = act_value_metal(act, alpha)
+    clamp = act_clamp_metal(limit, act=act)
+    hval = act_value_metal(act, alpha, limit=limit)
     ins = ["xr", "x", "idx", "kslots", "wg", "sg", "wu", "su_"] + (["ocol", "woutg", "woutu"] if n_out else [])
     lim = act_tag(act, limit, alpha)
     from vmlx_engine.jangh.kernels import swap_grid_yz

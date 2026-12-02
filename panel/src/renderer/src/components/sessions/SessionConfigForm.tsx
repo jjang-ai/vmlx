@@ -1923,7 +1923,8 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'glm47', label: 'GLM / GPT-OSS — GLM-4 / GLM-4.7 / GLM-Z1', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
+    value: 'glm47', label: 'GLM / Ling-3.2 / GPT-OSS — GLM-4 / GLM-4.7 / Ling-3.2-Air', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
+      'Ling-3.2-Air (bailing_moe_v3_vl — JANGHT2.5 / MXFP4 / FP8 / BF16)',
       'GLM-4 (9B)', 'GLM-4.7 (9B)', 'GLM-4.7 Flash (9B MoE)', 'GLM-Z1 (32B)', 'GPT-OSS-20B/120B',
     ]
   },
@@ -2010,7 +2011,8 @@ const REASONING_PARSER_OPTIONS: ParserOption[] = [
   { value: 'auto', label: 'Auto-detect (recommended)' },
   { value: '', label: 'None (disable reasoning extraction)' },
   {
-    value: 'qwen3', label: 'Qwen3 — Qwen / QwQ / StepFun', format: '<think>...reasoning...</think>content  (strict: both tags required)', models: [
+    value: 'qwen3', label: 'Qwen3 / Ling-3.2 — Qwen / QwQ / Ling-3.2 / StepFun', format: '<think>...reasoning...</think>content  (strict: both tags required)', models: [
+      'Ling-3.2-Air (bailing_moe_v3_vl, vision+video+reasoning)',
       'Qwen3.5-VL (0.8B\u2013122B MoE, vision+reasoning)', 'Qwen3 (0.6B\u2013235B, all sizes)',
       'Qwen3-Coder (all sizes)', 'Qwen3-MoE (22B/57B)', 'QwQ-32B',
       'StepFun Step-3.7 Flash JANG/VL', 'StepFun Step-3.5 Flash (8B MoE)', 'StepFun Step-3.5', 'StepFun Step-1V (vision)',

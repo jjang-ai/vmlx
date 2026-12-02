@@ -412,15 +412,20 @@ def _validate_glm5_typed_state(
     schema that can drift.
     """
 
-    if class_name not in {"Glm5KDACache", "Glm5MLACache"}:
+    if class_name not in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
         return False, f"{label}: unsupported GLM typed class {class_name!r}"
     try:
-        from .models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
+        if class_name == "Ling32KDACache":
+            from .models.bailing_moe_v3_vl.language import Ling32KDACache
 
-        cache_class = {
-            "Glm5KDACache": Glm5KDACache,
-            "Glm5MLACache": Glm5MLACache,
-        }[class_name]
+            cache_class = Ling32KDACache
+        else:
+            from .models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
+
+            cache_class = {
+                "Glm5KDACache": Glm5KDACache,
+                "Glm5MLACache": Glm5MLACache,
+            }[class_name]
         cache_class.from_state(state, meta)
     except (TypeError, ValueError) as exc:
         return False, f"{label}: {exc}"
@@ -1443,7 +1448,7 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
                 HyV4LayerCache.from_state(state, meta)
             except (TypeError, ValueError) as exc:
                 return False, f"layer {layer_idx}.meta: {exc}", total
-        elif cls_name in {"Glm5KDACache", "Glm5MLACache"}:
+        elif cls_name in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
             ok, reason = _validate_glm5_typed_state(
                 cls_name,
                 state,
@@ -1530,7 +1535,7 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
         total += nb
         meta = getattr(layer_cache, "meta_state", None)
         cls_name = type(layer_cache).__name__
-        if cls_name in {"Glm5KDACache", "Glm5MLACache"}:
+        if cls_name in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
             ok, reason = _validate_glm5_typed_state(
                 cls_name,
                 getattr(layer_cache, "state", None),

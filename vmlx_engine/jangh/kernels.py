@@ -306,7 +306,23 @@ def _act_metal_and_tag(act: str, alpha) -> tuple[str, str]:
 @functools.lru_cache(maxsize=None)
 def _nax_header(act: str = "silu", alpha=0.0) -> str:
     impl = _NAX_IMPL
-    if act != "silu":
+    if act == "bailing":
+        old_fn = (
+            "METAL_FUNC float tq_act(float g, float u, float lim) {\n"
+            "  if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return (g / (1.0f + metal::fast::exp(-g))) * u;\n"
+            "}"
+        )
+        new_fn = (
+            "METAL_FUNC float tq_act(float g, float u, float lim) {\n"
+            "  float sg = g / (1.0f + metal::fast::exp(-g));\n"
+            "  if (lim > 0.0f) { sg = metal::min(sg, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return sg * u;\n"
+            "}"
+        )
+        assert impl.count(old_fn) == 1, "tq_act bailing anchor"
+        impl = impl.replace(old_fn, new_fn, 1)
+    elif act != "silu":
         expr, _ = _act_metal_and_tag(act, alpha)
         impl = impl.replace("return (g / (1.0f + metal::fast::exp(-g))) * u;", f"return {expr};", 1)
     return (_mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"])
@@ -869,8 +885,8 @@ def _qmv_kernel_mode(bits: int, fused: bool, xname: str, mode: str, rotate: bool
       {UNROLL} for (uint r = 0; r < {RPS}u; r++) {{
         if (row0 + r < N) {{
           float g = g_sh[r], u = val[r];
-          if (L > 0.0f) {{ g = metal::min(g, L); u = metal::clamp(u, -L, L); }}
-          out[(size_t)disp * N + row0 + r] = {act_expr};
+          {"if (L > 0.0f) { u = metal::clamp(u, -L, L); } float sg_val = g / (1.0f + metal::fast::exp(-g)); if (L > 0.0f) { sg_val = metal::min(sg_val, L); } float h_out = sg_val * u;" if act == "bailing" else f"if (L > 0.0f) {{ g = metal::min(g, L); u = metal::clamp(u, -L, L); }} float h_out = {act_expr};"}
+          out[(size_t)disp * N + row0 + r] = h_out;
         }}
       }}
     }}

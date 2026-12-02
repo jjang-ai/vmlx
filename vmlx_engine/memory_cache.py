@@ -581,7 +581,7 @@ class MemoryAwarePrefixCache:
             _CacheList = ()
 
         def _safe(layer) -> bool:
-            if type(layer).__name__ in {"Glm5KDACache", "Glm5MLACache"}:
+            if type(layer).__name__ in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
                 return True
             # DeepSeek-V4.1: _truncate_cache copies the whole layer list as one unit (shared sequence
             # state) at the stored boundary, so the hit never aliases the stored entry.
@@ -896,6 +896,26 @@ class MemoryAwarePrefixCache:
 
         truncated = []
         for layer_cache in cache:
+            if type(layer_cache).__name__ == "Ling32KDACache":
+                if not allow_cumulative_clone:
+                    return None
+                try:
+                    from .models.bailing_moe_v3_vl.language import (
+                        clone_ling32_layer_cache,
+                    )
+
+                    cloned = clone_ling32_layer_cache(
+                        layer_cache,
+                        copy_fn=lambda value: mx.contiguous(mx.array(value)),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Ling32KDACache clone failed (%s); forcing miss",
+                        exc,
+                    )
+                    return None
+                truncated.append(cloned)
+                continue
             if type(layer_cache).__name__ in {
                 "Glm5KDACache",
                 "Glm5MLACache",

@@ -91,13 +91,17 @@ _ENV_NAMESPACE = "VMLX_SSM_DISK_CACHE_NAMESPACE"
 _DEFAULT_BUDGET_GB = 10.0
 _RECORD_VERSION = 3
 _RECORD_ID_METADATA_KEY = "vmlx_ssm_record_id"
-_GLM5_NATIVE_CLASSES = frozenset({"Glm5KDACache", "Glm5MLACache"})
+_GLM5_NATIVE_CLASSES = frozenset({"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"})
 
 
 def _glm5_native_class(name: str):
     """Resolve only engine-owned typed classes, never a serialized import."""
     if name not in _GLM5_NATIVE_CLASSES:
         raise ValueError("unknown GLM native cache class")
+    if name == "Ling32KDACache":
+        from ..models.bailing_moe_v3_vl.language import Ling32KDACache
+
+        return Ling32KDACache
     from ..models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
 
     return {"Glm5KDACache": Glm5KDACache, "Glm5MLACache": Glm5MLACache}[name]
@@ -1107,6 +1111,12 @@ class SSMCompanionDiskStore:
             "on",
         }:
             return []
+        with self._write_condition:
+            _has_pending_writes = bool(
+                self._pending_write_jobs > 0 or self._write_inflight > 0
+            )
+        if _has_pending_writes:
+            self.wait_for_pending(timeout=5.0)
         with self._lock:
             guard = (
                 self._global_budget.mutation_guard()

@@ -177,6 +177,14 @@ export function SetupScreen({ onReady }: SetupScreenProps) {
                   >
                     {t('setup.installEngine')}
                   </button>
+                  <button
+                    type="button"
+                    data-vmlx-control="setup-skip-remote"
+                    onClick={onReady}
+                    className="px-4 py-2.5 text-sm border border-border rounded hover:bg-accent"
+                  >
+                    Use Remote Server
+                  </button>
                   {installError && (
                     <button
                       onClick={checkAndProceed}
@@ -207,12 +215,20 @@ export function SetupScreen({ onReady }: SetupScreenProps) {
                 </p>
               </div>
             </div>
-            <div className="flex justify-center">
+            <div className="flex justify-center gap-3">
               <button
                 onClick={checkAndProceed}
                 className="px-6 py-2.5 bg-primary text-primary-foreground rounded hover:bg-primary/90 font-medium"
               >
                 {t('setup.checkAgain')}
+              </button>
+              <button
+                type="button"
+                data-vmlx-control="setup-skip-remote"
+                onClick={onReady}
+                className="px-4 py-2.5 text-sm border border-border rounded hover:bg-accent"
+              >
+                Use Remote Server
               </button>
             </div>
           </div>

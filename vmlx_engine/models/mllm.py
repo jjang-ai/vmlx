@@ -95,6 +95,10 @@ def _register_local_mlx_vlm_runtime_if_needed(model_path: str | Path) -> str | N
         from .inkling2.loader import register_inkling2_runtime
 
         register_inkling2_runtime()
+    if model_type == "bailing_moe_v3_vl":
+        from .bailing_moe_v3_vl.register import register_bailing_moe_v3_vl_runtime
+
+        register_bailing_moe_v3_vl_runtime()
     return model_type
 
 
@@ -5118,6 +5122,27 @@ class MLXMultimodalLM:
             except Exception as _fp8_vlm_err:
                 logger.debug("MLLM FP8/mixed detection skipped: %s", _fp8_vlm_err)
                 _fp8_vlm_profile = None
+
+            if (
+                resolved_model_type == "bailing_moe_v3_vl"
+                and (
+                    _fp8_vlm_profile is None
+                    or (
+                        not _fp8_vlm_profile.has_fp8_attention_kv
+                        and "fp8" not in str(_fp8_vlm_profile.weight_scheme or "").lower()
+                    )
+                )
+            ):
+                from .bailing_moe_v3_vl.vlm import load_bailing_moe_v3_vl_sharded
+                from ..utils.jang_loader import _build_bailing_moe_v3_vl_processor
+
+                self.model, self.config = load_bailing_moe_v3_vl_sharded(resolved_name)
+                self.processor = _build_bailing_moe_v3_vl_processor(
+                    Path(resolved_name), model=self.model
+                )
+                _finalize_loaded_model()
+                logger.info("BailingMoeV3-VL native sharded MLLM loaded: %s", self.model_name)
+                return
 
             if _fp8_vlm_profile is not None and _fp8_vlm_profile.needs_universal_fp8_loader:
                 from ..utils.fp8_loader import load_universal_fp8_vlm

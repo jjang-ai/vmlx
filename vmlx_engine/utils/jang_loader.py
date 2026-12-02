@@ -850,11 +850,15 @@ def _vlm_quant_module_path_candidates(module_path: str, model_type: str = "") ->
     if module_path.endswith("lm_head") or "language_model.lm_head" in module_path:
         candidates.add("lm_head")
 
-    if str(model_type or "").lower() in {"glm5_next", "inkling2_loop"}:
+    if str(model_type or "").lower() in {"glm5_next", "inkling2_loop", "bailing_moe_v3_vl"}:
         if module_path.startswith("language_model.model."):
             candidates.add(
                 module_path.replace("language_model.model.", "model.", 1)
             )
+    if str(model_type or "").lower() == "bailing_moe_v3_vl":
+        if module_path.startswith("vision_tower."):
+            candidates.add(module_path.replace("vision_tower.", "model.visual.", 1))
+            candidates.add(module_path.replace("vision_tower.", "visual.", 1))
     if str(model_type or "").lower() == "glm5_next":
         if module_path.startswith("language_model.mtp."):
             candidates.add(
@@ -1564,6 +1568,24 @@ def _build_dots3_note_vlm_processor(path: Path, eos_token_id=None, model=None):
     return processor
 
 
+def _build_bailing_moe_v3_vl_processor(path: Path, eos_token_id=None, model=None):
+    """Build BailingMM2Processor (`bailing_moe_v3_vl`) without torch/torchvision or remote code."""
+    from ..models.bailing_moe_v3_vl.processing import BailingMM2Processor
+    from ..models.bailing_moe_v3_vl.register import register_bailing_moe_v3_vl_runtime
+
+    register_bailing_moe_v3_vl_runtime()
+    if eos_token_id is None and model is not None:
+        eos_ids = _resolve_vlm_processor_eos_token_ids(path, model)
+        eos_token_id = (
+            eos_ids
+            if len(eos_ids) > 1
+            else (eos_ids[0] if eos_ids else getattr(getattr(model, "config", None), "eos_token_id", None))
+        )
+    processor = BailingMM2Processor.from_local_bundle(path, eos_token_id=eos_token_id)
+    _attach_vlm_detokenizer_and_stopping(processor, path, eos_token_id=eos_token_id)
+    return processor
+
+
 def _load_jang_vlm_processor(path: Path, model):
     """Load a VLM processor while preserving local model-family overrides."""
     from mlx_vlm.utils import load_image_processor, load_processor
@@ -1589,6 +1611,11 @@ def _load_jang_vlm_processor(path: Path, model):
 
     if model_type == "dots3_note":
         return _build_dots3_note_vlm_processor(
+            processor_path, eos_token_id=eos_token_id, model=model
+        )
+
+    if model_type == "bailing_moe_v3_vl":
+        return _build_bailing_moe_v3_vl_processor(
             processor_path, eos_token_id=eos_token_id, model=model
         )
 
@@ -2135,7 +2162,21 @@ def _ensure_jang_family_runtime_supported(path: Path, config: dict | None) -> No
                 exc,
             )
 
-    if "bailing_hybrid" in model_types:
+    if "bailing_moe_v3_vl" in model_types:
+        try:
+            from vmlx_engine.models.bailing_moe_v3_vl.register import (
+                register_bailing_moe_v3_vl_runtime,
+            )
+
+            register_bailing_moe_v3_vl_runtime()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Ling-3.2-Air (bailing_moe_v3_vl) bundle at {path} requires the "
+                f"vendored vmlx_engine/models/bailing_moe_v3_vl runtime, but "
+                f"registration failed: {exc}"
+            ) from exc
+
+    elif "bailing_hybrid" in model_types:
         try:
             _import_required_jang_runtime(
                 "mlx_lm.models.bailing_hybrid",

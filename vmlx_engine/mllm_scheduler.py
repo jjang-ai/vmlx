@@ -304,6 +304,26 @@ def _hybrid_prefix_promotion_enabled() -> bool:
     )
 
 
+def _terminal_wait_ssd_cache_enabled() -> bool:
+    """Persist completed assistant/tool-call generation-end KV + SSM state to
+    SSD during client terminal/tool execution waits (ON by default).
+
+    When a turn emits a tool call (or assistant reply), the terminal SSE chunk
+    is dispatched immediately so the client begins running its tool/terminal
+    command at once, while ``_cleanup_finished_after_terminal_dispatch`` writes
+    the exact ``prompt + assistant`` KV blocks and hybrid SSM checkpoint(s) to
+    SSD with zero retained RAM overhead. Set ``VMLX_TERMINAL_WAIT_SSD_CACHE=0``
+    to disable.
+    """
+    for name in ("VMLX_TERMINAL_WAIT_SSD_CACHE", "VMLINUX_TERMINAL_WAIT_SSD_CACHE"):
+        value = os.environ.get(name, "").strip()
+        if value in _PROMOTION_DISABLE_VALUES:
+            return False
+        if value in _PROMOTION_ENABLE_VALUES:
+            return True
+    return True
+
+
 def _mllm_scheduler_trace_enabled() -> bool:
     return os.environ.get("VMLINUX_MLLM_SCHEDULER_TRACE", "").lower() in {
         "1",
@@ -3180,6 +3200,9 @@ class MLLMScheduler:
                 request = self.requests.pop(request_id, None)
                 if request is not None:
                     request._extracted_cache = None
+                    request._generation_end_cache = None
+                    request._generation_end_tokens = None
+                    request._last_block_aligned_ssm = None
                 self.request_id_to_uid.pop(request_id, None)
                 if uid is not None:
                     self.uid_to_request_id.pop(uid, None)
@@ -3573,6 +3596,15 @@ class MLLMScheduler:
                         getattr(finish_response, "clean_store_token_ids", None)
                         or getattr(finish_response, "prompt_token_ids", [])
                     )
+                    request._generation_end_cache = getattr(
+                        finish_response, "generation_end_cache", None
+                    )
+                    request._generation_end_tokens = getattr(
+                        finish_response, "generation_end_token_ids", None
+                    )
+                    request._last_block_aligned_ssm = getattr(
+                        finish_response, "last_block_aligned_ssm", None
+                    )
                 else:
                     logger.info(
                         "VLM finish response for %s had no prompt_cache "
@@ -3814,6 +3846,7 @@ class MLLMScheduler:
             finish_reason = response.finish_reason
             if string_stop_truncate >= 0:
                 finish_reason = "stop"
+                request._string_stop_truncated = True
 
             # Check if finished
             if finish_reason is not None:
@@ -3823,6 +3856,16 @@ class MLLMScheduler:
                         getattr(response, "clean_store_token_ids", None)
                         or getattr(response, "prompt_token_ids", [])
                     )
+                    if string_stop_truncate < 0:
+                        request._generation_end_cache = getattr(
+                            response, "generation_end_cache", None
+                        )
+                        request._generation_end_tokens = getattr(
+                            response, "generation_end_token_ids", None
+                        )
+                        request._last_block_aligned_ssm = getattr(
+                            response, "last_block_aligned_ssm", None
+                        )
                 else:
                     logger.info(
                         "VLM finish response for %s had no prompt_cache "
@@ -4073,6 +4116,225 @@ class MLLMScheduler:
             except Exception:
                 pass
 
+    def _prepare_terminal_wait_generation_end_payload(
+        self,
+        request_id: str,
+        request: Any,
+        *,
+        truncated_len: int,
+        media_context: bool,
+        media_cache_allowed: bool,
+        uses_zaya_cache: bool,
+        uses_mixed_attention_cache: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Snapshot exact generation-end KV views + hybrid SSM states BEFORE
+        prompt-boundary truncation mutates the live finish cache."""
+        if (
+            not _terminal_wait_ssd_cache_enabled()
+            or self.block_aware_cache is None
+            or request is None
+            or getattr(request, "_bypass_prefix_cache", False)
+            or getattr(request, "_string_stop_truncated", False)
+            or uses_zaya_cache
+            or uses_mixed_attention_cache
+            or (media_context and not media_cache_allowed)
+            or int(getattr(self, "_kv_cache_bits", 0) or 0) > 0
+        ):
+            return None
+        gen_raw = getattr(request, "_generation_end_cache", None)
+        gen_tokens = list(getattr(request, "_generation_end_tokens", None) or [])
+        if gen_raw is None or not gen_tokens:
+            return None
+        if callable(gen_raw):
+            try:
+                gen_raw = gen_raw()
+            except Exception:
+                return None
+        if not isinstance(gen_raw, (list, tuple)) or not gen_raw:
+            return None
+        try:
+            from copy import deepcopy
+            from mlx_lm.models.cache import KVCache
+        except ImportError:
+            return None
+
+        is_hybrid = bool(getattr(self, "_is_hybrid", False))
+        kv_positions = (
+            set(getattr(self.batch_generator, "_hybrid_kv_positions", None) or [])
+            if is_hybrid
+            else set(range(len(gen_raw)))
+        )
+        if is_hybrid and not kv_positions:
+            return None
+
+        offsets: Set[int] = set()
+        for idx, layer in enumerate(gen_raw):
+            if idx in kv_positions:
+                cls_name = type(layer).__name__
+                if cls_name not in ("KVCache", "Fp8KVCache"):
+                    return None
+                offsets.add(int(getattr(layer, "offset", -1)))
+        if len(offsets) != 1:
+            return None
+        pos = next(iter(offsets))
+        if not (max(0, int(truncated_len)) < pos <= len(gen_tokens)):
+            return None
+
+        gen_views: List[Any] = []
+        ssm_layers: List[Any] = []
+        to_eval: List[Any] = []
+        for idx, layer in enumerate(gen_raw):
+            if idx in kv_positions:
+                keys = getattr(layer, "keys", None)
+                values = getattr(layer, "values", None)
+                if keys is None or values is None or int(keys.shape[2]) < pos:
+                    return None
+                if type(layer) is KVCache:
+                    view = KVCache()
+                    view.keys = keys[..., :pos, :]
+                    view.values = values[..., :pos, :]
+                    view.offset = pos
+                    gen_views.append(view)
+                else:
+                    # Fp8KVCache slice view
+                    view = deepcopy(layer)
+                    view.keys = keys[..., :pos, :]
+                    view.values = values[..., :pos, :]
+                    view.offset = pos
+                    gen_views.append(view)
+            else:
+                if hasattr(layer, "cache") and isinstance(layer.cache, list):
+                    cloned = deepcopy(layer)
+                    cloned.cache = [
+                        mx.contiguous(arr) if arr is not None else None
+                        for arr in cloned.cache
+                    ]
+                    for arr in cloned.cache:
+                        if arr is not None:
+                            to_eval.append(arr)
+                    gen_views.append(cloned)
+                    ssm_layers.append(cloned)
+                else:
+                    return None
+        if to_eval:
+            mx.eval(*to_eval)
+        return {
+            "key_tokens": gen_tokens[:pos],
+            "pos": pos,
+            "gen_views": gen_views,
+            "ssm_layers": ssm_layers,
+            "aligned_ssm": getattr(request, "_last_block_aligned_ssm", None),
+        }
+
+    def _publish_terminal_wait_generation_end_payload(
+        self,
+        request_id: str,
+        request: Any,
+        payload: Optional[Dict[str, Any]],
+        *,
+        defer_post_fence_gc: bool = False,
+    ) -> None:
+        """Persist generation-end KV blocks + hybrid SSM companion checkpoints
+        to SSD and immediately release request refs so resident RAM stays 0."""
+        if payload is None or self.block_aware_cache is None:
+            return
+        gen_key: List[int] = payload["key_tokens"]
+        pos = int(payload["pos"])
+        gen_views: List[Any] = payload["gen_views"]
+        ssm_layers: List[Any] = payload["ssm_layers"]
+        aligned_ssm = payload.get("aligned_ssm")
+        extra_keys = getattr(request, "_cache_extra_keys", None)
+        is_hybrid = bool(getattr(self, "_is_hybrid", False))
+
+        if is_hybrid:
+            ssm_cache = getattr(self.batch_generator, "_ssm_state_cache", None)
+            if ssm_cache is None or not ssm_layers:
+                return
+            try:
+                if (
+                    isinstance(aligned_ssm, tuple)
+                    and len(aligned_ssm) == 2
+                    and 0 < int(aligned_ssm[0]) < pos
+                    and aligned_ssm[1]
+                ):
+                    aligned_pos = int(aligned_ssm[0])
+                    ssm_cache.store(
+                        gen_key[:aligned_pos],
+                        aligned_pos,
+                        aligned_ssm[1],
+                        is_complete=True,
+                        cache_extra_keys=extra_keys,
+                    )
+                ssm_cache.store(
+                    gen_key,
+                    pos,
+                    ssm_layers,
+                    is_complete=True,
+                    cache_extra_keys=extra_keys,
+                )
+            except Exception as ssm_exc:
+                logger.warning(
+                    "Terminal-wait SSM companion store failed for %s at %d tokens: %s",
+                    request_id,
+                    pos,
+                    ssm_exc,
+                )
+                return
+
+        gen_states = self._extract_cache_states(gen_views)
+        if not gen_states:
+            return
+        gen_cid = f"{request_id}:terminal-wait-gen-end"
+        store_kwargs: Dict[str, Any] = {
+            "cache_type": "assistant",
+            "cache_extra_keys": extra_keys,
+            "store_cumulative_state": not is_hybrid,
+        }
+        if defer_post_fence_gc:
+            store_kwargs["defer_post_fence_gc"] = True
+        gen_table = None
+        try:
+            gen_table = self.block_aware_cache.store_cache(
+                gen_cid,
+                gen_key,
+                gen_states,
+                **store_kwargs,
+            )
+            logger.info(
+                "Stored terminal-wait generation-end SSD cache for %s: "
+                "%d tokens (prompt+assistant), blocks=%s, hybrid_ssm=%s",
+                request_id,
+                pos,
+                len(getattr(gen_table, "block_ids", ()) or ()),
+                is_hybrid,
+            )
+        finally:
+            paged_entry = self.block_aware_cache._request_tables.pop(gen_cid, None)
+            for _d in self.block_aware_cache._entries_by_type.values():
+                _d.pop(gen_cid, None)
+            self.block_aware_cache._hit_credits.pop(gen_cid, None)
+            if self.paged_cache_manager is not None:
+                bt = (
+                    getattr(paged_entry, "block_table", None)
+                    if paged_entry is not None
+                    else gen_table
+                )
+                if bt is not None:
+                    self.paged_cache_manager.release_request_refs(bt)
+                self.paged_cache_manager.detach_request(gen_cid)
+            if (
+                bool(getattr(self.paged_cache_manager, "disk_only", False))
+                and getattr(self.block_aware_cache, "_write_behind_entries", None)
+            ):
+                try:
+                    self.block_aware_cache.settle_write_behind(wait=True)
+                except Exception as settle_exc:
+                    logger.debug(
+                        "Terminal-wait SSD write-behind settle skipped for %s: %s",
+                        request_id,
+                        settle_exc,
+                    )
+
     def _cleanup_finished(
         self, finished_ids: Set[str], *, _defer_post_fence_gc: bool = False
     ) -> None:
@@ -4194,6 +4456,9 @@ class MLLMScheduler:
                 )
                 if request is not None:
                     request._extracted_cache = None
+                    request._generation_end_cache = None
+                    request._generation_end_tokens = None
+                    request._last_block_aligned_ssm = None
             if trace_enabled:
                 logger.info(
                     "VMLINUX_MLLM_CLEANUP_STATE request_id=%s request_present=%s "
@@ -4312,6 +4577,17 @@ class MLLMScheduler:
                                     "clean prompt-boundary store",
                                     request_id,
                                 )
+                            _gen_end_payload = (
+                                self._prepare_terminal_wait_generation_end_payload(
+                                    request_id,
+                                    request,
+                                    truncated_len=len(truncated_tokens),
+                                    media_context=media_context,
+                                    media_cache_allowed=media_cache_allowed,
+                                    uses_zaya_cache=_uses_zaya_cache,
+                                    uses_mixed_attention_cache=_uses_mixed_attention_cache,
+                                )
+                            )
                             if truncated_tokens and cached_tokens >= len(truncated_tokens):
                                 logger.debug(
                                     "Skipping VLM paged cache store for %s: "
@@ -4882,6 +5158,16 @@ class MLLMScheduler:
                                                 else -1,
                                                 prompt_len,
                                             )
+                            if _gen_end_payload is not None:
+                                try:
+                                    self._publish_terminal_wait_generation_end_payload(
+                                        request_id,
+                                        request,
+                                        _gen_end_payload,
+                                        defer_post_fence_gc=_defer_post_fence_gc,
+                                    )
+                                finally:
+                                    _gen_end_payload = None
                         else:
                             _PERSIST.record(request_id, "skipped", "no prompt token ids")
                             logger.info(
@@ -4895,6 +5181,9 @@ class MLLMScheduler:
                     finally:
                         if request is not None:
                             request._extracted_cache = None
+                            request._generation_end_cache = None
+                            request._generation_end_tokens = None
+                            request._last_block_aligned_ssm = None
                 elif request is not None:
                     _PERSIST.record(request_id, "skipped", "no extracted prompt cache on finished request")
                     logger.info(

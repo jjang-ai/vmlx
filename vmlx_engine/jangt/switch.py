@@ -275,6 +275,11 @@ class JTMixedSwitchGLU(nn.Module):
             return self._native_gate_up(x2, idx2)
         if self.gu_fmt == "jangt":
             U = self._unit()
+            if not rot_out:
+                from vmlx_engine.jangt import fast_decode as FD
+
+                if FD.enabled(self) and FD.supported_gate_up(U, self.D, self.I):
+                    return FD.routed_gate_up(x2, idx2, U, self.limit, self.act, self.alpha)
             return MK.gather_gate_up_swiglu_v3(MK.rotate_rows(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32, limit=self.limit,
                                                rot_out=rot_out, slot_fastest=x2.shape[0] > 1, act=self.act, alpha=self.alpha)
         from vmlx_engine.jangh import kernels as K
@@ -299,7 +304,13 @@ class JTMixedSwitchGLU(nn.Module):
         d = self.down_proj
         # JANGT_DN_ROT_KERNEL=1: the JANGH down kernel rotates each lane pair's 32 inputs itself (one dispatch less);
         # read per call for in-process A/B
-        in_kernel = not h_rotated and os.environ.get("JANGT_DN_ROT_KERNEL", "0") == "1"
+        in_kernel = not h_rotated and (
+            os.environ.get("JANGT_DN_ROT_KERNEL", "") == "1"
+            or (
+                getattr(self, "_jangh_rot_in_down", False)
+                and os.environ.get("JANGT_DN_ROT_KERNEL", "1") != "0"
+            )
+        )
         hr = h if (h_rotated or in_kernel) else K.h32_rows(h, mx.float32)
         return K.gather_qmv_weighted_down(hr, d.tq2_packed, d.tq2_scales, d._cb, idx2.astype(mx.uint32), w2,
                                           d.bits, out_dtype, rotate=in_kernel, slot_fastest=idx2.shape[0] > 1)
@@ -518,8 +529,11 @@ def install_jangt(model: nn.Module, config: dict) -> int:
             if v.get("mode") not in ("jangt", "jangtq2"):
                 raise ValueError(f"jangt: unsupported mode {v} for {key}")
         E, I, D = sw.gate_proj.weight.shape
+        mod_limit = getattr(mod, "expert_swiglu_limit", None)
+        eff_limit = float(mod_limit) if mod_limit is not None else limit
+        eff_act = getattr(mod, "expert_swiglu_act", None) or act
         mod.switch_mlp = JTMixedSwitchGLU(D, I, E, ents["gate_proj"], ents["down_proj"],
-                                          int(n_out.get(f"{key}.gate_proj", 0)), int(n_out.get(f"{key}.down_proj", 0)), limit,
-                                          act, alpha)
+                                          int(n_out.get(f"{key}.gate_proj", 0)), int(n_out.get(f"{key}.down_proj", 0)), eff_limit,
+                                          eff_act, alpha)
         count += 1
     return count

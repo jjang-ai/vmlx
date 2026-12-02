@@ -2044,6 +2044,9 @@ class TestModelConfigComprehensiveChecks:
         # is a template-side closed-block prefill) — registered on the qwen3
         # think-tag contract in reasoning/__init__.py.
         "dots3",
+        "ernie",
+        "hy4",
+        "inkling",
     }
     VALID_TOOL_PARSERS = {
         None, "qwen", "llama", "mistral", "deepseek", "hermes",
@@ -2086,6 +2089,9 @@ class TestModelConfigComprehensiveChecks:
         # family has a dedicated parser.
         # See vmlx_engine/tool_parsers/openpangu_tool_parser.py
         "openpangu",
+        "deepseek_v41",
+        "ernie",
+        "inkling",
     }
     VALID_CACHE_TYPES = {"kv", "mamba", "hybrid"}
 

@@ -704,10 +704,15 @@ def patch_mlx_lm_for_mamba():
             elif _QuantizedKVCache is not None and isinstance(c, _QuantizedKVCache):
                 # QuantizedKVCache → BatchKVCache (dequantize at batch boundary)
                 return BatchKVCache(left_padding)
-            elif isinstance(c, OrigMambaCache):
+            elif isinstance(c, OrigMambaCache) and type(c).__name__ not in (
+                "Ling32KDACache",
+                "Glm5KDACache",
+            ):
                 # Handle MambaCache/ArraysCache -> BatchMambaCache
                 num_arrays = len(c.cache) if c.cache else 2
                 return BatchMambaCache(size=num_arrays, left_padding=left_padding)
+            elif type(c).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                return c
             elif isinstance(c, RotatingKVCache):
                 return BatchRotatingKVCache(c.max_size, left_padding)
             elif isinstance(c, CacheList):
@@ -816,6 +821,8 @@ def patch_mlx_lm_for_mamba():
                 cache = BatchKVCache.merge(to_merge)
             elif isinstance(layer_cache, RotatingKVCache):
                 cache = BatchRotatingKVCache.merge([c[i] for c in caches])
+            elif type(layer_cache).__name__ in ("Ling32KDACache", "Glm5KDACache"):
+                cache = type(layer_cache).merge([c[i] for c in caches])
             elif isinstance(layer_cache, (OrigMambaCache, BatchMambaCache)):
                 cache = BatchMambaCache.merge([c[i] for c in caches])
             elif isinstance(layer_cache, ArraysCache):
@@ -946,6 +953,8 @@ def patch_mlx_lm_for_mamba():
             return BatchRotatingKVCache.merge([layer])
         if isinstance(layer, KVCache):
             return BatchKVCache.merge([layer])
+        if name in ("Ling32KDACache", "Glm5KDACache"):
+            return layer
         if isinstance(layer, (OrigMambaCache, BatchMambaCache)):
             return (
                 layer

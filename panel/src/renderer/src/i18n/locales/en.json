@@ -1009,7 +1009,7 @@
       "ramCacheTradeoffNotice": "Two cache choices in Prefix Cache below: SSD cache (on by default, bounded by a share of the disk) and RAM cache (off by default, bounded by a share of RAM). Turn both on to answer from RAM while the SSD copy survives restarts. Media preprocessing tensors are released after every request.",
       "blockCacheMaxPercent": "SSD Cache Size (% of disk)",
       "ssdCache": "SSD cache",
-      "ssdCacheTooltip": "Saves processed prompts to your SSD so follow-up messages and restarts skip re-reading them. Uses at most the share of the disk set below; the oldest entries are removed first when it is full.",
+      "ssdCacheTooltip": "Saves processed prompts and completed assistant/tool-call turns to your SSD (including during per-tool-call terminal waits and hybrid KDA/SSM/Mamba checkpoints) with zero extra resident RAM, so follow-up tool results, multi-turn chats, and restarts skip re-prefilling them. Uses at most the share of the disk set below; the oldest entries are evicted first when full.",
       "ramCache": "RAM cache",
       "ramCacheTooltip": "Keeps processed prompts in memory. The cache grows with each turn of a conversation and removes the oldest entries once it reaches the share of RAM set below. With SSD cache also on, hits come from RAM and the SSD copy survives restarts.",
       "ramCacheMaxPercent": "RAM Cache Size (% of RAM)",

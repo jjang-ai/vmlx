@@ -120,7 +120,16 @@ def resolved_depth(batch: Any) -> int:
 
 
 _TEXT_MTP_MEASURED_COLD_START_TYPES = frozenset(
-    {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4_exp", "nemotron_h", "nemotron_h_v2"}
+    {
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen4_exp",
+        "nemotron_h",
+        "nemotron_h_v2",
+        "bailing_moe_v3_vl",
+    }
 )
 
 

@@ -3631,6 +3631,7 @@ _REASONING_ANSWER_PASS_FAMILIES = frozenset(
         "qwen3",
         "qwen3_5",
         "qwen3_5_moe",
+        "ling3_vl",
         # Parity additions, reasoned from the registry rows rather than from a
         # live bundle — no bundle on this box resolves to either family, so
         # unlike every entry above they are NOT live-proven. Treat them as
@@ -3836,6 +3837,7 @@ def _reasoning_answer_pass_family_label(family_name: str) -> str:
         "qwen3_next": "Qwen3-Next",
         "deepseek_v4": "DeepSeek-V4",
         "step3p7": "Step-3.7",
+        "ling3_vl": "Ling-3.2",
     }.get(family_name, "Qwen3.5")
 
 
@@ -3884,6 +3886,7 @@ _ANSWER_PASS_FRESH_CONTEXT_FAMILIES = frozenset(
         "qwen3",
         "qwen3_5",
         "qwen3_5_moe",
+        "ling3_vl",
         # Nanbeige appends the truncated reasoning turn as a COMPLETED assistant
         # turn — "</think>\n\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n
         # </think>\n\n" — i.e. the same back-to-back assistant shape as
@@ -11620,6 +11623,9 @@ def _model_quantization_status(bundle_path: str | None) -> dict:
     if (
         has_jang_config
         and model_types.intersection(hybrid_conv_families)
+        and "bailing_moe_v3_vl" not in model_types
+        and str(jang_cfg.get("format") or "").lower()
+        not in {"jangtq2", "janght", "janght2", "jangt", "jangh", "jangh2"}
         and q_jang.get("passthrough_tensor_count") is None
     ):
         compat_warnings.append(

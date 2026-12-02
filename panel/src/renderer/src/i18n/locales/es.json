@@ -1009,7 +1009,7 @@
       "ramCacheTradeoffNotice": "Dos opciones de caché en Caché de prefijos más abajo: caché SSD (activada por defecto, limitada a una parte del disco) y caché RAM (desactivada por defecto, limitada a una parte de la RAM). Active ambas para responder desde la RAM mientras la copia en SSD sobrevive a los reinicios. Los tensores de preprocesamiento multimedia se liberan tras cada solicitud.",
       "blockCacheMaxPercent": "Tamaño de caché SSD (% del disco)",
       "ssdCache": "Caché SSD",
-      "ssdCacheTooltip": "Guarda los prompts procesados en el SSD para que los mensajes siguientes y los reinicios no tengan que volver a leerlos. Usa como máximo la parte del disco indicada abajo; cuando se llena se eliminan primero las entradas más antiguas.",
+      "ssdCacheTooltip": "Guarda en el SSD los prompts procesados y los turnos completados del asistente/herramientas (incluidas las esperas de terminal por llamada a herramienta y los puntos de control híbridos KDA/SSM/Mamba) sin RAM residente adicional, para que los resultados de herramientas, los mensajes siguientes y los reinicios no vuelvan a procesarlos. Usa como máximo la parte del disco indicada abajo; cuando se llena se expulsan primero las entradas más antiguas.",
       "ramCache": "Caché RAM",
       "ramCacheTooltip": "Mantiene los prompts procesados en memoria. La caché crece con cada turno de la conversación y elimina las entradas más antiguas al alcanzar la parte de la RAM indicada abajo. Con la caché SSD también activada, los aciertos vienen de la RAM y la copia en SSD sobrevive a los reinicios.",
       "ramCacheMaxPercent": "Tamaño de caché RAM (% de la RAM)",

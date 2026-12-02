@@ -89,6 +89,10 @@ export const KNOWN_INCOMPATIBLE_FAMILIES: Record<string, FamilyCompatEntry> = {
     profiles_warn: HYBRID_JANG_PROFILES,
     message: HYBRID_LOAD_NOTE,
   },
+  bailing_moe_v3_vl: {
+    profiles_warn: HYBRID_JANG_PROFILES,
+    message: HYBRID_LOAD_NOTE,
+  },
   lfm2_moe: {
     profiles_warn: HYBRID_JANG_PROFILES,
     message: HYBRID_LOAD_NOTE,

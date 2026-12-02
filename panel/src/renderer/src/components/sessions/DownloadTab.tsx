@@ -4,6 +4,7 @@ import { normalizeHfEndpointSetting } from '../../../../shared/hfSettings'
 import { HF_MODEL_FEED_AUTHORS, type HfModelFeedSort } from '../../../../shared/hfModelFeed'
 import { useTranslation } from '../../i18n'
 import type { DownloadModelType } from '../../../../shared/modelDiscoveryNavigation'
+import { normalizeSafeExternalUrl, renderReadmeMarkdownToHtml } from './sanitizeReadmeHtml'
 
 interface HFModel {
   id: string
@@ -682,53 +683,22 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
   )
 }
 
-/** Simple markdown-to-HTML converter for HuggingFace READMEs.
- * Sanitized: only allows safe tags (no script, no event handlers).
- * Content comes from HF README files which are trusted markdown. */
-function simpleMarkdownToHtml(md: string): string {
-  let html = md
-    // Code blocks (``` ... ```)
-    .replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>')
-    // Inline code
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    // Images: ![alt](url)
-    .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" loading="lazy" />')
-    // Links: [text](url)
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-    // Headers
-    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
-    .replace(/^## (.+)$/gm, '<h2>$1</h2>')
-    .replace(/^# (.+)$/gm, '<h1>$1</h1>')
-    // Bold and italic
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-    // Horizontal rule
-    .replace(/^---+$/gm, '<hr />')
-    // Lists
-    .replace(/^[-*] (.+)$/gm, '<li>$1</li>')
-    .replace(/^(\d+)\. (.+)$/gm, '<li>$2</li>')
-    // Blockquotes
-    .replace(/^> (.+)$/gm, '<blockquote>$1</blockquote>')
-    // Paragraphs (double newlines)
-    .replace(/\n\n/g, '</p><p>')
-    // Single newlines to <br> (within paragraphs)
-    .replace(/\n/g, '<br />')
-  // Wrap consecutive <li> in <ul>
-  html = html.replace(/(<li>.*?<\/li>(?:<br \/>)?)+/g, (match) =>
-    '<ul>' + match.replace(/<br \/>/g, '') + '</ul>'
-  )
-  // Sanitize: strip any script tags, event handlers, or dangerous attributes
-  html = html.replace(/<script[\s\S]*?<\/script>/gi, '')
-  html = html.replace(/\bon\w+\s*=\s*"[^"]*"/gi, '')
-  html = html.replace(/\bon\w+\s*=\s*'[^']*'/gi, '')
-  html = html.replace(/javascript:/gi, '')
-  return '<p>' + html + '</p>'
-}
-
 function ReadmeContent({ markdown }: { markdown: string }) {
-  const html = simpleMarkdownToHtml(markdown)
+  const html = renderReadmeMarkdownToHtml(markdown)
+  const handleReadmeClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null
+    const anchor = target?.closest?.('a')
+    if (!anchor) return
+    e.preventDefault()
+    e.stopPropagation()
+    const safeHref = normalizeSafeExternalUrl(anchor.getAttribute('href') || '')
+    if (safeHref) {
+      window.open(safeHref, '_blank', 'noopener,noreferrer')
+    }
+  }, [])
   return (
     <div
+      onClick={handleReadmeClick}
       className="prose prose-xs prose-invert max-w-none text-xs text-muted-foreground [&_h1]:text-sm [&_h1]:font-bold [&_h1]:mt-3 [&_h1]:mb-1 [&_h2]:text-xs [&_h2]:font-bold [&_h2]:mt-2 [&_h2]:mb-1 [&_h3]:text-xs [&_h3]:font-semibold [&_h3]:mt-2 [&_p]:my-1 [&_img]:max-w-full [&_img]:rounded [&_img]:my-2 [&_table]:text-[10px] [&_table]:border-collapse [&_td]:border [&_td]:border-border [&_td]:px-1.5 [&_td]:py-0.5 [&_th]:border [&_th]:border-border [&_th]:px-1.5 [&_th]:py-0.5 [&_th]:bg-muted [&_code]:bg-muted [&_code]:px-1 [&_code]:rounded [&_code]:text-[10px] [&_pre]:bg-muted [&_pre]:p-2 [&_pre]:rounded [&_pre]:text-[10px] [&_pre]:overflow-x-auto [&_a]:text-primary [&_a]:underline [&_ul]:pl-4 [&_ul]:list-disc [&_ol]:pl-4 [&_li]:my-0.5 [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-2 [&_blockquote]:italic [&_hr]:border-border [&_hr]:my-2"
       dangerouslySetInnerHTML={{ __html: html }}
     />

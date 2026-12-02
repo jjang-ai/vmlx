@@ -828,7 +828,13 @@ def is_hybrid_ssm_cache(prompt_cache: Optional[List[Any]]) -> bool:
     """
     if not prompt_cache:
         return False
-    cumulative_cls = {"MambaCache", "BatchMambaCache", "ArraysCache"}
+    cumulative_cls = {
+        "MambaCache",
+        "BatchMambaCache",
+        "ArraysCache",
+        "Ling32KDACache",
+        "Glm5KDACache",
+    }
     for layer in prompt_cache:
         cls = type(layer).__name__
         if cls in cumulative_cls:
@@ -6414,7 +6420,8 @@ class BlockAwarePrefixCache:
                     )
                     or (
                         not store_cumulative_state
-                        and layer_state.get("class_name") == "ArraysCache"
+                        and layer_state.get("class_name")
+                        in ("ArraysCache", "MambaCache", "Ling32KDACache", "Glm5KDACache")
                     )
                 )
                 for idx, layer_state in enumerate(cache_data)
@@ -7234,7 +7241,13 @@ class BlockAwarePrefixCache:
             positional = {"KVCache", "BatchKVCache", "RotatingKVCache",
                           "BatchRotatingKVCache", "QuantizedKVCache",
                           "TurboQuantKVCache", "Fp8KVCache", "RotatingFp8KVCache"}
-            cumulative = {"MambaCache", "BatchMambaCache", "ArraysCache"}
+            cumulative = {
+                "MambaCache",
+                "BatchMambaCache",
+                "ArraysCache",
+                "Ling32KDACache",
+                "Glm5KDACache",
+            }
             if any(cls in class_name for cls in positional):
                 return True
             if any(cls in class_name for cls in cumulative):
@@ -9719,6 +9732,12 @@ class BlockAwarePrefixCache:
                             try:
                                 from vmlx_engine.utils.mamba_cache import ArraysCache
                                 cache_cls = ArraysCache
+                            except Exception:
+                                pass
+                        elif cache_cls is None and class_name == "Ling32KDACache":
+                            try:
+                                from vmlx_engine.models.bailing_moe_v3_vl.language import Ling32KDACache
+                                cache_cls = Ling32KDACache
                             except Exception:
                                 pass
                         

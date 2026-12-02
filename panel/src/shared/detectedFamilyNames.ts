@@ -39,6 +39,8 @@ const ENGINE_FAMILY_TO_REGISTRY: Readonly<Record<string, string>> = Object.freez
   deepseek_v4_1: 'deepseek-v4',
   zaya1_vl: 'zaya1-vl',
   bailing_hybrid: 'ling',
+  ling3_vl: 'ling3-vl',
+  bailing_moe_v3_vl: 'ling3-vl',
   qwen3_5: 'qwen3.5',
   qwen3_5_moe: 'qwen3.5-moe',
   qwen3_next: 'qwen3-next',

@@ -102,8 +102,8 @@ def _gu_kernel(D: int, F: int, K, L: int, n_out: int, W: int, topk: int, limit: 
                                                  ou[r] = xo * float(woutu[((size_t)e * {F}u + row0 + r) * {n_out}u + lane]); }} }} }}
       {_U} for (uint r = 0; r < 4u; r++) {{ og[r] = simd_sum(og[r]); ou[r] = simd_sum(ou[r]); }}"""
     outl = "" if n_out == 0 else " g += og[r]; u += ou[r];"
-    clamp = MK.act_clamp_metal(limit)
-    hval = MK.act_value_metal(act, alpha)
+    clamp = MK.act_clamp_metal(limit, act=act)
+    hval = MK.act_value_metal(act, alpha, limit=limit)
     shared_clamp = "" if not s_limit > 0 else f" su_v = metal::clamp(su_v, {-float(s_limit)}f, {float(s_limit)}f); sg_v = metal::min(sg_v, {float(s_limit)}f);"
     # shared expert: MLX's op order and sigmoid, so the bf16 result is bit-identical to the stock ops (_stock_row)
     if MK.check_act(s_act) == "oai":

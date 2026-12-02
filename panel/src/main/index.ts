@@ -23,6 +23,12 @@ import { registerDistributedHandlers } from './ipc/distributed'
 import { sessionManager } from './sessions'
 import { apiGateway } from './api-gateway'
 import { buildContentSecurityPolicy } from './csp'
+import {
+  installTrustedIpcGuard,
+  isSecretSettingKey,
+  lockWebContentsNavigation,
+  type TrustedRendererOriginOptions,
+} from './ipc-security'
 import { db } from './database'
 import { checkEngineVersion, installEngineStreaming } from './engine-manager'
 import { checkForUpdates } from './update-checker'
@@ -171,6 +177,23 @@ if (!gotTheLock) {
   })
 }
 
+function getTrustedRendererOriginOptions(): TrustedRendererOriginOptions {
+  return {
+    rendererRootDir: join(__dirname, '../../out/renderer'),
+    devRendererUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] || null : null,
+  }
+}
+
+// Install sender-origin verification on every ipcMain channel and lock
+// navigation on every WebContents (`mainWindow`, `downloadWindow`, dialogs,
+// subframes) before any window or handler is created.
+installTrustedIpcGuard(ipcMain, getTrustedRendererOriginOptions)
+app.on('web-contents-created', (_event, contents) => {
+  lockWebContentsNavigation(contents, getTrustedRendererOriginOptions, (url) => {
+    shell.openExternal(url)
+  })
+})
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -224,8 +247,16 @@ function createWindow(): void {
           preload: join(__dirname, '../preload/index.js'),
           sandbox: false,
           contextIsolation: true,
+          nodeIntegration: false,
         },
       })
+      lockWebContentsNavigation(
+        downloadWindow.webContents,
+        getTrustedRendererOriginOptions,
+        (url) => {
+          shell.openExternal(url)
+        }
+      )
       // Load the same renderer with query param to show downloads view
       if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
         downloadWindow.loadURL(process.env['ELECTRON_RENDERER_URL'] + '?view=downloads')
@@ -286,7 +317,11 @@ function createWindow(): void {
       Math.round(require('os').totalmem() / (1024 ** 3)))
 
     // App-level settings (API keys, preferences)
+    // Secret keys (`hf_api_key`, `braveApiKey`, etc.) are write-only via
+    // `settings:set`/`settings:delete` and presence-checked via `settings:has`;
+    // never expose decrypted secret values back to the renderer via `settings:get`.
     ipcMain.handle('settings:get', (_e, key: string) => {
+      if (isSecretSettingKey(key)) return null
       return db.getSetting(key) ?? null
     })
     ipcMain.handle('settings:has', (_e, key: string) => {
@@ -369,13 +404,13 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    const { url } = details
-    if (url.startsWith('https://') || url.startsWith('http://')) {
+  lockWebContentsNavigation(
+    mainWindow.webContents,
+    getTrustedRendererOriginOptions,
+    (url) => {
       shell.openExternal(url)
     }
-    return { action: 'deny' }
-  })
+  )
 
   // mlxstudio#84 part 2: persist webContents zoom across launches.
   // Electron's default Cmd+/- (via the menu role `zoomIn`/`zoomOut`) mutates
