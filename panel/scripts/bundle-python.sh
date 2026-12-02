@@ -382,6 +382,57 @@ cp "$MLX_WHEEL_SOURCE/mlx-wheel-provenance.json" "$BUNDLE_DIR/"
 cp "$SCRIPT_DIR/mlx-runtime.json" "$BUNDLE_DIR/"
 "$PYTHON" -m pip install --no-deps "$WHEELHOUSE"/mlx-"$MLX_VERSION"-*.whl "$WHEELHOUSE"/mlx_metal-"$MLX_VERSION"-*.whl
 
+# PyPI mflux 0.23.0 declares `Requires-Dist: mlx>=0.32.0,<0.33.0 ; sys_platform == 'darwin'`
+# before upstream MLX 0.33.x was published on PyPI. Pre-stage mflux into $WHEELHOUSE
+# with its Darwin upper bound widened to <0.34.0 (and RECORD digest updated) so the
+# main dependency transaction below still resolves every mflux transitive requirement
+# under PIP_CONSTRAINT and `pip check` stays clean against MLX 0.33.x.
+"$PYTHON" -m pip download --only-binary=:all: --no-deps --dest "$WHEELHOUSE" "mflux==$MFLUX_VERSION"
+"$PYTHON" - "$WHEELHOUSE" "$MFLUX_VERSION" <<'PY'
+import base64
+import hashlib
+from pathlib import Path
+import re
+import sys
+import zipfile
+
+wh = Path(sys.argv[1])
+ver = sys.argv[2]
+matches = list(wh.glob(f"mflux-{ver}-*.whl"))
+if len(matches) != 1:
+    raise SystemExit(f"Expected exactly one mflux wheel in {wh}, found {matches}")
+whl = matches[0]
+tmp_whl = whl.with_suffix(".whl.patched")
+with zipfile.ZipFile(whl, "r") as zin:
+    meta_name = next(n for n in zin.namelist() if n.endswith(".dist-info/METADATA"))
+    rec_name = next(n for n in zin.namelist() if n.endswith(".dist-info/RECORD"))
+    meta_text = zin.read(meta_name).decode("utf-8")
+    patched_text, count = re.subn(
+        r"(?m)^(Requires-Dist:\s*mlx\b[^\n]*?)<0\.33\.0",
+        r"\1<0.34.0",
+        meta_text,
+    )
+    if count != 1:
+        raise SystemExit(f"Expected 1 mflux mlx<0.33.0 Requires-Dist line, got {count}")
+    patched_meta = patched_text.encode("utf-8")
+    digest = base64.urlsafe_b64encode(hashlib.sha256(patched_meta).digest()).rstrip(b"=").decode("ascii")
+    patched_rec_lines = [
+        f"{meta_name},sha256={digest},{len(patched_meta)}" if line.startswith(f"{meta_name},") else line
+        for line in zin.read(rec_name).decode("utf-8").splitlines()
+    ]
+    patched_rec = ("\n".join(patched_rec_lines) + "\n").encode("utf-8")
+    with zipfile.ZipFile(tmp_whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            if item.filename == meta_name:
+                zout.writestr(item, patched_meta)
+            elif item.filename == rec_name:
+                zout.writestr(item, patched_rec)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+tmp_whl.replace(whl)
+PY
+"$PYTHON" -m pip install --no-deps "$WHEELHOUSE"/mflux-"$MFLUX_VERSION"-*.whl
+
 echo "==> Installing dependencies..."
 # Match the qualified native MiniCPM-V-4.7 processor environment. The former
 # <5.13 ceiling silently selected a text-only fallback for its media requests.
