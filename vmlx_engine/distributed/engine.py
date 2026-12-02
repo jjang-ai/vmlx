@@ -22,6 +22,7 @@ from typing import Any, Optional
 import mlx.core as mx
 
 from ..engine.base import BaseEngine, GenerationOutput
+from ..utils.chat_template_kwargs import render_chat_template_with_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -331,15 +332,19 @@ class DistributedEngine(BaseEngine):
             raise RuntimeError("Tokenizer not available")
 
         try:
-            kwargs = {}
+            kwargs: dict[str, Any] = {
+                "tokenize": False,
+                "add_generation_prompt": True,
+            }
             if tools:
                 kwargs["tools"] = tools
-            return tokenizer.apply_chat_template(
+            prompt, _, _ = render_chat_template_with_fallback(
+                tokenizer,
                 messages,
-                tokenize=False,
-                add_generation_prompt=True,
-                **kwargs,
+                kwargs,
+                log=logger,
             )
+            return prompt
         except Exception as e:
             logger.warning("Chat template failed: %s — falling back to simple format", e)
             parts = []

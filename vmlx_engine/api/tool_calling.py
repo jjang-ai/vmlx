@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 from jsonschema import validate, ValidationError
 
 from .models import FunctionCall, ResponseFormat, ToolCall
+from ..utils.chat_template_kwargs import fold_system_messages_for_template
 
 logger = logging.getLogger(__name__)
 _LLGUIDANCE_TOKENIZER_CACHE: Dict[Tuple[int, int], Any] = {}
@@ -2511,8 +2512,16 @@ def check_and_inject_fallback_tools(
         safe_kwargs.pop("tools", None)
 
     try:
-        new_prompt = tokenizer.apply_chat_template(messages_copy, **safe_kwargs)
-        if _rendered_prompt_kept_tool_instructions(new_prompt):
+        new_prompt = None
+        try:
+            new_prompt = tokenizer.apply_chat_template(messages_copy, **safe_kwargs)
+        except Exception as sys_err:
+            logger.warning(
+                "Chat template rejected system-injected fallback tool schema "
+                "(%s); retrying with first-user injection.",
+                sys_err,
+            )
+        if new_prompt is not None and _rendered_prompt_kept_tool_instructions(new_prompt):
             if (
                 is_zaya_native_tool_prompt
                 and zaya_template_has_native_scaffold
@@ -2530,13 +2539,19 @@ def check_and_inject_fallback_tools(
             return new_prompt
 
         # Some templates, including current ZAYA-VL, ignore system messages
-        # entirely. Retry by putting the parser-native tool instructions into
-        # the first user turn so the template cannot drop them silently.
-        logger.warning(
-            "Chat template dropped fallback tool schema after system injection; "
-            "retrying with first-user injection."
+        # entirely, while strict user/assistant templates (e.g. Mistral v0.3,
+        # Gemma 2) reject them with a TemplateError. Retry by putting the
+        # parser-native tool instructions into the first user turn.
+        if new_prompt is not None:
+            logger.warning(
+                "Chat template dropped fallback tool schema after system injection; "
+                "retrying with first-user injection."
+            )
+        user_messages = (
+            fold_system_messages_for_template(messages)
+            if new_prompt is None
+            else [dict(m) for m in messages]
         )
-        user_messages = [dict(m) for m in messages]
         user_injected = False
         for msg in user_messages:
             if msg.get("role") == "user":

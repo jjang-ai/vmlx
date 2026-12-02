@@ -33,7 +33,7 @@ from ..utils.chat_template_kwargs import (
     model_type_of,
     build_chat_template_kwargs,
     ensure_thinking_off_sentinel,
-    template_kwarg_strip_order,
+    render_chat_template_with_fallback,
 )
 from ..utils.generation_cancellation import (
     GenerationCancelled,
@@ -1286,30 +1286,16 @@ class SimpleEngine(BaseEngine):
                     if reasoning_effort:
                         tpl_kwargs["reasoning_effort"] = reasoning_effort
 
-                    try:
-                        prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
-                    except Exception as template_err:
-                        # Progressively strip non-essential kwargs to preserve tools/thinking
-                        strip_order = template_kwarg_strip_order(tpl_kwargs)
-                        prompt = None
-                        for key in strip_order:
-                            del tpl_kwargs[key]
-                            try:
-                                prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
-                                stripped = [k for k in strip_order if k not in tpl_kwargs]
-                                logger.warning(
-                                    f"Chat template succeeded after stripping: {stripped} "
-                                    f"(original error: {template_err})"
-                                )
-                                break
-                            except Exception:
-                                continue
-                        if prompt is None:
-                            prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
+                    prompt, rendered_messages, tpl_kwargs = render_chat_template_with_fallback(
+                        tokenizer,
+                        messages,
+                        tpl_kwargs,
+                        log=logger,
+                    )
 
                     prompt = check_and_inject_fallback_tools(
                         prompt,
-                        messages,
+                        rendered_messages,
                         template_tools,
                         tokenizer,
                         tpl_kwargs,
@@ -1654,39 +1640,27 @@ class SimpleEngine(BaseEngine):
             if reasoning_effort:
                 template_kwargs["reasoning_effort"] = reasoning_effort
 
+            rendered_messages = messages
             try:
-                prompt = tokenizer.apply_chat_template(messages, **template_kwargs)
-            except Exception as template_err:
-                # Progressively strip non-essential kwargs to preserve tools/thinking.
-                # Strip order: extra kwargs first, then tools, then enable_thinking.
-                logger.warning(f"Chat template first attempt failed (will retry with fewer kwargs): {template_err}")
-                strip_order = template_kwarg_strip_order(template_kwargs)
-                prompt = None
-                for key in strip_order:
-                    del template_kwargs[key]
-                    try:
-                        prompt = tokenizer.apply_chat_template(messages, **template_kwargs)
-                        stripped = [k for k in strip_order if k not in template_kwargs]
-                        logger.warning(
-                            f"Chat template succeeded after stripping: {stripped} "
-                            f"(original error: {template_err})"
-                        )
-                        break
-                    except Exception:
-                        continue
-
-                if prompt is None:
-                    try:
-                        prompt = tokenizer.apply_chat_template(messages, **template_kwargs)
-                    except Exception as retry_err:
-                        logger.error(f"Chat template failed even after stripping kwargs: {retry_err}")
-                        # Last resort: manual prompt formatting
-                        prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
-                        prompt += "\nassistant:"
+                prompt, rendered_messages, template_kwargs = (
+                    render_chat_template_with_fallback(
+                        tokenizer,
+                        messages,
+                        template_kwargs,
+                        log=logger,
+                    )
+                )
+            except Exception as retry_err:
+                logger.error(
+                    f"Chat template failed even after stripping kwargs and folding system messages: {retry_err}"
+                )
+                # Last resort: manual prompt formatting
+                prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+                prompt += "\nassistant:"
 
             prompt = check_and_inject_fallback_tools(
                 prompt,
-                messages,
+                rendered_messages,
                 template_tools,
                 tokenizer,
                 template_kwargs,

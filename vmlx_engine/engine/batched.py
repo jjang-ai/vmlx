@@ -37,7 +37,7 @@ from ..utils.chat_template_kwargs import (
     model_type_of,
     build_chat_template_kwargs,
     ensure_thinking_off_sentinel,
-    template_kwarg_strip_order,
+    retry_chat_template_with_fallback,
 )
 from ..utils.multi_eos import collect_multi_eos_ids
 from ..utils.tokenizer import (
@@ -2685,6 +2685,7 @@ class BatchedEngine(BaseEngine):
                     self._model_name,
                     include_err,
                 )
+            rendered_messages = messages
             try:
                 prompt = renderer.apply_chat_template(messages, **template_kwargs)
             except Exception as template_err:
@@ -2711,29 +2712,22 @@ class BatchedEngine(BaseEngine):
                             prompt = None
 
                 if prompt is None:
-                    # Progressively strip non-essential kwargs to preserve tools/thinking
-                    # when only extra kwargs (e.g. thinking_budget) cause failures.
-                    # Strip order: extra kwargs first, then tools, then enable_thinking.
-                    strip_order = template_kwarg_strip_order(template_kwargs)
-                    for key in strip_order:
-                        del template_kwargs[key]
-                        try:
-                            prompt = renderer.apply_chat_template(messages, **template_kwargs)
-                            stripped = [k for k in strip_order if k not in template_kwargs]
-                            logger.warning(
-                                f"Chat template succeeded after stripping: {stripped} "
-                                f"(original error: {template_err})"
-                            )
-                            break
-                        except Exception:
-                            continue
-                if prompt is None:
-                    # All kwargs stripped and still failing — last resort (will raise)
-                    prompt = renderer.apply_chat_template(messages, **template_kwargs)
+                    # Progressively strip non-essential kwargs first, then fold
+                    # system/developer messages into user turns for strict
+                    # alternating templates (e.g. Mistral-7B-Instruct-v0.3, Gemma 2).
+                    prompt, rendered_messages, template_kwargs = (
+                        retry_chat_template_with_fallback(
+                            renderer,
+                            messages,
+                            template_kwargs,
+                            initial_err=template_err,
+                            log=logger,
+                        )
+                    )
 
             prompt = check_and_inject_fallback_tools(
                 prompt,
-                messages,
+                rendered_messages,
                 tools,
                 renderer,
                 template_kwargs,
