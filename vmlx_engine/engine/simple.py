@@ -19,7 +19,7 @@ from typing import Any
 
 from ..api.tool_calling import check_and_inject_fallback_tools, convert_tools_for_template
 from ..api.utils import clean_output_text, is_mllm_model
-from ..errors import PromptTooLongError
+from ..errors import MetalResourceExhausted, PromptTooLongError
 from ..mlx_memory import clear_mlx_memory_cache, idle_allocator_release_seconds, release_idle_memory
 from ..utils.terminal_persistence import (
     log_admission_wait,
@@ -190,6 +190,12 @@ class SimpleEngine(BaseEngine):
         self._background_persistence: set[asyncio.Task] = set()
         self._pending_terminal_request_id: str | None = None
 
+    metal_resource_error: str | None = None
+
+    def _check_metal_resources(self):
+        if self.metal_resource_error is not None:
+            raise MetalResourceExhausted(self.metal_resource_error)
+
     def _ensure_model_executor(self) -> ThreadPoolExecutor:
         executor = getattr(self, "_model_executor", None)
         if executor is None:
@@ -220,7 +226,17 @@ class SimpleEngine(BaseEngine):
         """
         loop = asyncio.get_running_loop()
         call = functools.partial(fn, *args, **kwargs)
-        return await loop.run_in_executor(self._ensure_model_executor(), call)
+        try:
+            return await loop.run_in_executor(self._ensure_model_executor(), call)
+        except RuntimeError as exc:
+            message = str(exc)
+            if not message.startswith("[metal::malloc] Resource limit (") or ") exceeded" not in message:
+                raise
+            # HY4 stays unavailable after this failure until its model is reloaded.
+            # Other models may release a request-local allocation on unwind.
+            if self._llm_lyber_lane({}):
+                self.metal_resource_error = message
+            raise MetalResourceExhausted(message) from exc
 
     @property
     def model_name(self) -> str:
@@ -575,6 +591,7 @@ class SimpleEngine(BaseEngine):
             return model
 
         self._model = await self._run_model_call(_construct_and_load)
+        self.metal_resource_error = None
         self._loaded = True
         logger.info(f"SimpleEngine loaded: {self._model_name} (MLLM={self._is_mllm})")
 
@@ -831,6 +848,7 @@ class SimpleEngine(BaseEngine):
         )
 
         async with self._generation_lock:
+            self._check_metal_resources()
             _admission_wait = await self._await_prior_terminal_persistence(None)
             if request_seed is not None:
                 import mlx.core as mx
@@ -914,6 +932,7 @@ class SimpleEngine(BaseEngine):
 
         async with self._generation_lock:
             request_id = kwargs.pop("request_id", None)
+            self._check_metal_resources()
             _admission_wait = await self._await_prior_terminal_persistence(request_id)
             if request_seed is not None:
                 import mlx.core as mx
@@ -1055,8 +1074,8 @@ class SimpleEngine(BaseEngine):
                         break
 
                 if not finished:
-                    if completion_tokens == 0:
-                        logger.warning("stream_generate yielded zero tokens — model may have failed silently")
+                    if completion_tokens == 0 and max_tokens > 0 and not cancel_event.is_set():
+                        raise RuntimeError("Model stream ended without a token or terminal result")
                     if prompt_tokens == 0:
                         prompt_tokens = _count_llm_prompt_tokens(
                             getattr(self._model, "tokenizer", None),
@@ -1172,6 +1191,7 @@ class SimpleEngine(BaseEngine):
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
 
         async with self._generation_lock:
+            self._check_metal_resources()
             _admission_wait = await self._await_prior_terminal_persistence(None)
             request_seed = kwargs.pop("seed", None)
             if self._is_mllm:
@@ -1432,6 +1452,7 @@ class SimpleEngine(BaseEngine):
                 mllm_kwargs["tools"] = template_tools
 
             async with self._generation_lock:
+                self._check_metal_resources()
                 _admission_wait = await self._await_prior_terminal_persistence(request_id)
                 self._abort_requested = False
                 self._current_request_id = request_id

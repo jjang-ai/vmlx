@@ -1142,7 +1142,7 @@ class HyV4Indexer(Indexer):
         k = self.k_norm(self.wk(x)).reshape(b, 1, s, self.head_dim)
         k = self._rotate_tail(k, offset)
         if cache is not None:
-            k, _ = cache.update_and_fetch(k, mx.zeros([b, 1, s, 0], dtype=k.dtype))
+            k = _append_latent_keys(cache, k)
 
         # Skip wq_b(qr), q RoPE, and weights_proj completely when S <= index_topk
         k_len = k.shape[2]
@@ -1387,9 +1387,7 @@ class HyV4Attention(DeepseekV32Attention):
         # Unified zero-copy latent KV cache: (B, 1, S, kv_lora_rank + qk_rope_head_dim) = (B, 1, S, 576)
         kv_packed = mx.concatenate([mx.expand_dims(kv_latent, axis=1), k_pe], axis=-1)
         if cache is not None:
-            kv_packed, _ = cache[0].update_and_fetch(
-                kv_packed, mx.zeros((batch_size, 1, sequence_length, 0), dtype=kv_packed.dtype)
-            )
+            kv_packed = _append_latent_keys(cache[0], kv_packed)
         else:
             cache = [None] * 2
 
@@ -1763,6 +1761,18 @@ def new_lyber_kv() -> KVCache:
     cache = KVCache()
     cache.step = 1
     return cache
+
+
+def _append_latent_keys(cache, keys):
+    """Update HY4's packed keys, keeping the KVCache snapshot format."""
+    empty = mx.zeros((*keys.shape[:3], 0), dtype=keys.dtype)
+    packed, _ = cache.update_and_fetch(keys, empty)
+    if type(cache) is KVCache:
+        # No kernel reads values: they exist only for snapshot compatibility.
+        # Discard the unused lazy slice-update chain on every append. Its index
+        # buffers otherwise stay live even though the tensor itself is empty.
+        cache.values = mx.zeros(cache.values.shape, dtype=keys.dtype)
+    return packed
 
 
 class Model(nn.Module):
