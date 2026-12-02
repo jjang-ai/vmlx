@@ -34,7 +34,7 @@ from vmlx_engine.models.lyber_hy4.language import (
     _router_g1_kernel,
     _router_kernel,
 )
-from vmlx_engine.models.lyber_hy4.runtime import _stop_prefix_hold, is_lyber_hy4_model
+from vmlx_engine.models.lyber_hy4.runtime import _load_reasoning_close_head, _stop_prefix_hold, is_lyber_hy4_model
 from vmlx_engine.reasoning import get_parser
 from vmlx_engine.tool_parsers.abstract_tool_parser import ToolParserManager
 from vmlx_engine.utils.chat_template_kwargs import build_chat_template_kwargs
@@ -353,6 +353,32 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
         self.assertFalse(_repeated_thinking_suffix([7] * 127, 0))
         self.assertTrue(_repeated_thinking_suffix(passage * 4, 0))
 
+    def test_answer_start_adjusts_prefill_and_verified_continuations(self):
+        from types import SimpleNamespace
+
+        args = _mini_hy4_args(index_topk=12)
+        model = _init_mini_model(args)
+        drafter = Hy4DFly2Drafter(_mini_dfly_cfg(args))
+        drafter.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+        close, answer = 52, 53
+
+        def only(logits, token):
+            return mx.where(mx.arange(logits.shape[-1]) == token, 0.0, -float("inf"))[None]
+
+        head = SimpleNamespace(boundary_id=close, apply=lambda logits, hidden: only(logits, answer))
+
+        def processor(history, logits):
+            return logits if history[-1].item() == close else only(logits, close)
+
+        for mode in ("fast", "exact"):
+            with patch.dict(os.environ, {"VMLX_DSPARK_VERIFY": mode}):
+                for temp in (0., 0.9):
+                    out = list(dfly2_generate_tokens(
+                        model, drafter, [11, 20, close], max_tokens=5, temperature=temp,
+                        answer_start_head=head, enforce_reasoning_budget=False, logits_processors=[processor],
+                    ))
+                    self.assertEqual(out, [answer, close, answer, close, answer])
+
     def test_thinking_boundary_conditions_the_next_verified_token(self):
         args = _mini_hy4_args(index_topk=12)
         model = _init_mini_model(args)
@@ -362,7 +388,7 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
         prompt = [10, 20, 30, 40]
         think, close, answer, stop = 51, 52, 53, 60
 
-        def generate(cap, native_close, temperature, natural_at=None, stop_at=None):
+        def generate(cap, native_close, temperature, natural_at=None, stop_at=None, enforce_budget=True):
             def distribution(history, logits):
                 generated = history.tolist()[len(prompt):]
                 if len(generated) == stop_at:
@@ -377,6 +403,7 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
 
             return list(dfly2_generate_tokens(
                 model, drafter, prompt, max_tokens=cap, thinking_end_id=native_close,
+                enforce_reasoning_budget=enforce_budget,
                 temperature=temperature, logits_processors=[distribution], stop_token_ids={stop},
             ))
 
@@ -387,6 +414,9 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
                         self.assertEqual(generate(8, close, temp), [think] * 5 + [close, answer, answer])
                         self.assertEqual(generate(2, close, temp), [close, answer])
                         self.assertEqual(generate(8, close, temp, natural_at=1), [think, close] + [answer] * 6)
+                        self.assertEqual(generate(8, close, temp, enforce_budget=False), [think] * 8)
+                        self.assertEqual(generate(8, close, temp, natural_at=6, enforce_budget=False),
+                                         [think] * 6 + [close, answer])
                         self.assertEqual(generate(8, None, temp), [think] * 8)
                         self.assertEqual(generate(2, close, temp, stop_at=0), [stop])
                         self.assertEqual(generate(8, close, temp, stop_at=5), [think] * 5 + [stop])
@@ -408,6 +438,63 @@ class TestLyberHy4MetalKernelsAndModel(unittest.TestCase):
 
                 with patch.object(type(drafter), "draft_block", side_effect=naturally_closed_drafts):
                     self.assertEqual(generate(8, close, 0, natural_at=1), [think, close] + [answer] * 6)
+
+    def test_private_close_projection_ends_at_first_model_close(self):
+        args = _mini_hy4_args(index_topk=12)
+        model = _init_mini_model(args)
+        drafter = Hy4DFly2Drafter(_mini_dfly_cfg(args))
+        drafter.apply(lambda p: p.astype(mx.bfloat16) if p.dtype == mx.float32 else p)
+        prompt = [10, 20, 30, 40]
+        close = 52
+
+        def confident_close(hidden):
+            return mx.full((*hidden.shape[:-1], 1), 10000, dtype=hidden.dtype)
+
+        def check_phase(history, logits):
+            emitted = history.tolist()[len(prompt):]
+            if close in emitted:
+                self.assertLess(logits[0, close].item(), 10000)
+            if len(emitted) == 0:
+                return mx.where(mx.arange(logits.shape[-1]) == 51, 0., -float("inf"))[None]
+            return logits
+
+        for verification in ("exact", "fast"):
+            with patch.dict(os.environ, {"VMLX_DSPARK_VERIFY": verification}):
+                result = list(dfly2_generate_tokens(
+                    model, drafter, prompt, max_tokens=6, thinking_end_id=close,
+                    reasoning_close_head=confident_close, logits_processors=[check_phase],
+                ))
+                self.assertEqual(result[:2], [51, close])
+
+                def propose_close(*, max_draft, **kwargs):
+                    return ([close] + [53] * max_draft)[:max_draft], None
+
+                with patch.object(type(drafter), "draft_block", side_effect=propose_close):
+                    accepted = list(dfly2_generate_tokens(
+                        model, drafter, prompt, max_tokens=6, thinking_end_id=close,
+                        reasoning_close_head=confident_close, logits_processors=[check_phase],
+                    ))
+                    self.assertEqual(accepted[:2], [51, close])
+
+                with self.subTest(mode=verification, direct=True):
+                    def unused(hidden):
+                        self.fail("Direct decoding invoked private output projection")
+                    list(dfly2_generate_tokens(model, drafter, prompt, max_tokens=4, reasoning_close_head=unused))
+
+    def test_optional_reasoning_projection_matches_quantized_row(self):
+        source = nn.Linear(64, 8, bias=False).to_quantized(group_size=64, bits=8)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reasoning_close.safetensors"
+            self.assertIsNone(_load_reasoning_close_head(path, source))
+            rows = {k: getattr(source, k)[3:4] for k in ("weight", "scales", "biases")}
+            mx.save_safetensors(str(path), rows)
+            probe = mx.ones((1, 4, 64))
+            project = _load_reasoning_close_head(path, source)
+            self.assertTrue(mx.allclose(project(probe), source(probe)[:, :, 3:4], atol=1e-4).item())
+            rows["weight"] = source.weight
+            mx.save_safetensors(str(path), rows)
+            with self.assertRaises(ValueError):
+                _load_reasoning_close_head(path, source)
 
     def test_rolling_suffix_lookup_and_cooldown(self):
         # Prompt repeats a 6-gram span followed by a deterministic continuation
@@ -554,6 +641,62 @@ def test_split_attention_keeps_precise_query_and_kv_rows():
     width = args.num_attention_heads * args.v_head_dim
     assert mx.array_equal(combined[..., :width], interior.in_proj.gate(x)).item()
     assert mx.array_equal(combined[..., width:], interior.in_proj.precise(x)).item()
+
+
+def test_hy4_checkpoint_reasoning_budget_reaches_generator(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import pytest
+    from vmlx_engine.models.lyber_hy4 import runtime
+
+    (tmp_path / "dfly2").mkdir()
+    (tmp_path / "dfly2" / "config.json").write_text("{}")
+    monkeypatch.setenv("HY4_DISABLE_PREFIX_CACHE", "1")
+    monkeypatch.setenv("HY4_DISABLE_DFLY2", "0")
+    monkeypatch.setenv("VMLX_DSPARK", "1")
+    monkeypatch.setattr(runtime, "ensure_wired_limit", lambda: 0)
+    drafter = SimpleNamespace(_m5_ultra=False, block_size=7, target_kv_layers=[], seed_target_cycle_ms=Mock())
+    monkeypatch.setattr(runtime, "load_dfly2_drafter", lambda path: drafter)
+    monkeypatch.setattr("vmlx_engine.models.lyber_hy4.draft_cache.prepare_correction", lambda *_: None)
+    monkeypatch.setattr("vmlx_engine.speculative.get_draft_model", lambda: None)
+    native = Mock(side_effect=RuntimeError("observed native generator"))
+    monkeypatch.setattr(runtime, "dfly2_generate_tokens", native)
+    for setting, expected in [(None, True), (False, False), (True, True)]:
+        if setting is not None:
+            (tmp_path / "generation_config.json").write_text(json.dumps({"hy4_enforce_reasoning_budget": setting}))
+        tokenizer = SimpleNamespace(encode=lambda *a, **kw: [1], eos_token_id=2,
+                                    detokenizer=Mock(), convert_tokens_to_ids=lambda _: 3)
+        llm = SimpleNamespace(model=SimpleNamespace(model_type="lyber_hy4_text", lm_head=None),
+                              model_name=str(tmp_path), tokenizer=tokenizer)
+        assert runtime.attach_lyber_hy4_runtime(llm, warmup=False)
+        with pytest.raises(RuntimeError, match="observed native generator"):
+            next(runtime.stream_lyber_hy4_generate(llm, "<｜hy_middle:opensource｜><think:opensource>"))
+        assert native.call_args.kwargs["thinking_end_id"] == 3
+        assert native.call_args.kwargs["enforce_reasoning_budget"] is expected
+
+
+def test_answer_start_loads_packed_weights_and_preserves_other_logits(tmp_path):
+    from types import SimpleNamespace
+    import pytest
+    from vmlx_engine.models.lyber_hy4.runtime import _load_answer_start_head
+
+    target = SimpleNamespace(weight=mx.zeros((16, 16), dtype=mx.uint32), bits=8)
+    tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda token: 4)
+    path = tmp_path / "answer_start.safetensors"
+    assert _load_answer_start_head(path, target, tokenizer) is None
+    q, s, b = mx.quantize(mx.ones((1, 64), dtype=mx.bfloat16), group_size=64, bits=4)
+    arrays = dict(a_weight=q, a_scales=s, a_biases=b, b=mx.array([[1, 2]], dtype=mx.bfloat16),
+                  token_ids=mx.array([5, 7]))
+    mx.save_safetensors(str(path), arrays)
+    head = _load_answer_start_head(path, target, tokenizer)
+    assert head.boundary_id == 4
+    result = head.apply(mx.zeros((1, 16)), mx.ones((1, 64), dtype=mx.bfloat16))
+    expected = mx.zeros((1, 16))
+    expected[:, [5, 7]] = mx.array([64, 128])
+    assert mx.array_equal(result, expected).item()
+    mx.save_safetensors(str(path), dict(arrays, token_ids=mx.array([5, 5])))
+    with pytest.raises(ValueError, match="vocabulary"):
+        _load_answer_start_head(path, target, tokenizer)
 
 
 def test_hy4_native_no_think_resolves_parser_mode(tmp_path):
