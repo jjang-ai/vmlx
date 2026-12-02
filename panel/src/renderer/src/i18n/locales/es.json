@@ -93,7 +93,7 @@
   "api": {
     "title": "Referencia de API",
     "subtitle": "Su servidor de inferencia local expone una API compatible con OpenAI. Conecte cualquier aplicación, SDK o herramienta.",
-    "credit": "MLX Studio por Jinho Jang",
+    "credit": "MLX Studio por Jinho Jang y hornsan1",
     "noRunningModels": "Sin modelos en ejecución",
     "noRunningModelsDesc": "Inicie una sesión de modelo en modo <strong>Servidor</strong> para ver sus endpoints de API locales. La API es compatible con OpenAI y también admite el formato Anthropic Messages.",
     "connection": "Conexión",
@@ -246,7 +246,7 @@
     "about": {
       "title": "Acerca de MLX Studio",
       "desc": "Inferencia de IA local para Apple Silicon",
-      "creator": "Creado por Jinho Jang",
+      "creator": "Creado por Jinho Jang · Copropietario y colaborador principal: hornsan1",
       "language": "Idioma",
       "settings": "Acerca de y configuración",
       "version": "Versión {version}",

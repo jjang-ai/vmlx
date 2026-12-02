@@ -183,7 +183,7 @@ export function ApiDashboard() {
             {t('api.gatewayIntro')}
           </p>
           <p className="text-[9px] text-muted-foreground/40 mt-0.5">
-            MLX Studio by Jinho Jang &middot; mlx.studio
+            {`${t('api.credit')} · mlx.studio`}
           </p>
         </div>
 

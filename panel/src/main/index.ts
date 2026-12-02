@@ -435,6 +435,18 @@ app.whenReady().then(async () => {
     if (savedLocale) setMainLocale(savedLocale)
   } catch {}
 
+  const syncAboutPanelOptions = (): void => {
+    try {
+      app.setAboutPanelOptions({
+        applicationName: 'vMLX',
+        applicationVersion: app.getVersion(),
+        authors: ['Jinho Jang (jjang-ai)', 'hornsan1'],
+        credits: tMain('app.about.creator'),
+        website: 'https://vmlx.net',
+      })
+    } catch {}
+  }
+
   // IPC bridge: renderer mirrors its locale to main so tray/menu/dialogs
   // stay in sync with the UI picker without a reload.
   ipcMain.handle('i18n:set-locale', (_, loc: string) => {
@@ -444,6 +456,7 @@ app.whenReady().then(async () => {
     // real time. The renderer has already re-rendered via Context.
     try { rebuildTrayMenu(processManager, () => mainWindow) } catch {}
     installApplicationMenu(() => mainWindow)
+    syncAboutPanelOptions()
     return { ok: true, locale: getMainLocale() }
   })
   ipcMain.handle('i18n:get-locale', () => getMainLocale())
@@ -454,6 +467,7 @@ app.whenReady().then(async () => {
     }
   })
   installApplicationMenu(() => mainWindow)
+  syncAboutPanelOptions()
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)

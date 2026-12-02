@@ -93,7 +93,7 @@
   "api": {
     "title": "API 参考",
     "subtitle": "您的本地推理服务器提供与 OpenAI 兼容的 API。可连接任何应用、SDK 或工具。",
-    "credit": "Jinho Jang 开发的 MLX Studio",
+    "credit": "Jinho Jang 与 hornsan1 开发的 MLX Studio",
     "noRunningModels": "无运行中的模型",
     "noRunningModelsDesc": "在 <strong>Server</strong> 模式中启动一个模型会话,即可查看本地 API 端点。该 API 与 OpenAI 兼容,同时支持 Anthropic Messages 格式。",
     "connection": "连接",
@@ -246,7 +246,7 @@
     "about": {
       "title": "关于 MLX Studio",
       "desc": "Apple Silicon 的本地 AI 推理",
-      "creator": "由 Jinho Jang 创建",
+      "creator": "由 Jinho Jang 创建 · 共同所有者与核心贡献者：hornsan1",
       "language": "语言",
       "settings": "关于 & 设置",
       "version": "版本 {version}",

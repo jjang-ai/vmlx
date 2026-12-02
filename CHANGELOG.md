@@ -4,6 +4,10 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+- Credit `hornsan1` (`@hornsan1`) as repository co-owner and core contributor across `.github/CODEOWNERS`, `.mailmap`, `pyproject.toml`, `panel/package.json`, public `README.md` / release documentation, the macOS native About panel, and MLX Studio's localized Preferences / About and API Gateway surfaces (`en`, `es`, `ja`, `ko`, `zh`).
+
 ## [1.6.88] - 2026-12-01
 
 - Sync the Apple M5 NAX MLX backend (`mlx-0.33.1.dev` + `ml-explore/mlx#5017` `fp_qmm_t_nax` / `fp_qmv_nax` / `fp_gather_qmm_t_nax`) with reproducible upstream tracking (`panel/scripts/mlx-runtime.py sync-check`), and add zero-regex header/metadata detection and native execution (`fp8_format_detector.py`, `fp8_scaled.py`, `fp8_loader.py`) across `[128, 128]` block-scaled FP8, OCP MXFP8, per-channel/per-tensor/row-group E4M3 & E5M2 FP8, FP8-attention `k_scale`/`v_scale`, and mixed `FP8+MXFP4` / `FP8+NVFP4` / `MXFP8+affine` checkpoints (`FP8BlockLinear`, `FP8BlockSwitchLinear`, `FP8ScaledLinear`, `FP8Embedding`, `ScaledNVFP4Linear`, `ScaledNVFP4SwitchLinear`, `ScaledNVFP4Embedding`) with zero-dequant cached-E8M0 M5 NAX prefill.

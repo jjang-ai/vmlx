@@ -93,7 +93,7 @@
   "api": {
     "title": "API 참조",
     "subtitle": "로컬 추론 서버는 OpenAI 호환 API를 제공합니다. 모든 앱, SDK 또는 도구를 연결하세요.",
-    "credit": "Jinho Jang 제작 MLX Studio",
+    "credit": "Jinho Jang & hornsan1 제작 MLX Studio",
     "noRunningModels": "실행 중인 모델 없음",
     "noRunningModelsDesc": "로컬 API 엔드포인트를 보려면 <strong>Server</strong> 모드에서 모델 세션을 시작하세요. API는 OpenAI 호환이며 Anthropic Messages 형식도 지원합니다.",
     "connection": "연결",
@@ -246,7 +246,7 @@
     "about": {
       "title": "MLX Studio 정보",
       "desc": "Apple Silicon용 로컬 AI 추론",
-      "creator": "Jinho Jang 제작",
+      "creator": "Jinho Jang 제작 · 공동 오너 및 핵심 기여자: hornsan1",
       "language": "언어",
       "settings": "정보 및 설정",
       "version": "버전 {version}",

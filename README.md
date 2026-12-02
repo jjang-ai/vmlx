@@ -799,6 +799,11 @@ vmlx/
   assets/               # Screenshots and logos
 ```
 
+### Maintainers & Core Contributors
+
+- **[Jinho Jang (`@jjang-ai`)](https://github.com/jjang-ai)** — Creator & Co-owner
+- **[`@hornsan1`](https://github.com/hornsan1)** — Co-owner & Core Contributor
+
 ### Guidelines
 
 - Run the full test suite before submitting PRs
@@ -815,7 +820,7 @@ Apache License 2.0 -- see [LICENSE](LICENSE).
 ---
 
 <p align="center">
-  Built by <a href="https://github.com/jjang-ai">Jinho Jang</a> (eric@jangq.ai)<br>
+  Built &amp; co-owned by <a href="https://github.com/jjang-ai">Jinho Jang</a> (eric@jangq.ai) &amp; <a href="https://github.com/hornsan1">hornsan1</a><br>
   <a href="https://jangq.ai">JANGQ AI</a> &bull; <a href="https://pypi.org/project/vmlx/">PyPI</a> &bull; <a href="https://github.com/jjang-ai/vmlx">GitHub</a> &bull; <a href="https://github.com/jjang-ai/mlxstudio/releases">Downloads</a>
 </p>
 
@@ -908,7 +913,7 @@ Apache License 2.0 — [LICENSE](LICENSE) 참조.
 ---
 
 <p align="center">
-  개발자: <a href="https://github.com/jjang-ai">장진호</a> (eric@jangq.ai)<br>
+  개발 및 공동 운영: <a href="https://github.com/jjang-ai">장진호 (Jinho Jang)</a> (eric@jangq.ai) &bull; <a href="https://github.com/hornsan1">hornsan1</a><br>
   <a href="https://jangq.ai">JANGQ AI</a> &bull;
   <a href="https://ko-fi.com/jangml">Ko-fi로 후원하기</a>
 </p>

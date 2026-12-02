@@ -93,7 +93,7 @@
   "api": {
     "title": "API リファレンス",
     "subtitle": "ローカル推論サーバーは OpenAI 互換 API を公開します。任意のアプリ、SDK、ツールから接続できます。",
-    "credit": "MLX Studio by Jinho Jang",
+    "credit": "MLX Studio by Jinho Jang & hornsan1",
     "noRunningModels": "実行中のモデルはありません",
     "noRunningModelsDesc": "<strong>Server</strong> モードでモデルセッションを開始するとローカル API エンドポイントが表示されます。API は OpenAI 互換で、Anthropic Messages 形式にも対応しています。",
     "connection": "接続",
@@ -246,7 +246,7 @@
     "about": {
       "title": "MLX Studio について",
       "desc": "Apple Silicon 向けローカル AI 推論",
-      "creator": "Jinho Jang が作成",
+      "creator": "作成: Jinho Jang · 共同オーナー・主要コントリビューター: hornsan1",
       "language": "言語",
       "settings": "情報と設定",
       "version": "バージョン {version}",

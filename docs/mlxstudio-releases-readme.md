@@ -141,8 +141,9 @@ npx electron-builder --mac dmg
 
 Apache License 2.0. See [LICENSE](LICENSE) for details.
 
-## Contact
+## Maintainers & Contact
 
-**Jinho Jang** -- [eric@jangq.ai](mailto:eric@jangq.ai)
+- **Jinho Jang** ([`@jjang-ai`](https://github.com/jjang-ai)) -- Creator & Co-owner ([eric@jangq.ai](mailto:eric@jangq.ai))
+- **[`@hornsan1`](https://github.com/hornsan1)** -- Co-owner & Core Contributor
 
-Built by [JANGQ AI](https://github.com/jjang-ai)
+Built & co-owned by [JANGQ AI](https://github.com/jjang-ai) & [hornsan1](https://github.com/hornsan1)

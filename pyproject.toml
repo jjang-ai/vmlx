@@ -10,7 +10,12 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11,<3.15"
 authors = [
-    {name = "Jinho Jang", email = "eric@jangq.ai"}
+    {name = "Jinho Jang", email = "eric@jangq.ai"},
+    {name = "hornsan1"},
+]
+maintainers = [
+    {name = "Jinho Jang", email = "eric@jangq.ai"},
+    {name = "hornsan1"},
 ]
 keywords = ["llm", "mlx", "apple-silicon", "vllm", "inference", "transformers"]
 classifiers = [

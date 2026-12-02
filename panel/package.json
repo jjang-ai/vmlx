@@ -4,6 +4,17 @@
   "description": "The most complete MLX inference engine for Mac — voice, vision, Mamba, 5-layer caching, 20+ agentic tools",
   "main": "dist/main/index.mjs",
   "author": "Jinho Jang <eric@jangq.ai>",
+  "contributors": [
+    {
+      "name": "Jinho Jang",
+      "email": "eric@jangq.ai",
+      "url": "https://github.com/jjang-ai"
+    },
+    {
+      "name": "hornsan1",
+      "url": "https://github.com/hornsan1"
+    }
+  ],
   "license": "SEE LICENSE IN LICENSE",
   "homepage": "https://vmlx.net",
   "scripts": {
