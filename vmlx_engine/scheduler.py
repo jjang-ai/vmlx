@@ -2850,10 +2850,26 @@ class Scheduler:
         result = []
         quantized_count = 0
         for i, layer_cache in enumerate(cache):
+            if (
+                type(layer_cache).__name__ == "MiniMaxM3SparseCache"
+                or callable(getattr(type(layer_cache), "update_index", None))
+            ):
+                # Sparse indexer caches (MiniMax-M3 MSA / qwen4_exp QSA)
+                # subclass KVCache with an extra idx_keys lane; converting them
+                # to QuantizedKVCache drops idx_keys and dequantizes back to a
+                # plain KVCache lacking update_index().
+                result.append(layer_cache)
+                continue
             if _CacheList is not None and isinstance(layer_cache, _CacheList):
                 # MoE: quantize each sub-cache independently
                 quantized_subs = []
                 for sc in layer_cache.caches:
+                    if (
+                        type(sc).__name__ == "MiniMaxM3SparseCache"
+                        or callable(getattr(type(sc), "update_index", None))
+                    ):
+                        quantized_subs.append(sc)
+                        continue
                     # Naive's key-only DSA index is not attention KV. Its
                     # per-vector FP8 round trip already carries an FP32 scale;
                     # quantizing it again can change sparse token selection.
