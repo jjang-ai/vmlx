@@ -57,6 +57,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
   const [detectedReasoningParser, setDetectedReasoningParser] = useState<string | undefined>()
   const [detectedEnableAutoToolChoice, setDetectedEnableAutoToolChoice] = useState<boolean | undefined>()
   const [detectedIsTurboQuant, setDetectedIsTurboQuant] = useState<boolean>(false)
+  const [detectedFp8AttentionKv, setDetectedFp8AttentionKv] = useState<boolean>(false)
+  const [detectedFp8WeightScheme, setDetectedFp8WeightScheme] = useState<string | undefined>(undefined)
   const [detectedIsMultimodal, setDetectedIsMultimodal] = useState<boolean>(false)
   const [detectedForceTextOnly, setDetectedForceTextOnly] = useState<boolean>(false)
   const [detectedRuntimeModalities, setDetectedRuntimeModalities] = useState<string[] | undefined>(undefined)
@@ -160,6 +162,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
     setDetectedReasoningParser(detected?.reasoningParser)
     setDetectedEnableAutoToolChoice(detected?.enableAutoToolChoice)
     setDetectedIsTurboQuant(!!detected?.isTurboQuant)
+    setDetectedFp8AttentionKv(!!detected?.fp8AttentionKv)
+    setDetectedFp8WeightScheme(detected?.fp8WeightScheme)
     setDetectedIsMultimodal(!!detected?.isMultimodal)
     setDetectedForceTextOnly(!!detected?.forceTextOnly)
     setDetectedRuntimeModalities(Array.isArray(detected?.runtimeModalities) ? detected.runtimeModalities : undefined)
@@ -303,6 +307,8 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
           setDetectedArchitectureHints(detected.architectureHints)
           setDetectedNativeGlmSsd(detected.nativeGlmSsd === true)
           setDetectedIsTurboQuant(!!detected.isTurboQuant)
+          setDetectedFp8AttentionKv(!!(detected as any).fp8AttentionKv)
+          setDetectedFp8WeightScheme((detected as any).fp8WeightScheme)
           setDetectedIsMultimodal(!!detected.isMultimodal)
           setDetectedForceTextOnly(!!detected.forceTextOnly)
           setDetectedRuntimeModalities(Array.isArray(detected.runtimeModalities) ? detected.runtimeModalities : undefined)
@@ -1032,7 +1038,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
             </p>
           </div>
         ) : (
-          <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelIdentity={selectedModel} modelPath={selectedModel} />
+          <SessionConfigForm config={config} onChange={handleChange} onReset={handleReset} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedFp8AttentionKv={detectedFp8AttentionKv} detectedFp8WeightScheme={detectedFp8WeightScheme} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelIdentity={selectedModel} modelPath={selectedModel} />
         )}
 
         {/* Launch */}

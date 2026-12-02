@@ -13,14 +13,15 @@ from vmlx_engine.errors import MetalResourceExhausted
 from tests.test_lyber_hy4 import _init_mini_model, _mini_hy4_args
 
 
-def test_unused_values_graph_is_bounded_through_verify_and_trim():
+@pytest.mark.parametrize("row_exact", [False, True])
+def test_unused_values_graph_is_bounded_through_verify_and_trim(row_exact):
     model = _init_mini_model(_mini_hy4_args(index_topk=16))
     layers = model.make_cache()
     slots = [slot for layer in layers for slot in layer.caches]
     prompt = mx.array([[10, 20, 30]])
     edges = []
     for step in range(64):
-        mx.eval(model(prompt, cache=layers, last_only=True))
+        mx.eval(model(prompt, cache=layers, last_only=True, row_exact_verify=row_exact))
         for slot in slots:
             slot.trim(2)
         if step in (0, 63):

@@ -236,6 +236,7 @@ export const RESET_CONFIG = {
   ...DEFAULT_CONFIG,
   blockDiskCacheMaxGb: undefined,
   useBundledDspark: undefined,
+  dfly2FastVerify: undefined,
   enableAutoToolChoice: undefined,
   modelFamily: undefined,
   idleTimeoutSoftMin: undefined,

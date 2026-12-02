@@ -20,6 +20,8 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 | Nemotron | 3 Nano 30B | 6-bit |
 | ERNIE 5.5 Flash (`ernie5_5_moe`) | JANGHT / MXFP8 / MXFP4 | Native MXFP8/MXFP4 + JANGHT + external/inline DSpark + HCA/MLA SSD cache |
 | Hy4-flash (`hy_v4_flash`) | 220B (MXFP4 / FP8 / BF16) | Text + Vision (`vit`), Disk-backed NVMe Engram (`0 GiB` GPU RAM), IndexPool DSA/SWA MLA, inline Adaptive DFly2, 1M context |
+| Lyber HY4 (`lyber_hy4_text`) | JANGHT / MXFP8 / FP8 | Packed JANGHT MLA + LightningIndexer, single-pass bit-exact Adaptive `DFly2`, zero-RAM `_OnDemandTokenProjection`, RAM/SSD tool-turn delta chains |
+| Wide FP8 / Mixed Precision | 0.5B to 600B+ | `[128,128]` block FP8 (M5 NAX `#5017`), OCP MXFP8, per-channel/row/tensor FP8, `FP8+MXFP4`, `FP8+NVFP4`, `MXFP8+affine`, and Native E4M3FN `Fp8KVCache` |
 | Bonsai 2.5 (`qwen3_5`) | 27B | 1.75-bit / Ternary JANG + Adaptive Native MTP |
 | Holo4 (`qwen3_5` / `qwen3_5_moe`) | 27B, 35B-A3B | JANG / JANGH2 (text + vision) |
 | Inkling 2 (`inkling2_loop`) | Mini | JANGH2 / JANGHT / NVFP4 + looping architecture + auto-detected bundled DFlash2 / DSpark |

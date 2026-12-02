@@ -93,8 +93,13 @@ describe("image model autodetection path", () => {
 
   it("image edit requests normalize painted mask data URLs before proxying", () => {
     const src = readFileSync(IMAGE_TS, "utf-8");
-    expect(src).toContain("body.mask = maskBase64.replace");
-    expect(src).toContain("data:image");
+    const nativeInputs = readFileSync(
+      join(__dirname, "..", "src", "shared", "imageNativeInputs.ts"),
+      "utf-8",
+    );
+    expect(src).toContain("imageEditBody");
+    expect(nativeInputs).toContain("body.mask = params.maskBase64.replace");
+    expect(nativeInputs).toContain("data:image");
   });
 
   it("API quick-start snippets switch to image generation/edit endpoints for image sessions", () => {

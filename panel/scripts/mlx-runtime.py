@@ -109,10 +109,19 @@ def prepare(directory, spec, target, build_root):
         build_env = {k: v for k, v in os.environ.items() if k not in {'PIP_CONSTRAINT', 'PIP_BUILD_CONSTRAINT'}}
         run([python, '-m', 'pip', 'install', *spec['build_requirements']], env=build_env)
         config = spec['platforms'][target]
-        env = dict(os.environ, PATH=f"{venv / 'bin'}:{os.environ['PATH']}",
+        dev_env = dict(os.environ)
+        if 'DEVELOPER_DIR' not in dev_env:
+            probe = subprocess.run(
+                ['xcrun', '-sdk', 'macosx', '--find', 'metal'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dev_env,
+            )
+            xcode_dev = Path('/Applications/Xcode.app/Contents/Developer')
+            if probe.returncode != 0 and xcode_dev.is_dir():
+                dev_env['DEVELOPER_DIR'] = str(xcode_dev)
+        env = dict(dev_env, PATH=f"{venv / 'bin'}:{dev_env['PATH']}",
                    MACOSX_DEPLOYMENT_TARGET=config['deployment_target'],
                    SOURCE_DATE_EPOCH=str(source['epoch']),
-                   CMAKE_BUILD_PARALLEL_LEVEL=os.environ.get('CMAKE_BUILD_PARALLEL_LEVEL', '8'),
+                   CMAKE_BUILD_PARALLEL_LEVEL=dev_env.get('CMAKE_BUILD_PARALLEL_LEVEL', '8'),
                    CMAKE_ARGS=f"-DCMAKE_OSX_DEPLOYMENT_TARGET={config['deployment_target']} -DMLX_METAL_VERSION={config['metal_version']}")
         for component in ('FRONTEND', 'BACKEND'):
             env['MLX_BUILD_FRONTEND_PACKAGE'] = str(int(component == 'FRONTEND'))
@@ -125,7 +134,7 @@ def prepare(directory, spec, target, build_root):
                 # excludes backend files only from the wheel staging directory.
                 run([python, 'setup.py', 'bdist_wheel', '--skip-build', '--dist-dir', directory.resolve()], cwd=checkout, env=env)
         build_info = {'kind': 'upstream-source', 'version_overlay': 'setup.py package version only',
-                      'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True).strip(),
+                      'xcode': subprocess.check_output(['xcodebuild', '-version'], text=True, env=dev_env).strip(),
                       'build_packages': subprocess.check_output([str(python), '-m', 'pip', 'freeze'], text=True).splitlines()}
     else:
         raise ValueError(f"Unsupported MLX source kind: {source['kind']}")

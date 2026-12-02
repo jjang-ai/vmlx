@@ -326,3 +326,49 @@ def test_fp8_kv_cache_hooks_already_imported_mlx_lm_models_and_tree_map():
     out_dec = m(mx.array([[5]], dtype=mx.int32), cache=caches)
     mx.eval(out_dec)
     assert out_dec.shape == (1, 1, 256)
+
+
+def test_fp8_kv_cache_graph_bounded_through_verify_and_trim():
+    """Ensure Fp8KVCache and RotatingFp8KVCache retain zero growing lazy graphs across decode/verify/trim."""
+    import io
+    import mlx_lm.models.qwen3 as qwen3_mod
+    from vmlx_engine.cache.fp8_kv_cache import Fp8KVCache, RotatingFp8KVCache
+
+    args = qwen3_mod.ModelArgs(
+        model_type="qwen3",
+        hidden_size=128,
+        num_hidden_layers=2,
+        intermediate_size=256,
+        num_attention_heads=4,
+        rms_norm_eps=1e-6,
+        vocab_size=256,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=512,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+    )
+    m = qwen3_mod.Model(args)
+    mx.eval(m.parameters())
+
+    caches = [Fp8KVCache(), RotatingFp8KVCache(max_size=32, keep=4)]
+    toks = mx.array([[7, 8, 9]], dtype=mx.int32)
+    edges = []
+    raw_edges = []
+    for step in range(48):
+        mx.eval(m(toks, cache=caches))
+        caches[0].trim(2)
+        if step in (4, 47):
+            graph = io.StringIO()
+            mx.export_to_dot(graph, *caches[0].state, *caches[1].state)
+            edges.append(graph.getvalue().count("->"))
+            raw_graph = io.StringIO()
+            mx.export_to_dot(
+                raw_graph,
+                caches[0].k_u8, caches[0].v_u8, caches[0].k_scales, caches[0].v_scales,
+                caches[1].k_u8, caches[1].v_u8, caches[1].k_scales, caches[1].v_scales,
+            )
+            raw_edges.append(raw_graph.getvalue().count("->"))
+    assert edges[0] == edges[1] == 8
+    assert raw_edges[0] == raw_edges[1] == 0
+

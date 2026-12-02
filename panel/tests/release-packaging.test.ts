@@ -397,6 +397,10 @@ describe("release packaging", () => {
       join(repo, "scripts/electron-builder-after-all-artifact-build.cjs"),
       join(scriptsDir, "electron-builder-after-all-artifact-build.cjs"),
     );
+    copyFileSync(
+      join(repo, "scripts/mlx-runtime.json"),
+      join(scriptsDir, "mlx-runtime.json"),
+    );
     writeFileSync(
       join(panelDir, "package.json"),
       JSON.stringify({
@@ -439,6 +443,10 @@ describe("release packaging", () => {
     copyFileSync(
       join(repo, "scripts/electron-builder-after-all-artifact-build.cjs"),
       join(scriptsDir, "electron-builder-after-all-artifact-build.cjs"),
+    );
+    copyFileSync(
+      join(repo, "scripts/mlx-runtime.json"),
+      join(scriptsDir, "mlx-runtime.json"),
     );
     writeFileSync(
       join(panelDir, "package.json"),

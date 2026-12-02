@@ -56,6 +56,8 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
   const [detectedReasoningParser, setDetectedReasoningParser] = useState<string | undefined>()
   const [detectedEnableAutoToolChoice, setDetectedEnableAutoToolChoice] = useState<boolean | undefined>()
   const [detectedIsTurboQuant, setDetectedIsTurboQuant] = useState<boolean>(false)
+  const [detectedFp8AttentionKv, setDetectedFp8AttentionKv] = useState<boolean>(false)
+  const [detectedFp8WeightScheme, setDetectedFp8WeightScheme] = useState<string | undefined>(undefined)
   const [detectedIsMultimodal, setDetectedIsMultimodal] = useState<boolean>(false)
   const [detectedForceTextOnly, setDetectedForceTextOnly] = useState<boolean>(false)
   const [detectedRuntimeModalities, setDetectedRuntimeModalities] = useState<string[] | undefined>(undefined)
@@ -103,6 +105,8 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
     setDetectedReasoningParser(undefined)
     setDetectedEnableAutoToolChoice(undefined)
     setDetectedIsTurboQuant(false)
+    setDetectedFp8AttentionKv(false)
+    setDetectedFp8WeightScheme(undefined)
     setDetectedIsMultimodal(false)
     setDetectedForceTextOnly(false)
     setDetectedRuntimeModalities(undefined)
@@ -150,6 +154,8 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
         setDetectedReasoningParser(det?.reasoningParser)
         setDetectedEnableAutoToolChoice(det?.enableAutoToolChoice)
         setDetectedIsTurboQuant(!!det?.isTurboQuant)
+        setDetectedFp8AttentionKv(!!det?.fp8AttentionKv)
+        setDetectedFp8WeightScheme(det?.fp8WeightScheme)
         setDetectedIsMultimodal(!!det?.isMultimodal)
         setDetectedForceTextOnly(!!det?.forceTextOnly)
         setDetectedRuntimeModalities(Array.isArray(det?.runtimeModalities) ? det.runtimeModalities : undefined)
@@ -317,6 +323,8 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
           setDetectedArchitectureHints(detected.architectureHints)
           setDetectedNativeGlmSsd(detected.nativeGlmSsd === true)
           setDetectedIsTurboQuant(!!detected.isTurboQuant)
+          setDetectedFp8AttentionKv(!!(detected as any).fp8AttentionKv)
+          setDetectedFp8WeightScheme((detected as any).fp8WeightScheme)
           setDetectedIsMultimodal(!!detected.isMultimodal)
           setDetectedForceTextOnly(!!detected.forceTextOnly)
           setDetectedRuntimeModalities(Array.isArray(detected.runtimeModalities) ? detected.runtimeModalities : undefined)
@@ -458,7 +466,7 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
             />
           </div>
         ) : (
-          <SessionConfigForm config={config} onChange={handleChange} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} liveRuntimeModalities={liveRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} imageMode={(() => { try { return JSON.parse(session.config || '{}').imageMode } catch { return undefined } })()} sessionId={session.id} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
+          <SessionConfigForm config={config} onChange={handleChange} detectedCacheType={detectedCacheType} detectedUsePagedCache={detectedUsePagedCache} detectedCacheSubtype={detectedCacheSubtype} detectedFamily={detectedFamily} detectedNativeGlmSsd={detectedNativeGlmSsd} detectedArchitectureHints={detectedArchitectureHints} detectedToolParser={detectedToolParser} detectedReasoningParser={detectedReasoningParser} detectedEnableAutoToolChoice={detectedEnableAutoToolChoice} detectedIsTurboQuant={detectedIsTurboQuant} detectedFp8AttentionKv={detectedFp8AttentionKv} detectedFp8WeightScheme={detectedFp8WeightScheme} detectedIsMultimodal={detectedIsMultimodal} detectedForceTextOnly={detectedForceTextOnly} detectedRuntimeModalities={detectedRuntimeModalities} liveRuntimeModalities={liveRuntimeModalities} detectedMaxContext={detectedMaxContext} detectedNativeMtp={detectedNativeMtp} modelType={(() => { try { return JSON.parse(session.config || '{}').modelType } catch { return undefined } })()} imageMode={(() => { try { return JSON.parse(session.config || '{}').imageMode } catch { return undefined } })()} sessionId={session.id} modelIdentity={`${session.modelName || ''} ${session.modelPath}`} modelPath={session.modelPath} />
         )}
       </div>
 

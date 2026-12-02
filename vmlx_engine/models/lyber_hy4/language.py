@@ -1091,7 +1091,7 @@ class HyV4Indexer(Indexer):
             k = self.k_norm(_hy4_linear_exact(self.wk, x)).reshape(1, 1, s, self.head_dim)
             k = self._rotate_tail(k, offset)
             if cache is not None:
-                k, _ = cache.update_and_fetch(k, mx.zeros([1, 1, s, 0], dtype=k.dtype))
+                k = _append_latent_keys(cache, k)
             k_len = k.shape[2]
             if k_len <= self.index_topk:
                 return None

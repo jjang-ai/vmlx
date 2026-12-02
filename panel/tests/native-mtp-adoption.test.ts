@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { adoptNativeMtpConfig } from '../src/shared/nativeMtpAdoption'
-import { buildNativeMtpLaunchArgs } from '../src/shared/nativeMtpLaunchArgs'
+import { buildNativeMtpLaunchArgs, nativeMtpSessionChoice } from '../src/shared/nativeMtpLaunchArgs'
 import { planSessionConfigSave } from '../src/shared/sessionConfigLifecycle'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
@@ -37,7 +37,11 @@ function ownedLaunchArgs(tree: ts.SourceFile, config: Record<string, unknown>, d
   const call = findNode(tree, node => ts.isCallExpression(node)
     && node.expression.getText(tree) === 'buildNativeMtpLaunchArgs') as ts.CallExpression
   const input = evaluateOwnedExpression(call.arguments[0], tree, {
-    config, nativeMtp: { supported: true, depth: 1, defaultMode }, mode: config.nativeMtpMode, compatibleExternalSpeculative: false,
+    config,
+    nativeMtp: { supported: true, depth: 1, defaultMode },
+    mode: nativeMtpSessionChoice(config as any),
+    nativeMtpSessionChoice,
+    compatibleExternalSpeculative: false,
   })
   return buildNativeMtpLaunchArgs(input)
 }

@@ -22657,7 +22657,7 @@ async def create_chat_completion(
     _eos_content = _native_eos_visible_answer(
         request_parser, request, output,
         getattr(output, "raw_text", None) or output.text,
-        content_for_parsing, None, engine.tokenizer,
+        content_for_parsing, None, getattr(engine, "tokenizer", None),
     )
     if _eos_content is not None:
         reasoning_text, content_for_parsing, _private_tool_candidate = None, _eos_content, None
@@ -26367,7 +26367,7 @@ async def create_response(
     _eos_content = _native_eos_visible_answer(
         request_parser, request, output,
         getattr(output, "raw_text", None) or output.text,
-        content_for_parsing, None, engine.tokenizer,
+        content_for_parsing, None, getattr(engine, "tokenizer", None),
     )
     if _eos_content is not None:
         reasoning_text, content_for_parsing, _private_tool_candidate = None, _eos_content, None
