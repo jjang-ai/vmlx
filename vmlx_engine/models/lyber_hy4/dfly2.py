@@ -37,6 +37,21 @@ from .language import new_lyber_kv
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass
+class AnswerStartHead:
+    """A trained low-rank output update conditioned on the preceding token."""
+
+    boundary_id: int
+    token_ids: mx.array
+    left: mx.array
+    right: mx.array
+
+    def apply(self, logits: mx.array, hidden: mx.array) -> mx.array:
+        shift = (hidden @ self.left) @ self.right
+        logits[..., self.token_ids] = logits[..., self.token_ids] + shift.astype(logits.dtype)
+        return logits
+
 # Initial M5 Ultra V2 cycle costs (ms) for draft widths k = 0..12 (refined online via EWMA)
 _INIT_CYCLE_MS = [
     63.0,   # k=0 (L=1 AR, V2 Metal kernels + q8 dense)
@@ -1028,6 +1043,9 @@ def dfly2_generate_tokens(
     prefill_step_size: int = 2048,
     stop_token_ids: Optional[set[int]] = None,
     thinking_end_id: Optional[int] = None,
+    reasoning_close_head: Optional[Callable] = None,
+    answer_start_head: Optional[AnswerStartHead] = None,
+    enforce_reasoning_budget: bool = True,
     logits_processors: Optional[list[Callable]] = None,
     prefix_cache: Optional[HY4PrefixCache] = None,
     stats: Optional[DFly2Stats] = None,
@@ -1100,6 +1118,11 @@ def dfly2_generate_tokens(
         return
 
     history = list(prompt_tokens)
+    private_head = reasoning_close_head if thinking_end_id is not None else None
+    if private_head is not None:
+        y_last[:, thinking_end_id : thinking_end_id + 1] = private_head(h_last[:, -1])
+    if answer_start_head is not None and prompt_tokens[-1] == answer_start_head.boundary_id:
+        y_last = answer_start_head.apply(y_last, h_last[:, -1])
     if logits_processors:
         hist_arr = mx.array(history, dtype=mx.int32)
         for proc in logits_processors:
@@ -1115,7 +1138,7 @@ def dfly2_generate_tokens(
     # Reserve space for the delimiter and the model's own visible answer.
     thinking_limit = None
     next_repeat_check = 256
-    if thinking_end_id is not None and max_tokens >= 2:
+    if enforce_reasoning_budget and thinking_end_id is not None and max_tokens >= 2:
         reserve = max(1, min(1024, max_tokens // 4))
         try:
             limit = int(os.environ.get("HY4_MAX_THINKING_TOKENS", "2048"))
@@ -1128,6 +1151,8 @@ def dfly2_generate_tokens(
         if first_tok == thinking_end_id:
             thinking_limit = None
 
+    if first_tok == thinking_end_id:
+        private_head = None
     history.append(first_tok)
     emitted = 1
     first_is_terminal = emitted >= max_tokens or first_tok in stop_ids
@@ -1212,12 +1237,19 @@ def dfly2_generate_tokens(
             if serial_verify or k == 0:
                 # 1-token AR step (k == 0) or explicit diagnostic serial verify control.
                 token = anchor_id
+                verify_head = private_head
                 for n_acc in range(k + 1):
                     logits, h_next = target_model(
                         mx.array([[token]], dtype=mx.int32), cache=cache,
                         return_hidden=True, capture_dfly_layers=capture,
                     )
                     row = logits[:, -1, :]
+                    if token == thinking_end_id:
+                        verify_head = None
+                    if verify_head is not None:
+                        row[:, thinking_end_id : thinking_end_id + 1] = verify_head(h_next[:, -1])
+                    if answer_start_head is not None and token == answer_start_head.boundary_id:
+                        row = answer_start_head.apply(row, h_next[:, -1])
                     if logits_processors:
                         context = mx.array(history + draft_ids[:n_acc], dtype=mx.int32)
                         for processor in logits_processors:
@@ -1255,6 +1287,17 @@ def dfly2_generate_tokens(
                     capture_dfly_layers=capture,
                     row_exact_verify=exact,
                 )
+
+                if private_head is not None:
+                    # A proposed close is still subject to target verification. Rows
+                    # conditioned on that close already belong to the visible answer.
+                    count = draft_ids.index(thinking_end_id) + 1 if thinking_end_id in draft_ids else k + 1
+                    v_logits[:, :count, thinking_end_id : thinking_end_id + 1] = private_head(v_hidden[:, :count])
+
+                if answer_start_head is not None and answer_start_head.boundary_id in verify_seq:
+                    for j, token in enumerate(verify_seq):
+                        if token == answer_start_head.boundary_id:
+                            v_logits[:, j, :] = answer_start_head.apply(v_logits[:, j, :], v_hidden[:, j, :])
 
                 if greedy and not logits_processors:
                     t_argmax = mx.argmax(v_logits[0], axis=-1)
@@ -1342,6 +1385,8 @@ def dfly2_generate_tokens(
                     bonus_tok = thinking_end_id
                     thinking_limit = None
             new_tokens = accepted + [bonus_tok]
+            if private_head is not None and thinking_end_id in new_tokens:
+                private_head = None
             stopped = False
             for tok in new_tokens:
                 if emitted >= max_tokens:

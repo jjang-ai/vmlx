@@ -7,6 +7,7 @@ drafter directory (opt-out via `HY4_DISABLE_DFLY2=1` / `HY4_DISABLE_PREFIX_CACHE
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 import mlx.core as mx
 
 from .dfly2 import (
+    AnswerStartHead,
     DFly2Stats,
     dfly2_generate_tokens,
     load_dfly2_drafter,
@@ -139,6 +141,48 @@ def configure_cache(args, *, ssd_enabled: bool, disk_bytes: int) -> None:
     )
 
 
+def _load_reasoning_close_head(path: Path, target_head):
+    """Load an optional single-row output projection with the checkpoint head's format."""
+    if not path.is_file():
+        return None
+    rows = mx.load(str(path))
+    for key in ("weight", "scales", "biases"):
+        reference = getattr(target_head, key)
+        row = rows[key]
+        if row.shape != (1, *reference.shape[1:]) or row.dtype != reference.dtype:
+            raise ValueError(f"Invalid HY4 reasoning head {key} shape or dtype in {path}")
+    mx.eval(rows)
+
+    def project(hidden):
+        return mx.quantized_matmul(
+            hidden, rows["weight"], scales=rows["scales"], biases=rows["biases"],
+            transpose=True, group_size=target_head.group_size, bits=target_head.bits, mode=target_head.mode,
+        )
+
+    return project
+
+
+def _load_answer_start_head(path: Path, target_head, tokenizer) -> AnswerStartHead | None:
+    if not path.is_file():
+        return None
+    p = mx.load(str(path))
+    ids, right = p["token_ids"], p["b"]
+    packed, scales, biases = p["a_weight"], p["a_scales"], p["a_biases"]
+    width = target_head.weight.shape[1] * 32 // target_head.bits
+    if (ids.ndim != 1 or ids.dtype not in (mx.int32, mx.uint32) or not ids.size
+            or right.ndim != 2 or right.shape[1] != ids.size or right.dtype not in (mx.bfloat16, mx.float16)
+            or packed.shape != (right.shape[0], width // 8) or packed.dtype != mx.uint32
+            or width % 64 or scales.shape != (right.shape[0], width // 64)
+            or biases.shape != scales.shape or scales.dtype != right.dtype or biases.dtype != right.dtype):
+        raise ValueError(f"Invalid HY4 answer-start projection in {path}")
+    tokens = ids.tolist()
+    if len(set(tokens)) != len(tokens) or min(tokens) < 0 or max(tokens) >= target_head.weight.shape[0]:
+        raise ValueError(f"Invalid HY4 answer-start vocabulary in {path}")
+    left = mx.dequantize(packed, scales, biases, group_size=64, bits=4).T
+    mx.eval(left, right, ids)
+    return AnswerStartHead(tokenizer.convert_tokens_to_ids("</think:opensource>"), ids, left, right)
+
+
 def attach_lyber_hy4_runtime(llm: "MLXLanguageModel", *, warmup: bool = True) -> bool:
     """Attach bundled DFly2 drafter, in-RAM prefix cache, and wired limit to `MLXLanguageModel`."""
     if not is_lyber_hy4_model(getattr(llm, "model", None)):
@@ -161,7 +205,17 @@ def attach_lyber_hy4_runtime(llm: "MLXLanguageModel", *, warmup: bool = True) ->
 
     if not disable_dfly and get_draft_model() is None and os.getenv("VMLX_DSPARK", "1").lower() not in {"0", "false", "off", "no"} and (dfly_dir / "config.json").is_file():
         t0 = time.perf_counter()
+        generation_config = model_dir / "generation_config.json"
+        if generation_config.is_file():
+            settings = json.loads(generation_config.read_text())
+            llm._hy4_enforce_reasoning_budget = settings.get("hy4_enforce_reasoning_budget") is not False
         llm._hy4_drafter = load_dfly2_drafter(dfly_dir)
+        llm._hy4_reasoning_close_head = _load_reasoning_close_head(
+            model_dir / "reasoning_close.safetensors", llm.model.lm_head
+        )
+        llm._hy4_answer_start_head = _load_answer_start_head(
+            model_dir / "answer_start.safetensors", llm.model.lm_head, getattr(llm, "tokenizer", None)
+        )
         if mx.metal.is_available():
             from .draft_cache import prepare_correction, prepare_selector
 
@@ -314,6 +368,9 @@ def stream_lyber_hy4_generate(
         min_p=min_p,
         prefill_step_size=step_size,
         stop_token_ids=eos_ids,
+        enforce_reasoning_budget=getattr(llm, "_hy4_enforce_reasoning_budget", True),
+        reasoning_close_head=getattr(llm, "_hy4_reasoning_close_head", None),
+        answer_start_head=getattr(llm, "_hy4_answer_start_head", None),
         thinking_end_id=(
             llm.tokenizer.convert_tokens_to_ids("</think:opensource>")
             if prompt.endswith("<｜hy_middle:opensource｜><think:opensource>") else None
