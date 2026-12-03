@@ -3953,6 +3953,10 @@ def _hy3_prompt_starts_in_reasoning(
     """Hy3 opens ``<think>`` for low/high; Hy4-flash opens ``<think:opensource>`` unless ``no_think``."""
     if enable_thinking is False:
         return False
+    if "ergo" in str(model_key or "").lower():
+        if (ct_kwargs or {}).get("thinking") is False:
+            return False
+        return True
     if _is_hy4_model(model_key):
         effort = _normalize_hy4_reasoning_effort(
             ct_kwargs.get("reasoning_effort"),
@@ -5460,6 +5464,9 @@ def _resolve_enable_thinking(
     bool.
     """
     _mc = None
+    if request_value is None and "ergo" in str(model_key or "").lower():
+        if ct_kwargs and "thinking" in ct_kwargs and "enable_thinking" not in ct_kwargs:
+            request_value = bool(ct_kwargs["thinking"])
     try:
         from .model_config_registry import get_model_config_registry
         _mc = get_model_config_registry().lookup(_registry_model_key(model_key))
@@ -6039,6 +6046,8 @@ _TOOL_CALL_MARKERS = [
     "<ernie:tool_call>",
     "<ernie:tool_call",
     "</ernie:tool_call>",
+    "<ctrl3>",  # Amazon Ergo native tool call opener
+    "<ctrl4>",  # Amazon Ergo native tool call closer
     "]<]minimax[>[",  # MiniMax-M3 namespace separator before native XML elements
     "<dots_function_call>",  # dots3_note dots XML dialect wrapper
     "<dots_function_call",  # split-delta opener before '>' flushes

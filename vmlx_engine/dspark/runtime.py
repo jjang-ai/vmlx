@@ -35,8 +35,9 @@ TARGETS = {
     "minimax_m3_vl": ("minimax_target", "MiniMaxM3DSparkTarget"),
     "ernie5_5_moe": ("ernie_target", "ErnieDSparkTarget"),
     "hy_v4_flash": ("hy_v4_flash", "HyV4DFly2Target"),
+    "ergo": ("ergo_target", "ErgoDSparkTarget"),
 }
-TEXT_LANE_MODEL_TYPES = frozenset({"minimax_m3", "minimax_m3_vl", "ernie5_5_moe", "hy_v4_flash"})
+TEXT_LANE_MODEL_TYPES = frozenset({"minimax_m3", "minimax_m3_vl", "ernie5_5_moe", "hy_v4_flash", "ergo"})
 
 
 def config_declares_dspark(cfg: Any) -> bool:
@@ -194,6 +195,42 @@ def load_dspark_runtime(model: Any, model_path: str | Path, *, model_types=None)
             "fixed_width": fixed_width,
             "grow_draft_ladder": grow_draft_ladder,
             "cost_per_row": float(spec.get("cost_per_row", 0.12)),
+            "model_type": model_type,
+        }
+    if model_type == "ergo":
+        if not (drafter_dir / "config.json").is_file():
+            return None
+        from .ergo_target import ErgoDSparkTarget, load_ergo_drafter
+
+        os.environ.setdefault("VMLX_DSPARK_DRAFTER_BITS", "8")
+        os.environ.setdefault("VMLX_DSPARK_MEASURED_WIDTH", "0")
+        os.environ.setdefault("VMLX_DSPARK_PIPELINE", "0")
+        os.environ.setdefault("VMLX_DSPARK_MARKOV_CANDIDATES", "32")
+
+        inner = model.model if hasattr(model, "model") and hasattr(model.model, "model") else model
+        drafter = load_ergo_drafter(drafter_dir)
+        target = ErgoDSparkTarget(inner, tap_one_based=False)
+        pinned_max = _env_int("VMLX_DSPARK_MAX_DRAFT")
+        max_draft = pinned_max if pinned_max is not None else max(1, int(drafter.block) - 1)
+        fixed_width = _env_int("VMLX_DSPARK_WIDTH")
+        if fixed_width is not None and pinned_max is None:
+            max_draft = max(max_draft, fixed_width)
+        logger.info(
+            "Ergo DSpark drafter loaded from %s: block=%d, max_draft=%d, taps=%s",
+            drafter_dir,
+            int(drafter.block),
+            max_draft,
+            list(drafter.target_layer_ids),
+        )
+        return {
+            "kind": "dspark",
+            "target": target,
+            "drafter": drafter,
+            "path": str(drafter_dir),
+            "max_draft": max_draft,
+            "fixed_width": fixed_width,
+            "grow_draft_ladder": False,
+            "cost_per_row": float(os.environ.get("VMLX_DSPARK_COST_PER_ROW", str(spec.get("cost_per_row", 0.18)))),
             "model_type": model_type,
         }
     if not (drafter_dir / "config.json").is_file():

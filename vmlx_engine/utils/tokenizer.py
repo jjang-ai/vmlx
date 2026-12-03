@@ -1414,6 +1414,21 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                             "num_hidden_layers"
                         ),
                     )
+            if _mt_arch == "ergo" or _tc_mt_arch == "ergo":
+                logger.info(
+                    "Amazon Ergo bundle detected (%s) — routing to vendored Ergo JANGHT/MLX loader",
+                    Path(local_model_path).name,
+                )
+                os.environ.setdefault("JANGT_FP16_GUARD", "1")
+                os.environ.setdefault("VMLX_JANGT_FAST", "1")
+                from ..models.ergo import load_ergo_bundle, load_ergo_tokenizer
+
+                _m, _cfg_ergo = load_ergo_bundle(local_model_path, lazy=False)
+                _t = load_ergo_tokenizer(
+                    local_model_path, eos_token_ids=_cfg_ergo.get("eos_token_id")
+                )
+                _inject_chat_template_if_missing(_t, local_model_path)
+                return _finalize_loaded_model(_m, _t)
             if _mt_arch == "zaya" or _tc_mt_arch == "zaya":
                 _jcfg_path_arch = Path(local_model_path) / "jang_config.json"
                 _zaya_wf = None

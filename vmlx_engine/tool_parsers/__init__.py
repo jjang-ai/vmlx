@@ -80,6 +80,7 @@ from .hunyuan_tool_parser import HunyuanToolParser  # Hy3 / hy_v3
 from .xml_function_tool_parser import XMLFunctionToolParser
 from .dots_tool_parser import DotsToolParser  # dots3_note dots XML dialect
 from .ernie_tool_parser import ErnieToolParser  # ERNIE 5.5 <ernie:tool_call> dialect
+from .ergo_tool_parser import ErgoToolParser  # Amazon Ergo <ctrl3>...<ctrl4> JSON dialect
 
 __all__ = [
     # Base classes
@@ -113,4 +114,5 @@ __all__ = [
     "XMLFunctionToolParser",
     "DotsToolParser",
     "ErnieToolParser",
+    "ErgoToolParser",
 ]

@@ -404,6 +404,17 @@ def iter_dspark(
     ``prefill_plan``: a target's aligned-prefill plan (MiniMax-M3: absolute chunk cuts, turn cuts and the prefix
     cache's store boundary, models/minimax_m3/prefill_geometry.py), handed to ``target.prefill`` when it takes one."""
     cover = getattr(target, "max_verify_rows", MAX_VERIFY_ROWS)
+    if ar_fallback is not None:
+        overrides = getattr(target, "default_ar_fallback_overrides", None)
+        if (
+            isinstance(overrides, dict)
+            and getattr(ar_fallback, "margin", None) == ARFallback.margin
+            and getattr(ar_fallback, "ar_switch_streak", None) == ARFallback.ar_switch_streak
+            and getattr(ar_fallback, "probe_burst", None) == ARFallback.probe_burst
+        ):
+            for attr, val in overrides.items():
+                if hasattr(ar_fallback, attr):
+                    setattr(ar_fallback, attr, val)
     max_draft = max(1, int(max_draft) if cover is None else min(int(max_draft), int(cover) - 1))
     grow_draft_ladder = bool(grow_draft_ladder and cover is None and fixed_width is None)
     pending_width_probe = None
