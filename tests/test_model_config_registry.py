@@ -2047,6 +2047,7 @@ class TestModelConfigComprehensiveChecks:
         "ernie",
         "hy4",
         "inkling",
+        "ergo",
     }
     VALID_TOOL_PARSERS = {
         None, "qwen", "llama", "mistral", "deepseek", "hermes",
@@ -2092,6 +2093,7 @@ class TestModelConfigComprehensiveChecks:
         "deepseek_v41",
         "ernie",
         "inkling",
+        "ergo",
     }
     VALID_CACHE_TYPES = {"kv", "mamba", "hybrid"}
 
