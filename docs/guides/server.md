@@ -183,7 +183,9 @@ See [Embeddings Guide](embeddings.md) for details.
 
 ### System One decisions
 
-The optional `POST /v1/systemone` engine route accepts text requests for `hs-decide-1-flash` with `choice`, `noul`, and `score` questions. Set these variables in the engine environment to enable in-process MLX inference.
+The optional `POST /v1/systemone` engine route accepts text requests for `hs-decide-1-flash` with `choice`, `noul`, and `score` questions. To manage this model as a desktop session, select the MLX-converted weights, set the served model name to `hs-decide-1-flash`, and add `--systemone` to Additional Arguments. If the tokenizer lives in a separate directory, add `--systemone-tokenizer "/path/to/tokenizer"`. This session loads one decision model, releases it on deep sleep, and reloads it through the standard wake lifecycle. Point Hindsight at the desktop Gateway and use the configured served model name.
+
+For an engine hosted without a desktop session, set these variables to enable in-process inference.
 
 | Variable | Value |
 |----------|-------|

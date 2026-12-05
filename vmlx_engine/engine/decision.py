@@ -33,7 +33,31 @@ class DecisionEngine:
     async def answer(self, request: SystemOneRequest) -> dict:
         async with self._lock:
             loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, self._answer, request)
+            work = loop.run_in_executor(self._executor, self._answer, request)
+            try:
+                return await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # A disconnected caller cannot interrupt Metal work. Keep the
+                # request and model lock active until the worker actually drains.
+                await asyncio.gather(work, return_exceptions=True)
+                raise
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    async def start(self) -> None:
+        async with self._lock:
+            if not self.loaded:
+                await asyncio.get_running_loop().run_in_executor(
+                    self._executor, self._load
+                )
+
+    async def release(self) -> None:
+        async with self._lock:
+            await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._unload
+            )
 
     async def unload(self) -> None:
         async with self._lock:

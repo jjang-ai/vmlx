@@ -1476,6 +1476,7 @@ _inference_endpoints: list[str] = [
     "/api/embed",  # Ollama inference endpoints
 ]
 _wake_timeout: int = 300
+_decision_requests: int = 0
 _model_load_error: str | None = None  # Surfaced via /health when model fails to load
 _smelt_enabled: bool = False  # --smelt: partial expert loading for MoE
 _force_text_only: bool = False  # --text-only: force a detected-VL model to load text-only
@@ -7229,6 +7230,10 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start caffeinate process: {e}")
 
+    decision_engine = getattr(getattr(app, "state", None), "decision_engine", None)
+    if decision_engine is not None and _model_type == "decision":
+        await decision_engine.start()
+
     # Startup: Start engine if loaded (needed for BatchedEngine in uvicorn's event loop)
     if _engine is not None and hasattr(_engine, "_loaded") and not _engine._loaded:
         await _engine.start()
@@ -7283,7 +7288,11 @@ async def lifespan(app: FastAPI):
 
     # The readiness barrier: uvicorn starts serving only after this yield, so
     # ready=true is reported exactly when requests can actually be answered.
-    if _engine is not None or (_image_gen is not None and _image_gen.is_loaded):
+    if (
+        decision_engine is not None
+        or _engine is not None
+        or (_image_gen is not None and _image_gen.is_loaded)
+    ):
         _lifecycle_progress.report(model_loaded=True, ready=True)
 
     yield
@@ -7310,7 +7319,7 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Image engine shutdown error (continuing): {e}")
     _shutdown_image_gen_executor()
-    decision_engine = getattr(app.state, "decision_engine", None)
+    decision_engine = getattr(getattr(app, "state", None), "decision_engine", None)
     if decision_engine is not None:
         try:
             await decision_engine.unload()
@@ -15001,6 +15010,9 @@ def _scheduler_single_active_admission(stats: dict[str, Any]) -> bool:
 def _health_status_value() -> str:
     if _standby_state:
         return f"standby_{_standby_state}"  # "standby_soft" or "standby_deep"
+    if _model_type == "decision":
+        engine = getattr(app.state, "decision_engine", None)
+        return "healthy" if engine is not None and engine.loaded else "no_model"
     if _model_type == "image":
         return (
             "healthy"
@@ -15381,6 +15393,18 @@ async def health():
                 result["image"] = _image_gen.capabilities()
             except Exception as exc:  # never let a probe break /health
                 result["image"] = {"loaded": True, "error": str(exc)[:200]}
+    elif _model_type == "decision":
+        decision_engine = getattr(app.state, "decision_engine", None)
+        result = {
+            "status": status,
+            "model_loaded": decision_engine is not None and decision_engine.loaded,
+            "model_name": _resolve_model_name(),
+            "loaded_model_name": _model_name,
+            "served_model_name": _served_model_name,
+            "model_type": "decision",
+            "engine_type": "decision",
+            "last_request_time": _last_request_time if _last_request_time > 0 else None,
+        }
     else:
         result = {
             "status": status,
@@ -15709,6 +15733,7 @@ def _sleep_busy_response(depth: str):
     generation_lock = getattr(_engine, "_generation_lock", None)
     if generation_lock is not None and generation_lock.locked():
         num_running = max(1, num_running)
+    num_running += _decision_requests
     if num_running > 0 or num_waiting > 0:
         logger.warning(
             "Refusing %s sleep: scheduler busy (num_running=%d, num_waiting=%d)",
@@ -15827,6 +15852,10 @@ async def admin_deep_sleep():
                 if hasattr(scheduler, "deep_reset"):
                     scheduler.deep_reset()
 
+            decision_engine = getattr(app.state, "decision_engine", None)
+            if decision_engine is not None:
+                await decision_engine.release()
+
             if _model_type == "image" and _image_gen is not None:
                 await _run_image_gen_call(_image_gen.unload)
             elif _engine is not None:
@@ -15924,6 +15953,16 @@ async def _admin_wake_impl():
             if _set_cache and _pre_sleep_cache_limit is not None:
                 _set_cache(_pre_sleep_cache_limit)
             _pre_sleep_cache_limit = None
+
+            decision_engine = getattr(app.state, "decision_engine", None)
+            if _model_type == "decision" or (
+                decision_engine is not None and not (_model_path or _model_name)
+            ):
+                if decision_engine is None:
+                    raise RuntimeError("System One engine is not configured")
+                await decision_engine.start()
+                _standby_state = None
+                return {"status": "active"}
 
             if _model_type == "image" and _image_gen is not None:
                 # Reload image model on the same dedicated worker used for
@@ -19502,7 +19541,29 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
 async def create_systemone(request: Request):
     from .systemone import serve_systemone
 
-    return await serve_systemone(request)
+    return await serve_systemone(request, _answer_systemone)
+
+
+async def _answer_systemone(engine, request):
+    global _wake_lock, _decision_requests, _last_request_time
+    if _wake_lock is None:
+        _wake_lock = asyncio.Lock()
+    async with _wake_lock:
+        if _standby_state is not None:
+            result = await _wake_with_lock_held()
+            if not isinstance(result, dict) or result.get("status") not in (
+                "active", "already_active"
+            ):
+                raise HTTPException(
+                    status_code=503, detail="System One engine could not wake"
+                )
+        _decision_requests += 1
+        _last_request_time = time.time()
+    try:
+        return await engine.answer(request)
+    finally:
+        _decision_requests -= 1
+        _last_request_time = time.time()
 
 
 # =============================================================================

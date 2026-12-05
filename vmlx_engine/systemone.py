@@ -54,16 +54,32 @@ async def _read_body(request: Request) -> bytes:
     return bytes(body)
 
 
-async def serve_systemone(request: Request) -> Response:
+def new_decision_engine(model_path: Path, *, tokenizer_path: str | None = None):
+    from .engine.decision import DecisionEngine
+
+    max_tokens = int(os.getenv("VMLX_SYSTEMONE_MAX_TOKENS", "8192"))
+    if not 1 <= max_tokens <= _MAX_TEXT_TOKENS:
+        raise ValueError("System One token limit is out of range")
+    tokenizer = tokenizer_path or os.getenv("VMLX_SYSTEMONE_TOKENIZER_PATH")
+    return DecisionEngine(
+        model_path,
+        Path(tokenizer).expanduser() if tokenizer else model_path,
+        max_tokens,
+    )
+
+
+async def serve_systemone(request: Request, run_native) -> Response:
     model_path = os.getenv("VMLX_SYSTEMONE_MODEL_PATH")
+    if getattr(request.app.state, "decision_engine", None) is not None:
+        return await _serve_native(request, run_native)
     if model_path:
-        return await _serve_native(request, Path(model_path))
+        return await _serve_native(request, run_native, Path(model_path))
     return await proxy_systemone(request)
 
 
-async def _serve_native(request: Request, model_path: Path) -> Response:
-    from .engine.decision import DecisionEngine
-
+async def _serve_native(
+    request: Request, run_native, model_path: Path | None = None
+) -> Response:
     body = await _read_body(request)
     try:
         parsed = SystemOneRequest.model_validate_json(body)
@@ -76,19 +92,16 @@ async def _serve_native(request: Request, model_path: Path) -> Response:
     engine = getattr(request.app.state, "decision_engine", None)
     if engine is None:
         try:
-            max_tokens = int(os.getenv("VMLX_SYSTEMONE_MAX_TOKENS", "8192"))
-            if not 1 <= max_tokens <= _MAX_TEXT_TOKENS:
-                raise ValueError("System One token limit is out of range")
+            assert model_path is not None
+            engine = new_decision_engine(model_path)
         except ValueError as exc:
             raise HTTPException(
                 status_code=503, detail="Invalid System One token limit"
             ) from exc
-        tokenizer_path = Path(os.getenv("VMLX_SYSTEMONE_TOKENIZER_PATH") or model_path)
-        engine = DecisionEngine(model_path, tokenizer_path, max_tokens)
         request.app.state.decision_engine = engine
 
     try:
-        result = await engine.answer(parsed)
+        result = await run_native(engine, parsed)
     except ContextOverflowError as exc:
         raise HTTPException(
             status_code=400,

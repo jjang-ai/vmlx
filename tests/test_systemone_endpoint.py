@@ -101,6 +101,65 @@ def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
     assert not hasattr(server.app.state, "decision_engine")
 
 
+def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
+    from starlette.datastructures import State
+
+    from vmlx_engine import server
+
+    class Engine:
+        loaded = False
+        loads = 0
+
+        async def start(self):
+            assert not self.loaded
+            self.loaded = True
+            self.loads += 1
+
+        async def release(self):
+            assert self.loaded
+            self.loaded = False
+
+        async def answer(self, request):
+            assert self.loaded
+            return {
+                "model": request.model,
+                "answers": {"q": {"type": "noul", "noul": 0.9}},
+            }
+
+        async def unload(self):
+            self.loaded = False
+
+    engine = Engine()
+    monkeypatch.setattr(server, "_model_type", "decision")
+    monkeypatch.setattr(server, "_wake_lock", None)
+    monkeypatch.setattr(server, "_standby_state", None)
+    monkeypatch.setattr(server, "_pre_sleep_cache_limit", None)
+    monkeypatch.setattr(server.app, "state", State({"decision_engine": engine}))
+    payload = {"state": "The model is ready.", "questions": {"q": {"type": "noul"}}}
+    with client:
+        assert engine.loads == 1
+        first = client.post("/v1/systemone", json=payload)
+        assert first.status_code == 200
+        monkeypatch.setattr(server, "_decision_requests", 1)
+        assert client.post("/admin/deep-sleep").status_code == 409
+        assert engine.loaded
+        monkeypatch.setattr(server, "_decision_requests", 0)
+        assert client.post("/admin/deep-sleep").json() == {"status": "deep_sleep"}
+        assert not engine.loaded
+        monkeypatch.setattr(server, "_api_key", "test-session-key")
+        assert client.post("/v1/systemone", json=payload).status_code == 401
+        assert not engine.loaded
+        second = client.post(
+            "/v1/systemone",
+            json=payload,
+            headers={"Authorization": "Bearer test-session-key"},
+        )
+        assert second.status_code == 200
+        assert second.json() == first.json()
+        assert engine.loads == 2
+    assert not engine.loaded
+
+
 @pytest.mark.parametrize("status", [200, 400])
 def test_preserves_backend_contract(client, monkeypatch, status):
     received = {}
