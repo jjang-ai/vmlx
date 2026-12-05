@@ -17,6 +17,23 @@ from pathlib import Path
 
 logger = logging.getLogger("vmlx_engine")
 
+# Supported MLX quantization modes (matches mlx_lm.utils.quantize_model).
+MLX_QUANTIZATION_MODES = ("affine", "mxfp4", "nvfp4", "mxfp8")
+DEFAULT_GROUP_SIZE_BY_MODE: dict[str, int] = {
+    "default": 64,
+    "affine": 64,
+    "mxfp4": 32,
+    "nvfp4": 16,
+    "mxfp8": 32,
+}
+
+
+def _resolve_group_size(group_size: int | None, mode: str | None) -> int:
+    """Resolve explicit --group-size or return MLX's mode-appropriate default."""
+    if group_size is not None:
+        return group_size
+    return DEFAULT_GROUP_SIZE_BY_MODE.get(mode or "default", 64)
+
 
 def _is_zaya_model_dir(model_path: str | Path) -> bool:
     """Return True for Zyphra/ZAYA source or converted bundles.
@@ -186,11 +203,13 @@ def convert_command(args: argparse.Namespace) -> None:
     print()
 
     # --- 6. Run conversion ---
+    mode = getattr(args, "mode", None) or "default"
+    group_size = _resolve_group_size(args.group_size, mode)
     print("=" * 60)
     print(f"Converting: {info.architecture}")
     print(f"  Source: {model_path}")
     print(f"  Output: {output_path}")
-    print(f"  Quantization: {args.bits}-bit (group_size={args.group_size}, mode={args.mode})")
+    print(f"  Quantization: {args.bits}-bit (group_size={group_size}, mode={mode})")
     if args.dtype:
         print(f"  Non-quantized dtype: {args.dtype}")
     print("=" * 60)
@@ -212,7 +231,7 @@ def convert_command(args: argparse.Namespace) -> None:
                     "--bits",
                     str(args.bits),
                     "--group-size",
-                    str(args.group_size),
+                    str(group_size),
                 ],
             )
         else:
@@ -220,8 +239,8 @@ def convert_command(args: argparse.Namespace) -> None:
                 hf_path=model_path,
                 mlx_path=str(output_dir),
                 q_bits=args.bits,
-                q_group_size=args.group_size,
-                q_mode=args.mode if args.mode != "default" else None,
+                q_group_size=group_size,
+                q_mode=mode if mode != "default" else None,
                 dtype=args.dtype,
                 trust_remote_code=args.trust_remote_code,
             )
@@ -334,7 +353,7 @@ def _run_conversion(
     hf_path: str,
     mlx_path: str,
     q_bits: int,
-    q_group_size: int,
+    q_group_size: int | None,
     q_mode: str | None,
     dtype: str | None,
     trust_remote_code: bool,
@@ -342,16 +361,19 @@ def _run_conversion(
     """Run mlx_lm.convert.convert() with the LatentMoE patch active."""
     from mlx_lm.convert import convert
 
-    convert(
-        hf_path=hf_path,
-        mlx_path=mlx_path,
-        quantize=True,
-        q_group_size=q_group_size,
-        q_bits=q_bits,
-        q_mode=q_mode,
-        dtype=dtype,
-        trust_remote_code=trust_remote_code,
-    )
+    kwargs: dict[str, object] = {
+        "hf_path": hf_path,
+        "mlx_path": mlx_path,
+        "quantize": True,
+        "q_group_size": q_group_size,
+        "q_bits": q_bits,
+        "dtype": dtype,
+        "trust_remote_code": trust_remote_code,
+    }
+    if q_mode is not None:
+        kwargs["q_mode"] = q_mode
+
+    convert(**kwargs)
 
 
 def _smoke_test(model_path: str) -> tuple[bool, str]:
@@ -683,7 +705,7 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
                 extra_args=[
                     zaya_profile,
                     "--group-size",
-                    str(args.group_size),
+                    str(_resolve_group_size(getattr(args, "group_size", None), None)),
                 ],
             )
         except subprocess.CalledProcessError as e:

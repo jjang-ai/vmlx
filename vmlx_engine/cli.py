@@ -5099,13 +5099,13 @@ Examples:
         help="MLX uniform quantization bit-width (mutually exclusive with --jang-profile)",
     )
     convert_parser.add_argument(
-        "--group-size", type=int, default=64,
-        help="Quantization group size (default: 64)",
+        "--group-size", type=int, default=None,
+        help="Quantization group size (default: mode-aware — 64 for default/affine, 32 for mxfp4/mxfp8, 16 for nvfp4)",
     )
     convert_parser.add_argument(
         "--mode", type=str, default="default",
-        choices=["default", "NF4"],
-        help="Quantization mode (default: default)",
+        choices=["default", "affine", "mxfp4", "nvfp4", "mxfp8"],
+        help="Quantization mode (default: backend default / affine; also supports mxfp4, nvfp4, mxfp8)",
     )
 
     # JANG adaptive quantization options

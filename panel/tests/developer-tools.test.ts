@@ -15,6 +15,8 @@
  *   - useStreamingOperation MAX_LOG_LINES cap
  */
 import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'fs'
+import { join } from 'path'
 
 // ─── AppState Types & Reducer (from types/app-state.ts + AppStateContext.tsx) ─
 
@@ -625,9 +627,35 @@ describe('Developer Tools — CLI Args Building', () => {
     })
 
     it('includes mode when not default', () => {
-      const args = buildConvertArgs({ model: 'm', bits: 4, groupSize: 64, mode: 'NF4' })
+      const args = buildConvertArgs({ model: 'm', bits: 4, groupSize: 32, mode: 'mxfp4' })
       expect(args).toContain('--mode')
-      expect(args[args.indexOf('--mode') + 1]).toBe('NF4')
+      expect(args[args.indexOf('--mode') + 1]).toBe('mxfp4')
+    })
+
+    it('supports all valid MLX quantization modes', () => {
+      for (const [mode, bits, groupSize] of [
+        ['affine', 4, 64],
+        ['mxfp4', 4, 32],
+        ['nvfp4', 4, 16],
+        ['mxfp8', 8, 32],
+      ] as const) {
+        const args = buildConvertArgs({ model: 'm', bits, groupSize, mode })
+        expect(args[args.indexOf('--mode') + 1]).toBe(mode)
+        expect(args[args.indexOf('--group-size') + 1]).toBe(String(groupSize))
+      }
+    })
+
+    it('ModelConverter offers valid MLX quantization modes instead of unsupported NF4', () => {
+      const src = readFileSync(
+        join(__dirname, '..', 'src', 'renderer', 'src', 'components', 'tools', 'ModelConverter.tsx'),
+        'utf8'
+      )
+      expect(src).not.toContain('value="NF4"')
+      expect(src).toContain("'affine'")
+      expect(src).toContain("'mxfp4'")
+      expect(src).toContain("'nvfp4'")
+      expect(src).toContain("'mxfp8'")
+      expect(src).toContain('[16, 32, 64, 128]')
     })
 
     it('excludes mode when default', () => {
@@ -674,10 +702,10 @@ describe('Developer Tools — CLI Args Building', () => {
     it('includes all flags at once', () => {
       const args = buildConvertArgs({
         model: 'nvidia/Nemotron',
-        bits: 3,
+        bits: 4,
         groupSize: 32,
         output: '/out',
-        mode: 'NF4',
+        mode: 'mxfp4',
         dtype: 'float16',
         force: true,
         skipVerify: true,
