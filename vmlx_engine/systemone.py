@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Forward System One requests to an explicitly configured local runtime."""
+"""Serve System One decisions with an explicitly configured backend."""
 
 import asyncio
 import os
-from http.client import HTTPConnection, HTTPException as UpstreamHTTPError
+from http.client import HTTPConnection
+from http.client import HTTPException as UpstreamHTTPError
+from pathlib import Path
 
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+
+from .api.systemone import ContextOverflowError, SystemOneRequest
 
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_TEXT_TOKENS = 65536
 
 
 def _forward(port: int, body: bytes) -> tuple[int, bytes]:
@@ -21,19 +28,81 @@ def _forward(port: int, body: bytes) -> tuple[int, bytes]:
         connection.request("POST", "/v1/systemone", body=body, headers=headers)
         response = connection.getresponse()
         payload = response.read(_MAX_RESPONSE_BYTES + 1)
-        if len(payload) > _MAX_RESPONSE_BYTES or response.status < 200 or 300 <= response.status < 400:
+        if (
+            len(payload) > _MAX_RESPONSE_BYTES
+            or response.status < 200
+            or 300 <= response.status < 400
+        ):
             raise UpstreamHTTPError("Invalid System One backend response")
         if response.headers.get_content_type() != "application/json":
-            raise UpstreamHTTPError("Expected a JSON response from the System One backend")
+            raise UpstreamHTTPError(
+                "Expected a JSON response from the System One backend"
+            )
         return response.status, payload
     finally:
         connection.close()
 
 
+async def _read_body(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_REQUEST_BYTES:
+            raise HTTPException(
+                status_code=413, detail="System One request is too large"
+            )
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def serve_systemone(request: Request) -> Response:
+    model_path = os.getenv("VMLX_SYSTEMONE_MODEL_PATH")
+    if model_path:
+        return await _serve_native(request, Path(model_path))
+    return await proxy_systemone(request)
+
+
+async def _serve_native(request: Request, model_path: Path) -> Response:
+    from .engine.decision import DecisionEngine
+
+    body = await _read_body(request)
+    try:
+        parsed = SystemOneRequest.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=exc.errors(include_context=False, include_input=False),
+        ) from exc
+
+    engine = getattr(request.app.state, "decision_engine", None)
+    if engine is None:
+        try:
+            max_tokens = int(os.getenv("VMLX_SYSTEMONE_MAX_TOKENS", "8192"))
+            if not 1 <= max_tokens <= _MAX_TEXT_TOKENS:
+                raise ValueError("System One token limit is out of range")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=503, detail="Invalid System One token limit"
+            ) from exc
+        tokenizer_path = Path(os.getenv("VMLX_SYSTEMONE_TOKENIZER_PATH") or model_path)
+        engine = DecisionEngine(model_path, tokenizer_path, max_tokens)
+        request.app.state.decision_engine = engine
+
+    try:
+        result = await engine.answer(parsed)
+    except ContextOverflowError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error_type": "max_tokens_exceeded", "msg": str(exc)},
+        ) from exc
+    return JSONResponse(result)
+
+
 async def proxy_systemone(request: Request) -> Response:
     configured_port = os.getenv("VMLX_SYSTEMONE_BACKEND_PORT")
     if not configured_port:
-        raise HTTPException(status_code=404, detail="System One backend is not configured")
+        raise HTTPException(
+            status_code=404, detail="System One backend is not configured"
+        )
     try:
         port = int(configured_port)
     except ValueError:
@@ -42,15 +111,15 @@ async def proxy_systemone(request: Request) -> Response:
     if not 1 <= port <= 65535 or (bound and port == bound[1]):
         raise HTTPException(status_code=503, detail="Invalid System One backend port")
 
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > _MAX_REQUEST_BYTES:
-            raise HTTPException(status_code=413, detail="System One request is too large")
-        body.extend(chunk)
+    body = await _read_body(request)
     try:
-        status, payload = await asyncio.to_thread(_forward, port, bytes(body))
+        status, payload = await asyncio.to_thread(_forward, port, body)
     except TimeoutError as exc:
-        raise HTTPException(status_code=504, detail="System One backend timed out") from exc
+        raise HTTPException(
+            status_code=504, detail="System One backend timed out"
+        ) from exc
     except (OSError, UpstreamHTTPError) as exc:
-        raise HTTPException(status_code=502, detail="System One backend request failed") from exc
+        raise HTTPException(
+            status_code=502, detail="System One backend request failed"
+        ) from exc
     return Response(content=payload, status_code=status, media_type="application/json")

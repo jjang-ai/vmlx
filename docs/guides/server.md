@@ -183,9 +183,17 @@ See [Embeddings Guide](embeddings.md) for details.
 
 ### System One decisions
 
-The optional `POST /v1/systemone` route forwards typed decision requests to a System One runtime on the same machine. Start a compatible runtime such as [`hindsight-decision serve --engine mlx`](https://huggingface.co/hindsight-ai/hs-decide-1-flash), then set `VMLX_SYSTEMONE_BACKEND_PORT` to its loopback port in the vMLX engine environment. If the runtime requires a bearer key, set `VMLX_SYSTEMONE_BACKEND_API_KEY`. vMLX applies its own request authentication independently.
+The optional `POST /v1/systemone` engine route accepts text requests for `hs-decide-1-flash` with `choice`, `noul`, and `score` questions. Set these variables in the engine environment to enable in-process MLX inference.
 
-The route forwards the request and the backend's JSON status and response. The decision runtime owns model loading and inference. An unset backend port returns HTTP 404. For a self-hosted Hindsight `typesafe` provider, use the vMLX engine URL without a `/v1` suffix.
+| Variable | Value |
+|----------|-------|
+| `VMLX_SYSTEMONE_MODEL_PATH` | Local directory containing MLX-converted `hs-decide-1-flash` weights with tied embeddings |
+| `VMLX_SYSTEMONE_TOKENIZER_PATH` | Optional local directory for the original tokenizer. Defaults to the model directory. |
+| `VMLX_SYSTEMONE_MAX_TOKENS` | Prompt token limit. Defaults to 8192. The upper bound is 65536. |
+
+The engine loads the model on the first valid request. Prompts above the configured limit return HTTP 400 with `error_type: max_tokens_exceeded`. For a self-hosted Hindsight `typesafe` provider, use the engine URL without a `/v1` suffix.
+
+With the native model path unset, the route can forward to a System One runtime on the same machine. Set `VMLX_SYSTEMONE_BACKEND_PORT` to its loopback port and set `VMLX_SYSTEMONE_BACKEND_API_KEY` if the backend requires a bearer key. The route preserves the backend's JSON response and status. Without either backend configured, it returns HTTP 404.
 
 ### Request Cancellation
 

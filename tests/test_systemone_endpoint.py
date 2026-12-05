@@ -23,6 +23,7 @@ def client(monkeypatch):
 
     monkeypatch.setattr(server, "_api_key", None)
     monkeypatch.delenv("VMLX_SYSTEMONE_BACKEND_PORT", raising=False)
+    monkeypatch.delenv("VMLX_SYSTEMONE_MODEL_PATH", raising=False)
     return TestClient(server.app)
 
 
@@ -49,6 +50,55 @@ def test_caps_body_before_forwarding(client, monkeypatch):
     monkeypatch.setattr(systemone, "_MAX_REQUEST_BYTES", 8)
     response = client.post("/v1/systemone", json={"state": "test"})
     assert response.status_code == 413
+
+
+def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
+    from vmlx_engine import server, systemone
+    from vmlx_engine.api.systemone import ContextOverflowError
+    from vmlx_engine.engine import decision
+
+    events = []
+    result = {
+        "model": "hs-decide-1-flash",
+        "answers": {"q": {"type": "noul", "noul": 0.9}},
+        "usage": {"input_tokens": 32, "output_tokens": 0},
+    }
+
+    class Engine:
+        def __init__(self, model_path, tokenizer_path, max_tokens):
+            events.append((model_path.name, tokenizer_path.name, max_tokens))
+
+        async def answer(self, request):
+            if request.state == "overflow":
+                raise ContextOverflowError("prompt exceeds limit")
+            return result
+
+        async def unload(self):
+            events.append("unloaded")
+
+    async def unexpected_forward(_request):
+        pytest.fail("native inference attempted to forward the request")
+
+    monkeypatch.setattr(decision, "DecisionEngine", Engine)
+    monkeypatch.setattr(systemone, "proxy_systemone", unexpected_forward)
+    monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_PATH", "weights")
+    monkeypatch.setenv("VMLX_SYSTEMONE_TOKENIZER_PATH", "tokenizer")
+    monkeypatch.setenv("VMLX_SYSTEMONE_MAX_TOKENS", "128")
+    monkeypatch.setenv("VMLX_SYSTEMONE_BACKEND_PORT", "12345")
+    payload = {"state": "answer", "questions": {"q": {"type": "noul"}}}
+    with client:
+        assert client.post("/v1/systemone", json={}).status_code == 422
+        assert not events
+        response = client.post("/v1/systemone", json=payload)
+        assert response.status_code == 200
+        assert response.json() == result
+        response = client.post("/v1/systemone", json={**payload, "state": "overflow"})
+        assert response.status_code == 400
+        assert response.json()["detail"]["error_type"] == "max_tokens_exceeded"
+        response = client.post("/v1/systemone", json={**payload, "assets": {"x": {}}})
+        assert response.status_code == 422
+    assert events == [("weights", "tokenizer", 128), "unloaded"]
+    assert not hasattr(server.app.state, "decision_engine")
 
 
 @pytest.mark.parametrize("status", [200, 400])
@@ -78,11 +128,23 @@ def test_preserves_backend_contract(client, monkeypatch, status):
         try:
             monkeypatch.setenv("VMLX_SYSTEMONE_BACKEND_PORT", str(backend.server_port))
             monkeypatch.setenv("VMLX_SYSTEMONE_BACKEND_API_KEY", "backend-key")
-            payload = {"model": "decision", "state": "a", "questions": {"q": {"type": "noul"}}}
-            response = client.post("/v1/systemone", headers={"Authorization": "Bearer client-key"}, json=payload)
+            payload = {
+                "model": "decision",
+                "state": "a",
+                "questions": {"q": {"type": "noul"}},
+            }
+            response = client.post(
+                "/v1/systemone",
+                headers={"Authorization": "Bearer client-key"},
+                json=payload,
+            )
             assert response.status_code == status
             assert response.json() == result
-            assert received == {"path": "/v1/systemone", "auth": "Bearer backend-key", "body": payload}
+            assert received == {
+                "path": "/v1/systemone",
+                "auth": "Bearer backend-key",
+                "body": payload,
+            }
         finally:
             backend.shutdown()
             thread.join()

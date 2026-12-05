@@ -7310,6 +7310,14 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Image engine shutdown error (continuing): {e}")
     _shutdown_image_gen_executor()
+    decision_engine = getattr(app.state, "decision_engine", None)
+    if decision_engine is not None:
+        try:
+            await decision_engine.unload()
+        except Exception as e:
+            logger.warning("Decision engine shutdown error: %s", e)
+        finally:
+            del app.state.decision_engine
     if caffeinate_process is not None:
         try:
             caffeinate_process.terminate()
@@ -19484,12 +19492,17 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
 
 @app.post(
     "/v1/systemone",
-    dependencies=[Depends(verify_api_key), Depends(check_rate_limit)],
+    dependencies=[
+        Depends(verify_api_key),
+        Depends(check_rate_limit),
+        Depends(check_memory_pressure),
+        Depends(check_metal_working_set_pressure),
+    ],
 )
 async def create_systemone(request: Request):
-    from .systemone import proxy_systemone
+    from .systemone import serve_systemone
 
-    return await proxy_systemone(request)
+    return await serve_systemone(request)
 
 
 # =============================================================================
