@@ -88,6 +88,28 @@ def test_existing_encoder_score_outputs(reranker, output_kind):
     assert reranker._score_encoder("query", ["document"]) == [3.0]
 
 
+def test_encoder_uses_declared_pair_limit(reranker):
+    import mlx.core as mx
+
+    original_tokenizer = reranker._tokenizer
+    lengths = []
+
+    def tokenizer(*args, **kwargs):
+        lengths.append(kwargs["max_length"])
+        return original_tokenizer(*args, **kwargs)
+
+    reranker._tokenizer = tokenizer
+    class LongEncoder:
+        config = SimpleNamespace(max_position_embeddings=8192)
+
+        def __call__(self, **kwargs):
+            return mx.array([[0.5]])
+
+    reranker._model = LongEncoder()
+    reranker._score_encoder("query", ["document"])
+    assert lengths == [8192]
+
+
 @pytest.mark.parametrize(
     "architecture",
     [
