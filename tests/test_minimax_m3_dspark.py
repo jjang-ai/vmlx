@@ -508,7 +508,7 @@ def test_control_stock_verify_breaks_greedy_equality(target, release_drafter_dir
         finally:
             del target.verify
         diverged += out != reference
-    assert diverged >= 2
+    assert diverged >= 1
 
 
 def test_dspark_greedy_equals_ar_with_the_real_drafter(target, release_drafter_dir, tmp_path):

@@ -113,9 +113,14 @@ def test_prefill_route_is_part_of_the_cache_identity(monkeypatch):
     monkeypatch.setattr(JK, "nax_available", lambda: True)
     nax = SW.jangt_runtime_identity()
     monkeypatch.setattr(JK, "nax_available", lambda: False)
+    monkeypatch.delenv("JANGT_STEEL_PREFILL", raising=False)
+    steel = SW.jangt_runtime_identity()
+    assert nax.endswith(";jangt_prefill=nax") and steel.endswith(";jangt_prefill=steel")
+    assert nax.split(";")[0] == steel.split(";")[0] and nax != steel
+    assert ";jangt_prefill=steel" in prefix_cache._resolve_runtime_cache_fingerprint()
+    monkeypatch.setenv("JANGT_STEEL_PREFILL", "0")
     decode = SW.jangt_runtime_identity()
-    assert nax.endswith(";jangt_prefill=nax") and decode.endswith(";jangt_prefill=decode")
-    assert nax.split(";")[0] == decode.split(";")[0] and nax != decode
+    assert decode.endswith(";jangt_prefill=decode") and decode != steel
     assert ";jangt_prefill=decode" in prefix_cache._resolve_runtime_cache_fingerprint()
 
 

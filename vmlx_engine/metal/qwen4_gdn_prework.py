@@ -46,7 +46,7 @@ def _compatible_runtime():
         version = importlib.metadata.version("mlx")
         parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
         device = mx.device_info().get("device_name", "")
-        return parts >= (0, 32, 2) and "Apple M" in device
+        return (0, 32, 2) <= parts < (0, 34) and "Apple M" in device
     except (importlib.metadata.PackageNotFoundError, RuntimeError, OSError):
         return False
 

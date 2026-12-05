@@ -710,7 +710,12 @@ def reserve_prefill(cache, rows: int):
     * True: reserved. Capacity only: rows and readers are unchanged."""
     if os.environ.get(RESERVE_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
         return False
-    layers = [layer for layer in cache or () if callable(getattr(layer, "reserve", None))]
+    layers = [
+        layer
+        for layer in cache or ()
+        if callable(getattr(layer, "reserve", None))
+        and callable(getattr(layer, "row_bytes", None))
+    ]
     if not layers:
         return False
     per_row = [layer.row_bytes() for layer in layers]

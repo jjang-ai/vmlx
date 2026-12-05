@@ -101,7 +101,6 @@ def install_kv_growth_patch() -> bool:
 
         _kv_update_and_fetch._vmlx_geometric_patched = True  # type: ignore[attr-defined]
         KVCache.reserve_rows = _kv_reserve_rows  # type: ignore[attr-defined]
-        KVCache.reserve = _kv_reserve_rows  # type: ignore[attr-defined]
         KVCache.update_and_fetch = _kv_update_and_fetch  # type: ignore[method-assign]
 
     if not getattr(QuantizedKVCache.update_and_fetch, "_vmlx_geometric_patched", False):
@@ -161,7 +160,6 @@ def install_kv_growth_patch() -> bool:
 
         _qkv_update_and_fetch._vmlx_geometric_patched = True  # type: ignore[attr-defined]
         QuantizedKVCache.reserve_rows = _qkv_reserve_rows  # type: ignore[attr-defined]
-        QuantizedKVCache.reserve = _qkv_reserve_rows  # type: ignore[attr-defined]
         QuantizedKVCache.update_and_fetch = _qkv_update_and_fetch  # type: ignore[method-assign]
 
     try:
@@ -204,7 +202,6 @@ def install_kv_growth_patch() -> bool:
 
             _bkv_update_and_fetch._vmlx_geometric_patched = True  # type: ignore[attr-defined]
             BatchKVCache.reserve_rows = _bkv_reserve_rows  # type: ignore[attr-defined]
-            BatchKVCache.reserve = _bkv_reserve_rows  # type: ignore[attr-defined]
             BatchKVCache.update_and_fetch = _bkv_update_and_fetch  # type: ignore[method-assign]
     except Exception:
         pass

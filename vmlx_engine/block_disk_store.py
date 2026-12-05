@@ -4942,8 +4942,7 @@ class BlockDiskStore:
                 )
                 if pin_new:
                     self._insert_write_fence_pin_locked(conn, str(fence_id), block_hash)
-                if not defer_sync:
-                    conn.commit()
+                conn.commit()
             except Exception:
                 # A COMMIT exception can occur before OR after durability.
                 # Roll back pending SQL and invalidate this attempted new hash
