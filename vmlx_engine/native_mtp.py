@@ -86,6 +86,9 @@ _FAMILY_ALIAS = {
     "qwen3_5_moe_text": "qwen3_5_moe",
     "qwen4_exp_text": "qwen4_exp",
     "qwen4_exp_vl": "qwen4_exp",
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp",
+    "qwen4_moe_vl": "qwen4_exp",
     "ling3_vl": "bailing_moe_v3_vl",
 }
 

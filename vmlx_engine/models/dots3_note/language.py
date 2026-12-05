@@ -220,30 +220,135 @@ class Dots3LatentCache:
         # selection needs every past position addressable by its global
         # index. bf16: 256 B/token/full-layer (~1.7 GB at 512K).
         self.idx_k: Optional[mx.array] = None
+        # Geometric backing buffers avoid O(T^2) per-token mx.concatenate copies
+        # while keeping self.latent / self.k_pe / self.idx_k exact logical views.
+        self._latent_buf: Optional[mx.array] = None
+        self._k_pe_buf: Optional[mx.array] = None
+        self._idx_k_buf: Optional[mx.array] = None
+        self._phys_len: int = 0
+        self._idx_len: int = 0
         self.offset = 0
         # Packing dims for the positional store presentation; carried in
         # meta_state so a restore can unpack without guessing.
         self._rope_dim = 0
         self._idx_dim = 0
 
+    def _grow_capacity(self, cur_cap: int, needed: int) -> int:
+        if needed <= cur_cap:
+            return cur_cap
+        cap = max(256, cur_cap)
+        while cap < needed:
+            cap = cap * 2 if cap < 4096 else cap + max(2048, cap // 2)
+        return ((cap + 255) // 256) * 256
+
     def update_indexer(self, idx_k: mx.array) -> mx.array:
         self._idx_dim = int(idx_k.shape[-1])
-        if self.idx_k is None:
-            self.idx_k = idx_k
+        add = int(idx_k.shape[1])
+        if self._idx_k_buf is None or self.idx_k is None:
+            if self.idx_k is not None:
+                prev_len = int(self.idx_k.shape[1])
+                cap = self._grow_capacity(0, prev_len + add)
+                buf = mx.zeros(
+                    (idx_k.shape[0], cap, idx_k.shape[2]), dtype=idx_k.dtype
+                )
+                buf[:, :prev_len, :] = self.idx_k
+                buf[:, prev_len : prev_len + add, :] = idx_k
+                self._idx_k_buf = buf
+                self._idx_len = prev_len + add
+            else:
+                cap = self._grow_capacity(0, add)
+                buf = mx.zeros(
+                    (idx_k.shape[0], cap, idx_k.shape[2]), dtype=idx_k.dtype
+                )
+                buf[:, :add, :] = idx_k
+                self._idx_k_buf = buf
+                self._idx_len = add
         else:
-            self.idx_k = mx.concatenate([self.idx_k, idx_k], axis=1)
+            prev_len = self._idx_len
+            needed = prev_len + add
+            cur_cap = int(self._idx_k_buf.shape[1])
+            if needed > cur_cap or self._idx_k_buf.dtype != idx_k.dtype:
+                new_cap = self._grow_capacity(cur_cap, needed)
+                buf = mx.zeros(
+                    (idx_k.shape[0], new_cap, idx_k.shape[2]), dtype=idx_k.dtype
+                )
+                if prev_len > 0:
+                    buf[:, :prev_len, :] = self._idx_k_buf[:, :prev_len, :]
+                self._idx_k_buf = buf
+            self._idx_k_buf[:, prev_len:needed, :] = idx_k
+            self._idx_len = needed
+        self.idx_k = self._idx_k_buf[:, : self._idx_len, :]
         return self.idx_k
 
     def update_and_fetch(
         self, latent: mx.array, k_pe: mx.array
     ) -> Tuple[mx.array, mx.array]:
         self._rope_dim = int(k_pe.shape[-1])
-        if self.latent is None:
-            self.latent, self.k_pe = latent, k_pe
+        add = int(latent.shape[2])
+        if self._latent_buf is None or self.latent is None:
+            if self.latent is not None and self.k_pe is not None:
+                prev_len = int(self.latent.shape[2])
+                cap = self._grow_capacity(0, prev_len + add)
+                lbuf = mx.zeros(
+                    (latent.shape[0], latent.shape[1], cap, latent.shape[3]),
+                    dtype=latent.dtype,
+                )
+                kbuf = mx.zeros(
+                    (k_pe.shape[0], k_pe.shape[1], cap, k_pe.shape[3]),
+                    dtype=k_pe.dtype,
+                )
+                lbuf[:, :, :prev_len, :] = self.latent
+                kbuf[:, :, :prev_len, :] = self.k_pe
+                lbuf[:, :, prev_len : prev_len + add, :] = latent
+                kbuf[:, :, prev_len : prev_len + add, :] = k_pe
+                self._latent_buf = lbuf
+                self._k_pe_buf = kbuf
+                self._phys_len = prev_len + add
+            else:
+                cap = self._grow_capacity(0, add)
+                lbuf = mx.zeros(
+                    (latent.shape[0], latent.shape[1], cap, latent.shape[3]),
+                    dtype=latent.dtype,
+                )
+                kbuf = mx.zeros(
+                    (k_pe.shape[0], k_pe.shape[1], cap, k_pe.shape[3]),
+                    dtype=k_pe.dtype,
+                )
+                lbuf[:, :, :add, :] = latent
+                kbuf[:, :, :add, :] = k_pe
+                self._latent_buf = lbuf
+                self._k_pe_buf = kbuf
+                self._phys_len = add
         else:
-            self.latent = mx.concatenate([self.latent, latent], axis=2)
-            self.k_pe = mx.concatenate([self.k_pe, k_pe], axis=2)
-        self.offset += latent.shape[2]
+            prev_len = self._phys_len
+            needed = prev_len + add
+            cur_cap = int(self._latent_buf.shape[2])
+            if (
+                needed > cur_cap
+                or self._latent_buf.dtype != latent.dtype
+                or self._k_pe_buf is None
+                or self._k_pe_buf.dtype != k_pe.dtype
+            ):
+                new_cap = self._grow_capacity(cur_cap, needed)
+                lbuf = mx.zeros(
+                    (latent.shape[0], latent.shape[1], new_cap, latent.shape[3]),
+                    dtype=latent.dtype,
+                )
+                kbuf = mx.zeros(
+                    (k_pe.shape[0], k_pe.shape[1], new_cap, k_pe.shape[3]),
+                    dtype=k_pe.dtype,
+                )
+                if prev_len > 0:
+                    lbuf[:, :, :prev_len, :] = self._latent_buf[:, :, :prev_len, :]
+                    kbuf[:, :, :prev_len, :] = self._k_pe_buf[:, :, :prev_len, :]
+                self._latent_buf = lbuf
+                self._k_pe_buf = kbuf
+            self._latent_buf[:, :, prev_len:needed, :] = latent
+            self._k_pe_buf[:, :, prev_len:needed, :] = k_pe
+            self._phys_len = needed
+        self.latent = self._latent_buf[:, :, : self._phys_len, :]
+        self.k_pe = self._k_pe_buf[:, :, : self._phys_len, :]
+        self.offset += add
         fetched = (self.latent, self.k_pe)
         if self.window is not None:
             # Trim AFTER capturing this call's return: the current chunk's
@@ -252,9 +357,12 @@ class Dots3LatentCache:
             # retain_overhang keeps extra masked-out history so recent block
             # boundaries stay checkpoint-reconstructible (see class comment).
             keep_min = self.window - 1 + self.retain_overhang
-            if self.latent.shape[2] > keep_min + self.trim_step:
-                self.latent = self.latent[:, :, -keep_min:]
-                self.k_pe = self.k_pe[:, :, -keep_min:]
+            if self._phys_len > keep_min + self.trim_step:
+                self.latent = mx.contiguous(self.latent[:, :, -keep_min:])
+                self.k_pe = mx.contiguous(self.k_pe[:, :, -keep_min:])
+                self._latent_buf = None
+                self._k_pe_buf = None
+                self._phys_len = int(self.latent.shape[2])
         return fetched
 
     def trim_to_boundary(self, boundary: int) -> bool:
@@ -286,8 +394,10 @@ class Dots3LatentCache:
             self.k_pe = (
                 self.k_pe[:, :, :boundary] if self.k_pe is not None else None
             )
+            self._phys_len = boundary
             if self.idx_k is not None:
                 self.idx_k = self.idx_k[:, :boundary]
+                self._idx_len = boundary
             self.offset = boundary
             return True
         # A boundary before the window fills needs ALL of its keys.
@@ -295,16 +405,24 @@ class Dots3LatentCache:
         if phys - drop < keep:
             return False  # boundary older than the retained overhang
         self.latent = self.latent[:, :, phys - drop - keep : phys - drop]
+        self._latent_buf = None
+        self._phys_len = int(self.latent.shape[2])
         if self.k_pe is not None:
             self.k_pe = self.k_pe[:, :, phys - drop - keep : phys - drop]
+            self._k_pe_buf = None
         if self.idx_k is not None:
             ilen = int(self.idx_k.shape[1])
             if ilen == T:
                 self.idx_k = self.idx_k[:, :boundary]
+                self._idx_len = boundary
             elif ilen - drop >= keep:
                 self.idx_k = self.idx_k[:, ilen - drop - keep : ilen - drop]
+                self._idx_k_buf = None
+                self._idx_len = int(self.idx_k.shape[1])
             else:
                 self.idx_k = None
+                self._idx_k_buf = None
+                self._idx_len = 0
         self.offset = boundary
         return True
 
@@ -354,6 +472,9 @@ class Dots3LatentCache:
         def _real(a):
             return a if a is not None and getattr(a, "size", 0) else None
 
+        self._latent_buf = None
+        self._k_pe_buf = None
+        self._idx_k_buf = None
         if isinstance(value, (tuple, list)) and len(value) == 2:
             packed, latent = value
             self.latent = _real(latent)
@@ -367,11 +488,15 @@ class Dots3LatentCache:
                 idx = packed[..., rope_dim:]
                 self.idx_k = idx[:, 0] if idx.shape[-1] else None
             self.window = None
+            self._phys_len = int(self.latent.shape[2]) if self.latent is not None else 0
+            self._idx_len = int(self.idx_k.shape[1]) if self.idx_k is not None else 0
             return
         latent, k_pe, idx_k = value
         self.latent = _real(latent)
         self.k_pe = _real(k_pe)
         self.idx_k = _real(idx_k)
+        self._phys_len = int(self.latent.shape[2]) if self.latent is not None else 0
+        self._idx_len = int(self.idx_k.shape[1]) if self.idx_k is not None else 0
 
     @property
     def meta_state(self):

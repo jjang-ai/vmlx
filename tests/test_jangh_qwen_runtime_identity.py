@@ -76,7 +76,7 @@ def test_loader_uses_frozen_policy_after_environment_mutation(monkeypatch, enabl
     bank = SimpleNamespace(is_jangtq2=True, gate_proj=SimpleNamespace(),
                            up_proj=SimpleNamespace(), down_proj=SimpleNamespace())
     model = SimpleNamespace(named_modules=lambda: [("bank", bank)])
-    assert namespace[node.name](model, {}) == 1
+    assert namespace[node.name](model, {}) == ("jangh", 1)
     # The decode-vs-sorted token limit is always installed (measured default or env pin).
     assert bank.decode_max_tokens == 96
     assert getattr(bank, "use_weighted_unsort", False) == (enabled == "1")

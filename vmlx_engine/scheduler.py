@@ -1108,9 +1108,19 @@ class Scheduler:
         # BatchKVCache offsets are arrays and fail mx.arange during prefill.
         _single_batch_native_family = (
             self._model_type_for_runtime
-            in {"ernie5_5_moe", "hy_v4_flash", "glm5_next", "glm5_next_text", "openpangu_v2", "zaya", "naive_n05_flash"}
+            in {
+                "ernie5_5_moe",
+                "hy_v4_flash",
+                "glm5_next",
+                "glm5_next_text",
+                "openpangu_v2",
+                "zaya",
+                "naive_n05_flash",
+                "deepseek_v41",
+            }
             or self._uses_zaya_cache
             or self._uses_m3_msa_cache
+            or getattr(self, "_uses_dsv41_cache", False)
         )
         if _single_batch_native_family:
             changed = []
@@ -4078,8 +4088,8 @@ class Scheduler:
         ):
             return False
         return bool(
-            self.block_aware_cache is not None
-            and getattr(self.config, "enable_block_disk_cache", False)
+            getattr(self, "block_aware_cache", None) is not None
+            and getattr(getattr(self, "config", None), "enable_block_disk_cache", False)
             and not getattr(self, "_is_hybrid", False)
             and not getattr(self, "_mixed_attention_cache_model", False)
             and not getattr(self, "_uses_zaya_cache", False)
@@ -4134,14 +4144,33 @@ class Scheduler:
                     return None
                 if type(c) is KVCache:
                     v = KVCache()
+                    v.keys = keys[..., :pos, :]
+                    v.values = values[..., :pos, :]
+                    v.offset = pos
+                elif getattr(c, "is_fp8_kv", False):
+                    if getattr(c, "k_u8", None) is None:
+                        return None
+                    if hasattr(c, "clone_sliced") and hasattr(c, "stored_len"):
+                        v = c.clone_sliced(pos)
+                        if v is None:
+                            return None
+                    else:
+                        v = object.__new__(type(c))
+                        for attr, val in vars(c).items():
+                            setattr(v, attr, val)
+                        v.k_u8 = c.k_u8[..., :pos, :]
+                        v.k_scales = c.k_scales[..., :pos]
+                        v.v_u8 = c.v_u8[..., :pos, :]
+                        v.v_scales = c.v_scales[..., :pos]
+                        v.offset = pos
                 else:
                     v = object.__new__(type(c))
                     for attr, val in vars(c).items():
                         if attr not in ("keys", "values"):
                             setattr(v, attr, val)
-                v.keys = keys[..., :pos, :]
-                v.values = values[..., :pos, :]
-                v.offset = pos
+                    v.keys = keys[..., :pos, :]
+                    v.values = values[..., :pos, :]
+                    v.offset = pos
                 views.append(v)
             return (seq[:pos], views)
         return (seq[:pos], raw)

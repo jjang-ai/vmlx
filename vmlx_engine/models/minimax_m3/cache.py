@@ -149,12 +149,18 @@ class MiniMaxM3SparseCache(KVCache):
         return int(total)
 
     def _grow_rows(self, key: str, prev: int, n: int, step: int) -> int:
-        """Rows a growth at ``prev`` for ``n`` new rows allocates: the stock ceil(n / step) * step, or enough for
-        the reservation (consumed once the offset reaches it)."""
+        """Rows a growth at ``prev`` for ``n`` new rows allocates: geometric-then-capped
+        (min(max(step, prev), 16384)) when growing dynamically, or enough for the reservation."""
         until = int(self.__dict__.get(key) or 0)
-        need = max(n, until - prev)
-        if until and prev + n >= until:
-            self.__dict__.pop(key, None)
+        if until:
+            need = max(n, until - prev)
+            if prev + n >= until:
+                self.__dict__.pop(key, None)
+        else:
+            # Geometric doubling capped at 16384 tokens cuts 100K reallocations from ~390x to ~10x
+            # without wasting excessive RAM on short sessions.
+            geo = min(prev, 16384) if prev >= step else step
+            need = max(n, geo)
         return ((need + step - 1) // step) * step
 
     def update_and_fetch(self, keys, values):  # noqa: D102 - KVCache.update_and_fetch with the reservation
@@ -329,12 +335,12 @@ class MiniMaxM3SparseCache(KVCache):
         excl = d.setdefault("_lane_excl", [False, False, False])
         keys, values = d.get("_keys"), d.get("_values")
         if keys is None or prev + n > int(keys.shape[2]):
-            n_steps = (self.step + n - 1) // self.step
-            new_k = mx.zeros((1, kv_heads, n_steps * self.step, head_dim), keys.dtype if keys is not None else k_dtype)
-            new_v = mx.zeros((1, kv_heads, n_steps * self.step, head_dim),
+            grow_rows = self._grow_rows("_kv_reserve_until", prev, n, self.step)
+            new_k = mx.zeros((1, kv_heads, grow_rows, head_dim), keys.dtype if keys is not None else k_dtype)
+            new_v = mx.zeros((1, kv_heads, grow_rows, head_dim),
                              values.dtype if values is not None else v_dtype)
             if keys is not None:
-                if prev % self.step != 0:
+                if prev != int(keys.shape[2]):
                     keys, values = keys[..., :prev, :], values[..., :prev, :]
                 keys, values = mx.concatenate([keys, new_k], axis=2), mx.concatenate([values, new_v], axis=2)
             else:
@@ -343,12 +349,12 @@ class MiniMaxM3SparseCache(KVCache):
             excl[0] = excl[1] = True
         idx = d.get("_idx_keys")
         if idx is None or prev + n > int(idx.shape[2]):
-            n_steps = (self.idx_step + n - 1) // self.idx_step
-            grown = mx.zeros((1, 1, n_steps * self.idx_step, idx_dim), idx.dtype if idx is not None else idx_dtype)
+            grow_idx = self._grow_rows("_idx_reserve_until", prev, n, self.idx_step)
+            grown = mx.zeros((1, 1, grow_idx, idx_dim), idx.dtype if idx is not None else idx_dtype)
             if idx is None:
                 idx = grown
             else:
-                if prev % self.idx_step != 0:
+                if prev != int(idx.shape[2]):
                     idx = idx[..., :prev, :]
                 idx = mx.concatenate([idx, grown], axis=2)
             d["_idx_keys"] = idx

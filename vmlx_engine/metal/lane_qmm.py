@@ -522,10 +522,72 @@ class LaneQuantizedLinear(nn.QuantizedLinear):
         return y
 
 
+from .quantized_projection_group import QuantizedProjectionGroup
+
+
+class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
+    """QuantizedProjectionGroup routed through Metal 4 NAX lane_matmul for 1..MAX_ROWS bf16 rows."""
+
+    def raw(self, x: mx.array) -> mx.array:
+        rows = 1
+        for d in x.shape[:-1]:
+            rows *= int(d)
+        tiled = getattr(self, "_lane_tiled", False)
+        if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False):
+            return one_row_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
+        if rows <= MAX_ROWS and x.dtype == mx.bfloat16:
+            return lane_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
+        weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
+        if "scales" in self:
+            scales, biases = self["scales"], self["biases"]
+        else:
+            sbt = self._lane_sbt
+            scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
+        return mx.quantized_matmul(
+            x,
+            weight,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+
+    def separate(self, x: mx.array) -> tuple[mx.array, ...]:
+        tiled = getattr(self, "_lane_tiled", False)
+        if not tiled and "scales" in self:
+            return super().separate(x)
+        weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
+        if "scales" in self:
+            scales, biases = self["scales"], self["biases"]
+        else:
+            sbt = self._lane_sbt
+            scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
+        boundaries = (0, *self.split_indices, self.output_dims)
+        return tuple(
+            mx.quantized_matmul(
+                x,
+                weight[start:end],
+                scales=scales[start:end],
+                biases=(biases[start:end] if biases is not None else None),
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+            )
+            for start, end in zip(boundaries, boundaries[1:])
+        )
+
+
 def _eligible(module) -> bool:
+    if type(module) not in (nn.QuantizedLinear, QuantizedProjectionGroup):
+        return False
+    if "scales" not in module or "biases" not in module or module["biases"] is None:
+        return False
     w, s = module["weight"], module["scales"]
     k = int(w.shape[1]) * 32 // int(module.bits) if w.ndim == 2 else 0
-    return (type(module) is nn.QuantizedLinear and getattr(module, "mode", "affine") == "affine"
+    return (getattr(module, "mode", "affine") == "affine"
             and _groups_ok(module.bits, module.group_size)
             and s.dtype == mx.bfloat16 and w.dtype == mx.uint32 and w.ndim == 2
             and k % 64 == 0 and int(w.shape[0]) % 4 == 0)
@@ -561,7 +623,9 @@ def install(model, *, tile: bool = True) -> dict:
     one_row = _one_row_enabled(model)
     pending, pending_bytes = [], 0
     for _name, module in model.named_modules():
-        if not isinstance(module, nn.QuantizedLinear) or isinstance(module, LaneQuantizedLinear):
+        if not isinstance(module, (nn.QuantizedLinear, QuantizedProjectionGroup)) or isinstance(
+            module, (LaneQuantizedLinear, LaneQuantizedProjectionGroup)
+        ):
             continue
         if not keep_vocab and int(module["weight"].shape[0]) >= VOCAB_HEAD_MIN_N:
             # Vocabulary-sized heads stay on MLX: measured 2026-10-11 (M5 Max, N=248,320 K=5,120 8-bit g64) the lane
@@ -570,8 +634,9 @@ def install(model, *, tile: bool = True) -> dict:
             _count(counts["skipped"], "vocab-sized head")
             continue
         if not _eligible(module):
+            _sc_dtype = module["scales"].dtype if "scales" in module and module["scales"] is not None else "none"
             _count(counts["skipped"],
-                   f"{type(module).__name__} {module.bits}-bit g{module.group_size} {module['scales'].dtype}")
+                   f"{type(module).__name__} {module.bits}-bit g{module.group_size} {_sc_dtype}")
             continue
         sbt = pack_scales(module["scales"], module["biases"])
         object.__setattr__(module, "_lane_sbt", sbt)
@@ -593,7 +658,11 @@ def install(model, *, tile: bool = True) -> dict:
             counts["tiled"] += 1
         if one_row:
             object.__setattr__(module, "_lane_one_row", True)
-        module.__class__ = LaneQuantizedLinear
+        module.__class__ = (
+            LaneQuantizedProjectionGroup
+            if isinstance(module, QuantizedProjectionGroup)
+            else LaneQuantizedLinear
+        )
         counts["lane"] += 1
         if pending_bytes >= 2 * 1024**3:
             mx.eval(pending)

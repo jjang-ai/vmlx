@@ -47,7 +47,7 @@ async function getCodingToolModelLimits(baseUrl: string, modelName: string): Pro
 
   try {
     const encoded = encodeURIComponent(modelName)
-    const caps = await fetch(`${baseUrl}/v1/models/${encoded}/capabilities`, {
+    const caps = await fetch(`${baseUrl}/v1/models/${encoded}/capabilities?no_wake=1`, {
       signal: AbortSignal.timeout(1500),
     })
     if (caps.ok) {

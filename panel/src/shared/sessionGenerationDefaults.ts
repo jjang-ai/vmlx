@@ -78,6 +78,14 @@ export function resolveBundleGenerationDefaults(
     if (minP != null) defaults.minP = minP
     const repeatPenalty = finiteNumber(generation.repetition_penalty)
     if (repeatPenalty != null) defaults.repeatPenalty = repeatPenalty
+    const presencePenalty = finiteNumber(generation.presence_penalty)
+    if (presencePenalty != null && presencePenalty >= -2 && presencePenalty <= 2) {
+      defaults.presencePenalty = presencePenalty
+    }
+    const frequencyPenalty = finiteNumber(generation.frequency_penalty)
+    if (frequencyPenalty != null && frequencyPenalty >= -2 && frequencyPenalty <= 2) {
+      defaults.frequencyPenalty = frequencyPenalty
+    }
     const maxNewTokens = positiveInteger(generation.max_new_tokens)
     if (maxNewTokens != null) defaults.maxNewTokens = maxNewTokens
     if (Object.keys(defaults).length > 0) defaults.source = 'generation_config'
@@ -138,6 +146,14 @@ export function resolveBundleGenerationDefaults(
         ? (repThinking ?? repChat ?? repScalar)
         : (repChat ?? repThinking ?? repScalar)
     if (repeatPenalty != null) defaults.repeatPenalty = repeatPenalty
+    const presencePenalty = finiteNumber(sampling.presence_penalty)
+    if (presencePenalty != null && presencePenalty >= -2 && presencePenalty <= 2) {
+      defaults.presencePenalty = presencePenalty
+    }
+    const frequencyPenalty = finiteNumber(sampling.frequency_penalty)
+    if (frequencyPenalty != null && frequencyPenalty >= -2 && frequencyPenalty <= 2) {
+      defaults.frequencyPenalty = frequencyPenalty
+    }
 
     const maxNewTokens = positiveInteger(sampling.max_new_tokens)
     if (maxNewTokens != null) defaults.maxNewTokens = maxNewTokens
@@ -156,7 +172,9 @@ export function hasDeclaredBundleSamplingDefaults(
     defaults.topP != null ||
     defaults.topK != null ||
     defaults.minP != null ||
-    defaults.repeatPenalty != null
+    defaults.repeatPenalty != null ||
+    defaults.presencePenalty != null ||
+    defaults.frequencyPenalty != null
   )
 }
 

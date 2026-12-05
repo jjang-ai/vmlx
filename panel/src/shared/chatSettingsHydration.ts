@@ -1,9 +1,13 @@
+import type { ReasoningEffort } from './reasoningEffortPolicy'
+
 export interface GenerationDefaultsLike {
   temperature?: number
   topP?: number
   topK?: number
   minP?: number
   repeatPenalty?: number
+  presencePenalty?: number
+  frequencyPenalty?: number
   maxTokens?: number
   maxThinkingTokens?: number
 }
@@ -16,6 +20,8 @@ export interface ChatSettingsGenerationDefaults {
   topK?: number
   minP?: number
   repeatPenalty?: number
+  presencePenalty?: number
+  frequencyPenalty?: number
   maxNewTokens?: number
   maxThinkingTokens?: number
   thinkingBudgetSupported?: boolean
@@ -34,8 +40,8 @@ export interface ChatSettingsDetectedConfig {
    * reads only `reasoning_strength`, so an Auto/On toggle rendered off
    * supportsThinking is inert — MEASURED byte-identical output for both. */
   honorsEnableThinking?: boolean
-  supportedReasoningEfforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>
-  defaultReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  supportedReasoningEfforts?: Array<ReasoningEffort>
+  defaultReasoningEffort?: ReasoningEffort
   supportsThinkingBudget?: boolean
   nativeMtp?: { supported?: boolean }
 }
@@ -109,7 +115,9 @@ function hasSamplerDefaults(defaults: GenerationDefaultsLike): boolean {
     defaults.topP != null ||
     defaults.topK != null ||
     defaults.minP != null ||
-    defaults.repeatPenalty != null
+    defaults.repeatPenalty != null ||
+    defaults.presencePenalty != null ||
+    defaults.frequencyPenalty != null
   )
 }
 
@@ -181,6 +189,8 @@ function modelDefaultsFromGeneration(
   }
   if (generation.minP != null) defaults.minP = generation.minP
   if (generation.repeatPenalty != null) defaults.repeatPenalty = generation.repeatPenalty
+  if (generation.presencePenalty != null) defaults.presencePenalty = generation.presencePenalty
+  if (generation.frequencyPenalty != null) defaults.frequencyPenalty = generation.frequencyPenalty
   if (generation.maxNewTokens != null) defaults.maxTokens = generation.maxNewTokens
   if (generation.maxThinkingTokens != null) defaults.maxThinkingTokens = generation.maxThinkingTokens
   return defaults

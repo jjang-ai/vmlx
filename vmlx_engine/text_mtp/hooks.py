@@ -209,8 +209,58 @@ def install_generation_hooks() -> bool:
         was_empty = not getattr(self, "uids", None)
         donor_recovery = lane.parked_recovery(batch)
         donor_lane = lane.lane_of(batch)
+        host_lane = lane.lane_of(self)
+        donor_has_uids = bool(getattr(batch, "uids", None))
+        # When an active B=1 MTP batch grows to B>=2 via extend(), hand the host
+        # lane off to AR cleanly BEFORE stock extend() merges caches/tokens.
+        # Otherwise lane_eligible(self) turns False on the next step while
+        # self._next_tokens still lags behind lane.next_main and queued tokens
+        # would be silently lost.
+        if host_lane is not None and not was_empty and donor_has_uids:
+            try:
+                ready, why = lane.handoff_readiness(self, host_lane)
+                if ready:
+                    last_lp = (
+                        self._next_logprobs[0]
+                        if getattr(self, "_next_logprobs", None)
+                        else None
+                    )
+                    lane.hand_off_to_ar(self, host_lane, last_lp)
+                else:
+                    # Sync next_main into _next_tokens if queue is empty or log & detach safely
+                    if host_lane.next_main is not None and not host_lane.queue:
+                        self._next_tokens = lane.as_token_ids(host_lane.next_main)
+                    logger.debug(
+                        "MTP batch_extend handoff deferred/detached (reason=%s, queue=%d)",
+                        why,
+                        len(host_lane.queue),
+                    )
+                    lane.detach_lane(self)
+            except Exception as exc:
+                logger.warning("MTP batch_extend AR handoff failed (%s); detaching lane", exc)
+                lane.detach_lane(self)
+        # Likewise if the donor itself has an active MTP lane and is being merged
+        # into a non-empty host batch, hand donor off before merging.
+        if donor_lane is not None and not was_empty and donor_has_uids:
+            try:
+                ready, _ = lane.handoff_readiness(batch, donor_lane)
+                if ready:
+                    donor_lp = (
+                        batch._next_logprobs[0]
+                        if getattr(batch, "_next_logprobs", None)
+                        else None
+                    )
+                    lane.hand_off_to_ar(batch, donor_lane, donor_lp)
+                else:
+                    if donor_lane.next_main is not None and not donor_lane.queue:
+                        batch._next_tokens = lane.as_token_ids(donor_lane.next_main)
+                    lane.detach_lane(batch)
+            except Exception as exc:
+                logger.warning("MTP donor batch_extend AR handoff failed (%s); detaching", exc)
+                lane.detach_lane(batch)
+            donor_lane = None
         result = stock["extend"](self, batch, *args, **kwargs)
-        if donor_lane is not None and lane.lane_of(self) is None:
+        if was_empty and donor_lane is not None and lane.lane_of(self) is None:
             setattr(self, lane.LANE_ATTR, donor_lane)
             lane.detach_lane(batch)
             logger.debug(

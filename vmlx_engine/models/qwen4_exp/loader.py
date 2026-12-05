@@ -1010,6 +1010,14 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
     model_class, _ = get_model_and_args(config)
     config.setdefault("text_config", config.pop("llm_config", {}))
     has_vision_cfg = isinstance(config.get("vision_config"), dict) and bool(config.get("vision_config"))
+    if has_vision_cfg:
+        try:
+            from vmlx_engine.api.utils import _checkpoint_lacks_vision_weights
+
+            if _checkpoint_lacks_vision_weights(str(model_path)):
+                has_vision_cfg = False
+        except Exception:
+            pass
     if not has_vision_cfg:
         config["vision_config"] = {}
     model_config = model_class.ModelConfig.from_dict(config)

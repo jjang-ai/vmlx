@@ -45,9 +45,11 @@ def test_decode_routes_only_long_ornith_geometry(monkeypatch):
     assert fd.decode_attention(q, k[:, :, :500], v[:, :, :500], SCALE, None) is None   # below threshold
     assert fd.decode_attention(q, k, v, SCALE, mx.zeros((1, 1, 1, 600))) is None         # array mask
     q8, k8, v8 = _qkv(600, 1, heads=16, kv=2)                                            # GQA 8 (MiniCPM / 35B)
-    assert fd.decode_attention(q8, k8, v8, SCALE, None) is None
+    assert fd.decode_attention(q8, k8, v8, SCALE, None) is not None
     q6, k6, v6 = _qkv(600, 1, heads=24, kv=4)                                            # GQA 6 (27B)
-    assert fd.decode_attention(q6, k6, v6, SCALE, None) is None
+    assert fd.decode_attention(q6, k6, v6, SCALE, None) is not None
+    q_unsup, k_unsup, v_unsup = _qkv(600, 1, heads=12, kv=4, dim=128)                    # unsupported head_dim / GQA 3
+    assert fd.decode_attention(q_unsup, k_unsup, v_unsup, SCALE, None) is None
     monkeypatch.setenv("VMLX_QWEN35_FLASH_DECODE_MIN_KEYS", "0")
     assert fd.decode_attention(q, k, v, SCALE, None) is None
 
@@ -81,9 +83,17 @@ def test_every_verify_row_equals_its_decode_step(monkeypatch, n, rows, threshold
 
 
 def test_verify_off_and_other_geometries_keep_pairs(monkeypatch):
-    q, k, v = _qkv(1030, 4, heads=16, kv=2)
+    q, k, v = _qkv(1030, 4, heads=12, kv=4, dim=128)
     monkeypatch.setenv("VMLX_QWEN35_FLASH_DECODE_MIN_KEYS", "512")
     assert mx.array_equal(fd.verify_attention(q, k, v, SCALE, _pairs), _pairs(q, k, v)).item()
+    # GQA 6 (Qwen3.8-27B) verify matches single-row flash decode bit for bit
+    q6, k6, v6 = _qkv(1030, 4, heads=24, kv=4)
+    out6 = fd.verify_attention(q6, k6, v6, SCALE, _pairs)
+    mx.eval(out6)
+    for r in range(4):
+        end = 1030 - 4 + r + 1
+        one = _decode(q6[:, :, r:r + 1], k6[:, :, :end], v6[:, :, :end])
+        assert mx.array_equal(out6[:, :, r:r + 1], one).item()
     q, k, v = _qkv(1030, 4)
     monkeypatch.setenv("VMLX_QWEN35_FLASH_DECODE_MIN_KEYS", "off")
     assert mx.array_equal(fd.verify_attention(q, k, v, SCALE, _pairs), _pairs(q, k, v)).item()

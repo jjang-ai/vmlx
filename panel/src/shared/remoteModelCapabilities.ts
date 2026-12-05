@@ -1,4 +1,5 @@
-import { REASONING_EFFORT_LEVELS, remoteReasoningFormatForUrl, type RemoteReasoningFormat } from './reasoningEffortPolicy'
+import { ALL_REASONING_EFFORT_LEVELS, REASONING_EFFORT_LEVELS, remoteReasoningFormatForUrl, type ReasoningEffort, type RemoteReasoningFormat } from './reasoningEffortPolicy'
+import type { BundleGenerationDefaults, ModeSamplingDefaults } from './sessionGenerationDefaults'
 import { normalizeDetectedFamilyName } from './detectedFamilyNames'
 import { remoteServerBaseUrl } from './remoteApiUrl'
 export interface RemoteModelConnection {
@@ -15,6 +16,9 @@ export interface RemoteGenerationDefaults {
   topK?: number
   minP?: number
   repeatPenalty?: number
+  presencePenalty?: number
+  frequencyPenalty?: number
+  samplingModes?: BundleGenerationDefaults['samplingModes']
   maxNewTokens?: number
   maxThinkingTokens?: number
   thinkingBudgetSupported?: boolean
@@ -26,12 +30,13 @@ export interface RemoteDetectedConfig {
   toolParser?: string
   reasoningParser?: string
   supportsThinking?: boolean
+  honorsEnableThinking?: boolean
   supportsTools?: boolean
   remoteReasoningFormat?: RemoteReasoningFormat
   supportsAdaptiveThinking?: boolean
   supportsInstructMode?: boolean
-  supportedReasoningEfforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>
-  defaultReasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  supportedReasoningEfforts?: Array<ReasoningEffort>
+  defaultReasoningEffort?: ReasoningEffort
   supportsThinkingBudget?: boolean
   thinkInTemplate?: boolean
   dsv4PoolQuantDefault?: boolean
@@ -59,7 +64,7 @@ export interface RemoteDetectedConfig {
 
 type JsonRecord = Record<string, unknown>
 
-const REASONING_EFFORTS = new Set<string>(REASONING_EFFORT_LEVELS)
+const REASONING_EFFORTS = new Set<string>(ALL_REASONING_EFFORT_LEVELS)
 const MEDIA_MODALITIES = new Set(['audio', 'image', 'omni', 'video', 'vision'])
 
 function record(value: unknown): JsonRecord | undefined {
@@ -109,10 +114,10 @@ function stringArray(value: unknown): string[] {
     : []
 }
 
-function reasoningEfforts(value: unknown): Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'> {
+function reasoningEfforts(value: unknown): Array<ReasoningEffort> {
   return stringArray(value)
     .map(level => level.toLowerCase())
-    .filter((level): level is 'low' | 'medium' | 'high' | 'xhigh' | 'max' => REASONING_EFFORTS.has(level))
+    .filter((level): level is ReasoningEffort => REASONING_EFFORTS.has(level))
 }
 
 /**
@@ -143,6 +148,32 @@ export function generationDefaultsFromRemoteCapabilities(
     sampling.repeat_penalty,
   )
   if (repeatPenalty != null) defaults.repeatPenalty = repeatPenalty
+  const presencePenalty = finiteNumber(sampling.presence_penalty)
+  if (presencePenalty != null && presencePenalty >= -2 && presencePenalty <= 2) {
+    defaults.presencePenalty = presencePenalty
+  }
+  const frequencyPenalty = finiteNumber(sampling.frequency_penalty)
+  if (frequencyPenalty != null && frequencyPenalty >= -2 && frequencyPenalty <= 2) {
+    defaults.frequencyPenalty = frequencyPenalty
+  }
+  const rawModes = record(sampling.sampling_modes) ?? record(capabilities.sampling_modes)
+  if (rawModes) {
+    const samplingModes: NonNullable<BundleGenerationDefaults['samplingModes']> = {}
+    for (const key of ['thinking', 'instruct_nothinking'] as const) {
+      const m = record(rawModes[key]) ?? (key === 'instruct_nothinking' ? record(rawModes.instruct) : undefined)
+      if (!m) continue
+      const parsedMode: ModeSamplingDefaults = {}
+      const t = finiteNumber(m.temperature); if (t != null) parsedMode.temperature = t
+      const p = finiteNumber(m.top_p); if (p != null) parsedMode.topP = p
+      const k = finiteNumber(m.top_k); if (k != null) parsedMode.topK = Math.floor(k)
+      const mp = finiteNumber(m.min_p); if (mp != null) parsedMode.minP = mp
+      const rp = finiteNumber(m.repetition_penalty, m.repeat_penalty); if (rp != null) parsedMode.repeatPenalty = rp
+      const pp = finiteNumber(m.presence_penalty); if (pp != null) parsedMode.presencePenalty = pp
+      const fp = finiteNumber(m.frequency_penalty); if (fp != null) parsedMode.frequencyPenalty = fp
+      if (Object.keys(parsedMode).length > 0) samplingModes[key] = parsedMode
+    }
+    if (Object.keys(samplingModes).length > 0) defaults.samplingModes = samplingModes
+  }
   const maxNewTokens = positiveInteger(
     sampling.max_new_tokens,
     sampling.max_tokens,
@@ -216,6 +247,9 @@ export function detectedConfigFromRemoteCapabilities(
   if (typeof capabilities.supports_thinking === 'boolean') {
     detected.supportsThinking = capabilities.supports_thinking
   }
+  if (typeof capabilities.honors_enable_thinking === 'boolean') {
+    detected.honorsEnableThinking = capabilities.honors_enable_thinking
+  }
   if (Array.isArray(capabilities.native_thinking_modes)) {
     detected.supportsAdaptiveThinking = capabilities.native_thinking_modes.includes('adaptive')
   }
@@ -224,7 +258,7 @@ export function detectedConfigFromRemoteCapabilities(
   }
   if (Array.isArray(capabilities.reasoning_efforts)) detected.supportedReasoningEfforts = efforts
   if (defaultEffort && REASONING_EFFORTS.has(defaultEffort)) {
-    detected.defaultReasoningEffort = defaultEffort as 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+    detected.defaultReasoningEffort = defaultEffort as ReasoningEffort
   }
   if (typeof capabilities.supports_thinking_budget === 'boolean') {
     detected.supportsThinkingBudget = capabilities.supports_thinking_budget
@@ -248,10 +282,13 @@ export function detectedConfigFromRemoteCapabilities(
   }
   const cacheSchema = nonEmptyString(nativeCache.schema)
   const nativeFamily = nonEmptyString(nativeCache.family)
-  if (cacheSchema || nativeFamily) {
+  const rawFamily = nonEmptyString(capabilities.family)?.toLowerCase()
+  const isDsv41 = rawFamily === 'deepseek_v4_1' || rawFamily === 'deepseek_v41' || toolParser === 'deepseek_v41'
+  if (cacheSchema || nativeFamily || isDsv41) {
     detected.architectureHints = {
       ...(cacheSchema ? { cacheSchema } : {}),
       ...(nativeFamily ? { nativeCacheFamily: nativeFamily } : {}),
+      ...(isDsv41 ? { deepseekVariant: 'v4.1' } : {}),
     }
   }
   const quantizationProfile = nonEmptyString(quantization.profile)

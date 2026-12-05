@@ -478,12 +478,8 @@ def _row_exact_attention(self, qlang, x, cache, position_ids, position_embedding
             first = position_ids[0, 0]
             offset = int(first.item() if hasattr(first, "item") else first)
         rope = self._vmlx_text_rope()
-        queries = mx.concatenate(
-            [rope(queries[:, :, r:r + 1], offset=offset + r) for r in range(seq_len)], axis=2
-        )
-        keys = mx.concatenate(
-            [rope(keys[:, :, r:r + 1], offset=offset + r) for r in range(seq_len)], axis=2
-        )
+        queries = rope(queries, offset=offset)
+        keys = rope(keys, offset=offset)
     else:
         cos, sin = rotary_rows_like_decode(self.rotary_emb, position_ids, values)
         queries, keys = qlang.apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
@@ -824,6 +820,152 @@ def _patch_gated_delta_net(qlang: Any) -> None:
             else:
                 qkv = mx.where(mask[..., None], qkv, 0)
 
+        from vmlx_engine.metal.qwen4_gdn_verify_window import (
+            gdn_fused_step,
+            gdn_fused_step_eligible,
+            gdn_fused_step_requested,
+            gdn_verify_window,
+            gdn_verify_window_eligible,
+            gdn_verify_window_requested,
+        )
+
+        _norm_w = getattr(self.norm, "weight", None)
+        _norm_eps = getattr(self.norm, "eps", 1e-6)
+        _std_qk_norm = getattr(self, "qk_l2norm_eps", None) is None
+        _lengths = getattr(cache, "lengths", None) if cache is not None else None
+        if cache is not None and seq_len <= 16:
+            cache._vmlx_gdn_init_state = (conv_state, ssm_state)
+            cache.rollback_to = None
+            cache.rollback_state = None
+
+        # Single-dispatch unified GDN (conv + silu + qk-norm + gate + state + silu-norm)
+        # for AR decode / nosnap verify (B=1..64, S=1..16).
+        if (
+            n_confirmed == 0
+            and gdn_sink is None
+            and mask is None
+            and _lengths is None
+            and _std_qk_norm
+            and _norm_w is not None
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and gdn_fused_step_requested("qwen35")
+            and gdn_fused_step_eligible(
+                qkv,
+                z.reshape(batch_size, seq_len, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_dim=self.head_k_dim,
+                conv_taps=self.conv_kernel_size,
+                emit_snapshots=False,
+            )
+        ):
+            out_flat, conv_f, ssm_f = gdn_fused_step(
+                qkv,
+                z.reshape(batch_size, seq_len, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                output_gate="silu",
+            )
+            if cache is not None:
+                cache[0] = conv_f
+                cache[1] = ssm_f
+                advance = getattr(cache, "advance", None)
+                if callable(advance):
+                    advance(seq_len)
+            return self.out_proj(out_flat)
+
+        # Single-dispatch snapshot-emitting unified GDN verify window (n_confirmed==1, S=2..16)
+        # with O(1) snapshot rollback (zero GPU replay on rejection!).
+        if (
+            n_confirmed == 1
+            and seq_len > 1
+            and gdn_sink is None
+            and mask is None
+            and cache is not None
+            and _lengths is None
+            and _std_qk_norm
+            and _norm_w is not None
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and gdn_verify_window_requested()
+            and gdn_fused_step_requested("qwen35")
+            and gdn_verify_window_eligible(
+                qkv,
+                z.reshape(batch_size, seq_len, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+            )
+        ):
+            out_flat, conv_f, ssm_f, state_prefixes, conv_prefixes = gdn_verify_window(
+                qkv,
+                z.reshape(batch_size, seq_len, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                threadgroup_y=16,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                output_gate="silu",
+            )
+            conv_c, ssm_c = conv_prefixes[:, 0], state_prefixes[:, 0]
+
+            def _snap_rollback_to(
+                count,
+                _convs=conv_prefixes,
+                _states=state_prefixes,
+                _conv_final=conv_f,
+                _state_final=ssm_f,
+                _steps=seq_len,
+            ):
+                if count == _steps - 1:
+                    return _conv_final, _state_final
+                return _convs[:, count], _states[:, count]
+
+            cache.rollback_state = (conv_c, ssm_c)
+            cache.rollback_to = _snap_rollback_to
+            cache[0] = conv_f
+            cache[1] = ssm_f
+            advance = getattr(cache, "advance", None)
+            if callable(advance):
+                advance(seq_len)
+            return self.out_proj(out_flat)
+
         def capture_gdn_sink(
             qkv_chunk,
             a_chunk,
@@ -833,8 +975,10 @@ def _patch_gated_delta_net(qlang: Any) -> None:
             mask_chunk,
         ):
             if gdn_sink is None:
-                return
+                return None
             conv_input = mx.concatenate([conv_state_chunk, qkv_chunk], axis=1)
+            keep = self.conv_kernel_size - 1
+            new_conv_state = mx.contiguous(conv_input[:, -keep:])
             conv_out = nn.silu(self.conv1d(conv_input))
             q, k, v = [
                 t.reshape(batch_size, qkv_chunk.shape[1], heads, dim)
@@ -863,11 +1007,25 @@ def _patch_gated_delta_net(qlang: Any) -> None:
                     self.conv_kernel_size,
                 )
             )
+            # Reuse the already-computed (q, k, v, new_conv_state) instead of running conv+qknorm twice!
+            out_s, new_ssm_s = qlang.gated_delta_update(
+                q,
+                k,
+                v,
+                a_chunk,
+                b_chunk,
+                self.A_log,
+                self.dt_bias,
+                ssm_state_chunk,
+                mask_chunk,
+                use_kernel=_qwen_vlm_gated_delta_kernel_enabled(self),
+            )
+            return out_s, new_conv_state, new_ssm_s
 
         if n_confirmed > 0 and n_confirmed < seq_len:
             mask_c = mask[:, :n_confirmed] if mask is not None else None
             mask_d = mask[:, n_confirmed:] if mask is not None else None
-            capture_gdn_sink(
+            _sink_c = capture_gdn_sink(
                 qkv[:, :n_confirmed],
                 a[:, :n_confirmed],
                 b[:, :n_confirmed],
@@ -875,22 +1033,19 @@ def _patch_gated_delta_net(qlang: Any) -> None:
                 ssm_state,
                 mask_c,
             )
-            out_c, conv_c, ssm_c = self._process_chunk(
-                qkv[:, :n_confirmed],
-                a[:, :n_confirmed],
-                b[:, :n_confirmed],
-                conv_state,
-                ssm_state,
-                mask_c,
-            )
+            if _sink_c is not None:
+                out_c, conv_c, ssm_c = _sink_c
+            else:
+                out_c, conv_c, ssm_c = self._process_chunk(
+                    qkv[:, :n_confirmed],
+                    a[:, :n_confirmed],
+                    b[:, :n_confirmed],
+                    conv_state,
+                    ssm_state,
+                    mask_c,
+                )
             if cache is not None:
                 cache.rollback_state = (conv_c, ssm_c)
-                # Partial-accept rollback: state after ANY accepted count is
-                # recomputable through the SAME chunk kernel from the
-                # post-confirmed initial states. Everything the closure
-                # captures is a lazy ref; it only computes on a rejection
-                # that keeps >=1 draft, which previously paid a full
-                # main-model replay forward instead.
                 _qkv_d = qkv[:, n_confirmed:]
                 _a_d = a[:, n_confirmed:]
                 _b_d = b[:, n_confirmed:]
@@ -910,7 +1065,7 @@ def _patch_gated_delta_net(qlang: Any) -> None:
                     return conv_k, ssm_k
 
                 cache.rollback_to = _rollback_to
-            capture_gdn_sink(
+            _sink_d = capture_gdn_sink(
                 qkv[:, n_confirmed:],
                 a[:, n_confirmed:],
                 b[:, n_confirmed:],
@@ -918,21 +1073,29 @@ def _patch_gated_delta_net(qlang: Any) -> None:
                 ssm_c,
                 mask_d,
             )
-            out_d, conv_f, ssm_f = self._process_chunk(
-                qkv[:, n_confirmed:],
-                a[:, n_confirmed:],
-                b[:, n_confirmed:],
-                conv_c,
-                ssm_c,
-                mask_d,
-            )
+            if _sink_d is not None:
+                out_d, conv_f, ssm_f = _sink_d
+            else:
+                out_d, conv_f, ssm_f = self._process_chunk(
+                    qkv[:, n_confirmed:],
+                    a[:, n_confirmed:],
+                    b[:, n_confirmed:],
+                    conv_c,
+                    ssm_c,
+                    mask_d,
+                )
             out = mx.concatenate([out_c, out_d], axis=1)
         else:
-            lengths = getattr(cache, "lengths", None) if cache is not None else None
-            capture_gdn_sink(qkv, a, b, conv_state, ssm_state, mask)
-            out, conv_f, ssm_f = self._process_chunk(
-                qkv, a, b, conv_state, ssm_state, mask, lengths=lengths
-            )
+            lengths = _lengths
+            _sink_all = capture_gdn_sink(qkv, a, b, conv_state, ssm_state, mask) if lengths is None else None
+            if _sink_all is not None:
+                out, conv_f, ssm_f = _sink_all
+            else:
+                if lengths is not None:
+                    capture_gdn_sink(qkv, a, b, conv_state, ssm_state, mask)
+                out, conv_f, ssm_f = self._process_chunk(
+                    qkv, a, b, conv_state, ssm_state, mask, lengths=lengths
+                )
 
         if cache is not None:
             cache[0] = conv_f
@@ -1121,7 +1284,7 @@ def _patch_qwen_model(qlang: Any) -> None:
         # the first layers while Python still builds the rest of a 64-layer verify forward (the reference engines
         # submit every 4 layers). Evaluation order only: every array's arithmetic is unchanged.
         fence = 0
-        if gdn_sink is not None:
+        if gdn_sink is not None or n_confirmed > 0:
             _shape = getattr(h, "shape", ())
             if len(_shape) > 1 and int(_shape[1]) > 1:
                 fence = verify_fence_every()

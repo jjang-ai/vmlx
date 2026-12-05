@@ -3,6 +3,7 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { usesGlmNativeSsdPool } from '../src/shared/detectedFamilyNames'
 import { resolveNativeMtpStartupMode } from '../src/shared/nativeMtpLaunchArgs'
+import { resolveSlowFamilyTimeoutSeconds } from '../src/shared/slowFamilyTimeouts'
 
 // Execute the production handler, not a rewritten approximation of its state
 // machine. Delayed IPC promises expose the interval before detection completes.
@@ -43,8 +44,9 @@ function fixture(initialPending = false) {
     setConfig: (value: unknown) => { state.config = value },
     applyBundleGenerationDefaultsToSessionConfig: (value: unknown) => value,
     usesExactTypedPromptDiskCache: () => false,
-    usesGlmNativeSsdPool, resolveNativeMtpStartupMode,
+    usesGlmNativeSsdPool, resolveNativeMtpStartupMode, resolveSlowFamilyTimeoutSeconds,
     nativeMtpModeEditedRef: nativeMtpEdited,
+    lilicorrModeEditedRef: { current: true },
     DSV4_PAGED_CACHE_BLOCK_SIZE: 64, DSV4_MAX_CACHE_BLOCKS: 4097,
   }
   for (const name of expression!.matchAll(/\b(setDetected\w+)\(/g)) environment[name[1]] = () => {}

@@ -149,8 +149,15 @@ def test_qwen35_gdn_conv_fusion_matches_stock(dtype):
 def test_qwen35_gdn_conv_fusion_refuses_prefill():
     from vmlx_engine.metal.gdn_conv_decode import qwen35_gdn_conv_decode
 
+    # S=1..16 (decode & speculative verify) are fused; longer prefill chunks refuse cleanly.
     assert qwen35_gdn_conv_decode(
         mx.zeros((1, 2, 64), dtype=mx.float16),
+        mx.zeros((1, 3, 64), dtype=mx.float16),
+        mx.zeros((64, 4, 1), dtype=mx.float16),
+        enabled=True,
+    ) is not None
+    assert qwen35_gdn_conv_decode(
+        mx.zeros((1, 32, 64), dtype=mx.float16),
         mx.zeros((1, 3, 64), dtype=mx.float16),
         mx.zeros((64, 4, 1), dtype=mx.float16),
         enabled=True,

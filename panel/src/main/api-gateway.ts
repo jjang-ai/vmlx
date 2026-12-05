@@ -32,6 +32,8 @@ import {
   toolParserIsEnabled,
 } from "../shared/toolParserAliases";
 import { SLOW_FAMILY_TIMEOUTS, resolveSlowFamilyTimeoutSeconds } from '../shared/slowFamilyTimeouts';
+import { normalizeDetectedFamilyName } from '../shared/detectedFamilyNames';
+import { resolveEffectiveModelFamily } from '../shared/dsv4Env';
 
 const DEFAULT_PORT = 8080;
 const JIT_TIMEOUT_MS = 120_000;
@@ -54,6 +56,7 @@ interface ResolvedSession {
 
 type PreparedSession =
   | { status: "ready"; session: ResolvedSession }
+  | { status: "client_disconnected"; session: ResolvedSession }
   | { status: "unload_failed"; session: ResolvedSession }
   | {
       status: "load_failed";
@@ -91,12 +94,15 @@ export class ApiGateway extends EventEmitter {
   private host: string = "127.0.0.1";
   private _running = false;
   private stopping: Promise<void> | null = null;
+  private restartPending: Promise<void> | null = null;
   /** Track in-flight JIT loads to prevent duplicate starts */
   private jitPending = new Map<string, Promise<JitLoadResult>>();
-  /** Serialize cross-model transitions when single-model mode is enabled. */
+  /** Fallback transition chain when sessionManager is mocked without withSingleModelTransition. */
   private singleModelTransitionPending: Promise<void> = Promise.resolve();
   /** Responses for model/API requests that have not reached finish/close yet. */
   private inFlightResponses = new Set<ServerResponse>();
+  /** Active downstream responses routed to each local session (for graceful drain before swap). */
+  private activeSessionResponses = new Map<string, Set<ServerResponse>>();
 
   get running(): boolean {
     return this._running;
@@ -124,9 +130,13 @@ export class ApiGateway extends EventEmitter {
     body?: Buffer | Record<string, any>,
   ): number {
     let sessionTimeout: number | undefined;
+    let configuredFamily: string | undefined;
     try {
       const cfg = session.config ? JSON.parse(session.config) : {};
       sessionTimeout = parsePositiveTimeoutSeconds(cfg.timeout);
+      if (typeof cfg.modelFamily === "string" && cfg.modelFamily.trim()) {
+        configuredFamily = cfg.modelFamily.trim();
+      }
     } catch (_) {
       sessionTimeout = undefined;
     }
@@ -144,18 +154,24 @@ export class ApiGateway extends EventEmitter {
       requestTimeout = undefined;
     }
     if (requestTimeout != null) return timeoutSecondsToMs(requestTimeout);
+    // Explicit session timeout = 0 means "No limit" (matches sessions.ts resolvedEngineTimeoutSeconds).
+    if (sessionTimeout != null && sessionTimeout <= 0) {
+      return timeoutSecondsToMs(0);
+    }
 
     let detectedFamily: string | undefined;
     try {
       detectedFamily = session.modelPath
-        ? detectModelConfigFromDir(session.modelPath)?.family
+        ? normalizeDetectedFamilyName(detectModelConfigFromDir(session.modelPath)?.family)
         : undefined;
     } catch (_) {
       detectedFamily = undefined;
     }
+    const effectiveFamily =
+      resolveEffectiveModelFamily(configuredFamily, detectedFamily) || detectedFamily;
 
-    const slowFamilySeconds = detectedFamily
-      ? SLOW_FAMILY_TIMEOUTS[detectedFamily]
+    const slowFamilySeconds = effectiveFamily
+      ? SLOW_FAMILY_TIMEOUTS[effectiveFamily]
       : undefined;
 
     if (sessionTimeout == null && slowFamilySeconds == null) {
@@ -164,13 +180,22 @@ export class ApiGateway extends EventEmitter {
 
     // Shared table — see panel/src/shared/slowFamilyTimeouts.ts.
     return timeoutSecondsToMs(
-      resolveSlowFamilyTimeoutSeconds(sessionTimeout, detectedFamily),
+      resolveSlowFamilyTimeoutSeconds(sessionTimeout, effectiveFamily),
     );
   }
 
-  private sessionApiKey(session: Pick<ResolvedSession, "config">): string | undefined {
+  private sessionApiKey(session: Pick<ResolvedSession, "config"> & { id?: string; status?: string }): string | undefined {
     try {
-      const cfg = session.config ? JSON.parse(session.config) : {};
+      // For a stopped session with a saved pendingConfig, _startSessionInner will
+      // promote pendingConfig before launch — honor its apiKey so auth doesn't skew.
+      let rawConfig = session.config;
+      if (session.id && session.status === "stopped") {
+        const row = db.getSession(session.id) as any;
+        if (typeof row?.pendingConfig === "string" && row.pendingConfig.trim()) {
+          rawConfig = row.pendingConfig;
+        }
+      }
+      const cfg = rawConfig ? JSON.parse(rawConfig) : {};
       return typeof cfg.apiKey === "string" && cfg.apiKey
         ? cfg.apiKey
         : undefined;
@@ -183,20 +208,74 @@ export class ApiGateway extends EventEmitter {
     const keys = new Set<string>();
     for (const s of db.getSessions()) {
       if (s.type === "remote") continue;
-      const key = this.sessionApiKey({ config: s.config });
+      const key = this.sessionApiKey({ id: s.id, status: s.status, config: s.config });
       if (key) keys.add(key);
     }
     return keys;
   }
 
   private bearerCredential(req: IncomingMessage): string | undefined {
-    const value = req.headers.authorization;
-    if (!value) return undefined;
-    const match = value.match(/^Bearer\s+(.+)$/i);
-    return match?.[1]?.trim() || undefined;
+    const auth = req.headers.authorization;
+    if (typeof auth === "string" && auth) {
+      const match = auth.match(/^Bearer\s+(.+)$/i);
+      if (match?.[1]?.trim()) return match[1].trim();
+    }
+    const xApiKey = req.headers["x-api-key"];
+    if (typeof xApiKey === "string" && xApiKey.trim()) {
+      return xApiKey.trim();
+    }
+    if (Array.isArray(xApiKey) && typeof xApiKey[0] === "string" && xApiKey[0].trim()) {
+      return xApiKey[0].trim();
+    }
+    return undefined;
   }
 
-  private sendUnauthorized(res: ServerResponse): void {
+  private isAnthropicPath(url?: string): boolean {
+    const path = (url || "").split("?", 1)[0];
+    return path === "/v1/messages" || path.startsWith("/v1/messages/");
+  }
+
+  private sendProtocolError(
+    req: IncomingMessage,
+    res: ServerResponse,
+    status: number,
+    message: string,
+    type: string,
+    code?: string,
+    extra?: Record<string, any>,
+  ): void {
+    if (this.isAnthropicPath(req.url)) {
+      const anthropicType =
+        status === 401
+          ? "authentication_error"
+          : status === 404
+            ? "not_found_error"
+            : status === 400
+              ? "invalid_request_error"
+              : status === 503
+                ? "overloaded_error"
+                : "api_error";
+      this.sendJson(res, status, {
+        type: "error",
+        error: { type: anthropicType, message },
+      });
+      return;
+    }
+    this.sendJson(res, status, {
+      error: {
+        message,
+        type,
+        ...(code ? { code } : {}),
+      },
+      ...(extra || {}),
+    });
+  }
+
+  private sendUnauthorized(res: ServerResponse, req?: IncomingMessage): void {
+    if (req && this.isAnthropicPath(req.url)) {
+      this.sendProtocolError(req, res, 401, "Invalid or missing API key", "authentication_error", "invalid_api_key");
+      return;
+    }
     this.sendJson(res, 401, {
       error: {
         message: "Invalid or missing API key",
@@ -214,7 +293,7 @@ export class ApiGateway extends EventEmitter {
     if (keys.size === 0) return true;
     const token = this.bearerCredential(req);
     if (token && keys.has(token)) return true;
-    this.sendUnauthorized(res);
+    this.sendUnauthorized(res, req);
     return false;
   }
 
@@ -226,7 +305,7 @@ export class ApiGateway extends EventEmitter {
     const key = this.sessionApiKey(session);
     if (!key) return true;
     if (this.bearerCredential(req) === key) return true;
-    this.sendUnauthorized(res);
+    this.sendUnauthorized(res, req);
     return false;
   }
 
@@ -272,7 +351,11 @@ export class ApiGateway extends EventEmitter {
         return;
       } catch (err: any) {
         if (err.code === "EADDRINUSE" && attempt < maxRetries - 1) {
-          const nextPort = this.port + 1;
+          let nextPort = this.port + 1;
+          // Never steal a port reserved by an active/loading/standby local session.
+          while (sessionPorts.has(nextPort)) {
+            nextPort += 1;
+          }
           console.warn(
             `[gateway] Port ${this.port} in use, trying ${nextPort}`,
           );
@@ -480,10 +563,52 @@ export class ApiGateway extends EventEmitter {
     });
   }
 
+  private trackSessionResponse(sessionId: string, res: ServerResponse): void {
+    let active = this.activeSessionResponses.get(sessionId);
+    if (!active) {
+      active = new Set<ServerResponse>();
+      this.activeSessionResponses.set(sessionId, active);
+    }
+    active.add(res);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      const set = this.activeSessionResponses.get(sessionId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) this.activeSessionResponses.delete(sessionId);
+      }
+    };
+    res.once("finish", cleanup);
+    res.once("close", cleanup);
+    if (!this.responseWritable(res)) cleanup();
+  }
+
+  private async waitForActiveSessionRequestsToDrain(
+    sessionId: string,
+    clientRes?: ServerResponse,
+    maxWaitMs = 15_000,
+  ): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    while (true) {
+      if (clientRes && !this.responseWritable(clientRes)) return false;
+      const active = this.activeSessionResponses.get(sessionId);
+      if (!active || active.size === 0) return true;
+      if (Date.now() >= deadline) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
   private abortProxyRequestOnClientClose(
     res: ServerResponse,
     proxyReq: ClientRequest,
   ): void {
+    // If client already disconnected (e.g. while queued behind a swap), abort immediately!
+    if (!this.responseWritable(res)) {
+      if (!proxyReq.destroyed) proxyReq.destroy();
+      return;
+    }
     // Install this before backend response headers exist. Non-streaming model
     // routes do not produce a proxyRes until generation has finished, so only
     // watching proxyRes (or the already-consumed client request body) strands
@@ -586,6 +711,7 @@ export class ApiGateway extends EventEmitter {
       context: string;
       streaming: boolean;
       protocol: ProxyStreamProtocol;
+      isTimedOut?: () => boolean;
     },
   ): void {
     let settled = false;
@@ -595,21 +721,25 @@ export class ApiGateway extends EventEmitter {
       // A downstream disconnect deliberately destroys proxyRes. There is no
       // client left to notify, so do not log or manufacture a backend failure.
       if (!this.responseWritable(res)) return;
-      const message = "Backend connection closed before response completed";
+      const timedOut = options.isTimedOut?.() === true;
+      const message = timedOut
+        ? "Backend request timed out before response completed"
+        : "Backend connection closed before response completed";
       console.error(
         `[gateway] ${options.context} ended prematurely: ${cause?.message || message}`,
       );
       if (options.streaming) {
         this.emitProxyStreamFailure(res, options.protocol, message);
       } else if (!res.headersSent) {
-        this.sendJson(res, 502, {
+        const status = timedOut ? 504 : 502;
+        this.sendJson(res, status, {
           error:
             options.protocol === "ollama"
               ? message
               : {
                   message,
                   type: "server_error",
-                  code: "backend_connection_closed",
+                  code: timedOut ? "backend_timeout" : "backend_connection_closed",
                 },
         });
       } else {
@@ -635,7 +765,8 @@ export class ApiGateway extends EventEmitter {
       this.server!.close(() => {
         this._running = false;
         this.server = null;
-        this.jitPending.clear();
+        // Let jitLoad's finally block own jitPending cleanup so an in-flight
+        // startSession deduplication promise isn't lost across a quick restart.
         console.log("[gateway] Stopped");
         this.emit("stopped");
         resolve();
@@ -649,6 +780,19 @@ export class ApiGateway extends EventEmitter {
   }
 
   async restart(port: number, host?: string): Promise<void> {
+    if (this.restartPending) {
+      await this.restartPending.catch(() => {});
+    }
+    const op = this._doRestart(port, host);
+    this.restartPending = op;
+    try {
+      await op;
+    } finally {
+      if (this.restartPending === op) this.restartPending = null;
+    }
+  }
+
+  private async _doRestart(port: number, host?: string): Promise<void> {
     const activeRequests = this.inFlightResponses.size;
     if (activeRequests > 0) {
       throw new Error(
@@ -705,16 +849,17 @@ export class ApiGateway extends EventEmitter {
     res: ServerResponse,
   ): Promise<void> {
     const url = req.url || "/";
+    const pathname = url.split("?", 1)[0];
     const method = req.method || "GET";
 
-    // ── CORS preflight (Open WebUI, browser clients) ──
+    // ── CORS preflight (Open WebUI, browser clients, Anthropic SDKs) ──
     if (method === "OPTIONS") {
       if (
         !this.writeHeadResponse(res, 204, {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
           "Access-Control-Allow-Headers":
-            "Content-Type, Authorization, X-Requested-With",
+            "Content-Type, Authorization, X-Requested-With, x-api-key, anthropic-version, anthropic-beta",
           "Access-Control-Max-Age": "86400",
         })
       )
@@ -724,54 +869,94 @@ export class ApiGateway extends EventEmitter {
     }
 
     // ── Ollama liveness check (HEAD / or GET /) ──
-    if (url === "/" && (method === "HEAD" || method === "GET")) {
-      if (!this.writeHeadResponse(res, 200, { "Content-Type": "text/plain" }))
-        return;
+    if (pathname === "/" && (method === "HEAD" || method === "GET")) {
       if (
-        method === "GET" &&
-        !this.writeResponse(res, "vMLX Gateway is running")
+        !this.writeHeadResponse(res, 200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+        })
       )
         return;
-      this.endResponse(res);
+      if (method === "HEAD") {
+        this.endResponse(res);
+        return;
+      }
+      this.endResponse(res, "Ollama is running\n");
       return;
     }
 
     // ── Gateway meta endpoints (no proxy needed) ──
-    if (url === "/health" && method === "GET") return this.handleHealth(res);
-    if (url === "/v1/models" && method === "GET") {
+    if (pathname === "/health" && method === "GET") return this.handleHealth(res);
+    if (pathname === "/v1/models" && method === "GET") {
       if (!this.requireAnyGatewayAuth(req, res)) return;
       return this.handleListModels(res);
     }
 
     // ── Ollama endpoints ──
-    if (url.startsWith("/api/"))
-      return this.handleOllamaRoute(req, res, url, method);
+    if (pathname.startsWith("/api/"))
+      return this.handleOllamaRoute(req, res, pathname, method);
 
     // ── All other routes: read body, resolve model, proxy ──
-    const body = await this.readBody(req);
+    let body: Buffer;
+    try {
+      body = await this.readBody(req);
+    } catch (_) {
+      return;
+    }
     let modelName: string | undefined;
 
-    // Extract model from body (POST) or query param (GET/DELETE)
+    // Extract model from body (POST) or URL / query param (GET/DELETE)
     if (method === "POST" && body.length > 0) {
       modelName = extractGatewayModelFromBody(body, req.headers["content-type"]);
     }
-    if (!modelName) {
-      const capMatch = url.match(/^\/v1\/models\/(.+)\/capabilities(?:\?|$)/);
-      if (capMatch?.[1]) {
-        try {
-          modelName = decodeURIComponent(capMatch[1]);
-        } catch (_) {
-          modelName = capMatch[1];
-        }
+    const capMatch = url.match(/^\/v1\/models\/(.+)\/capabilities(?:\?|$)/);
+    if (!modelName && capMatch?.[1]) {
+      try {
+        modelName = decodeURIComponent(capMatch[1]);
+      } catch (_) {
+        modelName = capMatch[1];
       }
     }
-    if (!modelName) {
-      // Support ?model=X query parameter for GET/DELETE endpoints (cache, MCP, audio voices)
-      const qIdx = url.indexOf("?");
-      if (qIdx >= 0) {
-        const params = new URLSearchParams(url.slice(qIdx));
-        modelName = params.get("model") || undefined;
+    const singleModelMatch =
+      method === "GET" && !capMatch
+        ? pathname.match(/^\/v1\/models\/([^/]+)$/)
+        : null;
+    if (!modelName && singleModelMatch?.[1]) {
+      try {
+        modelName = decodeURIComponent(singleModelMatch[1]);
+      } catch (_) {
+        modelName = singleModelMatch[1];
       }
+    }
+    const qIdx = url.indexOf("?");
+    const queryParams = qIdx >= 0 ? new URLSearchParams(url.slice(qIdx)) : null;
+    if (!modelName && queryParams) {
+      // Support ?model=X query parameter for GET/DELETE endpoints (cache, MCP, audio voices)
+      const params = queryParams;
+      modelName = params.get("model") || undefined;
+    }
+
+    // OpenAI single-model retrieve: GET /v1/models/{model_id} (offline, never triggers JIT swap!)
+    if (singleModelMatch && method === "GET") {
+      if (!this.requireAnyGatewayAuth(req, res)) return;
+      const found = this.resolveSession(modelName);
+      if (!found) {
+        return this.sendProtocolError(
+          req,
+          res,
+          404,
+          `Model '${modelName || "unknown"}' not found`,
+          "invalid_request_error",
+          "model_not_found",
+        );
+      }
+      const row = db.getSession(found.id);
+      return this.sendJson(res, 200, {
+        id: found.servedModelName || found.modelName,
+        object: "model",
+        created: Math.floor((row?.createdAt || Date.now()) / 1000),
+        owned_by: "vmlx-engine",
+      });
     }
 
     if (this.isMcpGatewayRoute(url) && this.mcpRequiresExplicitModel(modelName)) {
@@ -785,14 +970,35 @@ export class ApiGateway extends EventEmitter {
       });
     }
 
-    // Cancel requests without model field: broadcast to all running backends.
-    // Only the backend holding that request ID will actually cancel.
-    const isCancel = method === "POST" && /\/cancel\/?$/.test(url);
-    if (isCancel && !modelName) {
+    // Handle ALL cancel requests BEFORE prepareSessionForRouting so cancelling a
+    // request never unloads a running model or cold-starts a stopped model!
+    const isCancel = method === "POST" && /\/cancel\/?$/.test(url) || (method === "POST" && /\/cancel\/?$/.test(pathname));
+    if (isCancel) {
+      if (modelName) {
+        const target = this.resolveSession(modelName);
+        if (!target) {
+          return this.sendProtocolError(
+            req,
+            res,
+            404,
+            `Model '${modelName}' not found`,
+            "invalid_request_error",
+            "model_not_found",
+          );
+        }
+        if (!this.requireSessionAuth(req, res, target)) return;
+        if (target.status !== "running") {
+          return this.sendJson(res, 404, {
+            error: "Target model is not running",
+          });
+        }
+        sessionManager.touchSession(target.id);
+        return this.proxyRequest(req, res, target, body);
+      }
       if (!this.requireAnyGatewayAuth(req, res)) return;
       const sessions = db
         .getSessions()
-        .filter((s: any) => s.status === "running");
+        .filter((s: any) => s.type !== "remote" && s.status === "running");
       if (sessions.length === 0)
         return this.sendJson(res, 404, { error: "No running models" });
       let accepted = false;
@@ -842,44 +1048,106 @@ export class ApiGateway extends EventEmitter {
     const session = this.resolveSession(modelName);
     if (!session) {
       const available = this.getAvailableModelNames();
-      return this.sendJson(res, 404, {
-        error: {
-          message: `Model '${modelName || "unknown"}' not found. Available: [${available.join(", ")}]`,
-          type: "invalid_request_error",
-          code: "model_not_found",
-        },
-      });
+      return this.sendProtocolError(
+        req,
+        res,
+        404,
+        `Model '${modelName || "unknown"}' not found. Available: [${available.join(", ")}]`,
+        "invalid_request_error",
+        "model_not_found",
+      );
     }
 
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const prepared = await this.prepareSessionForRouting(session);
+    // Non-waking offline capabilities check when caller passes ?no_wake=1 (e.g.
+    // ApiDashboard / CodingToolIntegration) so inspecting capabilities never wakes
+    // a sleeping model or triggers a single-model swap.
+    const noWakeParam = queryParams?.get("no_wake");
+    if (
+      capMatch &&
+      method === "GET" &&
+      (noWakeParam === "1" || noWakeParam === "true") &&
+      session.status !== "running"
+    ) {
+      return this.handleOfflineModelCapabilities(res, session);
+    }
+
+    const prepared = await this.prepareSessionForRouting(session, res);
+    if (prepared.status === "client_disconnected") return;
     if (prepared.status === "unload_failed") {
-      return this.sendJson(res, 503, {
-        error: {
-          message: `Model '${session.modelName}' cannot be routed because another local model could not be unloaded`,
-          type: "server_error",
-          code: "single_model_unload_failed",
-        },
-        retry_after: 30,
-      });
+      return this.sendProtocolError(
+        req,
+        res,
+        503,
+        `Model '${session.modelName}' cannot be routed because another local model could not be unloaded`,
+        "server_error",
+        "single_model_unload_failed",
+        { retry_after: 30 },
+      );
     }
     if (prepared.status === "load_failed") {
-      return this.sendJson(res, 503, {
-        error: {
-          message: prepared.message,
-          type: "server_error",
-          code: prepared.code,
-        },
-        retry_after: 30,
-      });
+      return this.sendProtocolError(
+        req,
+        res,
+        503,
+        prepared.message,
+        "server_error",
+        prepared.code,
+        { retry_after: 30 },
+      );
     }
     const routedSession = prepared.session;
+    if (!this.responseWritable(res)) return;
 
+    // Track active downstream request on routedSession so concurrent swaps drain cleanly.
+    this.trackSessionResponse(routedSession.id, res);
     // Touch session to prevent idle sleep
     sessionManager.touchSession(routedSession.id);
 
     return this.proxyRequest(req, res, routedSession, body);
+  }
+
+  private handleOfflineModelCapabilities(
+    res: ServerResponse,
+    session: ResolvedSession,
+  ): void {
+    let cfg: any = {};
+    try {
+      cfg = session.config ? JSON.parse(session.config) : {};
+    } catch (_) {
+      cfg = {};
+    }
+    let detected: ReturnType<typeof detectModelConfigFromDir> | null = null;
+    try {
+      detected = session.modelPath ? detectModelConfigFromDir(session.modelPath) : null;
+    } catch (_) {
+      detected = null;
+    }
+    const effectiveToolParser = resolveEffectiveToolParser({
+      configuredParser: cfg.toolCallParser ?? cfg.toolParser,
+      detectedParser: detected?.toolParser,
+    });
+    const effectiveReasoningParser = resolveEffectiveReasoningParser({
+      configuredParser: cfg.reasoningParser,
+      detectedParser: detected?.reasoningParser,
+      supportsThinking: detected?.supportsThinking,
+    });
+    const visionEnabled =
+      detected?.forceTextOnly !== true &&
+      (cfg.isMultimodal === true ||
+        (cfg.isMultimodal !== false && detected?.isMultimodal === true) ||
+        cfg.modelType === "vlm");
+    this.sendJson(res, 200, {
+      model: session.servedModelName || session.modelName,
+      status: session.status,
+      capabilities: {
+        tools: toolParserIsEnabled(effectiveToolParser),
+        reasoning: reasoningParserIsEnabled(effectiveReasoningParser),
+        vision: visionEnabled,
+      },
+      ...(detected?.maxContextLength ? { context_length: detected.maxContextLength } : {}),
+    });
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -959,22 +1227,57 @@ export class ApiGateway extends EventEmitter {
     );
     if (byNameCI) return byNameCI;
 
-    // 6. Partial — model name contains query or vice versa
-    const byPartial = candidates.find(
-      (c) =>
-        c.modelName.toLowerCase().includes(baseName) ||
-        baseName.includes(c.modelName.toLowerCase()),
-    );
-    if (byPartial) return byPartial;
+    // 5b. Exact matches on baseName (Ollama :tag stripped, e.g. "qwen3.5:latest" -> "qwen3.5")
+    // MUST run before partial substring matching so "qwen3.5:latest" never hijacks "qwen3.5-coder"!
+    if (modelName.includes(":") && baseName.length > 0) {
+      const byAliasBase = candidates.find(
+        (c) => c.servedModelName?.toLowerCase() === baseName,
+      );
+      if (byAliasBase) return byAliasBase;
+      const byEmbedBase = candidates.find(
+        (c) => c.embeddingModel?.toLowerCase() === baseName,
+      );
+      if (byEmbedBase) return byEmbedBase;
+      const byNameBase = candidates.find(
+        (c) => c.modelName.toLowerCase() === baseName,
+      );
+      if (byNameBase) return byNameBase;
+    }
 
-    // 7. Partial on servedModelName
-    const byAliasPartial = candidates.find(
-      (c) =>
-        c.servedModelName &&
-        (c.servedModelName.toLowerCase().includes(baseName) ||
-          baseName.includes(c.servedModelName.toLowerCase())),
-    );
-    if (byAliasPartial) return byAliasPartial;
+    // 6. Partial — guarded against empty strings, ranked by specificity & running preference
+    if (baseName.length > 0) {
+      const scorePartial = (candidateName: string | undefined, status: string): number => {
+        const cn = (candidateName || "").toLowerCase();
+        if (!cn) return -1;
+        if (cn === baseName) return 1000 + (status === "running" ? 10 : 0);
+        if (cn.includes(baseName)) {
+          // Prefer closer length match (higher specificity) and running sessions
+          const specificity = Math.max(1, 500 - Math.abs(cn.length - baseName.length));
+          const prefixBonus = cn.startsWith(baseName) ? 100 : 0;
+          return specificity + prefixBonus + (status === "running" ? 20 : 0);
+        }
+        if (baseName.includes(cn)) {
+          const specificity = Math.max(1, 200 + cn.length);
+          const prefixBonus = baseName.startsWith(cn) ? 50 : 0;
+          return specificity + prefixBonus + (status === "running" ? 20 : 0);
+        }
+        return -1;
+      };
+
+      let bestPartial: ResolvedSession | undefined;
+      let bestScore = -1;
+      for (const c of candidates) {
+        const s = Math.max(
+          scorePartial(c.modelName, c.status),
+          scorePartial(c.servedModelName, c.status),
+        );
+        if (s > bestScore) {
+          bestScore = s;
+          bestPartial = c;
+        }
+      }
+      if (bestPartial) return bestPartial;
+    }
 
     // 8. Single-model fallback — if only one session exists, route to it
     if (candidates.length === 1) return candidates[0];
@@ -1003,7 +1306,7 @@ export class ApiGateway extends EventEmitter {
   }
 
   private getAvailableModelNames(): string[] {
-    const sessions = db.getSessions();
+    const sessions = db.getSessions().filter((s) => s.type !== "remote");
     const names: string[] = [];
     for (const s of sessions) {
       let config: any = {};
@@ -1023,7 +1326,10 @@ export class ApiGateway extends EventEmitter {
     return names;
   }
 
-  private async enforceSingleModelMode(targetSessionId: string): Promise<boolean> {
+  private async enforceSingleModelMode(
+    targetSessionId: string,
+    clientRes?: ServerResponse,
+  ): Promise<boolean> {
     if (!this.singleModelMode) return true;
     const sessions = db.getSessions().filter((s: any) => {
       if (s.id === targetSessionId) return false;
@@ -1032,6 +1338,10 @@ export class ApiGateway extends EventEmitter {
     });
     let ok = true;
     for (const s of sessions) {
+      // Wait briefly for any in-flight gateway stream on the displaced session
+      // to complete cleanly before unloading it, while honoring client disconnect.
+      const stillConnected = await this.waitForActiveSessionRequestsToDrain(s.id, clientRes);
+      if (!stillConnected) return false;
       try {
         console.log(
           `[gateway] single-model mode: stopping session ${s.id} before routing to ${targetSessionId}`,
@@ -1044,11 +1354,30 @@ export class ApiGateway extends EventEmitter {
         );
       }
     }
+    // Also clean up any untracked/stale local engine processes (e.g. when target
+    // is already running or standby so startSession will not run).
+    if (ok && typeof (sessionManager as any).stopUntrackedLocalEnginesForSingleModel === "function") {
+      try {
+        await (sessionManager as any).stopUntrackedLocalEnginesForSingleModel(targetSessionId);
+      } catch (err) {
+        ok = false;
+        console.warn(
+          `[gateway] single-model mode: failed to stop untracked engine before ${targetSessionId}: ${err}`,
+        );
+      }
+    }
     return ok;
   }
 
   private async withSingleModelTransition<T>(fn: () => Promise<T>): Promise<T> {
     if (!this.singleModelMode) return fn();
+
+    // Share SessionManager's unified single-model transition mutex when available
+    // so manual UI starts, wakes, and gateway swaps can never race each other.
+    // Pass nonInteractive: true so gateway swaps never pop a blocking macOS dialog.
+    if (typeof (sessionManager as any).withSingleModelTransition === "function") {
+      return (sessionManager as any).withSingleModelTransition(fn, { nonInteractive: true });
+    }
 
     const previous = this.singleModelTransitionPending.catch(() => {});
     let release: () => void = () => {};
@@ -1069,20 +1398,19 @@ export class ApiGateway extends EventEmitter {
     targetSessionId: string,
   ): ResolvedSession | undefined {
     if (!this.singleModelMode) return undefined;
+    // Only restore a displaced model that was actually resident in RAM ("running");
+    // never cold-start a deep-sleeping ("standby") model into full RAM on rollback.
     const candidates = db
       .getSessions()
       .filter(
         (candidate: any) =>
           candidate.id !== targetSessionId &&
           candidate.type !== "remote" &&
-          ["running", "standby"].includes(candidate.status),
+          candidate.status === "running",
       )
       .map((candidate: any) => this.getResolvedSessionById(candidate.id))
       .filter((candidate): candidate is ResolvedSession => Boolean(candidate));
-    return (
-      candidates.find((candidate) => candidate.status === "running") ||
-      candidates.find((candidate) => candidate.status === "standby")
-    );
+    return candidates[0];
   }
 
   private async restoreDisplacedSingleModel(
@@ -1109,20 +1437,17 @@ export class ApiGateway extends EventEmitter {
 
   private async prepareSessionForRouting(
     session: ResolvedSession,
+    clientRes?: ServerResponse,
   ): Promise<PreparedSession> {
     return this.withSingleModelTransition(async () => {
+      if (clientRes && !this.responseWritable(clientRes)) {
+        return { status: "client_disconnected", session };
+      }
       const target = this.getResolvedSessionById(session.id) || session;
-      if (target.status !== "running") {
+      if (target.status !== "running" && target.status !== "loading") {
         try {
           // A stale/malformed target must fail before Single Model mode unloads
-          // the currently healthy engine. The session manager repeats this same
-          // shared validation at spawn time to cover filesystem races.
-          //
-          // Do not repeat this launch preflight for an already-running target.
-          // In development it resolves the project engine by importing
-          // vmlx_engine in a fresh Python process, which otherwise adds seconds
-          // of fixed latency to every gateway request even though no process is
-          // being launched. Single Model enforcement still runs below.
+          // the currently healthy engine.
           await sessionManager.preflightSessionStart(target.id);
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
@@ -1137,10 +1462,18 @@ export class ApiGateway extends EventEmitter {
           };
         }
       }
+      if (clientRes && !this.responseWritable(clientRes)) {
+        return { status: "client_disconnected", session: target };
+      }
 
       const rollbackCandidate = this.getSingleModelRollbackCandidate(target.id);
-      const singleModelReady = await this.enforceSingleModelMode(target.id);
-      if (!singleModelReady) return { status: "unload_failed", session: target };
+      const singleModelOk = await this.enforceSingleModelMode(target.id, clientRes);
+      if (clientRes && !this.responseWritable(clientRes)) {
+        return { status: "client_disconnected", session: target };
+      }
+      if (!singleModelOk) {
+        return { status: "unload_failed", session: target };
+      }
 
       const latest = this.getResolvedSessionById(target.id) || target;
       if (latest.status === "running") {
@@ -1189,18 +1522,28 @@ export class ApiGateway extends EventEmitter {
   private async _doJitLoad(sessionId: string): Promise<JitLoadResult> {
     const session = db.getSession(sessionId);
     const isStandby = session?.status === "standby";
+    const isAlreadyLoading = session?.status === "loading";
     console.log(
-      `[gateway] JIT ${isStandby ? "waking" : "loading"} session ${sessionId}`,
+      `[gateway] JIT ${isStandby ? "waking" : isAlreadyLoading ? "awaiting loading" : "loading"} session ${sessionId}`,
     );
     try {
-      if (isStandby) {
+      if (isAlreadyLoading) {
+        // Target is already loading (e.g. started from UI/IPC): wait for its
+        // lifecycle to settle instead of calling startSession (which would throw
+        // "Session is already running" or clobber its live ChildProcess handle!).
+        if (typeof (sessionManager as any).waitForSessionLifecycleSettled === "function") {
+          await (sessionManager as any).waitForSessionLifecycleSettled(sessionId, {
+            timeoutMs: JIT_TIMEOUT_MS,
+          });
+        }
+      } else if (isStandby) {
         // Session process is alive but model is sleeping — wake it via admin endpoint
         const wakeResult = await sessionManager.wakeSession(sessionId);
         if (!wakeResult.success) {
           throw new Error(wakeResult.error || "wake failed");
         }
       } else {
-        // Session process not running — start it
+        // Session process not running — start it (already inside singleModelTransition)
         await sessionManager.startSession(sessionId, {
           launchOrigin: "gateway",
         });
@@ -1223,6 +1566,12 @@ export class ApiGateway extends EventEmitter {
           detail: "engine process entered error state before becoming ready",
         };
       }
+      if (s?.status === "stopped" || s?.status === "standby") {
+        return {
+          status: "load_failed",
+          detail: `engine process returned to ${s.status} before becoming ready`,
+        };
+      }
       await new Promise((r) => setTimeout(r, HEALTH_POLL_MS));
     }
     console.error(`[gateway] JIT load timeout for session ${sessionId}`);
@@ -1236,7 +1585,12 @@ export class ApiGateway extends EventEmitter {
   private jsonProxyHeadersWithAuth(clientReq: IncomingMessage): OutgoingHttpHeaders {
     const headers: OutgoingHttpHeaders = { "Content-Type": "application/json" };
     const authorization = clientReq.headers.authorization;
-    if (authorization) headers.Authorization = authorization;
+    if (authorization) {
+      headers.Authorization = authorization;
+    } else {
+      const token = this.bearerCredential(clientReq);
+      if (token) headers.Authorization = `Bearer ${token}`;
+    }
     return headers;
   }
 
@@ -1246,18 +1600,24 @@ export class ApiGateway extends EventEmitter {
     session: ResolvedSession,
     body: Buffer,
   ): void {
+    const forwardedHeaders: OutgoingHttpHeaders = {
+      ...clientReq.headers,
+      host: `${session.host}:${session.port}`,
+    };
+    if (!forwardedHeaders.authorization) {
+      const token = this.bearerCredential(clientReq);
+      if (token) forwardedHeaders.authorization = `Bearer ${token}`;
+    }
     const options = {
       hostname: session.host,
       port: session.port,
       path: clientReq.url,
       method: clientReq.method,
-      headers: {
-        ...clientReq.headers,
-        host: `${session.host}:${session.port}`,
-      },
+      headers: forwardedHeaders,
       timeout: this.effectiveGatewayProxyTimeoutMs(session, body),
     };
 
+    let timedOut = false;
     const proxyReq = httpRequest(options, (proxyRes) => {
       const streaming = this.proxyRequestStreams(body);
       this.abortProxyResponseOnClientClose(clientRes, proxyRes);
@@ -1265,6 +1625,7 @@ export class ApiGateway extends EventEmitter {
         context: `Proxy response ${session.host}:${session.port}${clientReq.url}`,
         streaming,
         protocol: this.proxyStreamProtocol(clientReq.url),
+        isTimedOut: () => timedOut,
       });
 
       if (!streaming) {
@@ -1321,12 +1682,13 @@ export class ApiGateway extends EventEmitter {
       if (this.isClientDisconnectError(err)) {
         if (!this.responseWritable(clientRes)) return;
         if (!clientRes.headersSent) {
-          this.sendJson(clientRes, 502, {
-            error: {
-              message: "Backend connection closed while receiving request",
-              type: "server_error",
-            },
-          });
+          this.sendProtocolError(
+            clientReq,
+            clientRes,
+            502,
+            "Backend connection closed while receiving request",
+            "server_error",
+          );
         }
         return;
       }
@@ -1334,21 +1696,27 @@ export class ApiGateway extends EventEmitter {
         `[gateway] Proxy error → ${session.host}:${session.port}${clientReq.url}: ${err.message}`,
       );
       if (!clientRes.headersSent) {
-        this.sendJson(clientRes, 502, {
-          error: {
-            message: `Backend unavailable: ${err.message}`,
-            type: "server_error",
-          },
-        });
+        this.sendProtocolError(
+          clientReq,
+          clientRes,
+          502,
+          `Backend unavailable: ${err.message}`,
+          "server_error",
+        );
       }
     });
 
     proxyReq.on("timeout", () => {
+      timedOut = true;
       proxyReq.destroy();
       if (!clientRes.headersSent) {
-        this.sendJson(clientRes, 504, {
-          error: { message: "Backend request timed out", type: "server_error" },
-        });
+        this.sendProtocolError(
+          clientReq,
+          clientRes,
+          504,
+          "Backend request timed out",
+          "server_error",
+        );
       }
     });
 
@@ -1361,7 +1729,7 @@ export class ApiGateway extends EventEmitter {
   // ═══════════════════════════════════════════════════════════════
 
   private handleListModels(res: ServerResponse): void {
-    const sessions = db.getSessions();
+    const sessions = db.getSessions().filter((s) => s.type !== "remote");
     const models: any[] = [];
     const seen = new Set<string>();
 
@@ -1430,7 +1798,7 @@ export class ApiGateway extends EventEmitter {
   // ═══════════════════════════════════════════════════════════════
 
   private handleHealth(res: ServerResponse): void {
-    const sessions = db.getSessions();
+    const sessions = db.getSessions().filter((s) => s.type !== "remote");
     this.sendJson(res, 200, {
       status: "ok",
       gateway_port: this.port,
@@ -1463,12 +1831,6 @@ export class ApiGateway extends EventEmitter {
   ): Promise<void> {
     // GET endpoints (no body)
     if (method === "GET") {
-      if (url === "/") {
-        if (!this.writeHeadResponse(res, 200, { "Content-Type": "text/plain" }))
-          return;
-        this.endResponse(res, "Ollama is running\n");
-        return;
-      }
       if (url === "/api/tags") {
         if (!this.requireAnyGatewayAuth(req, res)) return;
         return this.handleOllamaTags(res);
@@ -1513,7 +1875,7 @@ export class ApiGateway extends EventEmitter {
       return this.sendJson(res, 404, { error: "Unknown endpoint" });
     }
 
-    // HEAD for health/version checks from Ollama-compatible clients.
+    // HEAD for version checks from Ollama-compatible clients.
     if (method === "HEAD" && (url === "/" || url === "/api/version")) {
       if (!this.writeHeadResponse(res, 200)) return;
       this.endResponse(res);
@@ -1526,7 +1888,7 @@ export class ApiGateway extends EventEmitter {
   // ── /api/tags ──
 
   private handleOllamaTags(res: ServerResponse): void {
-    const sessions = db.getSessions();
+    const sessions = db.getSessions().filter((s) => s.type !== "remote");
     const models = sessions.map((s) => {
       let config: any = {};
       try {
@@ -1552,7 +1914,9 @@ export class ApiGateway extends EventEmitter {
   // ── /api/ps ──
 
   private handleOllamaPs(res: ServerResponse): void {
-    const sessions = db.getSessions().filter((s) => s.status === "running");
+    const sessions = db
+      .getSessions()
+      .filter((s) => s.type !== "remote" && s.status === "running");
     const models = sessions.map((s) => {
       let config: any = {};
       try {
@@ -1878,7 +2242,31 @@ export class ApiGateway extends EventEmitter {
     }
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const prepared = await this.prepareSessionForRouting(session);
+    // Ollama unload convention: keep_alive: 0 with empty messages unloads the model.
+    if (
+      (parsed.keep_alive === 0 || parsed.keep_alive === "0") &&
+      (!Array.isArray(parsed.messages) || parsed.messages.length === 0)
+    ) {
+      if (["running", "loading", "standby"].includes(session.status)) {
+        try {
+          await sessionManager.stopSession(session.id);
+        } catch (err) {
+          return this.sendJson(res, 500, {
+            error: `Failed to unload model '${session.modelName}': ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      return this.sendJson(res, 200, {
+        model: parsed.model || session.modelName,
+        created_at: new Date().toISOString(),
+        message: { role: "assistant", content: "" },
+        done: true,
+        done_reason: "unload",
+      });
+    }
+
+    const prepared = await this.prepareSessionForRouting(session, res);
+    if (prepared.status === "client_disconnected") return;
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -1892,7 +2280,9 @@ export class ApiGateway extends EventEmitter {
       });
     }
     const routedSession = prepared.session;
+    if (!this.responseWritable(res)) return;
 
+    this.trackSessionResponse(routedSession.id, res);
     sessionManager.touchSession(routedSession.id);
 
     // Translate Ollama → OpenAI
@@ -1951,12 +2341,14 @@ export class ApiGateway extends EventEmitter {
       timeout: this.effectiveGatewayProxyTimeoutMs(routedSession, parsed),
     };
 
+    let ollamaChatTimedOut = false;
     const proxyReq = httpRequest(proxyOpts, (proxyRes) => {
       this.abortProxyResponseOnClientClose(res, proxyRes);
       this.guardProxyResponseLifecycle(res, proxyRes, {
         context: `Ollama chat proxy response ${routedSession.host}:${routedSession.port}`,
         streaming: isStreaming,
         protocol: "ollama",
+        isTimedOut: () => ollamaChatTimedOut,
       });
       if (!isStreaming) {
         // Non-streaming: buffer, translate, send
@@ -2016,6 +2408,7 @@ export class ApiGateway extends EventEmitter {
           !this.writeHeadResponse(res, 200, {
             "Content-Type": "application/x-ndjson",
             "Transfer-Encoding": "chunked",
+            "Access-Control-Allow-Origin": "*",
           })
         ) {
           proxyRes.destroy();
@@ -2193,6 +2586,7 @@ export class ApiGateway extends EventEmitter {
         });
     });
     proxyReq.on("timeout", () => {
+      ollamaChatTimedOut = true;
       proxyReq.destroy();
       if (!res.headersSent)
         this.sendJson(res, 504, { error: "Request timed out" });
@@ -2207,7 +2601,13 @@ export class ApiGateway extends EventEmitter {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const body = await this.readBody(req);
+    const requestStartedNs = process.hrtime.bigint();
+    let body: Buffer;
+    try {
+      body = await this.readBody(req);
+    } catch (_) {
+      return;
+    }
     if (body.length === 0) return this.sendJson(res, 400, { error: "Empty request body" });
     const bodyText = body.toString("utf8");
 
@@ -2225,7 +2625,31 @@ export class ApiGateway extends EventEmitter {
       });
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const prepared = await this.prepareSessionForRouting(session);
+    // Ollama unload convention: keep_alive: 0 with empty prompt unloads the model.
+    if (
+      (parsed.keep_alive === 0 || parsed.keep_alive === "0") &&
+      !parsed.prompt
+    ) {
+      if (["running", "loading", "standby"].includes(session.status)) {
+        try {
+          await sessionManager.stopSession(session.id);
+        } catch (err) {
+          return this.sendJson(res, 500, {
+            error: `Failed to unload model '${session.modelName}': ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      return this.sendJson(res, 200, {
+        model: parsed.model || session.modelName,
+        created_at: new Date().toISOString(),
+        response: "",
+        done: true,
+        done_reason: "unload",
+      });
+    }
+
+    const prepared = await this.prepareSessionForRouting(session, res);
+    if (prepared.status === "client_disconnected") return;
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -2239,7 +2663,9 @@ export class ApiGateway extends EventEmitter {
       });
     }
     const routedSession = prepared.session;
+    if (!this.responseWritable(res)) return;
 
+    this.trackSessionResponse(routedSession.id, res);
     sessionManager.touchSession(routedSession.id);
 
     const opts = parsed.options || {};
@@ -2324,12 +2750,14 @@ export class ApiGateway extends EventEmitter {
       timeout: this.effectiveGatewayProxyTimeoutMs(routedSession, parsed),
     };
 
+    let ollamaGenTimedOut = false;
     const proxyReq = httpRequest(proxyOpts, (proxyRes) => {
       this.abortProxyResponseOnClientClose(res, proxyRes);
       this.guardProxyResponseLifecycle(res, proxyRes, {
         context: `Ollama generate proxy response ${routedSession.host}:${routedSession.port}`,
         streaming: isStreaming,
         protocol: "ollama",
+        isTimedOut: () => ollamaGenTimedOut,
       });
       if (!isStreaming) {
         // Non-streaming: buffer, translate, send
@@ -2357,6 +2785,7 @@ export class ApiGateway extends EventEmitter {
               ...(thinking ? { thinking } : {}),
               done: true,
               done_reason: choice?.finish_reason || "stop",
+              total_duration: Number(process.hrtime.bigint() - requestStartedNs),
               eval_count: openai.usage?.completion_tokens || 0,
               prompt_eval_count: openai.usage?.prompt_tokens || 0,
               ...this.ollamaUsageDetails(openai.usage),
@@ -2383,6 +2812,7 @@ export class ApiGateway extends EventEmitter {
           !this.writeHeadResponse(res, 200, {
             "Content-Type": "application/x-ndjson",
             "Transfer-Encoding": "chunked",
+            "Access-Control-Allow-Origin": "*",
           })
         ) {
           proxyRes.destroy();
@@ -2403,6 +2833,7 @@ export class ApiGateway extends EventEmitter {
             created_at: new Date().toISOString(),
             response: "",
             done: true,
+            total_duration: Number(process.hrtime.bigint() - requestStartedNs),
             done_reason: doneReason || "stop",
           };
           if (usage) {
@@ -2551,7 +2982,12 @@ export class ApiGateway extends EventEmitter {
     });
     if (toolParserIsEnabled(effectiveToolParser)) capabilities.push("tools");
     const detectedForceTextOnly = detectedConfig?.forceTextOnly === true;
-    if (!detectedForceTextOnly && (cfg.isMultimodal === true || cfg.modelType === "vlm"))
+    if (
+      !detectedForceTextOnly &&
+      (cfg.isMultimodal === true ||
+        (cfg.isMultimodal !== false && detectedConfig?.isMultimodal === true) ||
+        cfg.modelType === "vlm")
+    )
       capabilities.push("vision");
     const effectiveReasoningParser = resolveEffectiveReasoningParser({
       configuredParser: cfg.reasoningParser,
@@ -2602,7 +3038,8 @@ export class ApiGateway extends EventEmitter {
     if (!session) return this.sendJson(res, 404, { error: "model not found" });
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const prepared = await this.prepareSessionForRouting(session);
+    const prepared = await this.prepareSessionForRouting(session, res);
+    if (prepared.status === "client_disconnected") return;
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -2616,12 +3053,15 @@ export class ApiGateway extends EventEmitter {
       });
     }
     const routedSession = prepared.session;
+    if (!this.responseWritable(res)) return;
 
+    this.trackSessionResponse(routedSession.id, res);
     sessionManager.touchSession(routedSession.id);
 
     // Translate Ollama embeddings → OpenAI
+    const embedModel = parsed.model || routedSession.modelName;
     const openaiBody = JSON.stringify({
-      model: parsed.model,
+      model: embedModel,
       input: parsed.input || parsed.prompt || "",
     });
 
@@ -2634,24 +3074,29 @@ export class ApiGateway extends EventEmitter {
       timeout: this.effectiveGatewayProxyTimeoutMs(routedSession, parsed),
     };
 
+    let ollamaEmbedTimedOut = false;
     const proxyReq = httpRequest(proxyOpts, (proxyRes) => {
       this.abortProxyResponseOnClientClose(res, proxyRes);
       this.guardProxyResponseLifecycle(res, proxyRes, {
         context: `Ollama embeddings proxy response ${routedSession.host}:${routedSession.port}`,
         streaming: false,
         protocol: "ollama",
+        isTimedOut: () => ollamaEmbedTimedOut,
       });
       let data = "";
       proxyRes.on("data", (chunk: Buffer) => {
         data += chunk.toString();
       });
       proxyRes.on("end", () => {
+        if ((proxyRes.statusCode || 200) >= 400) {
+          return this.sendOllamaBackendError(res, proxyRes.statusCode || 502, data);
+        }
         try {
           const openai = JSON.parse(data);
           // Ollama format: { embeddings: [[...]], model: "...", total_duration: ... }
           const embeddings = openai.data?.map((d: any) => d.embedding) || [];
           this.sendJson(res, 200, {
-            model: parsed.model,
+            model: embedModel,
             embeddings,
             total_duration: 0,
           });
@@ -2678,6 +3123,7 @@ export class ApiGateway extends EventEmitter {
         this.sendJson(res, 502, { error: "Backend unavailable" });
     });
     proxyReq.on("timeout", () => {
+      ollamaEmbedTimedOut = true;
       proxyReq.destroy();
       if (!res.headersSent) this.sendJson(res, 504, { error: "Timed out" });
     });
@@ -2690,11 +3136,11 @@ export class ApiGateway extends EventEmitter {
   // ═══════════════════════════════════════════════════════════════
 
   private readBody(req: IncomingMessage): Promise<Buffer> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => resolve(Buffer.concat(chunks)));
-      req.on("error", () => resolve(Buffer.alloc(0)));
+      req.on("error", (err) => reject(err));
     });
   }
 

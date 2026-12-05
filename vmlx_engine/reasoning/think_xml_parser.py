@@ -43,11 +43,14 @@ class ThinkXmlReasoningParser(BaseThinkingReasoningParser):
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ):
         """Stream generic XML reasoning without classifying no-tag deltas hidden."""
         safe_previous, safe_current, safe_delta = self._safe_normalized_marker_view(
             previous_text,
             current_text,
+            finished=finished,
         )
         if not safe_delta:
             return None
@@ -57,6 +60,7 @@ class ThinkXmlReasoningParser(BaseThinkingReasoningParser):
             safe_previous,
             safe_current,
             safe_delta,
+            finished=finished,
         )
 
     @staticmethod

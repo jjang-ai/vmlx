@@ -27,6 +27,9 @@
   const uint z = threadgroup_position_in_grid.y;
   const float alpha = as_type<float>(ALPHA), limit = as_type<float>(LIMIT);
   if (z < uint(ROWS * KS)) {
+    // When ROUTED == 0, only grid.z == 0 writes inds/scores; exit all other z
+    // slices immediately instead of repeating KS warp argmax rounds!
+    if (ROUTED == 0 && (threadgroup_position_in_grid.z != 0u || sgi != 0u)) return;
     // ---- routing of row t (stable descending order of sigmoid + bias: argpartition's order)
     const uint t = z / uint(KS), slot = z % uint(KS);
     constexpr int PER = (E + 31) / 32;

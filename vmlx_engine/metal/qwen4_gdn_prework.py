@@ -43,8 +43,10 @@ def gdn_prework_requested():
 @lru_cache(maxsize=1)
 def _compatible_runtime():
     try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3", "0.32.5.dev20261101+360078a8")
-                and mx.device_info().get("device_name") == "Apple M5 Max")
+        version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
+        device = mx.device_info().get("device_name", "")
+        return parts >= (0, 32, 2) and "Apple M" in device
     except (importlib.metadata.PackageNotFoundError, RuntimeError, OSError):
         return False
 
@@ -143,7 +145,10 @@ _SOURCE = r'''
 def _source_for_version(version):
     if version == "0.32.2":
         return _SOURCE
-    if version not in ("0.32.3", "0.32.5.dev20261101+360078a8"):
+    if not (
+        version in ("0.32.3", "0.32.4", "0.32.5.dev20261101+360078a8")
+        or version.startswith("0.33.1")
+    ):
         raise ValueError("unqualified Qwen GDN prework MLX version")
     # MLX 0.32.3 Sigmoid uses precise::exp and its native expression
     # promotion. Half exponential/denominator temporaries change its bits.

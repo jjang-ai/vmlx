@@ -34,8 +34,9 @@ import mlx.core as mx
 from .sdpa_flash_decode import MAX_ROWS, chunk_size, sdpa_flash
 
 # One-row flash beats MLX's vector kernel from ~16k keys at this geometry (8k: 0.235 vs 0.226 ms, 16k: 0.256 vs 0.274).
+# Generalized across Qwen3.5/3.8 geometries: 27B (GQA 6), 35B / MiniCPM-V-4.7 (GQA 8), Ornith-122B (GQA 16).
 DEFAULT_MIN_KEYS = 16384
-_GQA = 16
+_SUPPORTED_GQA = frozenset({4, 6, 8, 12, 16})
 _HEAD_DIM = 256
 
 
@@ -54,23 +55,26 @@ def min_keys() -> int:
 def _geometry(queries, keys, values) -> bool:
     if not (isinstance(keys, mx.array) and isinstance(values, mx.array)):
         return False  # quantized KV storage keeps the stock path
-    if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or int(queries.shape[0]) != 1:
+    if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4 or int(queries.shape[0]) < 1:
+        return False
+    if int(keys.shape[0]) != int(queries.shape[0]) or int(values.shape[0]) != int(queries.shape[0]):
         return False
     heads, kv_heads = int(queries.shape[1]), int(keys.shape[1])
     return (
-        kv_heads > 0 and heads == _GQA * kv_heads
+        kv_heads > 0 and heads % kv_heads == 0 and (heads // kv_heads) in _SUPPORTED_GQA
         and int(queries.shape[3]) == _HEAD_DIM and int(values.shape[3]) == _HEAD_DIM
         and keys.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype
     )
 
 
 def _flash(queries, keys, values, scale: float) -> Optional[mx.array]:
+    B = int(queries.shape[0])
     rows = int(queries.shape[2])
     out = sdpa_flash(queries, keys, values, scale, "causal" if rows > 1 else None, None)
     if out is None:
         return None
     # (B, L, H * Dv) -> (B, H, L, Dv)
-    return out.reshape(1, rows, int(queries.shape[1]), int(values.shape[3])).transpose(0, 2, 1, 3)
+    return out.reshape(B, rows, int(queries.shape[1]), int(values.shape[3])).transpose(0, 2, 1, 3)
 
 
 def decode_attention(queries, keys, values, scale: float, mask) -> Optional[mx.array]:

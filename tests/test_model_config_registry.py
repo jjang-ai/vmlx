@@ -1764,17 +1764,29 @@ class TestModelConfigs:
         assert config.family_name == "chatglm"
         assert config.reasoning_parser is None
 
-    def test_glm_z1_config(self, registry):
-        """GLM-Z1 uses model_type glm4 but should get openai_gptoss reasoning (Harmony protocol) via name match."""
-        config = self._lookup(registry, "zai-org/GLM-Z1-32B-0414", "glm4")
+    def test_glm_z1_config(self, registry, tmp_path):
+        """GLM-Z1 uses model_type glm4 and is detected via Harmony template tokens (zero name regex)."""
+        bundle = tmp_path / "arbitrary-renamed-bundle"
+        bundle.mkdir()
+        (bundle / "config.json").write_text('{"model_type": "glm4"}')
+        (bundle / "tokenizer_config.json").write_text(
+            '{"chat_template": "<|start|>assistant<|channel|>analysis<|message|>"}'
+        )
+        registry.clear_cache()
+        config = registry.lookup(str(bundle))
         assert config.family_name == "glm_z1"
         assert config.reasoning_parser == "openai_gptoss"
         assert config.think_in_template is False
         assert config.tool_parser == "glm47"
 
-    def test_glm_z1_9b_config(self, registry):
-        """GLM-Z1 9B variant also gets openai_gptoss (Harmony protocol)."""
-        config = self._lookup(registry, "zai-org/GLM-Z1-9B-0414", "glm4")
+    def test_glm_z1_9b_config(self, registry, tmp_path):
+        """GLM-Z1 9B variant with Harmony chat_template.jinja also gets openai_gptoss without name sniffing."""
+        bundle = tmp_path / "custom-local-9b"
+        bundle.mkdir()
+        (bundle / "config.json").write_text('{"model_type": "glm4"}')
+        (bundle / "chat_template.jinja").write_text("<|channel|>analysis<|message|>")
+        registry.clear_cache()
+        config = registry.lookup(str(bundle))
         assert config.family_name == "glm_z1"
         assert config.reasoning_parser == "openai_gptoss"
 

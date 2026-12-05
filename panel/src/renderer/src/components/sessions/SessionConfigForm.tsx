@@ -260,18 +260,22 @@ export const DSV4_MAX_CACHE_BLOCKS = 4097
 // so they MUST be the engine's underscore-form names (not the panel registry's
 // dotted/hyphenated display names). 'auto' keeps autodetection.
 export const MODEL_FAMILY_OVERRIDE_NAMES: string[] = [
+  'qwen4_moe', 'qwen4_exp',
   'qwen3_5', 'qwen3_5_moe', 'qwen3', 'qwen3_moe', 'qwen3_vl', 'qwen3_next',
   'qwen2', 'qwen2_vl', 'qwen_mamba',
   'llama', 'llama4', 'mistral', 'mistral4', 'mistral3', 'ministral3',
   'devstral', 'codestral', 'pixtral',
-  'deepseek', 'deepseek_v4', 'deepseek_vl',
-  'glm5', 'glm4_moe', 'glm_z1', 'gpt_oss',
+  'deepseek', 'deepseek_v4', 'deepseek_v4_1', 'deepseek_vl',
+  'glm5_next', 'glm5', 'glm4_moe', 'glm_z1', 'gpt_oss',
   'gemma', 'gemma3', 'gemma3_text', 'gemma4', 'gemma4_text', 'medgemma',
   'phi4', 'phi4_reasoning', 'phi4_multimodal', 'phi3',
   'nemotron', 'nemotron_h', 'cohere', 'granite', 'granitemoehybrid', 'lfm2',
-  'minimax', 'minicpm', 'kimi', 'kimi_k25', 'ling', 'zaya', 'zaya1_vl', 'mimo_v2',
-  'hy_v3', 'hy_v4_flash', 'step', 'step_vl', 'step3p7', 'hermes', 'mamba', 'jamba',
-  'openpangu_v2', 'ernie5_5', 'inkling2_loop',
+  'minimax', 'minimax_m2', 'minimax_m3', 'minicpm', 'minicpm_v4_7',
+  'kimi', 'kimi_k25', 'ling', 'ling3_vl', 'zaya', 'zaya1_vl', 'mimo_v2',
+  'hy_v3', 'hy_v4_flash', 'lyber_hy4', 'ergo',
+  'step', 'step_vl', 'step3p7', 'hermes', 'mamba', 'jamba',
+  'openpangu_v2', 'ernie5_5', 'inkling2_loop', 'muse_glimmer', 'laguna',
+  'naive_n05_flash', 'dots3_note', 'ricursive',
 ]
 
 
@@ -536,6 +540,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     fp8KvActive,
     lagunaMixedSwaTurboQuantActive,
     hybridCacheActive,
+    exactTypedCacheActive: normalizedEffectiveFamily === 'openpangu_v2' || normalizedEffectiveFamily === 'ernie5_5' || normalizedEffectiveFamily === 'hy4-flash',
   })
   const mixedSwaBundle = isMixedSwaBundle({
     cacheType: detectedCacheType,
@@ -1176,6 +1181,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 fp8KvActive,
                 lagunaMixedSwaTurboQuantActive,
                 hybridCacheActive,
+                exactTypedCacheActive: normalizedEffectiveFamily === 'openpangu_v2' || normalizedEffectiveFamily === 'ernie5_5' || normalizedEffectiveFamily === 'hy4-flash',
               })}
               onChange={e => onChange('enableJit', e.target.checked)}
               disabled={jitSuppressedByRuntime}
@@ -1540,7 +1546,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           label={t('sessions.config.toolCallParser')}
           tooltip={t('sessions.config.toolCallParserTooltip')}
           noneLabel={t('sessions.config.parserNoneToolCalls')}
-          value={config.toolCallParser === 'none' ? '' : canonicalizeToolParserId(config.toolCallParser) ?? 'auto'}
+          value={config.toolCallParser === 'none' ? '' : config.toolCallParser === 'glm_xml_args' ? 'glm_xml_args' : canonicalizeToolParserId(config.toolCallParser) ?? 'auto'}
           onChange={v => onChange('toolCallParser', v)}
           options={TOOL_PARSER_OPTIONS}
           detectedValue={describeDetectedToolParser(detectedToolParser)}
@@ -1605,7 +1611,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           ? 'sessions.config.lilicorrHint' : 'sessions.config.nativeMtpHint')} />
         <SelectField settingKey="nativeMtpMode"
           label={detectedNativeMtp?.adapter === 'nemotron_lilicorr' ? 'LiLiCorr' : t('sessions.config.nativeMtpMode')}
-          tooltip={t('sessions.config.nativeMtpModeTooltip')}
+          tooltip={t(detectedNativeMtp?.adapter === 'nemotron_lilicorr' ? 'sessions.config.lilicorrHint' : 'sessions.config.nativeMtpModeTooltip')}
           value={nativeMtpMode}
           onChange={v => onChange(detectedNativeMtp?.adapter === 'nemotron_lilicorr'
             ? 'lilicorrMode' : 'nativeMtpMode', v as 'adaptive' | 'off')}
@@ -1613,11 +1619,11 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             { value: 'adaptive', label: t('sessions.config.nativeMtpModeAdaptive') },
             { value: 'off', label: t('sessions.config.nativeMtpModeAr') },
           ]}
-          disabled={dflash2Speculative}
+          disabled={dflash2Speculative || dsparkActive}
         />
         <PowerModeStatus />
-        {dflash2Speculative && <IncompatWarning text={t('sessions.config.nativeMtpOffForDrafter')} />}
-        {nativeMtpMode === 'adaptive' && !dflash2Speculative && (
+        {(dflash2Speculative || dsparkActive) && <IncompatWarning text={t('sessions.config.nativeMtpOffForDrafter')} />}
+        {nativeMtpMode === 'adaptive' && !dflash2Speculative && !dsparkActive && (
           <InfoNote text={t('sessions.config.nativeMtpAdaptiveNote')} />
         )}
         {nativeMtpMode === 'off' && detectedNativeMtp?.defaultMode === 'off' &&
@@ -1632,7 +1638,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
         {effectiveContinuousBatching && !dflash2Speculative && !multimodalActive && <IncompatWarning text={t('sessions.config.specDecodeIncompatBatching')} />}
         {multimodalActive && config.speculativeModel && !dflash2Speculative && <IncompatWarning text={t('sessions.config.specDecodeIncompatVlm')} />}
         <Field label={t('sessions.config.draftModel')} tooltip={t('sessions.config.draftModelTooltip')}>
-          <input type="text" value={config.speculativeModel} onChange={e => onChange('speculativeModel', e.target.value)} placeholder={t('sessions.config.specModelPlaceholder')} className="cfg-input" disabled={dsv4Active || (!multimodalActive && config.continuousBatching)} />
+          <input type="text" value={config.speculativeModel} onChange={e => onChange('speculativeModel', e.target.value)} placeholder={t('sessions.config.specModelPlaceholder')} className="cfg-input" disabled={dsv4Active} />
         </Field>
         {bundledDspark && (
           <div data-vmlx-control={bundledDspark.method === 'dfly2' ? 'use-bundled-dfly2' : 'use-bundled-dspark'}>
@@ -1666,7 +1672,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             onChange={v => onChange('useBundledDflash2', v)}
           />
         )}
-        {(qwen38Dense27b || bundledDflash2) && dflash2Drafters.length > 0 && (
+        {(qwen38Dense27b || normalizedDetectedFamily === 'qwen3.5' || normalizedDetectedFamily === 'qwen4-moe' || bundledDflash2 || dflash2Drafters.length > 0) && dflash2Drafters.length > 0 && (
           <div className="flex flex-wrap gap-1 mb-2" data-vmlx-section="dflash2-drafter-picker">
             {dflash2Drafters.map(d => (
               <button
@@ -1892,6 +1898,12 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
+    value: 'deepseek_v41', label: 'DeepSeek V4.1 — Leading-space DSML', format: '<｜DSML｜invoke name="fn"> ... </｜DSML｜invoke>', models: [
+      'DeepSeek-V4.1-Flash (model_type=deepseek_v41) JANG / JANGHT / BF16 bundles',
+      'Leading-space DSML dialect used by V4.1 native encoding.py',
+    ]
+  },
+  {
     value: 'hunyuan', label: 'Hy3 / Lyber-HY4 / Hunyuan — Tencent XML tools', format: '<tool_calls><tool_call>fn<tool_sep><arg_key>arg</arg_key><arg_value>val</arg_value></tool_call></tool_calls>', models: [
       'Lyber-HY4 (770B JANGHT / MXFP4 + DFly2)',
       'Hy3-preview / Hunyuan model_type=hy_v3 bundles',
@@ -1923,14 +1935,14 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'glm47', label: 'GLM / Ling-3.2 / GPT-OSS — GLM-4 / GLM-4.7 / Ling-3.2-Air', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
+    value: 'glm47', label: 'GLM / Ling-3.2 / GPT-OSS — XML args (glm47 dialect)', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
       'Ling-3.2-Air (bailing_moe_v3_vl — JANGHT2.5 / MXFP4 / FP8 / BF16)',
       'GLM-4 (9B)', 'GLM-4.7 (9B)', 'GLM-4.7 Flash (9B MoE)', 'GLM-Z1 (32B)', 'GPT-OSS-20B/120B',
     ]
   },
   {
     value: 'glm_xml_args', label: 'GLM-5.3 — arg_key/arg_value XML (glm47 dialect)', format: '<tool_call>name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>', models: [
-      'GLM-5.3-Flash (JANG)',
+      'GLM-5.3-Flash (JANG / JANGHT)',
     ]
   },
   {

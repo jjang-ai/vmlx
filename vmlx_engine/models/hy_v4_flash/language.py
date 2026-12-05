@@ -636,17 +636,17 @@ class HyV4FlashModel(nn.Module):
             if cache is not None and len(cache) > 0:
                 cache[0].engram_tail = new_tail
             engram_mask_mx = mx.array(valid_np, dtype=mx.bool_).reshape(1, L)
-            prev_fut: Optional[Future] = None
+            # Launch ALL Engram NVMe prefetches in parallel on the SSD pool (no
+            # serial after=prev_fut chain) so layers 1..N overlap completely with
+            # GPU compute starting at layer 0!
             for zidx in self._engram_order:
                 tbl = self.layers[zidx].engram_layer._table if self.layers[zidx].engram_layer is not None else None
                 if tbl is None:
                     continue
                 h_ids = layer_hashes[zidx]  # [L, 16]
                 engram_shapes[zidx] = (1, L, int(h_ids.shape[1]))
-                fut = tbl.prefetch(h_ids, after=prev_fut)
+                fut = tbl.prefetch(h_ids)
                 engram_futures[zidx] = (tbl, fut)
-                if isinstance(fut, Future):
-                    prev_fut = fut
 
         # Broadcast [B, L, D] -> 4-stream iHC [B, L, 4, D]
         hidden_hc = mx.broadcast_to(x[:, :, None, :], (B, L, self.config.hc_mult, D))

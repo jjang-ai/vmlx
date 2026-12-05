@@ -834,11 +834,23 @@ def gather_gate_up_swiglu_v3(xr, x, idx, U, out_dtype=mx.bfloat16, limit: float 
     return kern(inputs=ins, grid=grid, threadgroup=(256 if rot_out else 64, 1, 1), output_shapes=[(T * k, N)], output_dtypes=[out_dtype])[0]
 
 
+def _choose_par_sg(k: int) -> int:
+    """Choose balanced simdgroup count (2..8) for parallel-slot weighted down across any k >= 2."""
+    if k <= 8:
+        return k
+    if k % 5 == 0 and k // 5 <= 4:
+        return 5
+    if k % 4 == 0 and k // 4 <= 4:
+        return 4
+    if k % 6 == 0:
+        return 6
+    return 8
+
+
 @functools.lru_cache(maxsize=None)
 def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int, W: int, hdt: str, guard: bool = True, yz: bool = False):
-    """Parallel-slot weighted down: p_sg simdgroups per TG split kslots across 4 output rows (zero 2nd kernel!)."""
+    """Parallel-slot weighted down: p_sg simdgroups per TG split ANY kslots >= 2 across 4 output rows (zero 2nd kernel!)."""
     mu, isd = VL.code_stats(L, K); PL, adv, _ = _lane_geom(K, L)
-    slots_per_sg = kslots // p_sg
     dn_body = f"""{_xload3(guard)}
         {_UNROLL} for (uint r = 0; r < 4u; r++) {{
           half2 ad = half2(0.0h);
@@ -858,9 +870,7 @@ def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
     threadgroup float sg_buf[{p_sg}][4];
     float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    uint sl0 = sgi * {slots_per_sg}u;
-    for (uint j = 0; j < {slots_per_sg}u; j++) {{
-      uint sl = sl0 + j;
+    for (uint sl = sgi; sl < {kslots}u; sl += {p_sg}u) {{
       uint ts = t * {kslots}u + sl; uint e = idx[ts]; float wgt = float(rw[ts]);{outl_pre}
       const device uint32_t* wp = wd + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
       const device float* xp = hr + (size_t)ts * {kin}u + lane * 16u;
@@ -887,7 +897,7 @@ def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int
     """
     ins = ["hr", "h", "idx", "rw", "wd", "sd"] + (["ocol", "wout"] if n_out else [])
     from vmlx_engine.jangh.kernels import swap_grid_yz
-    return mx.fast.metal_kernel(name=f"jt4_dnp_k{kin}_n{N}_K{_kname(K)}_o{n_out}_s{kslots}_p{p_sg}_w{W}_{hdt}{'' if guard else '_ng'}{'_yz' if yz else ''}",
+    return mx.fast.metal_kernel(name=f"jt4_dnp2_k{kin}_n{N}_K{_kname(K)}_o{n_out}_s{kslots}_p{p_sg}_w{W}_{hdt}{'' if guard else '_ng'}{'_yz' if yz else ''}",
                                 input_names=ins, output_names=["out"], source=swap_grid_yz(src) if yz else src)
 
 
@@ -897,8 +907,8 @@ def gather_down_weighted_v3(hr, h, idx, rw, U, slot_fastest: bool = False):
     yz = bool(slot_fastest) and T > 1 and slot_fastest_enabled()
     ins = [hr, h, idx.reshape(-1).astype(mx.uint32), rw.reshape(-1).astype(mx.float32), U["down"]["packed"], U["down"]["scale"]] + \
           ([U["down"]["ocol"], U["down"]["wout"]] if n_out else [])
-    if T <= 8 and k >= 8 and N % 4 == 0 and (k % 5 == 0 or k % 4 == 0):
-        p_sg = 5 if (k % 5 == 0) else 4
+    if T <= 32 and k >= 6 and N % 4 == 0:
+        p_sg = _choose_par_sg(k)
         kern = _down_v3_par(kin, N, U["K_dn"], U["L"], n_out, k, p_sg, W, _dt(h), _fp16_guard(), yz)
         tg = p_sg * 32
         return kern(inputs=ins, grid=(tg, T, N // 4) if yz else (tg, N // 4, T), threadgroup=(tg, 1, 1),

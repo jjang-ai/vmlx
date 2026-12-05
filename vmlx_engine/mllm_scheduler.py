@@ -4225,7 +4225,7 @@ class MLLMScheduler:
         for idx, layer in enumerate(gen_raw):
             if idx in kv_positions:
                 cls_name = type(layer).__name__
-                if cls_name not in ("KVCache", "Fp8KVCache"):
+                if cls_name not in ("KVCache", "Fp8KVCache", "MiniMaxM3SparseCache"):
                     return None
                 offsets.add(int(getattr(layer, "offset", -1)))
         if len(offsets) != 1:
@@ -4239,6 +4239,7 @@ class MLLMScheduler:
         to_eval: List[Any] = []
         for idx, layer in enumerate(gen_raw):
             if idx in kv_positions:
+                cls_name = type(layer).__name__
                 keys = getattr(layer, "keys", None)
                 values = getattr(layer, "values", None)
                 if keys is None or values is None or int(keys.shape[2]) < pos:
@@ -4249,8 +4250,40 @@ class MLLMScheduler:
                     view.values = values[..., :pos, :]
                     view.offset = pos
                     gen_views.append(view)
+                elif cls_name == "MiniMaxM3SparseCache":
+                    idx_keys = getattr(layer, "idx_keys", None)
+                    if idx_keys is not None and int(idx_keys.shape[2]) < pos:
+                        return None
+                    view = object.__new__(type(layer))
+                    view._lane_excl = [False, False, False]
+                    view._keys = keys[..., :pos, :]
+                    view._values = values[..., :pos, :]
+                    view.offset = pos
+                    view._idx_keys = idx_keys[..., :pos, :] if idx_keys is not None else None
+                    view._idx_offset = pos if idx_keys is not None else 0
+                    view.derived = {}
+                    gen_views.append(view)
+                elif getattr(layer, "is_fp8_kv", False):
+                    # Fp8KVCache / RotatingFp8KVCache shallow slice view (read-only .keys/.values)
+                    view = object.__new__(type(layer))
+                    for attr, val in vars(layer).items():
+                        setattr(view, attr, val)
+                    if getattr(layer, "k_u8", None) is None:
+                        return None
+                    if hasattr(layer, "clone_sliced") and hasattr(layer, "stored_len"):
+                        sliced = layer.clone_sliced(pos)
+                        if sliced is None:
+                            return None
+                        view = sliced
+                    else:
+                        view.k_u8 = layer.k_u8[..., :pos, :]
+                        view.k_scales = layer.k_scales[..., :pos]
+                        view.v_u8 = layer.v_u8[..., :pos, :]
+                        view.v_scales = layer.v_scales[..., :pos]
+                        view.offset = pos
+                    gen_views.append(view)
                 else:
-                    # Fp8KVCache slice view
+                    # Other KV-like cache slice view
                     view = deepcopy(layer)
                     view.keys = keys[..., :pos, :]
                     view.values = values[..., :pos, :]
@@ -4381,6 +4414,8 @@ class MLLMScheduler:
                 and getattr(self.block_aware_cache, "_write_behind_entries", None)
             ):
                 try:
+                    # Terminal-wait publisher owns releasing SSD-only RAM copies
+                    # once durable; settle_write_behind waits outside its lock.
                     self.block_aware_cache.settle_write_behind(wait=True)
                 except Exception as settle_exc:
                     logger.debug(

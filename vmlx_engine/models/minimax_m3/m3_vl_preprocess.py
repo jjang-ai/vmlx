@@ -229,6 +229,7 @@ def preprocess_m3_vl_messages(
     extra_videos: Optional[List[Any]] = None,
     add_generation_prompt: bool = True,
     enable_thinking: Optional[bool] = None,
+    thinking_mode: Optional[str] = None,
     tools: Optional[List[dict]] = None,
 ) -> Optional[Tuple[List[int], Any, Any, Any, Any]]:
     """Template messages and return text ids plus image/video tensors.
@@ -293,8 +294,11 @@ def preprocess_m3_vl_messages(
 
     # MiniMax-M3 templates ignore the common enable_thinking kwarg and branch on
     # thinking_mode only. Keep VL preprocessing aligned with server text routes:
-    # off -> disabled; on -> enabled; omitted/auto -> adaptive.
-    if enable_thinking is False:
+    # explicit thinking_mode wins; else off -> disabled, on -> enabled, auto -> adaptive.
+    _explicit_mode = str(thinking_mode or "").strip().lower()
+    if _explicit_mode in {"disabled", "enabled", "adaptive"}:
+        tmpl_kwargs = {"thinking_mode": _explicit_mode}
+    elif enable_thinking is False:
         tmpl_kwargs = {"thinking_mode": "disabled"}
     elif enable_thinking is True:
         tmpl_kwargs = {"thinking_mode": "enabled"}

@@ -25,9 +25,10 @@ _TRACE_COUNT = 0
 @lru_cache(maxsize=1)
 def _compatible_runtime() -> bool:
     try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3")
-                and "Apple M5" in mx.device_info().get("device_name", ""))
-    except (importlib.metadata.PackageNotFoundError, RuntimeError):
+        ver_str = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in ver_str.split(".")[:3] if p.isdigit())
+        return parts >= (0, 32, 2) and mx.metal.is_available()
+    except (importlib.metadata.PackageNotFoundError, ValueError, RuntimeError):
         return False
 
 

@@ -40,34 +40,21 @@ def _clone_exact_layer(layer: Any) -> Any:
 
     Returns ``None`` if the layer cannot be safely isolated (caller fails closed).
     """
+    import copy as _copy
     import mlx.core as mx
 
     cls_name = type(layer).__name__
 
-    # Re-use MemoryAwarePrefixCache's battle-tested full-length layer cloners when possible.
-    try:
-        from .memory_cache import (
-            _clone_cumulative_layer,
-            _clone_ernie_layer,
-            _clone_glm5_layer,
-            _clone_hy4_layer,
-            _clone_openpangu_layer,
-        )
-    except Exception:
-        _clone_cumulative_layer = None
-        _clone_ernie_layer = None
-        _clone_glm5_layer = None
-        _clone_hy4_layer = None
-        _clone_openpangu_layer = None
+    if cls_name == "Ling32KDACache":
+        try:
+            from .models.bailing_moe_v3_vl.language import clone_ling32_layer_cache
 
-    if cls_name in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"} and _clone_glm5_layer is not None:
-        return _clone_glm5_layer(layer)
-    if cls_name == "ErnieLayerCache" and _clone_ernie_layer is not None:
-        return _clone_ernie_layer(layer)
-    if cls_name == "HyV4LayerCache" and _clone_hy4_layer is not None:
-        return _clone_hy4_layer(layer)
-    if cls_name == "OpenPanguV2LayerCache" and _clone_openpangu_layer is not None:
-        return _clone_openpangu_layer(layer)
+            return clone_ling32_layer_cache(
+                layer,
+                copy_fn=lambda value: mx.contiguous(mx.array(value)),
+            )
+        except Exception:
+            return None
 
     # CacheList (e.g. ZAYA CCA CacheList or nested KV/Arrays containers)
     if cls_name == "CacheList" and hasattr(layer, "caches"):
@@ -89,20 +76,27 @@ def _clone_exact_layer(layer: Any) -> Any:
                 pass
         return new_list
 
-    # Generic state / meta_state round-trip (covers KVCache, Fp8KVCache,
-    # RotatingKVCache, ArraysCache/MambaCache, QSACache, MiniMaxM3SparseCache,
-    # TurboQuantKVCache, etc.).
-    if cls_name in {"ArraysCache", "MambaCache"} and _clone_cumulative_layer is not None:
-        cloned = _clone_cumulative_layer(layer)
-        if cloned is not None:
+    # Cumulative SSM / conv caches (ArraysCache, MambaCache): shallow copy + isolated MLX arrays.
+    if cls_name in {"ArraysCache", "MambaCache"} and isinstance(getattr(layer, "cache", None), list):
+        try:
+            cloned = _copy.copy(layer)
+            cloned.cache = [
+                None if a is None else (mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else _copy.deepcopy(a))
+                for a in layer.cache
+            ]
             return cloned
+        except Exception:
+            return None
 
-    # Fresh instance via state/meta_state protocol with detached view copies
+    # Fresh instance via state/meta_state protocol with isolated MLX copies
     try:
         from copy import deepcopy
 
-        # For KVCache / Fp8KVCache, avoid deepcopy of full capacity buffers: slice to offset.
-        if cls_name in {"KVCache", "Fp8KVCache"} and hasattr(layer, "keys") and hasattr(layer, "values"):
+        if cls_name == "Fp8KVCache" and hasattr(layer, "clone_full"):
+            return layer.clone_full()
+
+        # For KVCache, avoid deepcopy of full capacity buffers: slice to offset.
+        if cls_name == "KVCache" and hasattr(layer, "keys") and hasattr(layer, "values"):
             pos = int(getattr(layer, "offset", 0) or 0)
             fresh = object.__new__(type(layer))
             for k, v in vars(layer).items():
@@ -112,8 +106,8 @@ def _clone_exact_layer(layer: Any) -> Any:
             keys = getattr(layer, "keys", None)
             values = getattr(layer, "values", None)
             if keys is not None and values is not None and pos > 0:
-                fresh.keys = mx.array(keys[..., :pos, :])
-                fresh.values = mx.array(values[..., :pos, :])
+                fresh.keys = mx.contiguous(mx.array(keys[..., :pos, :]))
+                fresh.values = mx.contiguous(mx.array(values[..., :pos, :]))
             else:
                 fresh.keys = None
                 fresh.values = None
@@ -128,18 +122,24 @@ def _clone_exact_layer(layer: Any) -> Any:
                 setattr(fresh, k, v)
             keys = getattr(layer, "keys", None)
             values = getattr(layer, "values", None)
-            fresh.keys = keys[...] if keys is not None else None
-            fresh.values = values[...] if values is not None else None
+            fresh.keys = mx.contiguous(mx.array(keys)) if keys is not None else None
+            fresh.values = mx.contiguous(mx.array(values)) if values is not None else None
             return fresh
 
         if hasattr(layer, "state"):
             state = layer.state
             if isinstance(state, list):
-                copied_state = [a[...] if isinstance(a, mx.array) else deepcopy(a) for a in state]
+                copied_state = [
+                    mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else deepcopy(a)
+                    for a in state
+                ]
             elif isinstance(state, tuple):
-                copied_state = tuple(a[...] if isinstance(a, mx.array) else deepcopy(a) for a in state)
+                copied_state = tuple(
+                    mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else deepcopy(a)
+                    for a in state
+                )
             elif isinstance(state, mx.array):
-                copied_state = state[...]
+                copied_state = mx.contiguous(mx.array(state))
             else:
                 copied_state = deepcopy(state)
             try:
@@ -170,9 +170,10 @@ def _clone_exact_cache_list(cache: list[Any]) -> Optional[list[Any]]:
     # Special whole-list unit for DeepseekV41Cache (shared sequence state across layers).
     if type(cache[0]).__name__ == "DeepseekV41Cache":
         try:
-            from .memory_cache import _clone_dsv41_cache_list
+            from .memory_cache import clone_dsv41_cache_at
 
-            return _clone_dsv41_cache_list(cache)
+            pos = int(getattr(cache[0], "offset", 0) or 0)
+            return clone_dsv41_cache_at(cache, pos)
         except Exception:
             return None
     cloned = []
@@ -385,8 +386,8 @@ class ExactBoundaryMemoryStore:
                 if not self._evict_oldest_locked(protect_key=key):
                     break
                 evicted = True
-            if evicted:
-                gc.collect()
+        if evicted:
+            gc.collect()
 
         self.trim_for_memory_pressure(protect_key=key)
         return True

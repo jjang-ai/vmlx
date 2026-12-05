@@ -21,6 +21,8 @@ def delta_safe_reasoning_marker_view(
     previous_text: str,
     current_text: str,
     markers: tuple[str, ...],
+    *,
+    finished: bool = False,
 ) -> tuple[str, str, str]:
     """Return accumulated views that cannot expose a split control marker.
 
@@ -59,7 +61,7 @@ def delta_safe_reasoning_marker_view(
         return text[:-held] if held else text
 
     safe_previous = _safe_prefix(previous_text)
-    safe_current = _safe_prefix(current_text)
+    safe_current = current_text if finished else _safe_prefix(current_text)
     if safe_current.startswith(safe_previous):
         safe_delta = safe_current[len(safe_previous) :]
     else:
@@ -70,14 +72,13 @@ def delta_safe_reasoning_marker_view(
     return safe_previous, safe_current, safe_delta
 
 
-def _first_unquoted(text: str, marker: str) -> int:
+def _first_unquoted(text: str, marker: str, start: int = 0) -> int:
     """Index of `marker` as real markup, skipping backtick-quoted mentions.
 
     Mirrors _first_unquoted_marker_pos in server.py. Only a PRECEDING backtick
     counts as quoting: testing the following character too was tried there and
     was too broad.
     """
-    start = 0
     while True:
         pos = text.find(marker, start)
         if pos < 0:
@@ -160,6 +161,8 @@ class BaseThinkingReasoningParser(ReasoningParser):
         self,
         previous_text: str,
         current_text: str,
+        *,
+        finished: bool = False,
     ) -> tuple[str, str, str]:
         """Return delta-safe previous/current/delta after alias normalization."""
 
@@ -167,6 +170,7 @@ class BaseThinkingReasoningParser(ReasoningParser):
             previous_text,
             current_text,
             self.reasoning_markers,
+            finished=finished,
         )
         safe_previous = self._normalize_reasoning_markers(safe_previous_raw)
         safe_current = self._normalize_reasoning_markers(safe_current_raw)
@@ -322,10 +326,12 @@ class BaseThinkingReasoningParser(ReasoningParser):
             reasoning_parts: list[str] = []
             content_parts: list[str] = []
             pos = 0
-            in_reasoning = False
+            first_start = text.find(self.start_token)
+            first_end = _first_unquoted(text, self.end_token)
+            in_reasoning = 0 <= first_end < first_start
             while pos < len(text):
                 if in_reasoning:
-                    end_idx = text.find(self.end_token, pos)
+                    end_idx = _first_unquoted(text, self.end_token, pos)
                     if end_idx < 0:
                         reasoning_parts.append(text[pos:])
                         pos = len(text)
@@ -377,24 +383,68 @@ class BaseThinkingReasoningParser(ReasoningParser):
 
         # Case 3: Only start tag (incomplete reasoning, no end yet)
         if self.start_token in text:
-            _, _, reasoning = text.partition(self.start_token)
-            if not getattr(self, "preserve_native_whitespace", False):
-                reasoning = reasoning.strip()
-            return reasoning or None, None
+            pre, _, reasoning = text.partition(self.start_token)
+            if getattr(self, "preserve_native_whitespace", False):
+                return reasoning or None, pre or None
+            return reasoning.strip() or None, pre.strip() or None
 
         # Case 4a: No tags but think_in_prompt (special-token-eaten path)
         if self._think_in_prompt:
+            if getattr(self, "preserve_native_whitespace", False):
+                return text or None, None
             reasoning = text.strip()
             return reasoning or None, None
 
         # Case 4b: No tags at all - pure content
         return None, model_output
 
+    def _scan_stream_state(
+        self,
+        text: str,
+        *,
+        initial_in_reasoning: bool,
+    ) -> tuple[bool, bool, bool, bool]:
+        """Replay normalized marker transitions across already-emitted text.
+
+        Returns ``(in_reasoning, has_visible_content, has_block_reasoning, saw_any_close)``.
+        """
+        in_reasoning = initial_in_reasoning
+        has_visible_content = False
+        has_block_reasoning = False
+        saw_any_close = False
+        pos = 0
+        while pos < len(text):
+            if in_reasoning:
+                end_idx = _first_unquoted(text, self.end_token, pos)
+                if end_idx < 0:
+                    if text[pos:].strip():
+                        has_block_reasoning = True
+                    break
+                if text[pos:end_idx].strip():
+                    has_block_reasoning = True
+                pos = end_idx + len(self.end_token)
+                in_reasoning = False
+                saw_any_close = True
+            else:
+                start_idx = text.find(self.start_token, pos)
+                if start_idx < 0:
+                    if text[pos:].strip():
+                        has_visible_content = True
+                    break
+                if text[pos:start_idx].strip():
+                    has_visible_content = True
+                pos = start_idx + len(self.start_token)
+                in_reasoning = True
+                has_block_reasoning = False
+        return in_reasoning, has_visible_content, has_block_reasoning, saw_any_close
+
     def extract_reasoning_streaming(
         self,
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
         """
         Extract reasoning from streaming delta using text-based detection.
@@ -406,6 +456,8 @@ class BaseThinkingReasoningParser(ReasoningParser):
             previous_text: Text accumulated before this delta.
             current_text: Text including this delta.
             delta_text: Just the new text.
+            finished: True on the terminal stream event so any held partial
+                marker suffix is flushed verbatim instead of dropped.
 
         Returns:
             DeltaMessage with reasoning/content, or None to skip.
@@ -413,6 +465,7 @@ class BaseThinkingReasoningParser(ReasoningParser):
         previous_text, current_text, delta_text = self._safe_normalized_marker_view(
             previous_text,
             current_text,
+            finished=finished,
         )
         if not delta_text:
             return None
@@ -423,174 +476,98 @@ class BaseThinkingReasoningParser(ReasoningParser):
             content = after[len(before):] if after.startswith(before) else ""
             return DeltaMessage(content=content) if content else None
 
-        # A delta that is ONLY a marker still carries whitespace around it, and
-        # that whitespace is real answer text. Returning None dropped it: a
-        # chunking where one delta is exactly "\n<think>" streamed "IntroAnswer"
-        # where the one-shot path returned "Intro\n\nAnswer" — the paragraph
-        # break before a mid-answer think block simply vanished. Character-wise
-        # streaming never produces such a delta, which is why the fidelity suite
-        # did not catch it.
-        #
-        # The whitespace BEFORE an opening marker belongs to the rail that was
-        # active before it (content), so emit it rather than swallowing it.
-        stripped_delta = delta_text.strip()
-        if stripped_delta == self.start_token and not getattr(self, "preserve_native_whitespace", False):
-            leading = delta_text[: delta_text.index(self.start_token)]
-            # This parser is stateless — the rail is derived from the text, so
-            # "already reasoning" is an unclosed start token in what came before.
-            already_reasoning = (
-                self.start_token in previous_text
-                and self.end_token not in previous_text
-            )
-            if leading and not already_reasoning:
-                return DeltaMessage(content=leading)
-            return None
-        if stripped_delta == self.end_token and not getattr(self, "preserve_native_whitespace", False):
-            return None
-
-        # Check token positions in text (stateless text-based detection)
-        start_in_prev = self.start_token in previous_text
+        preserve_ws = bool(getattr(self, "preserve_native_whitespace", False))
         start_in_current = self.start_token in current_text
-        end_in_prev = self.end_token in previous_text
-        end_in_delta = self.end_token in delta_text
+        unquoted_end_in_current = _first_unquoted(current_text, self.end_token) >= 0
 
-        # Case 1: Explicit <think> found in text - standard behavior
-        if start_in_current:
-            return self._handle_explicit_think(
-                previous_text, delta_text, start_in_prev, end_in_prev, end_in_delta
-            )
+        # No markers in current_text at all: route directly by prompt seed.
+        if not start_in_current and not unquoted_end_in_current:
+            if self._think_in_prompt:
+                out = delta_text
+                if not preserve_ws and not previous_text.strip():
+                    out = out.lstrip()
+                return DeltaMessage(reasoning=out) if out else None
+            return DeltaMessage(content=delta_text)
 
-        # Case 2: No <think> but </think> found - implicit reasoning mode
-        # This handles when <think> was injected in the prompt
-        if self.end_token in current_text:
-            return self._handle_implicit_think(
-                previous_text,
-                delta_text,
-                end_in_prev,
-                end_in_delta,
-            )
-
-        # Case 3: No think tags seen yet in the output.
-        # If <think> was in the prompt (implicit mode), treat as reasoning
-        # until </think> appears. Otherwise default to content — most models
-        # that don't output <think> are just producing normal content.
-        if self._think_in_prompt:
-            return DeltaMessage(reasoning=delta_text)
-        return DeltaMessage(content=delta_text)
-
-    def _handle_explicit_think(
-        self,
-        previous_text: str,
-        delta_text: str,
-        start_in_prev: bool,
-        end_in_prev: bool,
-        end_in_delta: bool,
-    ) -> DeltaMessage | None:
-        """Handle case where <think> tag is explicitly in the output."""
-        start_in_delta = self.start_token in delta_text
-        last_start_prev = previous_text.rfind(self.start_token)
-        last_end_prev = previous_text.rfind(self.end_token)
-        in_explicit_reasoning = last_start_prev >= 0 and last_start_prev > last_end_prev
-
-        if start_in_prev:
-            # We're after at least one start token. Use the most recent
-            # boundary, not the first one, so a later post-tool
-            # <think>...</think> block is routed back to reasoning instead of
-            # leaking as visible content.
-            if in_explicit_reasoning and end_in_delta:
-                # Transition: end token in this delta
-                idx = delta_text.find(self.end_token)
-                reasoning_part = delta_text[:idx]
-                content_part = self._native_content(delta_text[idx + len(self.end_token) :])
-                return DeltaMessage(
-                    reasoning=reasoning_part if reasoning_part else None,
-                    content=content_part if content_part else None,
-                )
-            elif in_explicit_reasoning:
-                # Still inside the most recent explicit reasoning block.
-                return DeltaMessage(reasoning=delta_text)
-            elif end_in_prev:
-                # Already past a reasoning phase. A new start token in this
-                # delta opens a later reasoning segment; otherwise pure content.
-                if start_in_delta:
-                    start_idx = delta_text.find(self.start_token)
-                    pre_content = delta_text[:start_idx]
-                    after_start = delta_text[start_idx + len(self.start_token) :]
-                    end_idx = after_start.find(self.end_token)
-                    if end_idx >= 0:
-                        reasoning_part = after_start[:end_idx]
-                        post_content = self._native_content(after_start[end_idx + len(self.end_token) :])
-                        content_part = pre_content + post_content
-                    else:
-                        reasoning_part = after_start
-                        content_part = pre_content
-                    return DeltaMessage(
-                        reasoning=reasoning_part if reasoning_part else None,
-                        content=content_part if content_part else None,
-                    )
-                content_part = self._content_after_reasoning_boundary(
-                    previous_text,
-                    delta_text,
-                )
-                return (
-                    DeltaMessage(content=content_part)
-                    if content_part
-                    else None
-                )
-            else:
-                # Still in reasoning phase
-                return DeltaMessage(reasoning=delta_text)
-
-        elif start_in_delta:
-            # Start token is in this delta
-            start_idx = delta_text.find(self.start_token)
-
-            if end_in_delta:
-                # Both tokens in this delta
-                end_idx = delta_text.find(self.end_token)
-                reasoning_part = delta_text[start_idx + len(self.start_token) : end_idx]
-                content_part = self._native_content(delta_text[end_idx + len(self.end_token) :])
-                return DeltaMessage(
-                    reasoning=reasoning_part if reasoning_part else None,
-                    content=content_part if content_part else None,
-                )
-            else:
-                # Only start token - beginning of reasoning
-                reasoning_part = delta_text[start_idx + len(self.start_token) :]
-                return DeltaMessage(
-                    reasoning=reasoning_part if reasoning_part else None
-                )
-
-        # Fallback - treat as content
-        return DeltaMessage(content=delta_text)
-
-    def _handle_implicit_think(
-        self,
-        previous_text: str,
-        delta_text: str,
-        end_in_prev: bool,
-        end_in_delta: bool,
-    ) -> DeltaMessage | None:
-        """Handle case where <think> was in prompt (only </think> in output)."""
-        if end_in_delta:
-            # Transition: end token in this delta
-            idx = delta_text.find(self.end_token)
-            reasoning_part = delta_text[:idx]
-            content_part = self._native_content(delta_text[idx + len(self.end_token) :])
-            return DeltaMessage(
-                reasoning=reasoning_part if reasoning_part else None,
-                content=content_part if content_part else None,
-            )
-        elif end_in_prev:
-            # Already past reasoning phase - pure content
-            content_part = self._content_after_reasoning_boundary(
-                previous_text,
-                delta_text,
-            )
-            return DeltaMessage(content=content_part) if content_part else None
+        # Determine initial rail before index 0 of accumulated output.
+        # In standalone/implicit mode (think_in_prompt=False, not explicit direct),
+        # an unquoted </think> appearing before any <think> indicates implicit
+        # reasoning started at byte 0.
+        first_start = current_text.find(self.start_token) if start_in_current else -1
+        first_end = _first_unquoted(current_text, self.end_token)
+        # If an explicit <think> appears before any </think>, byte 0 is content
+        # (or empty) before that opener — even when think_in_prompt is True — so
+        # the explicit opener is consumed instead of leaked into reasoning.
+        if first_start >= 0:
+            initial_in_reasoning = 0 <= first_end < first_start
         else:
-            # Still in implicit reasoning phase
-            return DeltaMessage(reasoning=delta_text)
+            initial_in_reasoning = bool(self._think_in_prompt) or first_end >= 0
+
+        # Standalone implicit close: if previous_text was already streamed as
+        # content because think_in_prompt=False and no start_token existed,
+        # treat the transition inside delta_text identically to legacy
+        # _handle_implicit_think (everything in delta before </think> is
+        # reasoning, after </think> is content with structural lstrip only when
+        # no post-close visible content has been emitted yet).
+        in_reasoning, has_visible, has_block_reasoning, saw_any_close = (
+            self._scan_stream_state(
+                previous_text,
+                initial_in_reasoning=initial_in_reasoning,
+            )
+        )
+
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        pos = 0
+        while pos < len(delta_text):
+            if in_reasoning:
+                end_idx = _first_unquoted(delta_text, self.end_token, pos)
+                if end_idx < 0:
+                    seg = delta_text[pos:]
+                    if not preserve_ws and not has_block_reasoning:
+                        seg = seg.lstrip()
+                    if seg:
+                        if seg.strip():
+                            has_block_reasoning = True
+                        reasoning_parts.append(seg)
+                    break
+                seg = delta_text[pos:end_idx]
+                if not preserve_ws and not has_block_reasoning:
+                    seg = seg.lstrip()
+                if seg:
+                    if seg.strip():
+                        has_block_reasoning = True
+                    reasoning_parts.append(seg)
+                pos = end_idx + len(self.end_token)
+                in_reasoning = False
+                saw_any_close = True
+            else:
+                start_idx = delta_text.find(self.start_token, pos)
+                if start_idx < 0:
+                    seg = delta_text[pos:]
+                    if not preserve_ws and saw_any_close and not has_visible:
+                        seg = seg.lstrip()
+                    if seg:
+                        if seg.strip():
+                            has_visible = True
+                        content_parts.append(seg)
+                    break
+                seg = delta_text[pos:start_idx]
+                if not preserve_ws and saw_any_close and not has_visible:
+                    seg = seg.lstrip()
+                if seg:
+                    if seg.strip():
+                        has_visible = True
+                    content_parts.append(seg)
+                pos = start_idx + len(self.start_token)
+                in_reasoning = True
+                has_block_reasoning = False
+
+        reasoning_out = "".join(reasoning_parts) or None
+        content_out = "".join(content_parts) or None
+        if not reasoning_out and not content_out:
+            return None
+        return DeltaMessage(reasoning=reasoning_out, content=content_out)
 
     def _native_content(self, text: str) -> str:
         # Some templates replay the close separator as part of content. Removing
@@ -602,17 +579,21 @@ class BaseThinkingReasoningParser(ReasoningParser):
         previous_text: str,
         delta_text: str,
     ) -> str:
-        """Drop only the structural separator after the reasoning close.
-
-        Complete extraction already applies ``strip()`` to content after the
-        end marker. Streaming previously exposed the common ``\n\n`` separator
-        as visible API content when the close marker and newlines arrived in
-        separate deltas. Keep stripping while the accumulated post-reasoning
-        content is whitespace-only, then preserve every later delta verbatim.
-        """
+        """Drop only the structural separator after the reasoning close."""
         if getattr(self, "preserve_native_whitespace", False):
             return delta_text
-        _, marker, previous_content = previous_text.partition(self.end_token)
-        if marker and not previous_content.strip():
+        _, has_visible, _, saw_any_close = self._scan_stream_state(
+            previous_text,
+            initial_in_reasoning=bool(self._think_in_prompt)
+            or (
+                _first_unquoted(previous_text, self.end_token) >= 0
+                and (
+                    self.start_token not in previous_text
+                    or _first_unquoted(previous_text, self.end_token)
+                    < previous_text.find(self.start_token)
+                )
+            ),
+        )
+        if saw_any_close and not has_visible:
             return delta_text.lstrip()
         return delta_text

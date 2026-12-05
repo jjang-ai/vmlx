@@ -18,6 +18,7 @@ The language core is shared by the text, image, and video lanes.
 
 from dataclasses import dataclass, field, replace
 import logging
+import math
 import os
 import time
 from typing import Any, Dict, List, Optional
@@ -135,7 +136,7 @@ logger = logging.getLogger(__name__)
 _HYPER_SPLIT_INDICES = {}
 _FAST_PROJECTION_CACHE = os.environ.get("VMLX_QWEN4_FAST_PROJECTION_CACHE") == "1"
 _EAGER_DISPATCH_MAX_ROWS = 64
-_PLE_PREFETCH_MAX_TOKENS = 64
+_PLE_PREFETCH_MAX_TOKENS = 32768
 _HC_VIEW_SPLIT_MAX_ROWS = 4
 
 
@@ -731,12 +732,27 @@ class GatedResidual(nn.Module):
             # a row-contiguous copy changes GEMM traversal and FP16 rounding.
             # Preserve that layout, including flattened batch/token axes.
             mix = _hyper_column_major_rows(mix)
-        mix = mx.sigmoid(self.input_mix_weight_up(mix))
-        mix = mix.astype(normed.dtype)
-        mix = mix.reshape(*mix.shape[:-1], self.hc_count, self.hidden_size)
-        mixed = (
-            mix * normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
-        ).mean(-2).astype(hyper_input.dtype)
+        proj_up = self.input_mix_weight_up(mix)
+        fused_prefill = None
+        if proj_up.shape[-2] > 16 and not self.training:
+            from vmlx_engine.metal.qwen4_mhc_prefill_fused import qwen4_mhc_prefill_gate_reduce
+
+            fused_prefill = qwen4_mhc_prefill_gate_reduce(
+                proj_up,
+                normed,
+                hc_count=self.hc_count,
+                hidden=self.hidden_size,
+                out_dtype=hyper_input.dtype,
+            )
+        if fused_prefill is not None:
+            mixed = fused_prefill
+        else:
+            mix = mx.sigmoid(proj_up)
+            mix = mix.astype(normed.dtype)
+            mix = mix.reshape(*mix.shape[:-1], self.hc_count, self.hidden_size)
+            mixed = (
+                mix * normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
+            ).mean(-2).astype(hyper_input.dtype)
         if block_injection is None:
             return mixed
         inject_w = (
@@ -1650,6 +1666,7 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
         # Single-dispatch fused GDN megakernel for AR decode & non-rollback verify (S=1..16).
         if (
             self._unified_gdn
+            and not self._precise_gdn_epilogue
             and n_confirmed == 0
             and not prefill_checkpoint_steps
             and mask is None
@@ -1898,12 +1915,13 @@ class _QSAPooledFrontier:
     """
 
     __slots__ = (
-        "pooled", "blocks", "batch", "ratio", "reused", "recomputed", "evicted"
+        "_buf", "blocks", "cap", "batch", "ratio", "reused", "recomputed", "evicted"
     )
 
     def __init__(self, ratio: int, batch: int) -> None:
-        self.pooled: Optional[mx.array] = None  # [B, NB, D] float32
+        self._buf: Optional[mx.array] = None  # [B, cap, D] float32 (valid prefix [:blocks])
         self.blocks = 0
+        self.cap = 0
         self.batch = batch
         self.ratio = ratio
         self.reused = 0
@@ -1911,14 +1929,54 @@ class _QSAPooledFrontier:
         self.evicted = 0
 
     @property
+    def pooled(self) -> Optional[mx.array]:
+        if self._buf is None or self.blocks == 0:
+            return None
+        return self._buf[:, : self.blocks, :]
+
+    @pooled.setter
+    def pooled(self, value: Optional[mx.array]) -> None:
+        self._buf = value
+        self.cap = 0 if value is None else int(value.shape[1])
+
+    @property
     def nbytes(self) -> int:
-        return 0 if self.pooled is None else int(self.pooled.nbytes)
+        if self._buf is None or self.blocks == 0:
+            return 0
+        return int(self.blocks * self.batch * int(self._buf.shape[-1]) * self._buf.dtype.size)
 
     def truncate_to_tokens(self, tokens: int) -> None:
         keep = max(0, int(tokens)) // self.ratio
         if keep < self.blocks:
             self.blocks = keep
-            self.pooled = None if keep == 0 else self.pooled[:, :keep, :]
+            if keep == 0:
+                self._buf = None
+                self.cap = 0
+
+    def append(self, new_blocks: mx.array, total_blocks: int, max_bytes: int) -> mx.array:
+        have = self.blocks
+        d = int(new_blocks.shape[-1])
+        if total_blocks * self.batch * d * 4 > max_bytes:
+            self.evicted += 1
+            out = (
+                new_blocks
+                if have == 0 or self._buf is None
+                else mx.concatenate([self._buf[:, :have, :], new_blocks], axis=1)
+            )
+            self._buf = None
+            self.blocks = 0
+            self.cap = 0
+            return out
+        if self._buf is None or total_blocks > self.cap:
+            new_cap = max(total_blocks, min(max(64, self.cap * 2), self.cap + 4096))
+            buf = mx.zeros((self.batch, new_cap, d), dtype=new_blocks.dtype)
+            if self._buf is not None and have > 0:
+                buf[:, :have, :] = self._buf[:, :have, :]
+            self._buf = buf
+            self.cap = new_cap
+        self._buf[:, have:total_blocks, :] = new_blocks
+        self.blocks = total_blocks
+        return self._buf[:, :total_blocks, :]
 
 
 def _exact_mrope_cos_sin(
@@ -2131,7 +2189,14 @@ class QSAIndexer(nn.Module):
         q = q.transpose(0, 2, 1, 3)
 
         if is_padded_batch:
-            padding = batch_cache.left_padding.tolist()
+            lp_arr = batch_cache.left_padding
+            lp_id = id(lp_arr)
+            if getattr(batch_cache, "_vmlx_cached_lp_id", None) == lp_id:
+                padding = batch_cache._vmlx_cached_lp_list
+            else:
+                padding = lp_arr.tolist()
+                batch_cache._vmlx_cached_lp_id = lp_id
+                batch_cache._vmlx_cached_lp_list = padding
             if any(padding) and max(padding) < all_payload.shape[1]:
                 # A merged cache is right-aligned. Pooling physical columns
                 # would move a shorter row's four-token block boundaries and
@@ -2248,15 +2313,20 @@ class QSAIndexer(nn.Module):
         if return_blocks:
             # The sparse-score consumer reads a valid chronological prefix.
             # Sorting preserves selection and puts incomplete blocks last.
-            selected = mx.sort(top_idx[0], axis=-1).astype(mx.int32)
+            selected = (
+                mx.sort(top_idx[0], axis=-1).astype(mx.int32)
+                if B == 1
+                else mx.sort(top_idx, axis=-1).astype(mx.int32)
+            )
             if complete is None:
                 valid_ones = getattr(self, "_all_true_valid", None)
                 if valid_ones is None or int(valid_ones.shape[-1]) != k_sel:
                     valid_ones = mx.ones((1, k_sel), dtype=mx.bool_)
                     mx.eval(valid_ones)
                     self._all_true_valid = valid_ones
-                return selected, valid_ones
-            return selected, selected < ncb_mx[:, None]
+                return selected, valid_ones if B == 1 else mx.broadcast_to(valid_ones[None], (B, S, k_sel))
+            valid_mask = selected < ncb_mx[:, None] if B == 1 else selected < ncb_mx[None, :, None]
+            return selected, valid_mask
         keep_blocks = mx.zeros((B, S, num_blocks), dtype=mx.bool_)
         keep_blocks = mx.put_along_axis(keep_blocks, top_idx, mx.array(True), axis=-1)
         fused_mask = qsa_block_mask(
@@ -2341,20 +2411,11 @@ class QSAIndexer(nn.Module):
             have = frontier.blocks
         if have == num_blocks:
             frontier.reused += num_blocks
-            return frontier.pooled
+            return frontier.pooled[:, :have, :]
         new = self._pool_blocks(all_keys, all_positions, have, num_blocks, B)
         frontier.recomputed += num_blocks - have
         frontier.reused += have
-        pooled = new if have == 0 else mx.concatenate([frontier.pooled, new], axis=1)
-        if num_blocks * B * self.head_dim * 4 > _qsa_pool_retention_max_bytes():
-            # Size eviction: return the exact answer, drop the retained state.
-            frontier.evicted += 1
-            frontier.pooled = None
-            frontier.blocks = 0
-            return pooled
-        frontier.pooled = pooled
-        frontier.blocks = num_blocks
-        return frontier.pooled
+        return frontier.append(new, num_blocks, _qsa_pool_retention_max_bytes())
 
 
 class QSAAttention(nn.Module):
@@ -2495,11 +2556,15 @@ class QSAAttention(nn.Module):
                 queries, keys, values, block_shape, block_shape == 0,
                 pos_start=offset, total_tokens=T, scale=self.scale,
             ) and direct_ready()
+        is_padded_batch = (
+            cache is not None
+            and getattr(cache, "left_padding", None) is not None
+            and B > 1
+        )
         sparse_packed_decode = (
-            tree_mask is None
+            not is_padded_batch
             and not direct_prefill
             and not sparse_fused_prefill
-            and not row_exact
             and not self.training
             and sparse_packed_qsa_requested()
             and type(self.indexer) is QSAIndexer
@@ -2509,6 +2574,7 @@ class QSAAttention(nn.Module):
                 values,
                 ratio=self.indexer.compress_ratio,
                 block_topk=self.indexer.block_topk,
+                tree_mask=tree_mask,
             )
         )
         index_mask = self.indexer(
@@ -2528,6 +2594,7 @@ class QSAAttention(nn.Module):
                 valid,
                 offset=offset,
                 scale=self.scale,
+                tree_mask=tree_mask,
             )
             out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
             return self.o_proj(out * mx.sigmoid(gate))
@@ -2573,10 +2640,12 @@ class QSAAttention(nn.Module):
         # hardware (2.1x faster than an explicit float mask, bit-identical).
         if tree_mask is not None:
             tm = tree_mask if tree_mask.dtype == queries.dtype else tree_mask.astype(queries.dtype)
+            if tm.shape[-1] == S and T > S:
+                tm = mx.concatenate([mx.zeros((1, 1, S, T - S), dtype=tm.dtype), tm], axis=-1)
             full_mask = tm if index_mask is None else tm + index_mask
         elif S == 1:
             full_mask = index_mask
-        elif index_mask is None and offset == 0 and T == S:
+        elif index_mask is None and T == offset + S:
             full_mask = "causal"
         else:
             q_pos = mx.arange(offset, offset + S)[:, None]
@@ -3087,6 +3156,7 @@ class Qwen4ExpTextModel(nn.Module):
         self._ple_prefetch = os.environ.get("VMLX_QWEN4_PLE_PREFETCH", "1").strip().lower() not in {
             "", "0", "false", "no", "off"
         }
+        self._cross_chunk_ple: Optional[tuple[bytes, dict[int, Any]]] = None
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.hyper_connection_mixer = GatedResidual(args, use_combine=False)
@@ -3094,6 +3164,59 @@ class Qwen4ExpTextModel(nn.Module):
             (i for i, layer in enumerate(self.layers) if not layer.is_linear),
             0,
         )
+
+    def clear_next_ple_chunk(self) -> None:
+        pending = getattr(self, "_cross_chunk_ple", None)
+        self._cross_chunk_ple = None
+        if pending is not None:
+            for ticket in pending[1].values():
+                try:
+                    ticket.close()
+                except Exception:
+                    pass
+
+    def prefetch_next_ple_chunk(
+        self,
+        next_input_ids: mx.array,
+        prev_tokens_tail: Optional[mx.array] = None,
+    ) -> bool:
+        """Start NVMe PLE reads for chunk k+1 asynchronously while chunk k executes on GPU."""
+        self.clear_next_ple_chunk()
+        if not self._ple_prefetch:
+            return False
+        n_rows = int(next_input_ids.shape[0]) * int(next_input_ids.shape[1])
+        if not (0 < n_rows <= _PLE_PREFETCH_MAX_TOKENS):
+            return False
+        ids_np = np.asarray(next_input_ids, dtype=np.int64)
+        prev_np = (
+            np.asarray(prev_tokens_tail, dtype=np.int64)
+            if prev_tokens_tail is not None
+            else None
+        )
+        tickets: dict[int, Any] = {}
+        for index, layer in enumerate(self.layers):
+            if layer.ple is None:
+                continue
+            table = getattr(layer.ple.ngram_embedding, "_file_backed", None)
+            if table is None or not getattr(table, "_prefetch_enabled", False) or not table._host_assembly:
+                continue
+            ctx_len = int(layer.ple.hasher.context_len)
+            if prev_np is not None and prev_np.shape[1] >= ctx_len:
+                prev_for_layer = prev_np[:, -ctx_len:]
+            elif prev_np is not None:
+                pad_n = ctx_len - prev_np.shape[1]
+                pad = np.full((ids_np.shape[0], pad_n), layer.ple.hasher.eos_token_id, dtype=np.int64)
+                prev_for_layer = np.concatenate([pad, prev_np], axis=1)
+            else:
+                prev_for_layer = None
+            rows = layer.ple.hasher.hash_tokens(ids_np, prev_for_layer).reshape(-1)
+            ticket = table.prefetch_rows(rows)
+            if ticket is not None:
+                tickets[index] = ticket
+        if not tickets:
+            return False
+        self._cross_chunk_ple = (ids_np.tobytes(), tickets)
+        return True
 
     def __call__(
         self,
@@ -3160,8 +3283,30 @@ class Qwen4ExpTextModel(nn.Module):
                 logger.info("QWEN4_LAYER_FP contiguous-state experiment applied before step %d", _LAYER_FP_STEPS["n"])
         prepared_reads = {}
         try:
-            if (self._ple_prefetch and not profile and not _layer_fp
-                    and 0 < inputs.shape[0] * inputs.shape[1] <= _PLE_PREFETCH_MAX_TOKENS):
+            pending_cc = getattr(self, "_cross_chunk_ple", None)
+            if pending_cc is not None:
+                self._cross_chunk_ple = None
+                expected_bytes, cc_tickets = pending_cc
+                if (
+                    not profile
+                    and not _layer_fp
+                    and tree_parents is None
+                    and np.asarray(inputs, dtype=np.int64).tobytes() == expected_bytes
+                ):
+                    prepared_reads = cc_tickets
+                else:
+                    for t in cc_tickets.values():
+                        try:
+                            t.close()
+                        except Exception:
+                            pass
+            if (
+                not prepared_reads
+                and self._ple_prefetch
+                and not profile
+                and not _layer_fp
+                and 0 < inputs.shape[0] * inputs.shape[1] <= _PLE_PREFETCH_MAX_TOKENS
+            ):
                 # Single-pass PLE forward consumes all rows (both linear and tree verify),
                 # so prefetch the exact full batch in parallel with layer 0.
                 for index, (layer, current) in enumerate(zip(self.layers, cache)):
@@ -3443,14 +3588,30 @@ class MTPModule(nn.Module):
         fused = self.fuse_inputs(hidden_states, embed_tokens(next_token_ids))
         if cache is None:
             cache = [None] * len(self.layers)
-        for layer, layer_cache in zip(self.layers, cache):
-            fused = layer(
+        prenormed_attn = None
+        n_layers = len(self.layers)
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            next_norm = (
+                self.layers[i + 1].attn_hyper_connection.hc_norm
+                if i + 1 < n_layers
+                else self.hyper_connection_mixer.hc_norm
+            )
+            res = layer(
                 fused,
                 mask=None,
                 cache=layer_cache,
                 input_ids=next_token_ids,
+                prenormed_attn=prenormed_attn,
+                next_hc_norm=next_norm,
             )
-        mixed = self.hyper_connection_mixer(fused)
+            if isinstance(res, tuple):
+                fused, prenormed_attn = res
+            else:
+                fused, prenormed_attn = res, None
+        if prenormed_attn is not None:
+            mixed = self.hyper_connection_mixer.from_normed(fused, prenormed_attn)
+        else:
+            mixed = self.hyper_connection_mixer(fused)
         return (mixed, fused) if return_expanded else mixed
 
 
@@ -3689,6 +3850,18 @@ class LanguageModel(nn.Module):
             return logits, expanded_hidden
         return LanguageModelOutput(logits=logits)
 
+    __call__._vmlx_prefill_last_logits_only = True
+
+    def prefetch_next_ple_chunk(
+        self,
+        next_input_ids: mx.array,
+        prev_tokens_tail: Optional[mx.array] = None,
+    ) -> bool:
+        return self.model.prefetch_next_ple_chunk(next_input_ids, prev_tokens_tail)
+
+    def clear_next_ple_chunk(self) -> None:
+        self.model.clear_next_ple_chunk()
+
     def get_rope_index(
         self, input_ids, image_grid_thw=None, video_grid_thw=None,
         attention_mask=None,
@@ -3712,6 +3885,47 @@ class LanguageModel(nn.Module):
                 caches.append(QSACache())
         return caches
 
+    def _mtp_project_logits(self, mtp_hidden: mx.array) -> mx.array:
+        """Project MTP draft hidden states, with optional lossless active-vocab slicing on huge 248K heads."""
+        if self.args.tie_word_embeddings:
+            return self.model.embed_tokens.as_linear(mtp_hidden)
+        state = self._mtp_draft_head_state
+        if state.requested_bits is not None and not state.attempted:
+            self.prepare_mtp_draft_head()
+        head = state.head if state.head is not None else self.lm_head
+        if state.head is not None:
+            state.calls += 1
+        # Lossless active-vocab cut for 248K-vocab quantized MTP proposal heads:
+        # slices [0:98304] + [248032:248320] (-60.3% DRAM bytes per draft step).
+        # Target still verifies every draft against the full 248K lm_head.
+        raw_cut = os.environ.get("VMLX_QWEN4_MTP_DRAFT_VOCAB", "tf").strip().lower()
+        if (
+            raw_cut in ("tf", "prefix")
+            and isinstance(head, nn.QuantizedLinear)
+            and "bias" not in head
+            and int(head["weight"].shape[0]) >= 248320
+        ):
+            segs = ((0, 98304), (248032, 248320)) if raw_cut == "tf" else ((0, 98304),)
+            vocab = int(head["weight"].shape[0])
+            parts = [
+                mx.quantized_matmul(
+                    mtp_hidden,
+                    head["weight"][lo:hi],
+                    scales=head["scales"][lo:hi],
+                    biases=head["biases"][lo:hi] if "biases" in head else None,
+                    transpose=True,
+                    group_size=head.group_size,
+                    bits=head.bits,
+                    mode=getattr(head, "mode", "affine"),
+                )
+                for lo, hi in segs
+            ]
+            out = mx.full((*mtp_hidden.shape[:-1], vocab), -math.inf, dtype=parts[0].dtype)
+            for (lo, hi), part in zip(segs, parts):
+                out[..., lo:hi] = part
+            return out
+        return head(mtp_hidden)
+
     def mtp_forward(
         self, hidden_states, next_token_ids, mtp_cache, return_hidden=False
     ):
@@ -3722,16 +3936,7 @@ class LanguageModel(nn.Module):
             mtp_cache,
             return_expanded=True,
         )
-        if self.args.tie_word_embeddings:
-            logits = self.model.embed_tokens.as_linear(mtp_hidden)
-        else:
-            state = self._mtp_draft_head_state
-            if state.requested_bits is not None and not state.attempted:
-                self.prepare_mtp_draft_head()
-            head = state.head if state.head is not None else self.lm_head
-            logits = head(mtp_hidden)
-            if state.head is not None:
-                state.calls += 1
+        logits = self._mtp_project_logits(mtp_hidden)
         return (logits, expanded_hidden) if return_hidden else logits
 
     def make_mtp_cache(self):

@@ -455,13 +455,19 @@ class PrefixStore:
             self._chain = {"name": PrefixDiskTier.digest(key), "n": len(key), "depth": snap.depth, "lens": lens,
                            "receipt": self.last_persistence}
             if not ssd_only_ram_release_enabled():
-                ram_cache = cache if owns_cache else _clone_caches(cache, detach_mla=False)
-                ram_snap = _PrefixSnapshot(ram_cache, hidden, logits)
-                ram_snap.receipt = self.last_persistence
-                self.entries[key] = ram_snap
-                self.entries.move_to_end(key)
-                self._evict()
-                self.last_persistence.vmlx_lookup_served_from_ram = bool(key in self.entries)
+                # Avoid cloning the entire live growing MLA cache mid-prefill
+                # (owns_cache=False with delta writes). On turn-end (owns_cache=True)
+                # or full snapshot (snap.depth == 0), reuse the snapshot directly
+                # with zero extra full-MLA copy.
+                if owns_cache or snap.depth == 0:
+                    ram_snap = _PrefixSnapshot(
+                        cache if owns_cache else snap.cache, hidden, logits
+                    )
+                    ram_snap.receipt = self.last_persistence
+                    self.entries[key] = ram_snap
+                    self.entries.move_to_end(key)
+                    self._evict()
+                    self.last_persistence.vmlx_lookup_served_from_ram = bool(key in self.entries)
             return
         stored_cache = cache if owns_cache else _clone_caches(cache, detach_mla=True)
         snap = _PrefixSnapshot(stored_cache, hidden, logits)
@@ -563,7 +569,7 @@ class PrefixDiskTier:
                                 "retained_tokens": len(key), "detail": "glm-dflash2-prefix-disk"})
             return receipt
         try:
-            frozen = self._freeze(key, snap)
+            frozen = None if snap is None else self._freeze(key, snap)
         except Exception as e:
             self.errors += 1
             import logging
@@ -1179,7 +1185,13 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
     mask_id = int(draft.config.mask_token_id)
     prompt = mx.array(prompt_ids); st = stats if stats is not None else SpecStats()
     dcache = draft.make_cache(); draft.bind(target)
-    hidden_limit = draft.config.sliding_window - 1 if all(t == "sliding_attention" for t in draft.config.layer_types) else None
+    _ctx_win = getattr(draft, "_vmlx_context_window", None)
+    if all(t == "sliding_attention" for t in draft.config.layer_types):
+        hidden_limit = draft.config.sliding_window - 1
+    elif _ctx_win is not None and int(_ctx_win) > 1:
+        hidden_limit = int(_ctx_win) - 1
+    else:
+        hidden_limit = None
     t0 = time.perf_counter()
     lookup_ids = [int(t) for t in (key_ids if key_ids is not None else prompt_ids)]
     if len(lookup_ids) != len(prompt_ids):

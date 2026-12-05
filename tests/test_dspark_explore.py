@@ -17,7 +17,7 @@ def _drop_position_one(policy: ARFallback) -> None:
 
 
 def test_without_the_lever_a_dropped_position_locks_the_width(monkeypatch):
-    monkeypatch.delenv("VMLX_DSPARK_EXPLORE", raising=False)
+    monkeypatch.setenv("VMLX_DSPARK_EXPLORE", "0")
     p = ARFallback()
     _drop_position_one(p)
     assert p.planned_width(8, 0.12) == 1
@@ -25,6 +25,19 @@ def test_without_the_lever_a_dropped_position_locks_the_width(monkeypatch):
         k = p.planned_width(8, 0.12)
         p.record_acceptance(k, k)
     assert p.planned_width(8, 0.12) == 1                 # never re-measured past position 0
+
+
+def test_default_on_explores_and_recovers_width(monkeypatch):
+    monkeypatch.delenv("VMLX_DSPARK_EXPLORE", raising=False)
+    p = ARFallback()
+    _drop_position_one(p)
+    assert p.planned_width(8, 0.12) == 1
+    seen = []
+    for _ in range(300):
+        k = p.planned_width(8, 0.12)
+        seen.append(k)
+        p.record_acceptance(k, k)
+    assert max(seen) >= 6 and seen[-1] >= 6              # Rule 0 default-on exploration recovers full width
 
 
 def test_with_the_lever_the_planner_retries_wider_rounds(monkeypatch):

@@ -101,8 +101,16 @@ def _draft_prefill_step(configured: int) -> int:
 
 
 def _fallback_chunk(n_tokens: int, start: int, step: int) -> int:
-    """The fixed rule of vMLX <= 1.6.82: the step, or one chunk for a short prompt on a short session."""
-    if step < n_tokens <= _SHORT_PROMPT_ONE_CHUNK and start + n_tokens <= _SHORT_CHUNK_MAX_CONTEXT:
+    """The fixed rule of vMLX <= 1.6.82: the step, or one chunk for a short prompt on a short session.
+
+    When the caller explicitly configured a step below `_FALLBACK_STEP` (e.g. tight-memory
+    `--prefill-step-size 512` or unit-test chunking), never widen above that configured step.
+    """
+    if (
+        step >= _FALLBACK_STEP
+        and step < n_tokens <= _SHORT_PROMPT_ONE_CHUNK
+        and start + n_tokens <= _SHORT_CHUNK_MAX_CONTEXT
+    ):
         return n_tokens
     return step
 

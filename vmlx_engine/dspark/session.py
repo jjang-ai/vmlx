@@ -98,9 +98,7 @@ def snapshot_cuts(tokenizer: Any, prompt: list, cache_len: int) -> list:
     boundary = _assistant_tag_cut(tokenizer, prompt, cache_len)
     systems = [c for c in _system_block_cuts(tokenizer, prompt, cache_len) if boundary is None or c < boundary]
     cuts = [("system", c) for c in systems] + ([("boundary", boundary)] if boundary is not None else [])
-    from ..glm_dflash2 import ssd_only_ram_release_enabled
-
-    if SSD is not None and ssd_only_ram_release_enabled():
+    if SSD is not None:
         # Chunk checkpoints (cross-lane port of mimo_session 118863e4, 2026-10-17): entries also every
         # chunk_every() absolute tokens, so a prompt diverging INSIDE the last user message restores the last chunk
         # below the divergence instead of re-prefilling everything. SSD tier only (the RAM tier would churn).

@@ -353,20 +353,11 @@ MATH_ABI = "qsa-sparse-nax-v1-" + hashlib.sha256(
 def matrix_units_available() -> bool:
     """Whether MLX targets a GPU whose matmuls run on the NAX matrix units.
 
-    Mirrors MLX's architecture gate: Apple GPU generation 17+ (18+ for the
-    'p' variants).  These kernels only exist in that form.
+    Respects VMLX_EMULATE_NO_NAX=1, macOS >= 26.2, and future Apple GPU generations (g17+).
     """
-    try:
-        arch = str(mx.device_info().get("architecture", ""))
-    except (AttributeError, RuntimeError):
-        return False
-    prefix = "applegpu_g"
-    if not arch.startswith(prefix) or len(arch) <= len(prefix) + 1:
-        return False
-    generation = arch[len(prefix):-1]
-    if not generation.isdigit():
-        return False
-    return int(generation) >= (18 if arch.endswith("p") else 17)
+    from ..chip_caps import has_nax
+
+    return has_nax()
 
 
 @cache

@@ -400,6 +400,88 @@ class Model(nn.Module):
         return self.language_model(input_ids, cache=cache, inputs_embeds=features.inputs_embeds)
 
 
+class _DetokenizerCompat:
+    """Adapt mlx_lm streaming detokenizers to mlx_vlm's skip_special_token_ids kwarg."""
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def __copy__(self):
+        import copy
+
+        return _DetokenizerCompat(copy.copy(self._inner))
+
+    def add_token(self, token, skip_special_token_ids=None, **kwargs):
+        try:
+            return self._inner.add_token(token, skip_special_token_ids=skip_special_token_ids, **kwargs)
+        except TypeError:
+            return self._inner.add_token(token)
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+
+class _CallableTokenizerProxy:
+    """Thin callable proxy around mlx_lm TokenizerWrapper for mlx_vlm.utils.prepare_inputs / generate_step."""
+
+    def __init__(self, tokenizer):
+        self._wrapped = tokenizer
+        if hasattr(tokenizer, "detokenizer"):
+            self.detokenizer = _DetokenizerCompat(tokenizer.detokenizer)
+        if not hasattr(tokenizer, "stopping_criteria"):
+            eos = getattr(tokenizer, "eos_token_ids", None)
+            if not eos:
+                eid = getattr(tokenizer, "eos_token_id", None)
+                eos = [eid] if eid is not None else []
+            eos_list = [int(e) for e in eos if e is not None]
+            try:
+                from mlx_vlm.utils import StoppingCriteria
+
+                self.stopping_criteria = StoppingCriteria(eos_list, tokenizer)
+            except Exception:
+                eos_set = set(eos_list)
+                self.stopping_criteria = lambda tok, _s=eos_set: int(tok) in _s
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+    def __call__(self, text, add_special_tokens=True, padding=False, padding_side="right", return_tensors=None, **kwargs):
+        inner = getattr(self._wrapped, "_tokenizer", None)
+        if callable(inner):
+            return inner(
+                text,
+                add_special_tokens=add_special_tokens,
+                padding=padding,
+                padding_side=padding_side,
+                return_tensors=return_tensors,
+                **kwargs,
+            )
+        prompts = [text] if isinstance(text, str) else list(text)
+        encoded = [self._wrapped.encode(p, add_special_tokens=add_special_tokens) for p in prompts]
+        max_len = max((len(e) for e in encoded), default=0)
+        pad_id = getattr(self._wrapped, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = getattr(self._wrapped, "eos_token_id", 0) or 0
+        padded, masks = [], []
+        for e in encoded:
+            pad = max_len - len(e)
+            if padding and pad > 0:
+                if padding_side == "left":
+                    padded.append([pad_id] * pad + list(e))
+                    masks.append([0] * pad + [1] * len(e))
+                else:
+                    padded.append(list(e) + [pad_id] * pad)
+                    masks.append([1] * len(e) + [0] * pad)
+            else:
+                padded.append(list(e))
+                masks.append([1] * len(e))
+        ids = mx.array(padded, dtype=mx.int32)
+        mask = mx.array(masks, dtype=mx.int32)
+        return SimpleNamespace(input_ids=ids, attention_mask=mask)
+
+
 class NemotronBoltProcessor:
     """Tokenizer-compatible processor: the bundle's chat template renders ``<image>`` per image part; the bundle's own
     HF processor expands each to ``<img>`` + N ``<image>`` + ``</img>`` and prepares the dynamic-resolution pixels."""
@@ -407,7 +489,11 @@ class NemotronBoltProcessor:
     model_type = "nemotron_h"
 
     def __init__(self, tokenizer, bundle):
-        self.tokenizer, self.bundle = tokenizer, Path(bundle)
+        if callable(tokenizer) and hasattr(tokenizer, "stopping_criteria"):
+            self.tokenizer = tokenizer
+        else:
+            self.tokenizer = _CallableTokenizerProxy(tokenizer)
+        self.bundle = Path(bundle)
         self.chat_template = getattr(tokenizer, "chat_template", None)
         self._hf = None
 

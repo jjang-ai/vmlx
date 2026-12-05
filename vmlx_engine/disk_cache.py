@@ -1125,11 +1125,14 @@ class DiskCacheManager:
 
         The arrays are the CPU copies the writer is serializing (read-only here); ``mx.array`` copies them into new
         device buffers, so the restored cache never aliases the writer's payload. Same dtype restoration and class
-        construction as the file path (``_restore_bitcast_dtypes`` → ``from_state``); runtime-fingerprint and
-        header checks are not needed — the record was produced by this process a moment ago.
+        construction as the file path (``_restore_bitcast_dtypes`` → custom class registry → ``from_state``);
+        runtime-fingerprint and header checks are not needed — the record was produced by this process a moment ago.
         """
         try:
             import numpy as np
+            import mlx_lm.models.cache as _cache_mod
+            from mlx_lm.models.cache import KVCache as _KVC
+            from mlx_lm.utils import tree_unflatten
 
             raw_arrays = {
                 k: (mx.array(v) if isinstance(v, np.ndarray) else v)
@@ -1138,15 +1141,40 @@ class DiskCacheManager:
             metadata = dict(entry["metadata"])
             raw_arrays = _restore_bitcast_dtypes(raw_arrays, metadata)
             raw_arrays = _restore_widened_dtypes(raw_arrays, metadata)
-            import mlx_lm.models.cache as _cache_mod
-            from mlx_lm.utils import tree_unflatten
 
             arrays = tree_unflatten(list(raw_arrays.items()))
             info, _save_meta, classes = tree_unflatten(list(metadata.items()))
-            return [
-                getattr(_cache_mod, cls).from_state(state, meta_state)
-                for cls, state, meta_state in zip(classes, arrays, info)
-            ]
+            restored: List[Any] = []
+            for cls_name, state, meta_state in zip(classes, arrays, info):
+                if cls_name == "TurboQuantKVCache":
+                    kv = _KVC()
+                    if isinstance(state, (tuple, list)) and len(state) == 2:
+                        kv.keys, kv.values = state[0], state[1]
+                        kv.offset = int(meta_state[0]) if meta_state else 0
+                    restored.append(kv)
+                elif cls_name in ("Fp8KVCache", "RotatingFp8KVCache"):
+                    from .cache.fp8_kv_cache import (
+                        Fp8KVCache,
+                        RotatingFp8KVCache,
+                        install_fp8_sdpa_hook,
+                    )
+
+                    install_fp8_sdpa_hook()
+                    cls_fp8 = RotatingFp8KVCache if cls_name == "RotatingFp8KVCache" else Fp8KVCache
+                    restored.append(cls_fp8.from_state(state, meta_state))
+                elif cls_name == "MiniMaxM3SparseCache":
+                    if not isinstance(state, (tuple, list)) or len(state) != 3 or state[2] is None:
+                        return None
+                    from .models.minimax_m3.cache import restore_minimax_m3_sparse
+
+                    restored.append(restore_minimax_m3_sparse(state[0], state[1], state[2]))
+                elif cls_name == "DeepseekV41Cache":
+                    from jang_tools.dsv4_1.mlx_model import DeepseekV41Cache
+
+                    restored.append(DeepseekV41Cache.from_state(state, meta_state))
+                else:
+                    restored.append(getattr(_cache_mod, cls_name).from_state(state, meta_state))
+            return restored
         except Exception as exc:
             # Not a miss of the record: the file path below still serves it once written.
             logger.warning("In-flight disk cache entry could not be rebuilt; using the SSD record: %s", exc)

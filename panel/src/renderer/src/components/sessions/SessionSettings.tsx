@@ -316,13 +316,14 @@ export function buildCommandPreview(
   // M3 native media bypasses generic MLLM loading; explicit Force Off wins.
   const userForceTextOnly = config.isMultimodal === false
   const m3MediaActive = m3Active && !userForceTextOnly && !detected?.forceTextOnly
+  const hy4MediaActive = detectedFamily === 'hy4-flash' && !userForceTextOnly && !detected?.forceTextOnly
   // Omni media is injected into the Nemotron-H text decoder by the engine;
   // attachments stay enabled without advertising the generic mlx_vlm route.
   const omniBackendActive = detectedFamily === 'nemotron-h' &&
     detected?.isMultimodal === true &&
     !userForceTextOnly &&
     !detected?.forceTextOnly
-  const isVLM = dsv4Active || effectiveSmelt || detected?.forceTextOnly || userForceTextOnly || m3MediaActive || omniBackendActive ? false
+  const isVLM = dsv4Active || effectiveSmelt || detected?.forceTextOnly || userForceTextOnly || m3MediaActive || hy4MediaActive || omniBackendActive ? false
     : detected?.isMultimodal ? true
       : config.isMultimodal === true ? true
         : false
@@ -361,6 +362,7 @@ export function buildCommandPreview(
       fp8KvActive,
       lagunaMixedSwaTurboQuantActive,
       hybridCacheActive,
+      exactTypedCacheActive: detectedFamily === 'openpangu_v2' || detectedFamily === 'ernie5_5' || detectedFamily === 'hy4-flash',
     })
   if (shouldDisableLagunaJitDefault({
     detected,
@@ -396,7 +398,7 @@ export function buildCommandPreview(
   if (!dsv4Active && completionBatchSize != null) parts.push('--completion-batch-size', completionBatchSize.toString())
 
   if (isVLM) parts.push('--is-mllm')
-  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !omniBackendActive && (detected?.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected?.forceTextOnly)) {
+  else if (!dsv4Active && !effectiveSmelt && !m3MediaActive && !hy4MediaActive && !omniBackendActive && (detected?.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected?.forceTextOnly)) {
     // Model autodetects as VL but must run TEXT-ONLY (user Force-Off, or a family
     // whose VL runtime path isn't wired). Mirrors buildArgs: --text-only forces
     // is_mllm_model->False so the engine doesn't re-autodetect VL from config.json.
@@ -534,11 +536,16 @@ export function buildCommandPreview(
   // Custom chat template
   if ((config as any).chatTemplate) parts.push('--chat-template', '"..."')
 
+  // Manual model-family override (--model-family)
+  if (config.modelFamily && config.modelFamily !== 'auto') {
+    parts.push('--model-family', config.modelFamily)
+  }
+
   // Speculative decoding
   const loopedNanbeige = detected?.family === 'nanbeige' || detected?.architectureHints?.cacheSchema === 'looped_kv_v1'
   const compatibleExternalSpeculative = !!effectiveSpeculativeModel && (
     dflash2Speculative
-      ? !dsv4Active && isVLM
+      ? !dsv4Active
       : !dsv4Active && !isVLM && !cacheStackActive && !loopedNanbeige
   )
   if (!config.speculativeModel && config.useBundledDflash2 === false && hasBundledDrafter) {

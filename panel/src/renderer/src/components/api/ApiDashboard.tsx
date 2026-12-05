@@ -36,31 +36,68 @@ function getModelType(s: SessionSummary): string {
     const cfg = JSON.parse(s.config || "{}");
     if (cfg.modelType === "image")
       return cfg.imageMode === "edit" ? "image-edit" : "image-gen";
-    if (cfg.isMllm) return "vision";
+    if (cfg.isMultimodal || cfg.isMllm) return "vision";
   } catch {}
   return "text";
+}
+
+function getSessionApiKey(s: SessionSummary): string | null {
+  try {
+    const cfg = JSON.parse(s.config || "{}");
+    if (typeof cfg.apiKey === "string" && cfg.apiKey.trim()) {
+      return cfg.apiKey.trim();
+    }
+  } catch {}
+  return null;
 }
 
 export function ApiDashboard() {
   const { t } = useTranslation();
   const { sessions } = useSessionsContext();
-  const runningSessions = useMemo(
-    () =>
-      (sessions as SessionSummary[]).filter(
-        (s) => s.status === "running" || s.status === "standby",
-      ),
+  const localSessions = useMemo(
+    () => (sessions as SessionSummary[]).filter((s) => s.type !== "remote"),
     [sessions],
   );
+  const runningSessions = useMemo(
+    () =>
+      localSessions.filter(
+        (s) => s.status === "running" || s.status === "standby",
+      ),
+    [localSessions],
+  );
+  const loadingSessions = useMemo(
+    () => localSessions.filter((s) => s.status === "loading"),
+    [localSessions],
+  );
+  const activeOrLoadingSessions = useMemo(
+    () =>
+      localSessions.filter(
+        (s) =>
+          s.status === "running" ||
+          s.status === "loading" ||
+          s.status === "standby",
+      ),
+    [localSessions],
+  );
+  const stoppedLocalSessions = useMemo(
+    () => localSessions.filter((s) => s.status === "stopped"),
+    [localSessions],
+  );
 
+  const [gatewayRunning, setGatewayRunning] = useState<boolean | null>(null);
   const [gwPort, setGwPort] = useState("8080");
   const [portInput, setPortInput] = useState("8080");
   const [gwHost, setGwHost] = useState("127.0.0.1");
   const [gwLanHost, setGwLanHost] = useState<string | null>(null);
   const [lanEnabled, setLanEnabled] = useState(false);
-  const [singleModelMode, setSingleModelMode] = useState(false);
+  const [singleModelMode, setSingleModelMode] = useState<boolean | null>(null);
+  const [singleModelPending, setSingleModelPending] = useState(false);
+  const [singleModelError, setSingleModelError] = useState<string | null>(null);
   const [portError, setPortError] = useState<string | null>(null);
   const [format, setFormat] = useState<ApiFormat>("openai");
   const portRef = useRef<HTMLInputElement>(null);
+  const singleModelMounted = useRef(true);
+  const singleModelRevision = useRef(0);
   const [liveCapabilities, setLiveCapabilities] = useState<Record<string, string>>({});
   const capabilitySessions = JSON.stringify(runningSessions.map(s => ({
     id: s.id, host: s.host, port: s.port, modelPath: s.modelPath,
@@ -80,47 +117,77 @@ export function ApiDashboard() {
     return () => { cancelled = true; };
   }, [capabilitySessions]);
 
-  // Load gateway port and host on mount
+  // Load gateway status on mount and stay synced with main-process changes
   useEffect(() => {
+    singleModelMounted.current = true;
+    const applyStatus = (status: any, applySingleModel: boolean) => {
+      if (!status) return;
+      if (typeof status.running === "boolean") {
+        setGatewayRunning(status.running);
+      }
+      if (status.port) {
+        setGwPort(String(status.port));
+        setPortInput(String(status.port));
+      }
+      if (status.host) {
+        setGwHost(status.host);
+        setLanEnabled(status.host === "0.0.0.0");
+      }
+      if ("lanHost" in status) {
+        setGwLanHost(status.lanHost ?? null);
+      }
+      if (applySingleModel && typeof status.singleModelMode === "boolean") {
+        setSingleModelMode(status.singleModelMode);
+      }
+    };
+
+    const unsubscribe = window.api.gateway?.onSingleModelModeChanged?.((data) => {
+      singleModelRevision.current += 1;
+      setSingleModelMode(!!data?.singleModelMode);
+      setSingleModelError(null);
+    });
+    const unsubscribeStatus = window.api.gateway?.onStatusChanged?.((status) => {
+      applyStatus(status, false);
+    });
+
+    const requestedRevision = singleModelRevision.current;
     window.api.gateway
       ?.getStatus?.()
       .then((status: any) => {
-        if (status?.port) {
-          setGwPort(String(status.port));
-          setPortInput(String(status.port));
-        }
-        if (status?.host) {
-          setGwHost(status.host);
-          setLanEnabled(status.host === "0.0.0.0");
-        }
-        setGwLanHost(status?.lanHost ?? null);
-        setSingleModelMode(!!status?.singleModelMode);
+        if (!singleModelMounted.current) return;
+        applyStatus(status, singleModelRevision.current === requestedRevision);
       })
       .catch(() => {});
-  }, []);
 
-  useEffect(() => {
-    const unsubscribe = window.api.gateway?.onSingleModelModeChanged?.((data) => {
-      setSingleModelMode(!!data?.singleModelMode);
-    });
-    return () => { unsubscribe?.(); };
+    return () => {
+      singleModelMounted.current = false;
+      unsubscribe?.();
+      unsubscribeStatus?.();
+    };
   }, []);
 
   const gatewayDisplayHost = lanEnabled ? (gwLanHost || gwHost) : "localhost";
   const gatewayUrl = `http://${gatewayDisplayHost}:${gwPort}`;
-  const hasModels = runningSessions.length > 0;
+  const hasModels = activeOrLoadingSessions.length > 0;
+  const snippetSession =
+    activeOrLoadingSessions[0] ?? stoppedLocalSessions[0] ?? null;
 
-  // First model name for code snippets
-  const firstModelName = hasModels
-    ? getModelDisplayName(runningSessions[0])
+  // First model name for code snippets (never resets mid-swap when stopped/loading local models exist)
+  const firstModelName = snippetSession
+    ? getModelDisplayName(snippetSession)
     : "your-model-name";
-  const firstModelType = hasModels ? getModelType(runningSessions[0]) : "text";
+  const firstModelType = snippetSession ? getModelType(snippetSession) : "text";
   const firstModelIsImage = firstModelType === "image-gen" || firstModelType === "image-edit";
+  const firstModelApiKey = snippetSession ? getSessionApiKey(snippetSession) : null;
 
   const handlePortSubmit = async () => {
     const port = parseInt(portInput, 10);
     if (isNaN(port) || port < 1024 || port > 65535) {
       setPortError(t('api.portRange'));
+      return;
+    }
+    if (String(port) === gwPort) {
+      setPortError(null);
       return;
     }
     setPortError(null);
@@ -132,6 +199,7 @@ export function ApiDashboard() {
       setPortInput(String(activePort));
       setGwHost(status?.host || host);
       setGwLanHost(status?.lanHost ?? null);
+      if (typeof status?.running === "boolean") setGatewayRunning(status.running);
     } catch (err: any) {
       setPortError(err?.message || t('api.changePortFailed'));
     }
@@ -149,6 +217,7 @@ export function ApiDashboard() {
       }
       setGwHost(status?.host || host);
       setGwLanHost(status?.lanHost ?? null);
+      if (typeof status?.running === "boolean") setGatewayRunning(status.running);
     } catch (err: any) {
       setPortError(err?.message || t('api.changeHostFailed'));
       setLanEnabled(!newLan);
@@ -156,16 +225,30 @@ export function ApiDashboard() {
   };
 
   const handleSingleModelModeToggle = async () => {
+    if (singleModelMode === null || singleModelPending) return;
     const next = !singleModelMode;
+    setSingleModelPending(true);
+    setSingleModelError(null);
     setSingleModelMode(next);
+    const requestedRevision = singleModelRevision.current;
     try {
       const status = await window.api.gateway?.setSingleModelMode?.(next);
-      if (typeof status?.singleModelMode === "boolean") {
+      if (
+        singleModelMounted.current &&
+        singleModelRevision.current === requestedRevision &&
+        typeof status?.singleModelMode === "boolean"
+      ) {
         setSingleModelMode(status.singleModelMode);
       }
     } catch (err: any) {
-      setPortError(err?.message || t('api.changeSingleModelFailed'));
-      setSingleModelMode(!next);
+      if (singleModelMounted.current) {
+        setSingleModelError(err?.message || t('api.changeSingleModelFailed'));
+        if (singleModelRevision.current === requestedRevision) {
+          setSingleModelMode(!next);
+        }
+      }
+    } finally {
+      if (singleModelMounted.current) setSingleModelPending(false);
     }
   };
 
@@ -191,18 +274,34 @@ export function ApiDashboard() {
         <div className="p-4 rounded-lg border border-border bg-card space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              {hasModels ? (
-                <Wifi className="h-4 w-4 text-green-500" />
+              {gatewayRunning === false ? (
+                <WifiOff className="h-4 w-4 text-red-400" />
+              ) : hasModels || stoppedLocalSessions.length > 0 ? (
+                <Wifi className={`h-4 w-4 ${hasModels ? "text-green-500" : "text-amber-400"}`} />
               ) : (
                 <WifiOff className="h-4 w-4 text-muted-foreground/50" />
               )}
               <h3 className="text-sm font-medium">{t('api.gateway')}</h3>
               <span
-                className={`text-[10px] px-1.5 py-0.5 rounded ${hasModels ? "bg-green-500/15 text-green-500" : "bg-muted text-muted-foreground"}`}
+                className={`text-[10px] px-1.5 py-0.5 rounded ${
+                  gatewayRunning === false
+                    ? "bg-red-500/15 text-red-400"
+                    : hasModels
+                      ? "bg-green-500/15 text-green-500"
+                      : stoppedLocalSessions.length > 0
+                        ? "bg-amber-500/15 text-amber-400"
+                        : "bg-muted text-muted-foreground"
+                }`}
               >
-                {hasModels
-                  ? t('api.runningModelsCount', { n: runningSessions.length })
-                  : t('api.noModels')}
+                {gatewayRunning === false
+                  ? t('api.stopped')
+                  : runningSessions.length > 0
+                    ? t('api.runningModelsCount', { n: runningSessions.length })
+                    : loadingSessions.length > 0
+                      ? t('api.loadingCount', { n: loadingSessions.length })
+                      : stoppedLocalSessions.length > 0
+                        ? t('api.readyForAutoLoad', { n: stoppedLocalSessions.length })
+                        : t('api.noModels')}
               </span>
             </div>
           </div>
@@ -267,20 +366,29 @@ export function ApiDashboard() {
               </span>
               <button
                 data-vmlx-control="gateway-single-model-mode"
-                aria-pressed={singleModelMode}
+                aria-pressed={singleModelMode === true}
+                aria-busy={singleModelPending || singleModelMode === null}
                 aria-label={t('api.singleModelMode')}
+                disabled={singleModelPending || singleModelMode === null}
                 onClick={handleSingleModelModeToggle}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${singleModelMode ? "bg-primary" : "bg-muted"}`}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ${singleModelMode ? "bg-primary" : "bg-muted"}`}
               >
                 <span
                   className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${singleModelMode ? "translate-x-[18px]" : "translate-x-0.5"}`}
                 />
               </button>
               <span className="text-muted-foreground text-[10px]">
-                {singleModelMode
-                  ? t('api.singleModelModeOn')
-                  : t('api.singleModelModeOff')}
+                {singleModelMode === null
+                  ? t('common.loading')
+                  : singleModelMode
+                    ? t('api.singleModelModeOn')
+                    : t('api.singleModelModeOff')}
               </span>
+              {singleModelError && (
+                <span role="alert" className="text-[10px] text-red-400">
+                  {singleModelError}
+                </span>
+              )}
             </div>
 
             {/* OpenAI base URL */}
@@ -294,28 +402,40 @@ export function ApiDashboard() {
           </div>
         </div>
 
-        {/* Live model list */}
-        {hasModels && (
+        {/* Live + loading + auto-loadable local model list */}
+        {(hasModels || stoppedLocalSessions.length > 0) && (
           <div className="space-y-2">
             <h3 className="text-sm font-medium">{t('api.runningModels')}</h3>
             <div className="border border-border rounded-lg divide-y divide-border overflow-hidden">
-              {runningSessions.map((s) => {
+              {activeOrLoadingSessions.map((s) => {
                 const name = getModelDisplayName(s);
                 const type = getModelType(s);
                 const isSleeping = s.status === "standby";
+                const isLoading = s.status === "loading";
                 return (
                   <div
                     key={s.id}
                     className="px-3 py-2 flex items-center gap-2 text-xs"
                   >
                     <span
-                      className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${isSleeping ? "bg-blue-400" : "bg-green-500"}`}
+                      className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                        isLoading
+                          ? "bg-amber-400 animate-pulse"
+                          : isSleeping
+                            ? "bg-blue-400"
+                            : "bg-green-500"
+                      }`}
                     />
                     <span className="font-medium flex-1 truncate">{name}</span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
                       {type === 'image-gen' || type === 'image-edit'
-                        ? type : liveCapabilities[apiCapabilityKey(s)] ?? '—'}
+                        ? type : liveCapabilities[apiCapabilityKey(s)] ?? (type === 'vision' ? 'vision' : '—')}
                     </span>
+                    {isLoading && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400">
+                        {t('api.loading')}
+                      </span>
+                    )}
                     {isSleeping && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-400">
                         {t('api.sleeping')}
@@ -323,6 +443,25 @@ export function ApiDashboard() {
                     )}
                     <span className="text-muted-foreground/60 font-mono">
                       :{s.port}
+                    </span>
+                  </div>
+                );
+              })}
+              {stoppedLocalSessions.map((s) => {
+                const name = getModelDisplayName(s);
+                const type = getModelType(s);
+                return (
+                  <div
+                    key={s.id}
+                    className="px-3 py-2 flex items-center gap-2 text-xs text-muted-foreground"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full flex-shrink-0 bg-muted-foreground/40" />
+                    <span className="font-medium flex-1 truncate">{name}</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                      {type}
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
+                      {t('api.onDemand')}
                     </span>
                   </div>
                 );
@@ -356,7 +495,7 @@ export function ApiDashboard() {
         {/* Code snippets */}
         <CodeSnippets
           baseUrl={gatewayUrl}
-          apiKey={null}
+          apiKey={firstModelApiKey}
           modelId={firstModelName}
           isImage={firstModelIsImage}
           isEdit={firstModelType === "image-edit"}

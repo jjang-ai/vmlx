@@ -337,6 +337,11 @@ const api = {
       ipcRenderer.on('gateway:singleModelModeChanged', handler)
       return () => { ipcRenderer.removeListener('gateway:singleModelModeChanged', handler) }
     },
+    onStatusChanged: (callback: (data: any) => void) => {
+      const handler = (_: any, data: any) => callback(data)
+      ipcRenderer.on('gateway:statusChanged', handler)
+      return () => { ipcRenderer.removeListener('gateway:statusChanged', handler) }
+    },
   },
 
   // App-level settings (API keys, preferences)

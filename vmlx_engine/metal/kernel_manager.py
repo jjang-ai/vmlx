@@ -84,6 +84,7 @@ class CodebookKernelManager:
             uint b = thread_position_in_grid.x;
             uint expert_local = thread_position_in_grid.y;
             uint od = thread_position_in_grid.z;
+            if (b >= (uint)batch_size || expert_local >= (uint)k || od >= (uint)out_dim) return;
 
             uint expert_id = (uint)expert_ids[expert_local];
 
@@ -132,6 +133,7 @@ class CodebookKernelManager:
         source = """
             uint b = thread_position_in_grid.x;
             uint od = thread_position_in_grid.y;
+            if (b >= (uint)batch_size || od >= (uint)out_dim) return;
 
             float sum = 0.0f;
 
@@ -217,6 +219,8 @@ class CodebookKernelManager:
 
         out_shape = (batch_size, k, out_dim)
 
+        tg_z = min(64, max(1, out_dim))
+        grid_z = ((out_dim + tg_z - 1) // tg_z) * tg_z
         try:
             out = self._kernels["codebook_moe_matvec"](
                 inputs=[
@@ -233,63 +237,8 @@ class CodebookKernelManager:
                 ],
                 output_shapes=[out_shape],
                 output_dtypes=[x.dtype],
-                grid=(batch_size, k, out_dim),
-                threadgroup=(1, 1, 1),
-                verbose=False,
-            )
-            return out[0]
-        except Exception as e:
-            logger.warning(f"Kernel call failed: {e}, falling back to MLX")
-            import traceback
-
-            traceback.print_exc()
-            return self._mlx_moe_matmul(
-                x, codebook, indices, selected_expert_ids, out_dim, n_groups, group_size
-            )
-
-        # Determine input shape
-        x_shape = x.shape
-        if len(x_shape) == 2:
-            batch_size = x_shape[0]
-            in_dim = x_shape[1]
-            k = 1
-            x = x.reshape(batch_size, 1, in_dim)
-        else:
-            batch_size = x_shape[0]
-            k = x_shape[1]
-            in_dim = x_shape[2]
-
-        # Convert selected_expert_ids to mx.array
-        if isinstance(selected_expert_ids, (list, tuple)):
-            selected_expert_ids = np.array(selected_expert_ids, dtype=np.uint16)
-        if isinstance(selected_expert_ids, np.ndarray):
-            selected_expert_ids = mx.array(selected_expert_ids, dtype=mx.uint16)
-        elif (
-            hasattr(selected_expert_ids, "dtype")
-            and selected_expert_ids.dtype != mx.uint16
-        ):
-            selected_expert_ids = selected_expert_ids.astype(mx.uint16)
-
-        out_shape = (batch_size, k, out_dim)
-
-        try:
-            out = self._kernels["codebook_moe_matvec"](
-                inputs=[
-                    x,
-                    codebook,
-                    indices,
-                    selected_expert_ids,
-                    mx.array(batch_size, dtype=mx.uint32),
-                    mx.array(k, dtype=mx.uint32),
-                    mx.array(out_dim, dtype=mx.uint32),
-                    mx.array(n_groups, dtype=mx.uint32),
-                    mx.array(group_size, dtype=mx.uint32),
-                    mx.array(in_dim, dtype=mx.uint32),
-                ],
-                output_shapes=[out_shape],
-                output_dtypes=[x.dtype],
-                grid=(batch_size, k, out_dim),
-                threadgroup=(1, 1, 1),
+                grid=(batch_size, k, grid_z),
+                threadgroup=(1, 1, tg_z),
                 verbose=False,
             )
             return out[0]
@@ -324,6 +273,8 @@ class CodebookKernelManager:
 
         out_shape = (batch_size, out_dim)
 
+        tg_y = min(64, max(1, out_dim))
+        grid_y = ((out_dim + tg_y - 1) // tg_y) * tg_y
         try:
             out = self._kernels["codebook_matvec_2d"](
                 inputs=[
@@ -338,8 +289,8 @@ class CodebookKernelManager:
                 ],
                 output_shapes=[out_shape],
                 output_dtypes=[x.dtype],
-                grid=(batch_size, out_dim, 1),
-                threadgroup=(1, 1, 1),
+                grid=(batch_size, grid_y, 1),
+                threadgroup=(1, tg_y, 1),
                 verbose=False,
             )
             return out[0]

@@ -32,7 +32,7 @@ _SOURCE = r"""
  threadgroup float oldrow[64];
  for(uint x=tid;x<4096;x+=256) mat[x]=a[group*4096+x];
  threadgroup_barrier(mem_flags::mem_threadgroup);
- for(uint i=2;i<64;++i){
+ for(uint i=1;i<64;++i){
    if(tid<64) oldrow[tid]=mat[i*64+tid];
    threadgroup_barrier(mem_flags::mem_threadgroup);
    for(uint col=sg;col<i;col+=8){
@@ -51,16 +51,21 @@ _SOURCE = r"""
 @lru_cache(maxsize=1)
 def _compatible_runtime():
     try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3", "0.32.5.dev20261101+360078a8")
-                and mx.metal.is_available()
-                and mx.device_info().get("device_name") == "Apple M5 Max")
+        version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
+        device = mx.device_info().get("device_name", "")
+        return (
+            parts >= (0, 32, 2)
+            and mx.metal.is_available()
+            and ("Apple M" in device)
+        )
     except (importlib.metadata.PackageNotFoundError, RuntimeError):
         return False
 
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_glm5_kda_substitution_v1", input_names=["a"], output_names=["b"],
+        name="vmlx_glm5_kda_substitution_v2", input_names=["a"], output_names=["b"],
         ensure_row_contiguous=True, compile_options={"math_mode": "safe"}, source=_SOURCE,
     )
 
@@ -68,24 +73,21 @@ def kda_substitution(a, *, enabled=None):
     global _FAILED, _OBSERVED, _CALLS
     if enabled is None:
         enabled = glm5_kda_substitution_requested()
-    if (not enabled or _FAILED or a.ndim != 5 or a.shape[:2] != (1, 64)
-            or a.shape[-2:] != (64, 64) or not 1 <= a.shape[2] <= 32
+    if (not enabled or _FAILED or a.ndim != 5 or a.shape[0] < 1
+            or a.shape[1] not in (32, 64)
+            or a.shape[-2:] != (64, 64) or a.shape[2] < 1
             or a.dtype != mx.float32 or mx.default_device() != mx.gpu
             or not _compatible_runtime()):
         return None
     try:
-        # Leave the caller's original matrix untouched if first launch fails.
-        first = mx.array(a)
-        update = mx.sum(first[..., 1, :, None] * first[..., :, :1], axis=-2)
-        first[..., 1, :1] = first[..., 1, :1] + update
         result = _kernel()(
-            inputs=[first], grid=(a.size // 4096 * 256, 1, 1),
+            inputs=[a], grid=(a.size // 4096 * 256, 1, 1),
             threadgroup=(256, 1, 1), output_shapes=[a.shape], output_dtypes=[mx.float32],
         )[0]
         if not _OBSERVED:
             mx.eval(result)
             _OBSERVED = True
-            logger.info("GLM KDA substitution active: shape=%s fp32 mlx0322_col32x32_i1stock_v1", tuple(a.shape))
+            logger.info("GLM KDA substitution active: shape=%s fp32 col32x32_v2", tuple(a.shape))
         _CALLS += 1
         return result
     except (RuntimeError, ValueError) as exc:

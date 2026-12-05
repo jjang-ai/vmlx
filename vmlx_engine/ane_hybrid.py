@@ -541,6 +541,9 @@ def _ns_dict_one(st: dict[str, Any], key_obj: int, val_obj: int) -> int:
     ))
 
 
+_PINNED_PLAN_CALLBACKS: dict[int, tuple] = {}
+
+
 def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tuple[int, int, int, int]:
     """Query public MLComputePlan (macOS 14.4+) for ANE / GPU / CPU op placement counts."""
     plan_cls = st["cls"](b"MLComputePlan")
@@ -548,6 +551,7 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
         return (0, 0, 0, 0)
     done = threading.Event()
     result = [0, 0, 0, 0]
+    pin_key: list[int] = []
 
     ane_cls = st["cls"](b"MLNeuralEngineComputeDevice")
     gpu_cls = st["cls"](b"MLGPUComputeDevice")
@@ -601,6 +605,8 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
             result[:] = [ane, gpu, cpu, tot]
         finally:
             done.set()
+            if pin_key:
+                _PINNED_PLAN_CALLBACKS.pop(pin_key[0], None)
 
     desc = _BlockDescriptor(0, ctypes.sizeof(_ObjCBlock))
     blk = _ObjCBlock(
@@ -610,6 +616,10 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
         ctypes.cast(_on_plan, ctypes.c_void_p).value,
         ctypes.pointer(desc),
     )
+    # Keep block + ctypes closure alive even if done.wait() times out (prevents UAF).
+    key = id(blk)
+    pin_key.append(key)
+    _PINNED_PLAN_CALLBACKS[key] = (_on_plan, blk, desc)
     st["msg3"](
         plan_cls,
         st["sel"](b"loadContentsOfURL:configuration:completionHandler:"),

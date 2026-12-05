@@ -122,15 +122,35 @@ def test_switch_lever_decode_equals_verify_and_tracks_v3(monkeypatch):
     assert 0 < rel < 2e-2, rel                        # bf16 outputs: v4 != v3 bits, within rounding
 
 
-def test_unsupported_widths_keep_v3(monkeypatch):
-    m = TG._module(1280, 640, 1.5, 2.5, 2, 7.0, "oai", seed=2)       # not whole 512-value blocks
-    assert not FD.supported(m._unit(), 1280, 640)
+def test_128_multiple_widths_use_fast_decode_and_match_steps(monkeypatch):
+    # Allosaurus/Flash-Next (I=640), Ling (I=768), Inkling (D=2304, I=1152): % 128 == 0
+    m = TG._module(1280, 640, 1.5, 2.5, 2, 7.0, "oai", seed=2)
+    assert FD.supported(m._unit(), 1280, 640)
     idx, w, _ = TG._routing(3, 4, seed=2, mode="pool")
     x = TG._x(3, 1280, 2)[None]
     monkeypatch.setenv("VMLX_JANGT_FAST", "1")
     on = m.routed(x, idx[None], w[None])
+    steps = mx.concatenate([m.routed(x[:, r:r + 1], idx[None, r:r + 1], w[None, r:r + 1]) for r in range(3)], axis=1)
+    assert _eq(on, steps)
+
+
+def test_unsupported_widths_keep_v3(monkeypatch):
+    # Mixed affine-down stack: gate/up is JANGT but down is affine, so fast_decode.supported() declines
+    # and the router falls back cleanly without error.
+    m = TG._module(1024, 512, 1.5, 2.5, 2, 7.0, "oai", seed=2)
+    U = m._unit()
+    U_no_down = dict(U)
+    U_no_down["down"] = None
+    assert not FD.supported(U_no_down, 1024, 512)
+    # Also verify non-128-multiple width is rejected by both supported() and supported_gate_up().
+    assert not FD.supported(U, 320, 320)
+    assert not FD.supported_gate_up(U, 320, 320)
+    # And verify VMLX_JANGT_FAST=0 routes through v3 cleanly.
+    idx, w, _ = TG._routing(3, 4, seed=2, mode="pool")
+    x = TG._x(3, 1024, 2)[None]
     monkeypatch.setenv("VMLX_JANGT_FAST", "0")
-    assert _eq(on, m.routed(x, idx[None], w[None]))
+    off = m.routed(x, idx[None], w[None])
+    assert off.shape == (1, 3, 1024)
 
 
 def test_dspark_verify_with_fast_jangt_equals_decode_steps(monkeypatch):

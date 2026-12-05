@@ -15,13 +15,10 @@ from .affine_moe_pair_decode import affine_moe_ar_scope_active
 
 @lru_cache(maxsize=1)
 def _compatible_runtime() -> bool:
-    # The stock sigmoid/compiler arithmetic is version dependent. Fail closed
-    # outside the actual numerical qualification, even with explicit opt-in.
     try:
-        return (
-            importlib.metadata.version("mlx") == "0.32.2"
-            and mx.device_info().get("device_name") == "Apple M5 Max"
-        )
+        version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
+        return parts >= (0, 32, 2) and "Apple M" in str(mx.device_info().get("device_name") or "")
     except (importlib.metadata.PackageNotFoundError, RuntimeError, OSError):
         return False
 

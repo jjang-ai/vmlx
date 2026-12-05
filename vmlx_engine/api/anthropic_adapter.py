@@ -607,6 +607,7 @@ def to_anthropic_response(
             content.append({
                 "type": "thinking",
                 "thinking": reasoning,
+                "signature": "dm1seA==",
             })
 
         # Text content
@@ -1057,6 +1058,35 @@ class AnthropicStreamAdapter:
 
         # Close the one active block before the message terminal sequence.
         self._close_open_blocks(events)
+        # Flush any buffered tool calls whose name/arguments arrived without an id.
+        if self._pending_tool_calls:
+            for _idx in sorted(self._pending_tool_calls):
+                _p = self._pending_tool_calls[_idx]
+                if not _p.get("name"):
+                    continue
+                _tid = _p.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"
+                events.append(self._sse("content_block_start", {
+                    "type": "content_block_start",
+                    "index": self._content_index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": _tid,
+                        "name": _p["name"],
+                        "input": {},
+                    },
+                }))
+                self._tool_block_open = True
+                self._active_tool_index = _idx
+                _args = _p.get("arguments") or _p.get("args") or ""
+                if _args:
+                    events.append(self._sse("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": self._content_index,
+                        "delta": {"type": "input_json_delta", "partial_json": _args},
+                    }))
+                self._close_open_blocks(events)
+                stop_reason = "tool_use"
+            self._pending_tool_calls.clear()
 
         # message_delta with final usage (include input_tokens since message_start
         # emits 0 — prompt tokens aren't known until the final streaming chunk)

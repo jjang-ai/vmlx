@@ -18,6 +18,7 @@ import {
   applyBundleGenerationDefaultsToSessionConfig,
 } from '../../../../shared/sessionGenerationDefaults'
 import { usesExactTypedPromptDiskCache, usesGlmNativeSsdPool } from '../../../../shared/detectedFamilyNames'
+import { resolveSlowFamilyTimeoutSeconds } from '../../../../shared/slowFamilyTimeouts'
 import { resolveNativeMtpStartupMode } from '../../../../shared/nativeMtpLaunchArgs'
 
 interface ModelInfo {
@@ -81,6 +82,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
   const mountedRef = useRef(true)
   const modelDefaultsRequestRef = useRef(0)
   const nativeMtpModeEditedRef = useRef(false)
+  const lilicorrModeEditedRef = useRef(false)
 
   // Remote session fields
   const [remoteUrl, setRemoteUrl] = useState('')
@@ -111,6 +113,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
           !defaultsOnly && nativeMtpModeEditedRef.current ? prev.nativeMtpMode : undefined,
           detected?.nativeMtp?.defaultMode,
         ),
+        lilicorrMode: !defaultsOnly && lilicorrModeEditedRef.current ? prev.lilicorrMode : undefined,
         // Auto remains undefined; detection is displayed separately and launch
         // resolves the effective value. Materializing detection here made a
         // model-derived default indistinguishable from an explicit user choice.
@@ -132,21 +135,18 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
               ? detected.dsv4PoolQuantDefault
               : undefined)
           : prev.dsv4PoolQuant,
-        enablePrefixCache: detected?.family === 'openpangu_v2' || detected?.family === 'ernie5_5' || detected?.family === 'hy4-flash' || detected?.family === 'deepseek-v4' ? true : prev.enablePrefixCache,
+        enablePrefixCache: usesExactTypedPromptDiskCache(detected?.family, usesGlmNativeSsdPool(detected)) || detected?.family === 'deepseek-v4' ? true : prev.enablePrefixCache,
         // Paged RAM is retired product-wide. Detection remains informational;
         // it must not materialize a stale per-family capability into the form.
         usePagedCache: false,
-        enableDiskCache: detected?.family === 'openpangu_v2' || detected?.family === 'ernie5_5' || detected?.family === 'hy4-flash',
-        enableBlockDiskCache: detected?.family !== 'openpangu_v2' && detected?.family !== 'ernie5_5' && detected?.family !== 'hy4-flash',
+        enableDiskCache: usesExactTypedPromptDiskCache(detected?.family, usesGlmNativeSsdPool(detected)),
+        enableBlockDiskCache: !usesExactTypedPromptDiskCache(detected?.family, usesGlmNativeSsdPool(detected)),
         kvCacheQuantization: 'auto',
         pagedCacheBlockSize: detected?.family === 'deepseek-v4' ? DSV4_PAGED_CACHE_BLOCK_SIZE : prev.pagedCacheBlockSize,
         maxCacheBlocks: detected?.family === 'deepseek-v4' ? DSV4_MAX_CACHE_BLOCKS : prev.maxCacheBlocks,
         // Mirror the main-process family timeout bump (sessions.ts normalizer)
         // so the form displays the value launch will actually use.
-        timeout: ['deepseek-v4', 'minimax_m3', 'openpangu_v2', 'ernie5_5', 'hy4-flash'].includes(detected?.family) &&
-          (prev.timeout == null || prev.timeout === 300)
-          ? 900
-          : prev.timeout,
+        timeout: resolveSlowFamilyTimeoutSeconds(prev.timeout, detected?.family),
       }
       return applyBundleGenerationDefaultsToSessionConfig(next, gen)
     })
@@ -249,6 +249,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
 
   const handleChange = <K extends keyof SessionConfig>(key: K, value: SessionConfig[K]) => {
     if (key === 'nativeMtpMode') nativeMtpModeEditedRef.current = true
+    if (key === 'lilicorrMode') lilicorrModeEditedRef.current = true
     setConfig(prev => ({ ...prev, [key]: value }))
   }
 
@@ -268,10 +269,9 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
         if (!mountedRef.current || modelDefaultsRequestRef.current !== requestId) return
         if (detected && detected.family !== 'unknown') {
           base.nativeMtpMode = resolveNativeMtpStartupMode(detected.family, undefined, detected.nativeMtp?.defaultMode)
+          base.lilicorrMode = undefined
           base.enableAutoToolChoice = undefined
-          if (['deepseek-v4', 'minimax_m3', 'openpangu_v2', 'ernie5_5', 'hy4-flash'].includes(detected.family)) {
-            base.timeout = 900
-          }
+          base.timeout = resolveSlowFamilyTimeoutSeconds(base.timeout, detected.family)
           if (typeof detected.recommendedPrefillStepSize === 'number') {
             base.prefillStepSize = detected.recommendedPrefillStepSize
           }
@@ -346,6 +346,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
     }
     if (!mountedRef.current || modelDefaultsRequestRef.current !== requestId) return
     nativeMtpModeEditedRef.current = false
+    lilicorrModeEditedRef.current = false
     setConfig(base)
     setDefaultsPending(false)
   }
@@ -731,6 +732,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
                             try {
                               const stored = JSON.parse(existing.config)
                               nativeMtpModeEditedRef.current = stored.nativeMtpMode !== undefined
+                              lilicorrModeEditedRef.current = stored.lilicorrMode !== undefined
                               // Preserve explicit tri-state tool policy. Legacy
                               // migration belongs in the versioned DB/session
                               // migration, never in this renderer reload path.

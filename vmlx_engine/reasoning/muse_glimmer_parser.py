@@ -131,13 +131,13 @@ def _viable_header_prefix(pending: str) -> bool:
     if rest.startswith(_START_TAG):
         rest = rest[len(_START_TAG):]
 
-    rest = rest.lstrip(" \t")
+    rest = rest.lstrip()
     # optional literal `assistant` (or a growing prefix of it)
     if rest and "assistant".startswith(rest):
         return True
     if rest.startswith("assistant"):
         rest = rest[len("assistant"):]
-    rest = rest.lstrip(" \t")
+    rest = rest.lstrip()
 
     # optional `to=<recipient>`; the recipient matches _HEADER_RE's [^\s<|]+
     if rest and "to=".startswith(rest):
@@ -145,7 +145,7 @@ def _viable_header_prefix(pending: str) -> bool:
     if rest.startswith("to="):
         rest = rest[3:]
         cut = 0
-        while cut < len(rest) and rest[cut] not in " \t<|":
+        while cut < len(rest) and rest[cut] not in " \t\r\n<|":
             cut += 1
         rest = rest[cut:].lstrip(" \t")
 
@@ -337,23 +337,21 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
-        """Emit only what is newly resolved.
+        """Emit only what is newly resolved."""
+        stable_text = current_text if finished else current_text[: _stable_length(current_text)]
+        reasoning_raw, content_raw = self._split(stable_text)
+        reasoning = reasoning_raw.lstrip()
+        content = content_raw.lstrip()
 
-        Re-splitting the whole accumulated text each delta keeps a header that
-        straddles a chunk boundary from being mistaken for body text; the
-        emitted counters then make the result incremental.
-
-        Only the STABLE prefix is split. Emitted counters are monotonic, so a
-        character classified from a half-arrived header can never be taken
-        back — holding the ambiguous tail is the only way to stay correct.
-        """
-        reasoning, content = self._split(current_text[: _stable_length(current_text)])
-
-        new_reasoning = reasoning[self._emitted_reasoning:]
-        new_content = content[self._emitted_content:]
-        self._emitted_reasoning = len(reasoning)
-        self._emitted_content = len(content)
+        new_reasoning = reasoning[self._emitted_reasoning:] if len(reasoning) > self._emitted_reasoning else ""
+        new_content = content[self._emitted_content:] if len(content) > self._emitted_content else ""
+        if len(reasoning) > self._emitted_reasoning:
+            self._emitted_reasoning = len(reasoning)
+        if len(content) > self._emitted_content:
+            self._emitted_content = len(content)
 
         if not new_reasoning and not new_content:
             return None
@@ -361,3 +359,34 @@ class MuseGlimmerReasoningParser(ReasoningParser):
             reasoning=new_reasoning or None,
             content=new_content or None,
         )
+
+    def reasoning_tag_token_seqs(self, tokenizer) -> dict:
+        if tokenizer is None:
+            return {"start": [], "end": []}
+        try:
+            encode = getattr(tokenizer, "encode", None)
+            if encode is None and hasattr(tokenizer, "tokenizer"):
+                encode = getattr(tokenizer.tokenizer, "encode", None)
+            if encode is None:
+                return {"start": [], "end": []}
+            starts = []
+            ends = []
+            for marker in (
+                f" to={_SELF_RECIPIENT}{_MESSAGE_TAG}",
+                f"to={_SELF_RECIPIENT}{_MESSAGE_TAG}",
+                f"{_START_TAG}assistant to={_SELF_RECIPIENT}{_MESSAGE_TAG}",
+            ):
+                s_ids = list(encode(marker, add_special_tokens=False))
+                if s_ids and s_ids not in starts:
+                    starts.append(s_ids)
+            for marker in (
+                _EOM_TAG,
+                f" to={_USER_RECIPIENT}{_MESSAGE_TAG}",
+                f"{_START_TAG}assistant to={_USER_RECIPIENT}{_MESSAGE_TAG}",
+            ):
+                e_ids = list(encode(marker, add_special_tokens=False))
+                if e_ids and e_ids not in ends:
+                    ends.append(e_ids)
+            return {"start": starts, "end": ends}
+        except Exception:
+            return {"start": [], "end": []}

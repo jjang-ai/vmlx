@@ -33,7 +33,7 @@ from .row_exact_qmv import _admission_probes, _extract_template_function
 
 logger = logging.getLogger(__name__)
 
-MAX_ROWS = 4
+MAX_ROWS = 8
 MODES = {"mxfp8": (8, 32), "mxfp4": (4, 32)}
 _ADMITTED: dict = {}
 STATS = {"calls": 0, "admitted": 0, "rejected": 0}
@@ -85,12 +85,15 @@ def _traversal_matches(impl: str) -> bool:
         "constexpr int bytes_per_pack = get_bytes_per_pack<32>();",
         "constexpr int values_per_thread = pack_factor * packs_per_thread;",
         "load_vector<T, U, values_per_thread>(x, x_thread);",
-        "U s = dequantize_scale<U, group_size>(sl[0]);",
         "result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);",
         "result[row] = simd_sum(result[row]);",
         "y[row] = static_cast<T>(result[row]);",
     )
-    return all(needle in compact for needle in needles) and "results_per_simdgroup = 4>" in compact
+    has_scale = (
+        "U s = dequantize_scale<U, group_size>(sl[0]);" in compact
+        or "U s = load_scale<U, group_size>(sl);" in compact
+    )
+    return has_scale and all(needle in compact for needle in needles) and "results_per_simdgroup = 4>" in compact
 
 
 _SOURCE = r"""

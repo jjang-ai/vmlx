@@ -69,8 +69,8 @@ _MLX_DTYPES = {
 
 _PARALLEL_READ_MAX_ROWS = 65536
 _PARALLEL_READ_MAX_WORKERS = 16
-_PREFETCH_MAX_ROWS = 8192
-_PREFETCH_MAX_PACKED_BYTES = 8 * 1024 * 1024
+_PREFETCH_MAX_ROWS = 32768
+_PREFETCH_MAX_PACKED_BYTES = 64 * 1024 * 1024
 _READ_ADVICE_MAX_ROWS = 512
 logger = logging.getLogger(__name__)
 
@@ -96,10 +96,10 @@ def _host_ple_gather_requested() -> bool:
 
 
 def _read_parallel_shards(pool, shards, local_rows, selections, **read_kwargs):
-    """Read shards in <= 8 batched worker chunks via pread (zero vm_map lock contention,
-    <= 8 Python futures, 8 concurrent NVMe I/O queues on cold SSD reads)."""
+    """Read shards in <= 16 batched worker chunks via pread (zero vm_map lock contention,
+    up to 16 concurrent NVMe I/O queues on cold SSD reads)."""
     n_sel = len(selections)
-    n_workers = min(8, n_sel)
+    n_workers = min(_PARALLEL_READ_MAX_WORKERS, n_sel)
     chunk_size = (n_sel + n_workers - 1) // n_workers
 
     def _run_chunk(chunk):
@@ -735,7 +735,9 @@ class FileBackedQuantizedNGramTable:
         )
         self._parallel_read = _parallel_ple_read_requested()
         self._host_assembly = _host_ple_gather_requested()
-        self._prefetch_enabled = os.environ.get("VMLX_QWEN4_PLE_PREFETCH") == "1"
+        self._prefetch_enabled = os.environ.get(
+            "VMLX_QWEN4_PLE_PREFETCH", "1"
+        ).strip().lower() not in {"", "0", "false", "no", "off"}
         # Read-ahead changes scheduling, not the ordinary mmap I/O policy.
         # Keep pread separately selectable for qualification on cold SSD pages.
         # The existing parallel-read policy still applies to eligible gathers.

@@ -115,6 +115,10 @@ export interface ServerConfig {
   speculativeModel?: string
   /** Use a DFlash2 drafter shipped inside the model bundle (default true). */
   useBundledDflash2?: boolean
+  /** Use a DSpark/DFly2 drafter shipped inside the model bundle (default auto/true). */
+  useBundledDspark?: boolean
+  /** Lyber-HY4 DFly2 verification mode (true = fast, false/undefined = exact). */
+  dfly2FastVerify?: boolean
   numDraftTokens?: number
 
   // Native in-model MTP: 'adaptive' (engine-governed speculation) or 'off'
@@ -173,5 +177,8 @@ export interface DetectedProcess {
   nativeMtpDepthPolicy?: 'fixed' | 'adaptive'
   nativeMtpDepth?: number
   nativeMtpDisabled?: boolean
+  dsparkMode?: 'auto' | 'on' | 'off'
+  dfly2Verify?: 'fast' | 'exact'
+  fp8KvCache?: 'auto' | 'on' | 'off'
   standbyDepth?: 'soft' | 'deep' | null  // null = running, 'soft'/'deep' = in standby
 }

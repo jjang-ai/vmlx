@@ -741,6 +741,16 @@ class SimpleEngine(BaseEngine):
             reset_vlm_stream()
         except Exception as e:
             logger.debug("Direct VLM stream reset skipped during SimpleEngine stop: %s", e)
+        try:
+            import gc as _gc
+
+            def _release_weights_on_model_thread() -> None:
+                _gc.collect()
+                clear_mlx_memory_cache(log=logger)
+
+            await self._run_model_call(_release_weights_on_model_thread)
+        except Exception as e:
+            logger.debug("SimpleEngine stop memory cleanup skipped: %s", e)
         # The process-wide direct-model executor intentionally survives model
         # teardown.  A later SimpleEngine reuses the same MLX-owning worker;
         # shutting it down here recreates the Stream(gpu,0) reload crash.
@@ -1185,7 +1195,7 @@ class SimpleEngine(BaseEngine):
         extra_ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         reasoning_effort = kwargs.pop("reasoning_effort", None)
         kwargs.pop("request_id", None)
-        thinking_enabled = kwargs.pop("enable_thinking", True)
+        thinking_enabled = kwargs.pop("enable_thinking", None)
         prompt_suffix = kwargs.pop("prompt_suffix", None)
         skip_gen_prompt = kwargs.pop("skip_generation_prompt", False)
         max_prompt_tokens = int(kwargs.pop("max_prompt_tokens", 0) or 0)
@@ -1272,19 +1282,20 @@ class SimpleEngine(BaseEngine):
                                 except (json.JSONDecodeError, TypeError):
                                     fn["arguments"] = {}
 
+                    _extra_for_tpl = dict(extra_ct_kwargs) if extra_ct_kwargs else {}
+                    if reasoning_effort and "reasoning_effort" not in _extra_for_tpl:
+                        _extra_for_tpl["reasoning_effort"] = reasoning_effort
                     tpl_kwargs = build_chat_template_kwargs(
                         enable_thinking=self._chat_template_enable_thinking_for_render(
                             thinking_enabled
                         ),
-                        extra=extra_ct_kwargs,
+                        extra=_extra_for_tpl or None,
                         tokenize=False,
                         add_generation_prompt=not skip_gen_prompt,
                         model_type=model_type_of(self._model),
                     )
                     if template_tools:
                         tpl_kwargs["tools"] = template_tools
-                    if reasoning_effort:
-                        tpl_kwargs["reasoning_effort"] = reasoning_effort
 
                     prompt, rendered_messages, tpl_kwargs = render_chat_template_with_fallback(
                         tokenizer,
@@ -1405,7 +1416,7 @@ class SimpleEngine(BaseEngine):
 
         # Pop vmlx-engine-specific kwargs early to prevent leaking to mlx-lm calls
         reasoning_effort = kwargs.pop("reasoning_effort", None)
-        thinking_enabled = kwargs.pop("enable_thinking", True)
+        thinking_enabled = kwargs.pop("enable_thinking", None)
         extra_ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         prompt_suffix = kwargs.pop("prompt_suffix", None)
         skip_gen_prompt = kwargs.pop("skip_generation_prompt", False)
@@ -1626,19 +1637,20 @@ class SimpleEngine(BaseEngine):
             # Use enable_thinking and reasoning_effort popped at function entry
             # skip_gen_prompt: when prompt_suffix provides the full assistant prefix
             # (e.g. Harmony analysis channel), don't let the template add its own
+            _extra_for_tpl = dict(extra_ct_kwargs) if extra_ct_kwargs else {}
+            if reasoning_effort and "reasoning_effort" not in _extra_for_tpl:
+                _extra_for_tpl["reasoning_effort"] = reasoning_effort
             template_kwargs = build_chat_template_kwargs(
                 enable_thinking=self._chat_template_enable_thinking_for_render(
                     thinking_enabled
                 ),
-                extra=extra_ct_kwargs,
+                extra=_extra_for_tpl or None,
                 tokenize=False,
                 add_generation_prompt=not skip_gen_prompt,
                 model_type=model_type_of(self._model),
             )
             if template_tools:
                 template_kwargs["tools"] = template_tools
-            if reasoning_effort:
-                template_kwargs["reasoning_effort"] = reasoning_effort
 
             rendered_messages = messages
             try:

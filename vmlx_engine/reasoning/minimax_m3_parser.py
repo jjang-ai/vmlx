@@ -12,7 +12,7 @@ Created by Jinho Jang (eric@jangq.ai).
 """
 
 from .base import DeltaMessage
-from .think_parser import delta_safe_reasoning_marker_view
+from .think_parser import BaseThinkingReasoningParser, delta_safe_reasoning_marker_view
 from .think_xml_parser import ThinkXmlReasoningParser
 
 
@@ -35,6 +35,13 @@ class MiniMaxM3ReasoningParser(ThinkXmlReasoningParser):
     @property
     def end_token(self) -> str:
         return "</mm:think>"
+
+    @property
+    def alternate_reasoning_marker_pairs(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("<think>", "</think>"),
+            ("<thinking>", "</thinking>"),
+        )
 
     def reset_state(
         self,
@@ -76,15 +83,8 @@ class MiniMaxM3ReasoningParser(ThinkXmlReasoningParser):
         self,
         model_output: str,
     ) -> tuple[str | None, str | None]:
-        """Extract M3 reasoning from either ``<mm:think>`` or ``<think>``."""
-        for start, end in self._matching_aliases(model_output):
-            if start == self.start_token and end == self.end_token:
-                return super().extract_reasoning(model_output)
-            return _extract_with_tags(model_output, start, end)
-        if getattr(self, "_think_in_prompt", False):
-            reasoning = model_output.strip()
-            return reasoning or None, None
-        return None, model_output
+        """Extract M3 reasoning from ``<mm:think>``, ``<think>``, or ``<thinking>``."""
+        return BaseThinkingReasoningParser.extract_reasoning(self, model_output)
 
     def extract_reasoning_streaming(
         self,
@@ -95,47 +95,41 @@ class MiniMaxM3ReasoningParser(ThinkXmlReasoningParser):
         finished: bool = False,
     ) -> DeltaMessage | None:
         """Stream M3 reasoning for both documented and fallback tags."""
-        markers = tuple(marker for pair in self._ALIASES for marker in pair)
-        previous_text, current_text, delta_text = delta_safe_reasoning_marker_view(
-            previous_text,
-            current_text,
-            markers,
-        )
-        if not delta_text:
-            return None
-
         if self.adaptive_stream_pending:
-            if not any(marker in current_text for marker in markers):
+            markers = self.reasoning_markers
+            _, safe_cur_raw, _ = delta_safe_reasoning_marker_view(
+                previous_text,
+                current_text,
+                markers,
+                finished=finished,
+            )
+            has_marker = any(marker in safe_cur_raw for marker in markers)
+            if not has_marker:
                 if not finished:
                     return None
                 self._adaptive_stream_pending = False
-                return DeltaMessage(content=current_text or None)
+                return DeltaMessage(content=current_text) if current_text else None
 
-            # Nothing from the ambiguous prefix has been published yet. Parse
-            # the complete safe prefix once so an end-only rail can move every
-            # preceding byte to reasoning before visible content is sent.
+            # Nothing from the ambiguous prefix has been published yet.
+            # Resolve through the streaming path from previous="" so trailing
+            # spaces/newlines inside an open rail are preserved verbatim instead
+            # of being stripped by non-streaming extract_reasoning().
             self._adaptive_stream_pending = False
-            reasoning, content = self.extract_reasoning(current_text)
-            return DeltaMessage(reasoning=reasoning, content=content)
+            return BaseThinkingReasoningParser.extract_reasoning_streaming(
+                self,
+                "",
+                current_text,
+                current_text,
+                finished=finished,
+            )
 
-        for start, end in self._ALIASES:
-            if start in current_text or end in current_text:
-                if start == self.start_token and end == self.end_token:
-                    return super().extract_reasoning_streaming(
-                        previous_text,
-                        current_text,
-                        delta_text,
-                    )
-                return _stream_with_tags(
-                    previous_text,
-                    current_text,
-                    delta_text,
-                    start,
-                    end,
-                )
-        if getattr(self, "_think_in_prompt", False):
-            return DeltaMessage(reasoning=delta_text)
-        return DeltaMessage(content=delta_text)
+        return BaseThinkingReasoningParser.extract_reasoning_streaming(
+            self,
+            previous_text,
+            current_text,
+            delta_text,
+            finished=finished,
+        )
 
     def reasoning_tag_token_seqs(self, tokenizer) -> dict:
         """Expose both M3 tag spellings to token-level boundary detection."""
@@ -159,97 +153,3 @@ class MiniMaxM3ReasoningParser(ThinkXmlReasoningParser):
             return {"start": start, "end": end}
         except Exception:
             return {"start": [], "end": []}
-
-
-def _extract_with_tags(text: str, start: str, end: str) -> tuple[str | None, str | None]:
-    if start in text and end in text:
-        _, _, after_start = text.partition(start)
-        reasoning, _, content = after_start.partition(end)
-        return reasoning.strip() or None, content.strip() or None
-    if end in text:
-        reasoning, _, content = text.partition(end)
-        return reasoning.strip() or None, content.strip() or None
-    if start in text:
-        _, _, reasoning = text.partition(start)
-        return reasoning.strip() or None, None
-    return None, text
-
-
-def _stream_with_tags(
-    previous_text: str,
-    current_text: str,
-    delta_text: str,
-    start: str,
-    end: str,
-) -> DeltaMessage | None:
-    stripped_delta = delta_text.strip()
-    if stripped_delta in {start, end}:
-        return None
-
-    def _content_after_close(text: str) -> str:
-        """Visible text emitted after the reasoning close, so far.
-
-        The newline(s) directly following the close are a structural boundary
-        between the rail and the answer, not answer text. The canonical
-        <mm:think> dialect delegates to the base parser, which strips them;
-        this alias helper emitted them verbatim, so the SAME MODEL answered
-        with a leading blank line on <think> and without one on <mm:think>.
-        Strip only while nothing visible has been emitted yet.
-        """
-        if end not in text:
-            return ""
-        return text.rpartition(end)[2]
-
-    start_in_prev = start in previous_text
-    start_in_current = start in current_text
-    end_in_prev = end in previous_text
-    end_in_delta = end in delta_text
-
-    if start_in_current:
-        start_in_delta = start in delta_text
-        if start_in_prev:
-            if end_in_delta:
-                idx = delta_text.find(end)
-                reasoning_part = delta_text[:idx]
-                content_part = delta_text[idx + len(end) :].lstrip()
-                return DeltaMessage(
-                    reasoning=reasoning_part if reasoning_part else None,
-                    content=content_part if content_part else None,
-                )
-            if end_in_prev:
-                content_part = delta_text
-                if not _content_after_close(previous_text).strip():
-                    content_part = content_part.lstrip()
-                return DeltaMessage(content=content_part or None)
-            return DeltaMessage(reasoning=delta_text)
-
-        if start_in_delta:
-            start_idx = delta_text.find(start)
-            if end_in_delta:
-                end_idx = delta_text.find(end)
-                reasoning_part = delta_text[start_idx + len(start) : end_idx]
-                content_part = delta_text[end_idx + len(end) :].lstrip()
-                return DeltaMessage(
-                    reasoning=reasoning_part if reasoning_part else None,
-                    content=content_part if content_part else None,
-                )
-            reasoning_part = delta_text[start_idx + len(start) :]
-            return DeltaMessage(reasoning=reasoning_part if reasoning_part else None)
-
-    if end in current_text:
-        if end_in_delta:
-            idx = delta_text.find(end)
-            reasoning_part = delta_text[:idx]
-            content_part = delta_text[idx + len(end) :].lstrip()
-            return DeltaMessage(
-                reasoning=reasoning_part if reasoning_part else None,
-                content=content_part if content_part else None,
-            )
-        if end_in_prev:
-            content_part = delta_text
-            if not _content_after_close(previous_text).strip():
-                content_part = content_part.lstrip()
-            return DeltaMessage(content=content_part or None)
-        return DeltaMessage(reasoning=delta_text)
-
-    return DeltaMessage(content=delta_text)

@@ -718,15 +718,22 @@ class TestTemplateAlwaysThinks:
         assert "model_name" in params
 
     def test_qwen_fast_path_returns_false(self):
-        """Qwen models should fast-path to False (they honor enable_thinking)."""
+        """Qwen-style templates that honor enable_thinking=False return False without model-name sniffing."""
         import vmlx_engine.server as server_mod
         source = inspect.getsource(server_mod._template_always_thinks)
 
-        # The code checks for "qwen" in model_name.lower()
-        assert '"qwen"' in source
-        assert "model_name.lower()" in source
-        # And returns False
-        assert "return False" in source
+        # Must not branch on hardcoded model-name substrings (config/template empirical probe only)
+        assert '"qwen"' not in source
+        assert "apply_chat_template" in source
+
+        class _QwenLikeTokenizer:
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+                if enable_thinking is False:
+                    return "<|im_start|>user\n__test__<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                return "<|im_start|>user\n__test__<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+        server_mod._template_always_thinks_cache.pop("renamed-custom-bundle", None)
+        assert server_mod._template_always_thinks(_QwenLikeTokenizer(), "renamed-custom-bundle") is False
 
     def test_result_caching(self):
         """Results should be cached per model name."""

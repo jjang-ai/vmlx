@@ -76,7 +76,7 @@ const ENDPOINT_DESC_KEYS: Record<string, string> = {
 };
 
 interface Endpoint {
-  method: "GET" | "POST" | "DELETE";
+  method: "GET" | "POST" | "DELETE" | "HEAD";
   path: string;
   description: string;
   stream?: boolean;
@@ -124,7 +124,19 @@ const OPENAI_GROUPS: EndpointGroup[] = [
       {
         method: "GET",
         path: "/v1/models",
-        description: "List loaded models",
+        description: "List available local models (loaded and on-demand)",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/models/{id}/capabilities",
+        description: "Inspect model modalities and sampling defaults",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/capabilities",
+        description: "Inspect active model capabilities",
         auth: true,
       },
     ],
@@ -263,6 +275,11 @@ const OPENAI_GROUPS: EndpointGroup[] = [
         path: "/v1/completions/{id}/cancel",
         description: "Cancel a text completion stream",
       },
+      {
+        method: "POST",
+        path: "/v1/images/cancel",
+        description: "Cancel an in-flight image generation request",
+      },
     ],
   },
   {
@@ -300,7 +317,19 @@ const ANTHROPIC_GROUPS: EndpointGroup[] = [
       {
         method: "GET",
         path: "/v1/models",
-        description: "List loaded models",
+        description: "List available local models (loaded and on-demand)",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/models/{id}/capabilities",
+        description: "Inspect model modalities and sampling defaults",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/capabilities",
+        description: "Inspect active model capabilities",
         auth: true,
       },
     ],
@@ -338,7 +367,9 @@ const OLLAMA_GROUPS: EndpointGroup[] = [
     category: "Models & Info",
     description: "Model information and embeddings",
     endpoints: [
-      { method: "GET", path: "/api/tags", description: "List loaded models" },
+      { method: "GET", path: "/api/tags", description: "List available local models (loaded and on-demand)" },
+      { method: "GET", path: "/api/ps", description: "List currently loaded models" },
+      { method: "GET", path: "/api/version", description: "Gateway version info" },
       { method: "POST", path: "/api/show", description: "Show model details" },
       {
         method: "POST",
@@ -361,6 +392,11 @@ const OLLAMA_GROUPS: EndpointGroup[] = [
         path: "/",
         description: 'Liveness check — returns "vMLX Gateway is running"',
       },
+      {
+        method: "HEAD",
+        path: "/",
+        description: "Liveness probe (empty body)",
+      },
     ],
   },
 ];
@@ -373,6 +409,7 @@ const FORMAT_GROUPS: Record<ApiFormat, EndpointGroup[]> = {
 
 const METHOD_COLORS: Record<string, string> = {
   GET: "bg-blue-500/15 text-blue-500",
+  HEAD: "bg-blue-500/15 text-blue-500",
   POST: "bg-green-500/15 text-green-500",
   DELETE: "bg-red-500/15 text-red-500",
 };
@@ -416,7 +453,7 @@ export function EndpointList({ format = "openai" }: EndpointListProps) {
             {group.endpoints.map((ep) => {
               const epKey = ENDPOINT_DESC_KEYS[ep.description];
               return (
-              <div key={ep.path} className="px-3 py-2 flex items-center gap-2">
+              <div key={`${ep.method}:${ep.path}`} className="px-3 py-2 flex items-center gap-2">
                 <span
                   className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${METHOD_COLORS[ep.method] || "bg-muted text-foreground"}`}
                 >

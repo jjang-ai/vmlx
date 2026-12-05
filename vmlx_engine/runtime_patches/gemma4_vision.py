@@ -19,13 +19,37 @@ _TARGET = "mlx_vlm.models.gemma4.vision"
 _PATCH_MARKER = "_vmlx_gemma4_pixel_values_patch"
 
 
-def _patch_image_budget(module: Any) -> None:
-    """Match the legacy vision tower's pooling grid to larger image inputs.
+def _patch_fast_pos_embed(module: Any) -> None:
+    """Replace VisionPatchEmbedder._position_embeddings' 367 MB one_hot + GEMM with direct table indexing."""
+    embedder = getattr(module, "VisionPatchEmbedder", None)
+    if embedder is None:
+        return
+    original = getattr(embedder, "_position_embeddings", None)
+    if original is None or getattr(original, "_vmlx_gemma4_fast_pos_embed", False):
+        return
 
-    The processor can emit up to 1120 soft tokens, while the older tower fixes
-    both patch positions and pooling at its configured default (usually 280).
-    Scope the larger grid to this synchronous forward, including failures.
-    The original list path calls each image separately, preserving its shape.
+    @wraps(original)
+    def _fast_position_embeddings(self, patch_positions, padding_positions):
+        import mlx.core as mx
+
+        limit = int(self.position_embedding_size) - 1
+        px = mx.clip(patch_positions[..., 0], 0, limit)
+        py = mx.clip(patch_positions[..., 1], 0, limit)
+        pe = self.position_embedding_table[0][px] + self.position_embedding_table[1][py]
+        return mx.where(mx.expand_dims(padding_positions, -1), mx.array(0.0, dtype=pe.dtype), pe)
+
+    _fast_position_embeddings._vmlx_gemma4_fast_pos_embed = True
+    embedder._position_embeddings = _fast_position_embeddings
+
+
+def _patch_image_budget(module: Any) -> None:
+    """Match the legacy vision tower's pooling grid to larger AND smaller image inputs.
+
+    The processor can emit up to 1120 soft tokens (or fewer for smaller images), while the
+    tower fixes both patch positions and pooling at its configured default (usually 280).
+    Adapting both upward (avoiding truncation) and downward (avoiding quadratic ViT attention
+    over all-padding rows) preserves exact output while cutting vision FLOPs up to 17x on
+    smaller images. Scope the adapted grid to this synchronous forward, including failures.
     """
     import inspect
 
@@ -52,10 +76,12 @@ def _patch_image_budget(module: Any) -> None:
         patch = int(self.patch_size)
         pool = int(self.pooling_kernel_size)
         patches = (height // patch) * (width // patch)
-        if patches <= self.max_patches:
+        if patches == self.max_patches or patches <= 0:
             return original(self, pixel_values)
         if height % (patch * pool) or width % (patch * pool):
-            raise ValueError("Gemma 4 image dimensions must align with its pooling grid")
+            if patches > self.max_patches:
+                raise ValueError("Gemma 4 image dimensions must align with its pooling grid")
+            return original(self, pixel_values)
         previous = (self.max_patches, self.default_output_length,
                     self.pooler.default_output_length)
         try:
@@ -135,6 +161,7 @@ class _Gemma4VisionPatchLoader(importlib.abc.Loader):
     def exec_module(self, module):
         self._wrapped.exec_module(module)
         _patch_module(module)
+        _patch_fast_pos_embed(module)
         _patch_image_budget(module)
 
 
@@ -156,6 +183,7 @@ def install() -> None:
     module = sys.modules.get(_TARGET)
     if module is not None:
         _patch_module(module)
+        _patch_fast_pos_embed(module)
         _patch_image_budget(module)
     if not any(
         getattr(finder, "_vmlx_gemma4_vision_patch_finder", False)

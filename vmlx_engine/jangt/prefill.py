@@ -225,6 +225,16 @@ def gather_qmm_sorted_jt(x, P: dict, idx_sorted, Pu: dict | None = None, limit: 
     M, Kin = x.shape; E, N, W = P["packed"].shape
     idx = _pad_idx(idx_sorted)
     fused = Pu is not None
+    if not JK.nax_available():
+        g = gather_qmm_sorted_jt_steel(x, P, idx)
+        if not fused:
+            return g
+        u = gather_qmm_sorted_jt_steel(x, Pu, idx)
+        variant = MK.check_act(act)
+        out = MK.act_mlx(g.astype(mx.float32), u.astype(mx.float32), variant, float(limit), MK.act_param(variant, alpha)).astype(x.dtype)
+        if rotate_output:
+            out = JK.h32_rows(out, x.dtype)
+        return out
     meta_x, gy, extra = _launch(M, N, E, plan, rotate_output)
     variant = MK.check_act(act) if fused else "silu"         # a single-weight pass has no activation
     k = _kernel(P["K"], W, fused, JK._TNAME[x.dtype], plan is not None, bool(rotate_output),
@@ -305,6 +315,18 @@ def gather_gate_up_sorted_jt(x, xo, Pg: dict, Pu: dict, idx_sorted, limit: float
     rotate_output: as gather_qmm_sorted_jt."""
     M, Kin = x.shape; E, N, W = Pg["packed"].shape; NO = int(Pg["n_out"])
     idx = _pad_idx(idx_sorted)
+    if not JK.nax_available():
+        g = gather_qmm_sorted_jt_steel(x, Pg, idx).astype(mx.float32)
+        u = gather_qmm_sorted_jt_steel(x, Pu, idx).astype(mx.float32)
+        if NO > 0:
+            xo_f = xo.astype(mx.float32)[:, None, :]
+            g = g + mx.gather_mm(xo_f, Pg["wout"].astype(mx.float32).swapaxes(-1, -2), rhs_indices=idx_sorted, sorted_indices=True).squeeze(1)
+            u = u + mx.gather_mm(xo_f, Pu["wout"].astype(mx.float32).swapaxes(-1, -2), rhs_indices=idx_sorted, sorted_indices=True).squeeze(1)
+        variant = MK.check_act(act)
+        out = MK.act_mlx(g, u, variant, float(limit), MK.act_param(variant, alpha)).astype(x.dtype)
+        if rotate_output:
+            out = JK.h32_rows(out, x.dtype)
+        return out
     meta_x, gy, extra = _launch(M, N, E, plan, rotate_output)
     wog, wou = Pg["wout"], Pu["wout"]
     if wou.dtype != wog.dtype:
@@ -419,6 +441,18 @@ def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None):
     NO = int(P["n_out"])
     if NO <= 0:
         return gather_qmm_sorted_jt(x_rot, P, idx_sorted, plan=plan).astype(mx.float32)
+    if not JK.nax_available():
+        out = gather_qmm_sorted_jt_steel(x_rot, P, _pad_idx(idx_sorted)).astype(mx.float32)
+        oc = P["ocol"][idx_sorted]
+        safe_oc = mx.maximum(oc, 0)
+        xo_sel = mx.take_along_axis(x_raw.astype(mx.float32), safe_oc, axis=-1) * (oc >= 0).astype(mx.float32)
+        out = out + mx.gather_mm(
+            xo_sel[:, None, :],
+            P["wout"].astype(mx.float32).swapaxes(-1, -2),
+            rhs_indices=idx_sorted,
+            sorted_indices=True,
+        ).squeeze(1)
+        return out
     if NO > 16:
         raise ValueError(f"gather_down_sorted_jt supports n_out <= 16, got {NO}")
     idx = _pad_idx(idx_sorted)
@@ -447,6 +481,10 @@ def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None):
 # Metal 3 non-NAX (M1-M4) tiled JANGT prefill via JK._STEEL_IMPL (simdgroup_half8x8, BM=16 BN=32 BK=32).
 def _impl_steel(K, W: int) -> str:
     s = JK._STEEL_IMPL
+    # Keep only tq_gather_qmm_steel; subsequent functions in JK._STEEL_IMPL reference TQBlockLoader directly.
+    cut = s.find("\ntemplate <typename T, int bits>\nMETAL_FUNC void tq_gather_gate_up_steel(")
+    if cut != -1:
+        s = s[:cut] + "\n"
     reps = [
         ("tq_gather_qmm_steel(", f"jt_gather_qmm_steel_K{_tag(K)}("),
         ("const device uint32_t* wg, const device half* sg,", "const device uint32_t* wg, const device float* sg,"),

@@ -778,6 +778,15 @@ def _patch_mlx_lm_tokenizer_load() -> None:
                 if str(_tc.get("tokenizer_class", "")) in {"OpenPanguV2Tokenizer"}:
                     tokenizer_config_extra = dict(tokenizer_config_extra or {})
                     tokenizer_config_extra.setdefault("trust_remote_code", True)
+                elif str(_tc.get("tokenizer_class", "")) in {"Qwen3_5Tokenizer", "Qwen3_5TokenizerFast"}:
+                    # transformers <5 lacks Qwen3_5Tokenizer; map cleanly to Qwen2TokenizerFast/Qwen2Tokenizer.
+                    try:
+                        import transformers as _tf
+                        if not hasattr(_tf, str(_tc.get("tokenizer_class", ""))):
+                            tokenizer_config_extra = dict(tokenizer_config_extra or {})
+                            tokenizer_config_extra.setdefault("tokenizer_class", "Qwen2TokenizerFast")
+                    except Exception:
+                        pass
         except Exception:
             pass
         wrapper = _orig_load(
@@ -1338,6 +1347,12 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
             install_fp8_kv_cache_on_model(model)
         except Exception as _fp8_kv_err:
             logger.debug("FP8 KV cache setup skipped: %s", _fp8_kv_err)
+        try:
+            from ..cache.kv_growth_patch import install_kv_runtime_speedups
+
+            install_kv_runtime_speedups()
+        except Exception as _kv_speed_err:
+            logger.debug("KV runtime speedups skipped: %s", _kv_speed_err)
         if _glm5_next_runtime_expected:
             _warm_glm5_next_first_forward(model)
             logger.info(

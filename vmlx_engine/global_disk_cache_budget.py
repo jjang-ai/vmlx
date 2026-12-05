@@ -65,13 +65,94 @@ _SQLITE_TRANSIENT_SIDECAR_NAMES = frozenset(
     }
 )
 
+class _RootRWLock:
+    """In-process readers-writer lock with reentrant write support.
+
+    Exposes ``acquire``/``release``/``__enter__``/``__exit__`` as the exclusive
+    write lock (drop-in compatible with ``threading.RLock``) and ``shared()``
+    for concurrent ``flock(LOCK_SH)`` publication guards so in-process readers
+    and publishers do not serialize against each other.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer_tid: int | None = None
+        self._writer_depth = 0
+        self._waiting_writers = 0
+
+    def acquire(self, blocking: bool = True) -> bool:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._writer_depth += 1
+                return True
+            if not blocking:
+                if self._writer_tid is not None or self._readers > 0:
+                    return False
+                self._writer_tid = tid
+                self._writer_depth = 1
+                return True
+            self._waiting_writers += 1
+            try:
+                while self._writer_tid is not None or self._readers > 0:
+                    self._cond.wait()
+                self._writer_tid = tid
+                self._writer_depth = 1
+                return True
+            finally:
+                self._waiting_writers -= 1
+
+    def release(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid != tid or self._writer_depth <= 0:
+                raise RuntimeError("cannot release un-acquired _RootRWLock")
+            self._writer_depth -= 1
+            if self._writer_depth == 0:
+                self._writer_tid = None
+                self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire(True)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+    @contextmanager
+    def shared(self) -> Iterator[None]:
+        tid = threading.get_ident()
+        reentrant_writer = False
+        with self._cond:
+            if self._writer_tid == tid:
+                reentrant_writer = True
+                self._writer_depth += 1
+            else:
+                while self._writer_tid is not None or self._waiting_writers > 0:
+                    self._cond.wait()
+                self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                if reentrant_writer:
+                    self._writer_depth -= 1
+                    if self._writer_depth == 0:
+                        self._writer_tid = None
+                        self._cond.notify_all()
+                else:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        self._cond.notify_all()
+
+
 _ROOT_THREAD_LOCKS_GUARD = threading.Lock()
-_ROOT_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_ROOT_THREAD_LOCKS: dict[Path, _RootRWLock] = {}
 
 
-def _root_thread_lock(root: Path) -> threading.RLock:
+def _root_thread_lock(root: Path) -> _RootRWLock:
     with _ROOT_THREAD_LOCKS_GUARD:
-        return _ROOT_THREAD_LOCKS.setdefault(root, threading.RLock())
+        return _ROOT_THREAD_LOCKS.setdefault(root, _RootRWLock())
 
 
 def _is_sqlite_transient_sidecar(path: Path, namespace: Path) -> bool:
@@ -301,6 +382,8 @@ class GlobalDiskCacheBudget:
         self._birth_validation_cache: dict[tuple[int, str], tuple[int, bool]] = {}
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._proactive_trim_lock = threading.Lock()
+        self._proactive_trim_running = False
         self._ensure_root_marker()
         self._publish_budget(self._requested_max_size_bytes)
         self._atexit_callback = self.close
@@ -354,7 +437,7 @@ class GlobalDiskCacheBudget:
         the lock would make an eviction race possible.
         """
 
-        with self._thread_lock:
+        with self._thread_lock.shared():
             if self._closed:
                 yield False
                 return
@@ -402,7 +485,7 @@ class GlobalDiskCacheBudget:
     def exclusive_mutation_guard(self) -> Iterator[bool]:
         """Hold the root-exclusive lock across publish/delete and accounting."""
 
-        with self._thread_lock:
+        with self._thread_lock.shared():
             if self._closed:
                 yield False
                 return
@@ -802,6 +885,16 @@ class GlobalDiskCacheBudget:
         )
         if force_reconcile:
             return self._enforce_locked(protected_blocks=protected_blocks)
+        # Proactive background oldest-block eviction: when a real-sized cap
+        # (>= 128 MiB) crosses the 85% high watermark, trim oldest leaves down
+        # to 75% on a background worker so steady-state agent loops never cross
+        # 100% and never suffer an inline 1-3s writer/admission stall.
+        if (
+            maximum >= 128 * 1024 * 1024
+            and estimate >= int(maximum * 0.85)
+            and os.environ.get("VMLX_BUDGET_PROACTIVE_TRIM", "1") != "0"
+        ):
+            self._schedule_proactive_trim(protected_blocks=protected_blocks)
         if interval_due:
             self._deferred_reconcile_due = True
         result = GlobalBudgetResult(
@@ -823,6 +916,41 @@ class GlobalDiskCacheBudget:
         )
         self._last_result = result
         return result
+
+    def _schedule_proactive_trim(
+        self,
+        *,
+        protected_blocks: set[tuple[Path, str]] | None = None,
+    ) -> None:
+        """Kick off a non-blocking background oldest-block trim (85% -> 75%)."""
+        with self._proactive_trim_lock:
+            if self._proactive_trim_running or self._closed:
+                return
+            self._proactive_trim_running = True
+        snapshot_protected = set(protected_blocks) if protected_blocks else None
+
+        def _worker() -> None:
+            try:
+                if self._closed:
+                    return
+                with self._exclusive_guard():
+                    if self._closed:
+                        return
+                    self._enforce_locked(
+                        protected_blocks=snapshot_protected,
+                        proactive_target_ratio=0.75,
+                    )
+            except Exception as exc:
+                logger.debug("Proactive global SSD budget trim skipped: %s", exc)
+            finally:
+                with self._proactive_trim_lock:
+                    self._proactive_trim_running = False
+
+        threading.Thread(
+            target=_worker,
+            name="vmlx-ssd-budget-trim",
+            daemon=True,
+        ).start()
 
     @property
     def deferred_reconcile_due(self) -> bool:
@@ -1434,6 +1562,7 @@ class GlobalDiskCacheBudget:
         self,
         candidate: _BudgetCandidate,
         connections: dict[Path, sqlite3.Connection] | None = None,
+        pins_table_cache: dict[Path, bool] | None = None,
     ) -> int:
         """connections: per-database connections the caller keeps open for a
         whole eviction pass (each candidate is still its own transaction).
@@ -1461,10 +1590,22 @@ class GlobalDiskCacheBudget:
             if row is None:
                 conn.rollback()
                 return 0
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'block_write_pins'"
-            ).fetchone() is not None and conn.execute(
+            has_pins_table = (
+                pins_table_cache.get(candidate.database)
+                if pins_table_cache is not None
+                else None
+            )
+            if has_pins_table is None:
+                has_pins_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'block_write_pins'"
+                    ).fetchone()
+                    is not None
+                )
+                if pins_table_cache is not None:
+                    pins_table_cache[candidate.database] = has_pins_table
+            if has_pins_table and conn.execute(
                 "SELECT 1 FROM block_write_pins WHERE block_hash = ? LIMIT 1",
                 (candidate.block_hash,),
             ).fetchone() is not None:
@@ -1505,10 +1646,7 @@ class GlobalDiskCacheBudget:
                 conn.rollback()
                 return 0
             path = candidate.paths[0]
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'block_write_pins'"
-            ).fetchone() is not None:
+            if has_pins_table:
                 conn.execute(
                     "DELETE FROM block_write_pins WHERE block_hash = ?",
                     (candidate.block_hash,),
@@ -1884,6 +2022,7 @@ class GlobalDiskCacheBudget:
         protected_blocks: set[tuple[Path, str]] | None = None,
         lock_wait_s: float = 0.0,
         clear_eligible: bool = False,
+        proactive_target_ratio: float | None = None,
     ) -> GlobalBudgetResult:
         """Reconcile and trim while the root-exclusive lock is held.
 
@@ -1941,7 +2080,8 @@ class GlobalDiskCacheBudget:
         if garbage_entries:
             evicted_entries += garbage_entries
             evicted_bytes += garbage_bytes
-            candidates = [candidate for candidate in candidates if candidate not in garbage]
+            garbage_ids = {id(c) for c in garbage}
+            candidates = [candidate for candidate in candidates if id(candidate) not in garbage_ids]
             logger.info(
                 "Global block-cache garbage: removed %d unreferenced payload(s) "
                 "(%.3fGB: aged orphans and dead-writer temp files)",
@@ -1949,12 +2089,17 @@ class GlobalDiskCacheBudget:
                 garbage_bytes / 1024**3,
             )
         if clear_eligible or max_size_bytes > 0:
-            trim_target = (
-                0 if clear_eligible else (
-                    max(0, int(max_size_bytes * 0.9))
-                    if total > max_size_bytes else max_size_bytes
-                )
-            )
+            if clear_eligible:
+                trim_target = 0
+            elif total > max_size_bytes:
+                trim_target = max(0, int(max_size_bytes * 0.9))
+            elif (
+                proactive_target_ratio is not None
+                and total >= int(max_size_bytes * 0.85)
+            ):
+                trim_target = max(0, int(max_size_bytes * proactive_target_ratio))
+            else:
+                trim_target = max_size_bytes
 
             # Legacy rows and declared-known rows whose ancestry does not reach
             # a readable root are an indivisible invalid set per namespace.
@@ -2087,6 +2232,7 @@ class GlobalDiskCacheBudget:
             # One connection per index for the whole pass (each candidate is
             # still its own transaction): see _evict_block_locked.
             eviction_connections: dict[Path, sqlite3.Connection] = {}
+            pins_table_cache: dict[Path, bool] = {}
             try:
                 while total > trim_target and eligible:
                     _, _, _, _, candidate = heapq.heappop(eligible)
@@ -2099,7 +2245,9 @@ class GlobalDiskCacheBudget:
                             or child_counts.get(key, 0) != 0
                         ):
                             continue
-                        freed = self._evict_block_locked(candidate, eviction_connections)
+                        freed = self._evict_block_locked(
+                            candidate, eviction_connections, pins_table_cache
+                        )
                         if freed <= 0:
                             continue
                         remaining_blocks.remove(key)

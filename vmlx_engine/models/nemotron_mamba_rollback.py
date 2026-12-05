@@ -60,11 +60,64 @@ def apply() -> bool:
             # (greedy MTP == AR, C17): the multi-row chunked scan + conv over the block differ from the single-step
             # path at layer 0 already (measured, Super, 4.9e-4 at the first Mamba block, 4.75-logit max at the head,
             # argmax flip within 48 tokens). in_proj / out_proj stay batched (the scope installs the bit-exact
-            # multi-row QMV, weights read once); only conv + SSM, cheap state-bound work, run row by row.
+            # multi-row QMV, weights read once); conv + SSM + swiglu + group RMSNorm run in 2 fused Metal launches
+            # with SSM state resident in registers across all S=1..16 tokens (1x state DRAM traffic vs Sx, 7x-42x
+            # fewer dispatches!).
+            from vmlx_engine.metal.mamba2_fused_decode import mamba2_fused_step
             from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
 
             exact = seq > 1 and cache is not None and row_exact_scope_active()
-            if not exact and not (0 < n_conf < seq):
+            has_rb = 0 < n_conf < seq
+
+            # Fast fused decode / bit-exact verify path (S=1 AR decode OR S=2..16 exact/rollback verify).
+            if (
+                cache is not None
+                and mask is None
+                and cache[1] is not None
+                and 1 <= seq <= 16
+                and (seq == 1 or exact or has_rb)
+            ):
+                projected = self.in_proj(hidden_states)
+                fused = mamba2_fused_step(
+                    self,
+                    projected,
+                    cache[0],
+                    cache[1],
+                    n_conf=n_conf if has_rb else 0,
+                )
+                if fused is not None:
+                    y_normed, new_conv, new_ssm, rb_conv, rb_ssm = fused
+                    cache[0] = new_conv
+                    cache[1] = new_ssm
+                    if has_rb:
+                        cache.rollback_state = (rb_conv, rb_ssm)
+
+                        def rollback_to(accepted, _lo=n_conf, _proj=projected, _rc=rb_conv, _rs=rb_ssm):
+                            accepted = int(accepted)
+                            if accepted <= 0:
+                                return _rc, _rs
+                            rb_res = mamba2_fused_step(
+                                self, _proj[:, _lo : _lo + accepted], _rc, _rs, n_conf=0
+                            )
+                            if rb_res is not None:
+                                return rb_res[1], rb_res[2]
+                            scratch = ArraysCache(2)
+                            scratch[0], scratch[1] = _rc, _rs
+                            _, ci, dtv = mx.split(
+                                _proj, [self.intermediate_size, self.intermediate_size + self.conv_dim], axis=-1
+                            )
+                            sp = [self.intermediate_size, self.intermediate_size + self.n_groups * self.ssm_state_size]
+                            for r in range(_lo, _lo + accepted):
+                                co = self._conv(ci[:, r : r + 1], scratch, None)
+                                hs, B_, C_ = mx.split(co, sp, axis=-1)
+                                self._ssm(hs, B_, C_, dtv[:, r : r + 1], scratch, None)
+                            return scratch[0], scratch[1]
+
+                        cache.rollback_to = rollback_to
+                    cache.advance(seq)
+                    return self.out_proj(y_normed)
+
+            if not exact and not has_rb:
                 return original(self, hidden_states, mask, cache)
 
             projected = self.in_proj(hidden_states)

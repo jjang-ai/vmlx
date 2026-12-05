@@ -118,6 +118,105 @@ _IHC_POST_SRC = r"""
 """
 
 
+# Split-K Multi-TG iHC Pre-Reduce for low-row decode/verify (BL <= 4):
+# Replaces the 1-TG single-core bottleneck (1/80 cores on M5 Ultra!) with
+# N_SPLITS parallel threadgroups (16 on M5 Max, 32 on M5 Ultra) using coalesced
+# float4 loads, followed by a tiny 1-TG gate reduce + 4-TG stream collapse!
+_IHC_PRE_PARTIAL_SRC = r"""
+  const uint tid  = thread_position_in_threadgroup.x; // 0..255
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint sp   = threadgroup_position_in_grid.x;
+  const uint row  = threadgroup_position_in_grid.y;
+
+  const uint D4 = uint(D) * 4u;
+  const uint n_splits = uint(N_SPLITS);
+  const uint chunk = ((D4 / 4u + n_splits - 1u) / n_splits) * 4u;
+  const uint i_start = sp * chunk;
+  const uint i_end = metal::min(D4, i_start + chunk);
+  const size_t x_base = size_t(row) * size_t(D4);
+
+  float sq = 0.0f;
+  float dot8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint i = i_start + tid * 4u; i < i_end; i += 1024u) {
+    float4 xv = float4(
+      float(x[x_base + i + 0u]), float(x[x_base + i + 1u]),
+      float(x[x_base + i + 2u]), float(x[x_base + i + 3u]));
+    sq += metal::dot(xv, xv);
+    #pragma unroll
+    for (uint m = 0u; m < 8u; ++m) {
+      float4 fv = *(const device float4*)(hc_fn + size_t(m) * size_t(D4) + i);
+      dot8[m] += metal::dot(xv, fv);
+    }
+  }
+
+  threadgroup float sg_sq[8];
+  threadgroup float sg_dot[8][8];
+  float s_sq = simd_sum(sq);
+  if (lane == 0u) sg_sq[sg] = s_sq;
+  #pragma unroll
+  for (uint m = 0u; m < 8u; ++m) {
+    float sd = simd_sum(dot8[m]);
+    if (lane == 0u) sg_dot[m][sg] = sd;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    const size_t p_base = (size_t(row) * size_t(n_splits) + size_t(sp)) * 9u;
+    part[p_base + 0u] = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]
+                      + sg_sq[4] + sg_sq[5] + sg_sq[6] + sg_sq[7];
+    for (uint m = 0u; m < 8u; ++m) {
+      part[p_base + 1u + m] = sg_dot[m][0] + sg_dot[m][1] + sg_dot[m][2] + sg_dot[m][3]
+                            + sg_dot[m][4] + sg_dot[m][5] + sg_dot[m][6] + sg_dot[m][7];
+    }
+  }
+"""
+
+_IHC_PRE_COMBINE_SRC = r"""
+  const uint tid  = thread_position_in_threadgroup.x; // 0..255
+  const uint d_tg = threadgroup_position_in_grid.x;
+  const uint row  = threadgroup_position_in_grid.y;
+  const uint D4   = uint(D) * 4u;
+  const uint n_splits = uint(N_SPLITS);
+  const float rms_eps = params[0];
+  const float hc_eps  = params[1];
+  const float hc_mag  = params[2];
+
+  threadgroup float g_pre_sh[4];
+  if (tid == 0u) {
+    float tot_sq = 0.0f;
+    float tot_dot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const size_t row_p = size_t(row) * size_t(n_splits) * 9u;
+    for (uint sp = 0u; sp < n_splits; ++sp) {
+      const size_t pb = row_p + size_t(sp) * 9u;
+      tot_sq += part[pb + 0u];
+      #pragma unroll
+      for (uint m = 0u; m < 8u; ++m) tot_dot[m] += part[pb + 1u + m];
+    }
+    float r = 1.0f / metal::sqrt(tot_sq / float(D4) + rms_eps);
+    float sc_pre = hc_scale[0];
+    float sc_post = hc_scale[1];
+    for (uint c = 0u; c < 4u; ++c) {
+      g_pre_sh[c] = 1.0f / (1.0f + metal::exp(-(tot_dot[c] * r * sc_pre + hc_base[c]))) + hc_eps;
+      if (d_tg == 0u) {
+        g_post_out[size_t(row) * 4u + c] =
+            hc_mag / (1.0f + metal::exp(-(tot_dot[4u + c] * r * sc_post + hc_base[4u + c]))) + hc_eps;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint d = d_tg * 256u + tid;
+  if (d >= uint(D)) return;
+  const size_t x_base = size_t(row) * size_t(D4);
+  float acc = g_pre_sh[0] * float(x[x_base + 0u * uint(D) + d])
+            + g_pre_sh[1] * float(x[x_base + 1u * uint(D) + d])
+            + g_pre_sh[2] * float(x[x_base + 2u * uint(D) + d])
+            + g_pre_sh[3] * float(x[x_base + 3u * uint(D) + d]);
+  u_out[size_t(row) * uint(D) + d] = T(acc);
+"""
+
+
 @lru_cache(maxsize=8)
 def _ihc_pre_kernel(dtype_name: str, D: int):
     return mx.fast.metal_kernel(
@@ -126,6 +225,30 @@ def _ihc_pre_kernel(dtype_name: str, D: int):
         output_names=["u_out", "g_post_out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=_IHC_PRE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _ihc_pre_partial_kernel(dtype_name: str, D: int, n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_ihc_pre_part_{dtype_name}_d{D}_s{n_splits}",
+        input_names=["x", "hc_fn"],
+        output_names=["part"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_IHC_PRE_PARTIAL_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _ihc_pre_combine_kernel(dtype_name: str, D: int, n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_ihc_pre_comb_{dtype_name}_d{D}_s{n_splits}",
+        input_names=["x", "part", "hc_base", "hc_scale", "params"],
+        output_names=["u_out", "g_post_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_IHC_PRE_COMBINE_SRC,
         ensure_row_contiguous=True,
     )
 
@@ -164,14 +287,38 @@ def hy4_ihc_pre(
     ):
         dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
         params = mx.array([float(rms_eps), float(hc_eps), float(hc_magnitude)], dtype=mx.float32)
+        x_2d = x.reshape(B * L, 4, D)
+        fn_f32 = hc_fn.astype(mx.float32)
+        base_f32 = hc_base.astype(mx.float32)
+        scale_f32 = hc_scale.astype(mx.float32)
+        # For low-row decode/verify (B*L <= 4, D >= 1024), the 1-TG kernel ran on
+        # literally 1/80 M5 Ultra cores (23.6W!). Split-K across N_SPLITS TGs
+        # (16 on M5 Max, 32 on M5 Ultra) saturates GPU cores & memory bandwidth.
+        if B * L <= 4 and D >= 1024:
+            from vmlx_engine.chip_caps import get_chip_caps
+
+            n_splits = min(32, max(8, get_chip_caps().scale_splits(16)))
+            (part,) = _ihc_pre_partial_kernel(dn, int(D), n_splits)(
+                inputs=[x_2d, fn_f32],
+                template=[("T", x.dtype), ("D", int(D)), ("N_SPLITS", n_splits)],
+                grid=(256 * n_splits, B * L, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(B * L, n_splits, 9)],
+                output_dtypes=[mx.float32],
+            )
+            d_tgs = (int(D) + 255) // 256
+            u, gp = _ihc_pre_combine_kernel(dn, int(D), n_splits)(
+                inputs=[x_2d, part, base_f32, scale_f32, params],
+                template=[("T", x.dtype), ("D", int(D)), ("N_SPLITS", n_splits)],
+                grid=(256 * d_tgs, B * L, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(B * L, D), (B * L, 4)],
+                output_dtypes=[x.dtype, mx.float32],
+            )
+            return u.reshape(B, L, D), gp.reshape(B, L, 4)
+
         u, gp = _ihc_pre_kernel(dn, int(D))(
-            inputs=[
-                x.reshape(B * L, 4, D),
-                hc_fn.astype(mx.float32),
-                hc_base.astype(mx.float32),
-                hc_scale.astype(mx.float32),
-                params,
-            ],
+            inputs=[x_2d, fn_f32, base_f32, scale_f32, params],
             template=[("T", x.dtype), ("D", int(D))],
             grid=(256, B * L, 1),
             threadgroup=(256, 1, 1),

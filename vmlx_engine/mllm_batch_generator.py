@@ -481,6 +481,7 @@ _MLLM_MEDIA_PREFIX_CACHE_DEFAULT_FAMILIES = frozenset(
         "qwen3_5_moe",
         "qwen3_5_vl",
         "qwen4_exp",
+        "qwen4_moe",
         "muse_glimmer",
         "gemma4",
         "gemma4_unified",
@@ -1468,7 +1469,7 @@ def _qwen_video_media_item_runs(
     (from its ``video_grid_thw`` row, in order). Any disagreement -> None, so
     the caller keeps its aggregate fail-closed behaviour.
     """
-    if str(model_type or "").lower() not in {"qwen4_exp", "qwen3_5", "qwen3_5_moe", "qwen3_5_vl"}:
+    if str(model_type or "").lower() not in {"qwen4_exp", "qwen4_moe", "qwen3_5", "qwen3_5_moe", "qwen3_5_vl"}:
         return None
     image_ids = set(grouped_ids.get("image") or ())
     video_ids = set(grouped_ids.get("video") or ())
@@ -5005,7 +5006,7 @@ def _native_mtp_default_draft_margin_threshold(model_type: Optional[str]) -> flo
     with this gate, so its default remains disabled.
     """
 
-    if str(model_type or "").lower() != "qwen4_exp":
+    if str(model_type or "").lower() not in {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl"}:
         return 0.0
 
     adaptive = _native_mtp_env_flag(
@@ -5596,6 +5597,11 @@ _NATIVE_MTP_D1_UNFENCED_MODEL_TYPES = frozenset(
         "qwen4_exp",
         "qwen4_exp_text",
         "qwen4_exp_vl",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_moe_vl",
+        "nemotron_h",
+        "nemotron_h_v2",
     }
 )
 
@@ -6859,6 +6865,10 @@ _NATIVE_MTP_CYCLE_TRACE = os.environ.get("VMLX_NATIVE_MTP_CYCLE_TRACE", "").stri
 _NATIVE_MTP_MEASURED_COLD_START_TYPES = frozenset(
     {
         "qwen4_exp",
+        "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "qwen4_moe_vl",
         "nemotron_h",
         "nemotron_h_v2",
         "qwen3_5",
@@ -8355,16 +8365,41 @@ class MLLMBatch:
             from mlx_lm.models.cache import CacheList as _CacheList
         except ImportError:
             _CacheList = None
+        batch_len = len(getattr(self, "requests", ()) or ())
+        def _maybe_contiguous_extracted(layer_obj: Any, src_obj: Any) -> Any:
+            if layer_obj is None:
+                return None
+            # Never assign to read-only @property .keys/.values (Fp8KVCache, RotatingFp8KVCache, TurboQuant).
+            if getattr(layer_obj, "is_fp8_kv", False):
+                if batch_len > 1 and getattr(layer_obj, "k_u8", None) is not None:
+                    layer_obj.k_u8 = mx.contiguous(layer_obj.k_u8)
+                    layer_obj.k_scales = mx.contiguous(layer_obj.k_scales)
+                    layer_obj.v_u8 = mx.contiguous(layer_obj.v_u8)
+                    layer_obj.v_scales = mx.contiguous(layer_obj.v_scales)
+                return layer_obj
+            if (
+                hasattr(layer_obj, "keys")
+                and layer_obj.keys is not None
+                and not isinstance(getattr(type(layer_obj), "keys", None), property)
+            ):
+                # Skip redundant copy when B == 1 and extracted shape matches source (zero-copy single-request exit).
+                src_k = getattr(src_obj, "keys", None)
+                if (
+                    batch_len > 1
+                    or src_k is None
+                    or getattr(src_k, "shape", None) != getattr(layer_obj.keys, "shape", None)
+                ):
+                    layer_obj.keys = mx.contiguous(layer_obj.keys)
+                    layer_obj.values = mx.contiguous(layer_obj.values)
+            return layer_obj
+
         for c in self.cache:
             if _CacheList is not None and isinstance(c, _CacheList):
                 # CacheList (MoE models): extract from each sub-cache
                 sub_extracted = []
                 for sc in c.caches:
                     if hasattr(sc, "extract"):
-                        layer = sc.extract(idx)
-                        if hasattr(layer, "keys") and layer.keys is not None:
-                            layer.keys = mx.contiguous(layer.keys)
-                            layer.values = mx.contiguous(layer.values)
+                        layer = _maybe_contiguous_extracted(sc.extract(idx), sc)
                         sub_extracted.append(layer)
                     elif idx == 0:
                         sub_extracted.append(sc)
@@ -8372,15 +8407,8 @@ class MLLMBatch:
                         sub_extracted.append(None)
                 extracted.append(_CacheList(*sub_extracted))
             elif hasattr(c, "extract"):
-                # Batched cache (BatchKVCache, BatchMambaCache) — extract single request
-                layer = c.extract(idx)
-                # Make extracted keys/values contiguous: BatchKVCache.extract()
-                # returns sliced views that reference the full batch tensor.
-                # Without contiguous(), the full batch tensor stays alive in memory
-                # even after the batch is freed.
-                if hasattr(layer, "keys") and layer.keys is not None:
-                    layer.keys = mx.contiguous(layer.keys)
-                    layer.values = mx.contiguous(layer.values)
+                # Batched cache (BatchKVCache, BatchMambaCache, BatchFp8KVCache) — extract single request
+                layer = _maybe_contiguous_extracted(c.extract(idx), c)
                 extracted.append(layer)
             elif idx == 0:
                 # Unbatched cache (KVCache, ArraysCache) from single-request path —
@@ -8634,8 +8662,12 @@ def _ensure_batch_cache(cache: List[Any]) -> List[Any]:
             converted.append(c)
         elif isinstance(c, MiniMaxM3SparseCache):
             converted.append(BatchMiniMaxM3SparseCache.merge([c]))
-        elif type(c).__name__ == "BatchFp8KVCache":
+        elif type(c).__name__ in ("BatchFp8KVCache", "BatchRotatingFp8KVCache"):
             converted.append(c)
+        elif type(c).__name__ == "RotatingFp8KVCache":
+            from .cache.fp8_kv_cache import BatchRotatingFp8KVCache
+
+            converted.append(BatchRotatingFp8KVCache.merge([c]))
         elif type(c).__name__ == "Fp8KVCache":
             from .cache.fp8_kv_cache import BatchFp8KVCache
 
@@ -8707,21 +8739,44 @@ class _BatchOffsetSafeCache:
     keep original KVCache objects (which already have int offsets).
     """
 
-    __slots__ = ("_inner",)
+    __slots__ = ("_inner", "_cached_off_id", "_cached_off_val")
 
     def __init__(self, inner):
         object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_cached_off_id", 0)
+        object.__setattr__(self, "_cached_off_val", 0)
 
     @property
     def offset(self):
         raw = self._inner.offset
         if isinstance(raw, mx.array):
-            return (raw if raw.ndim == 0 else raw.max()).item()
+            rid = id(raw)
+            if object.__getattribute__(self, "_cached_off_id") == rid:
+                return object.__getattribute__(self, "_cached_off_val")
+            val = (raw if raw.ndim == 0 else raw.max()).item()
+            object.__setattr__(self, "_cached_off_id", rid)
+            object.__setattr__(self, "_cached_off_val", val)
+            return val
         return raw
 
     @offset.setter
     def offset(self, value):
         self._inner.offset = value
+        object.__setattr__(self, "_cached_off_id", 0)
+
+    def update_and_fetch(self, keys, values):
+        # Host-track max offset across decode steps so reading .offset on every layer
+        # never triggers a per-layer .max().item() GPU sync during multi-batch decode.
+        cached_id = object.__getattribute__(self, "_cached_off_id")
+        cached_val = object.__getattribute__(self, "_cached_off_val")
+        prev_raw = self._inner.offset
+        out = self._inner.update_and_fetch(keys, values)
+        if cached_id and isinstance(prev_raw, mx.array) and id(prev_raw) == cached_id:
+            new_raw = self._inner.offset
+            if isinstance(new_raw, mx.array):
+                object.__setattr__(self, "_cached_off_id", id(new_raw))
+                object.__setattr__(self, "_cached_off_val", cached_val + int(keys.shape[-2]))
+        return out
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -11002,7 +11057,7 @@ class MLLMBatchGenerator:
         # after the forbidden region when it fits under N-1, else before it,
         # else none.
         family = str(getattr(self, "_model_type", "") or "").lower()
-        if family in {"qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7"}:
+        if family in {"qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "minicpmv4_7"}:
             span = self._media_placeholder_span(token_ids)
         else:
             span = None
@@ -11020,12 +11075,12 @@ class MLLMBatchGenerator:
             # qwen3_5/qwen3_5_moe only. Do not repair a short KV-only hit at
             # the expense of the after-media checkpoint the next tool step
             # can actually restore.
-            if family == "qwen4_exp" and cand <= run[0]:
+            if family in {"qwen4_exp", "qwen4_moe"} and cand <= run[0]:
                 return False, run
             return (cand >= run[1] or cand <= run[0]), run
 
         def _pre_media(run: tuple[int, int]) -> int:
-            if family == "qwen4_exp":
+            if family in {"qwen4_exp", "qwen4_moe"}:
                 return 0
             before = self._ssm_block_aligned_boundary(run[0])
             if before <= 0 and block_size > 0:
@@ -11054,7 +11109,7 @@ class MLLMBatchGenerator:
                     terminal,
                 )
                 return required
-            if family == "qwen4_exp" and run is not None:
+            if family in {"qwen4_exp", "qwen4_moe"} and run is not None:
                 logger.info(
                     "MLLM media prefix cache: learned boundary %d for %s "
                     "leaves media in the tail; Flash-Next cannot restore that "
@@ -11500,7 +11555,7 @@ class MLLMBatchGenerator:
         # + 1 image = 12 s TTFT, cached 0). The conditioned-tail runner still
         # validates ids/embeddings/positions and falls back to a full prefill.
         return str(getattr(self, "_model_type", "") or "").lower() in {
-            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "minicpmv4_7", "bailing_moe_v3_vl",
+            "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "minicpmv4_7", "bailing_moe_v3_vl",
         }
 
     def _decline_unsupported_hybrid_media_tail(
@@ -12957,23 +13012,33 @@ class MLLMBatchGenerator:
                 )
 
                 _presized_kv_slots: List[Any] = []
+                _reserved_sparse_slots = 0
                 if _KV_PRESIZE_SPAN and seq_len > 0:
+                    _reserve_rows = int(seq_len + _DECODE_PRESIZE_HEADROOM)
                     for _slot in (cache or []):
+                        if callable(getattr(_slot, "reserve", None)):
+                            try:
+                                _slot.reserve(_reserve_rows)
+                                _reserved_sparse_slots += 1
+                            except Exception:  # noqa: BLE001
+                                pass
+                            continue
                         if type(_slot).__name__ != "KVCache":
                             continue
                         if "step" in getattr(_slot, "__dict__", {}):
                             continue  # already instance-scoped; leave it alone
                         try:
-                            _slot.step = int(seq_len + _DECODE_PRESIZE_HEADROOM)
+                            _slot.step = _reserve_rows
                             _presized_kv_slots.append(_slot)
                         except Exception:  # noqa: BLE001
                             pass
-                    if _presized_kv_slots:
+                    if _presized_kv_slots or _reserved_sparse_slots:
                         logger.info(
-                            "Pre-sized %d KV slots to the full %d-token span "
+                            "Pre-sized %d KV slots and reserved %d sparse KV slots to the full %d-token span "
                             "+%d decode headroom (avoids a full K/V realloc "
                             "per chunk AND at decode start).",
                             len(_presized_kv_slots),
+                            _reserved_sparse_slots,
                             seq_len,
                             _DECODE_PRESIZE_HEADROOM,
                         )
@@ -13165,7 +13230,23 @@ class MLLMBatchGenerator:
                             chunk,
                             _lm_kwargs_for(processed, processed + chunk_size),
                         )
+                        # Overlap chunk k+1 SSD PLE read with chunk k GPU execution!
+                        _ple_prefetch_fn = getattr(lm, "prefetch_next_ple_chunk", None)
+                        _next_start = processed + chunk_size
+                        if callable(_ple_prefetch_fn) and _next_start < seq_len - 1:
+                            _next_len = min(_chunk_ceiling, seq_len - 1 - _next_start)
+                            if _adaptive_chunk_active:
+                                _next_len = min(_next_len, max(1, _adaptive_chunk_cap))
+                            if _next_len > 0:
+                                _prev_lo = max(0, _next_start - 16)
+                                _ple_prefetch_fn(
+                                    input_ids[:, _next_start : _next_start + _next_len],
+                                    input_ids[:, _prev_lo : _next_start],
+                                )
                     except Exception as chunk_err:
+                        _clear_ple = getattr(lm, "clear_next_ple_chunk", None)
+                        if callable(_clear_ple):
+                            _clear_ple()
                         # Log cache state at failure point for diagnosis
                         _cache_diag = []
                         for ci, cc in enumerate(cache[:6]):
@@ -13821,9 +13902,10 @@ class MLLMBatchGenerator:
                         processed = 0
                         for capture_boundary in ssm_boundaries:
                             if capture_boundary > processed:
-                                lm(
+                                _call_lm_prefix_without_logits(
+                                    lm,
                                     input_ids[:, processed:capture_boundary],
-                                    **_lm_kwargs_for(processed, capture_boundary),
+                                    _lm_kwargs_for(processed, capture_boundary),
                                 )
                                 processed = capture_boundary
                             self._maybe_capture_clean_ssm_boundary(
@@ -18055,8 +18137,14 @@ class MLLMBatchGenerator:
             logits_processors.extend(make_logits_processors(repetition_penalty=rep_penalty))
 
         from .utils.token_logits_processors import (
+            TailTokenView,
             make_openai_token_penalty_processor,
         )
+
+        # Tag mlx_lm repetition_penalty processors so they only receive their 64-token tail window.
+        for _rp in logits_processors:
+            if getattr(_rp, "__name__", "") == "repetition_penalty_processor":
+                _rp._vmlx_tail_window = 64  # type: ignore[attr-defined]
 
         openai_processor = make_openai_token_penalty_processor(
             logit_bias=getattr(request, "logit_bias", None),
@@ -18077,19 +18165,26 @@ class MLLMBatchGenerator:
                 )
 
             base_accepts_logits = _native_mtp_sampler_accepts_logits(base_sampler)
+            _all_fast = all(
+                getattr(p, "_vmlx_accepts_token_view", False) or getattr(p, "_vmlx_tail_window", 0) > 0
+                for p in logits_processors
+            )
 
             def sampler_with_processors(logits, _req=request, _prompt_list=prompt_list):
-                # Build full token sequence (prompt + generated) so penalty
-                # applies to already-generated tokens, not just the prompt,
-                # and MiMo can distinguish first-token EOS from natural stop.
-                # Productive AR samples the next token before emitting the
-                # token just consumed by the model. Include that pending input
-                # exactly once, even when it equals the previous output token.
-                pending_tokens = list(getattr(_req, "_sampler_pending_token_ids", ()))
-                all_tokens = mx.array(_prompt_list + _req.output_tokens + pending_tokens)
+                # Build zero-copy view over (prompt + generated + pending) so 128K-1M
+                # contexts never concatenate/copy a 1M Python list or mx.array per token.
+                pending_tokens = tuple(getattr(_req, "_sampler_pending_token_ids", ()))
+                view = TailTokenView(_prompt_list, _req.output_tokens, pending_tokens)
+                all_tokens = None if _all_fast else mx.array(_prompt_list + _req.output_tokens + list(pending_tokens))
                 processed = logits
                 for proc in logits_processors:
-                    processed = proc(all_tokens, processed)
+                    if getattr(proc, "_vmlx_accepts_token_view", False):
+                        processed = proc(view, processed)
+                    elif getattr(proc, "_vmlx_tail_window", 0) > 0:
+                        tail_ids = view.tail(int(proc._vmlx_tail_window))
+                        processed = proc(mx.array(tail_ids, dtype=mx.int32) if tail_ids else mx.array([], dtype=mx.int32), processed)
+                    else:
+                        processed = proc(all_tokens, processed)
                 # Logits processors follow mlx-lm's contract: they transform
                 # raw logits before the one log-softmax consumed by generic
                 # stochastic samplers.  Compact/greedy samplers intentionally
@@ -18612,6 +18707,9 @@ class MLLMBatchGenerator:
         model_type = str(getattr(self, "_model_type", "") or "").lower()
         if model_type not in {
             "qwen4_exp",
+            "qwen4_moe",
+            "qwen4_moe_text",
+            "qwen4_moe_vl",
             "qwen3_5",
             "qwen3_5_text",
             "qwen3_5_vl",
@@ -19191,13 +19289,13 @@ class MLLMBatchGenerator:
             raise RuntimeError(
                 "native MTP terminal boundary lacks a restorable verify snapshot"
             )
-        if not _native_mtp_restore_replay_cache(cache, snapshot, n_inputs):
-            raise RuntimeError("native MTP terminal boundary cache rejected rollback")
         visible_drafts = [
             mx.array([int(token)], dtype=mx.uint32)
             for token, source in state.terminal_emitted
             if source in ("draft", "copy")
         ]
+        if not _native_mtp_restore_replay_cache(cache, snapshot, n_inputs):
+            raise RuntimeError("native MTP terminal boundary cache rejected rollback")
         confirmed_tokens = [base_token] + visible_drafts
         state.stats.replay_main_forwards += 1
         self._replay_native_mtp_confirmed_tokens(
@@ -19513,7 +19611,18 @@ class MLLMBatchGenerator:
             return
         raw_off = getattr(first_kv, "offset", None)
         if hasattr(raw_off, "tolist"):
-            off_list = raw_off.tolist()
+            # Cache host offset list by array object id so multi-batch B requests
+            # perform at most 1 GPU sync per step instead of B redundant syncs.
+            _cid = id(raw_off)
+            if getattr(first_kv, "_vmlx_cached_off_list_id", None) == _cid:
+                off_list = first_kv._vmlx_cached_off_list
+            else:
+                off_list = raw_off.tolist()
+                try:
+                    first_kv._vmlx_cached_off_list_id = _cid
+                    first_kv._vmlx_cached_off_list = off_list
+                except Exception:
+                    pass
             post_verify_off = int(
                 off_list[batch_index] if isinstance(off_list, list) else off_list
             )
@@ -19613,6 +19722,7 @@ class MLLMBatchGenerator:
             from copy import deepcopy
             from mlx_lm.models.cache import KVCache
 
+            _already_independent = len(batch.requests) > 1
             kv_set = set(getattr(self, "_hybrid_kv_positions", None) or [])
             cloned_layers: List[Any] = []
             to_eval: List[Any] = []
@@ -19621,16 +19731,24 @@ class MLLMBatchGenerator:
                     off = int(getattr(layer, "offset", 0) or 0)
                     kv_copy = KVCache()
                     if layer.keys is not None and layer.values is not None and off > 0:
-                        kv_copy.keys = mx.contiguous(layer.keys[..., :off, :])
-                        kv_copy.values = mx.contiguous(layer.values[..., :off, :])
+                        if _already_independent and int(layer.keys.shape[2]) == off:
+                            # extract_cache already materialized an independent contiguous slice
+                            kv_copy.keys = layer.keys
+                            kv_copy.values = layer.values
+                        else:
+                            kv_copy.keys = mx.contiguous(layer.keys[..., :off, :])
+                            kv_copy.values = mx.contiguous(layer.values[..., :off, :])
                         kv_copy.offset = off
                         to_eval.extend((kv_copy.keys, kv_copy.values))
                     cloned_layers.append(kv_copy)
+                elif getattr(layer, "is_fp8_kv", False):
+                    cloned_layers.append(layer.clone_full() if hasattr(layer, "clone_full") else deepcopy(layer))
                 elif idx_l not in kv_set and hasattr(layer, "cache") and isinstance(layer.cache, list):
-                    c_copy = deepcopy(layer)
+                    from copy import copy as _shallow_copy
+                    c_copy = _shallow_copy(layer)
                     c_copy.cache = [
                         mx.contiguous(a) if a is not None else None
-                        for a in c_copy.cache
+                        for a in layer.cache
                     ]
                     for a in c_copy.cache:
                         if a is not None:
@@ -19897,7 +20015,7 @@ class MLLMBatchGenerator:
 
         if (
             not parked_priming_enabled()
-            or getattr(self, "_model_type", None) != "qwen4_exp"
+            or str(getattr(self, "_model_type", "") or "").lower() not in {"qwen4_exp", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl"}
             or not _NATIVE_MTP_ALIGNED_HEAD_CACHE
             or not _native_mtp_reentry_enabled()
             or not state.mtp_cache
@@ -20184,16 +20302,26 @@ class MLLMBatchGenerator:
         # full-vocab logsoftmax every decode token on the default fast path.
         batch = self.active_batch
         if batch and len(batch.requests) == logits.shape[0]:
-            try:
-                current_input_tokens = input_tokens[:, -1].tolist()
-            except Exception:
-                current_input_tokens = []
-            for req, token_id in zip(batch.requests, current_input_tokens):
+            # Only read back input_tokens[:, -1].tolist() before sampling when at least one
+            # request uses penalties/processors that inspect _sampler_pending_token_ids;
+            # otherwise avoid forcing a synchronous GPU stall that breaks 1-step async_eval overlap!
+            _needs_pending_tok = any(
+                (getattr(r, "repetition_penalty", 1.0) not in (None, 1.0))
+                or (getattr(r, "presence_penalty", 0.0) not in (None, 0.0))
+                or (getattr(r, "frequency_penalty", 0.0) not in (None, 0.0))
+                for r in batch.requests
+            )
+            if _needs_pending_tok:
                 try:
-                    req._sampler_current_input_token = int(token_id)
-                    req._sampler_pending_token_ids = (int(token_id),)
+                    current_input_tokens = input_tokens[:, -1].tolist()
                 except Exception:
-                    pass
+                    current_input_tokens = []
+                for req, token_id in zip(batch.requests, current_input_tokens):
+                    try:
+                        req._sampler_current_input_token = int(token_id)
+                        req._sampler_pending_token_ids = (int(token_id),)
+                    except Exception:
+                        pass
             try:
                 if _batch_shares_sampler_params(batch.requests):
                     shared_sampler = self._make_request_sampler(batch.requests[0])
@@ -20322,11 +20450,26 @@ class MLLMBatchGenerator:
                 self.unprocessed_requests = self.unprocessed_requests[len(requests):]
 
                 if new_batch is not None:
-                    # Convert existing batch cache from raw KVCache to BatchKVCache
-                    # if it was a single-request batch (Qwen3.5 offset optimization).
-                    from mlx_lm.models.cache import BatchKVCache, KVCache
+                    # Convert existing batch cache from unbatched caches (KVCache,
+                    # Fp8KVCache, RotatingFp8KVCache, ArraysCache, MiniMaxM3SparseCache)
+                    # to batch-aware caches before extend() when B grows 1 -> 2+.
+                    from mlx_lm.models.cache import ArraysCache, BatchKVCache
                     needs_convert = any(
-                        _is_kv_like(c) and not isinstance(c, BatchKVCache)
+                        (
+                            (_is_kv_like(c) and not isinstance(c, BatchKVCache))
+                            or (
+                                getattr(c, "is_fp8_kv", False)
+                                and not getattr(c, "_is_batched", False)
+                            )
+                            or (
+                                isinstance(c, ArraysCache)
+                                and not hasattr(c, "extend")
+                            )
+                            or (
+                                hasattr(c, "update_index")
+                                and not hasattr(c, "extend")
+                            )
+                        )
                         for c in batch.cache
                     )
                     if needs_convert:
@@ -21061,7 +21204,8 @@ class MLLMBatchGenerator:
                     return None
                 position_request = copy(req)
                 if str(getattr(self, "_model_type", "")) not in {
-                    "qwen4_exp", "qwen4_exp_text", "qwen3_5", "qwen3_5_text",
+                    "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl",
+                    "qwen3_5", "qwen3_5_text",
                     "qwen3_5_moe", "qwen3_5_moe_text",
                     "minicpmv4_7",
                 } or not self._mrope_tail_position_ids(

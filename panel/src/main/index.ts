@@ -22,6 +22,7 @@ import { registerCodingToolHandlers } from './ipc/coding-tools'
 import { registerDistributedHandlers } from './ipc/distributed'
 import { sessionManager } from './sessions'
 import { apiGateway } from './api-gateway'
+import { GATEWAY_SINGLE_MODEL_MODE_KEY, isGatewaySettingEnabled } from '../shared/gatewaySettingsKeys'
 import { buildContentSecurityPolicy } from './csp'
 import {
   installTrustedIpcGuard,
@@ -97,6 +98,32 @@ function broadcastGatewaySingleModelMode(): void {
       })
     }
   } catch (_) {}
+}
+
+function broadcastGatewayStatus(): void {
+  try {
+    const win = mainWindow
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('gateway:statusChanged', gatewayStatusPayload())
+    }
+  } catch (_) {}
+}
+
+let gatewayEventsBound = false
+function bindGatewayEvents(): void {
+  if (gatewayEventsBound) return
+  gatewayEventsBound = true
+  apiGateway.on('singleModelModeChanged', () => {
+    broadcastGatewaySingleModelMode()
+    broadcastGatewayStatus()
+    try { rebuildTrayMenu(processManager, () => mainWindow) } catch {}
+  })
+  apiGateway.on('started', () => {
+    broadcastGatewayStatus()
+  })
+  apiGateway.on('stopped', () => {
+    broadcastGatewayStatus()
+  })
 }
 
 function isExpectedClientDisconnectError(error: unknown): boolean {
@@ -328,6 +355,10 @@ function createWindow(): void {
       return db.hasSetting(key)
     })
     ipcMain.handle('settings:set', (_e, key: string, value: string) => {
+      if (key === GATEWAY_SINGLE_MODEL_MODE_KEY) {
+        apiGateway.setSingleModelMode(isGatewaySettingEnabled(value))
+        return { success: true }
+      }
       db.setSetting(key, value)
       return { success: true }
     })
@@ -359,10 +390,10 @@ function createWindow(): void {
     })
     ipcMain.handle('gateway:setSingleModelMode', async (_e, enabled: boolean) => {
       apiGateway.setSingleModelMode(!!enabled)
-      broadcastGatewaySingleModelMode()
-      try { rebuildTrayMenu(processManager, () => mainWindow) } catch {}
       return gatewayStatusPayload()
     })
+
+    bindGatewayEvents()
 
     // Prompt templates
     ipcMain.handle('templates:list', () => db.getPromptTemplates())

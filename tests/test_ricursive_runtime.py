@@ -120,7 +120,11 @@ def test_rollback_recent_keeps_the_window(n, rows, drop):
 def test_draft_context_window_bounds_full_layers(monkeypatch):
     from mlx_lm.models.cache import KVCache, RotatingKVCache
 
-    from vmlx_engine.dflash2_loader import DRAFT_CONTEXT_WINDOWS, apply_draft_context_window
+    from vmlx_engine.dflash2_loader import (
+        DEFAULT_FULL_ATTN_DRAFT_WINDOW,
+        DRAFT_CONTEXT_WINDOWS,
+        apply_draft_context_window,
+    )
 
     def draft(types_):
         d = types.SimpleNamespace(config=types.SimpleNamespace(layer_types=types_, sliding_window=4096))
@@ -133,11 +137,11 @@ def test_draft_context_window_bounds_full_layers(monkeypatch):
     caches = mixed.make_cache()
     assert [c.max_size for c in caches] == [4095] * 4 + [16383]
     assert mixed._vmlx_context_window == 16384
-    # All-sliding drafters and unknown families are untouched.
+    # All-sliding drafters are untouched; other families with full-attention layers get the bounded default.
     sliding = draft(("sliding_attention",) * 5)
     assert apply_draft_context_window(sliding, "ricursive") is None and not hasattr(sliding, "_vmlx_context_window")
     other = draft(("sliding_attention",) * 4 + ("full_attention",))
-    assert apply_draft_context_window(other, "qwen3_5") is None
+    assert apply_draft_context_window(other, "qwen3_5") == DEFAULT_FULL_ATTN_DRAFT_WINDOW == 4096
     # The env override; 0 restores the unbounded drafter; a window is never below the sliding window.
     monkeypatch.setenv("VMLX_DFLASH2_DRAFT_WINDOW", "0")
     assert apply_draft_context_window(draft(("sliding_attention", "full_attention")), "ricursive") is None

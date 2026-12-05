@@ -2130,26 +2130,28 @@ def ernie_mxfp8_multi_gemv(
         return None
     min_t = int(os.environ.get("VMLX_ERNIE_FAST_MXFP8_MIN_T", "1"))
     if grouped:
-        # x: (B, G, T, K) with B == 1; weight: (G, N, K//4); scales: (G, N, K//32)
-        if x.ndim != 4 or x.shape[0] != 1 or weight.ndim != 3:
+        # x: (B, G, T, K); weight: (G, N, K//4); scales: (G, N, K//32)
+        if x.ndim != 4 or weight.ndim != 3:
             return None
-        G, T = int(x.shape[1]), int(x.shape[2])
+        B, G, T_seq = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        T = B * T_seq
         N = int(weight.shape[1])
-        if not (min_t <= T <= 8):
+        if not (min_t <= T <= 16):
             return None
-        x3 = x.reshape(G, T, K)
-        out_shape = (1, G, T, N)
+        x3 = x.reshape(G, T, K) if B == 1 else x.transpose(1, 0, 2, 3).reshape(G, T, K)
+        out_shape = (B, G, T_seq, N)
     else:
         lead = x.shape[:-1]
         T = int(x.size) // K
         N = int(weight.shape[0])
-        if not (min_t <= T <= 8):
+        if not (min_t <= T <= 16):
             return None
         G = 1
         x3 = x.reshape(1, T, K)
         out_shape = (*lead, N)
 
-    rps = 2 if (G * N) >= 4096 else 1
+    # Keep accumulator register footprint <= 16 floats/lane (RPS=1 for T=9..16, RPS=2 for T<=8).
+    rps = 2 if (T <= 8 and (G * N) >= 4096) else 1
     dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
     n_tg = (N + 4 * rps - 1) // (4 * rps)
     y = _mxfp8_multi_gemv_kernel(T, rps, K, N, dn, dn)(
@@ -2167,6 +2169,8 @@ def ernie_mxfp8_multi_gemv(
         output_shapes=[(G, T, N)],
         output_dtypes=[x.dtype],
     )[0]
+    if grouped and B > 1:
+        return y.reshape(G, B, T_seq, N).transpose(1, 0, 2, 3)
     return y.reshape(out_shape)
 
 

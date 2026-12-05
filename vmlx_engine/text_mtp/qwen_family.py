@@ -277,29 +277,179 @@ def _hook_linear_attention(qwen3_5: Any) -> None:
         if mask is not None:
             qkv = mx.where(mask[..., None], qkv, 0)
 
+        from vmlx_engine.metal.qwen4_gdn_verify_window import (
+            gdn_fused_step,
+            gdn_fused_step_eligible,
+            gdn_fused_step_requested,
+            gdn_verify_window,
+            gdn_verify_window_eligible,
+            gdn_verify_window_requested,
+        )
+
+        _norm_w = getattr(self.norm, "weight", None)
+        _norm_eps = getattr(self.norm, "eps", 1e-6)
+        _lengths = getattr(cache, "lengths", None) if cache is not None else None
+        if (
+            n_confirmed == 0
+            and gdn_sink is None
+            and mask is None
+            and _lengths is None
+            and _norm_w is not None
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and gdn_fused_step_requested("qwen35")
+            and gdn_fused_step_eligible(
+                qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_dim=self.head_k_dim,
+                conv_taps=self.conv_kernel_size,
+                emit_snapshots=False,
+            )
+        ):
+            out_flat, conv_last, ssm_last = gdn_fused_step(
+                qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                output_gate="silu",
+            )
+            if cache is not None:
+                cache[0] = conv_last
+                cache[1] = ssm_last
+                cache.advance(S)
+            out = self.out_proj(out_flat)
+            if self.sharding_group is not None:
+                out = mx.distributed.all_sum(out, group=self.sharding_group)
+            return out
+
+        if (
+            n_confirmed == 1
+            and S > 1
+            and gdn_sink is None
+            and mask is None
+            and cache is not None
+            and _lengths is None
+            and _norm_w is not None
+            and not self.training
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and gdn_verify_window_requested()
+            and gdn_fused_step_requested("qwen35")
+            and gdn_verify_window_eligible(
+                qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+            )
+        ):
+            out_flat, conv_last, ssm_last, state_prefixes, conv_prefixes = gdn_verify_window(
+                qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                _norm_w,
+                _norm_eps,
+                threadgroup_y=16,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                output_gate="silu",
+            )
+            conv_c, ssm_c = conv_prefixes[:, 0], state_prefixes[:, 0]
+            cache.rollback_state = (conv_c, ssm_c)
+
+            def snap_rebuild(
+                accepted,
+                _convs=conv_prefixes,
+                _states=state_prefixes,
+                _conv_final=conv_last,
+                _state_final=ssm_last,
+                _steps=S,
+            ):
+                if accepted == _steps - 1:
+                    return _conv_final, _state_final
+                return _convs[:, accepted], _states[:, accepted]
+
+            remember_partial_rollback(cache, S - 1, snap_rebuild)
+            cache[0] = conv_last
+            cache[1] = ssm_last
+            cache.advance(S)
+            out = self.out_proj(out_flat)
+            if self.sharding_group is not None:
+                out = mx.distributed.all_sum(out, group=self.sharding_group)
+            return out
+
         def rows_of(x, lo, hi=None):
             if x is None or (lo == 0 and hi is None):
                 return x
             return x[:, lo:hi]
 
         def sink(lo, hi, conv_in_state, ssm_in_state):
-            # Hand the unfused per-chunk inputs to a prefill capture consumer.
+            # Hand the unfused per-chunk inputs to a prefill capture consumer
+            # AND reuse the already-computed conv+qknorm outputs instead of running twice.
             if gdn_sink is None:
-                return
+                return None
             chunk = rows_of(qkv, lo, hi)
             conv_in, conv_out = conv_window(self, chunk, conv_in_state)
+            keep = self.conv_kernel_size - 1
+            next_conv = mx.contiguous(conv_in[:, -keep:])
             q, k, v = split_heads(self, conv_out, chunk.shape[1])
+            a_sub = rows_of(a, lo, hi)
+            b_sub = rows_of(b, lo, hi)
+            m_sub = rows_of(mask, lo, hi)
             gdn_sink.append((
-                q, k, v, rows_of(a, lo, hi), rows_of(b, lo, hi), self.A_log, self.dt_bias,
-                ssm_in_state, rows_of(mask, lo, hi), conv_in, self.conv_kernel_size,
+                q, k, v, a_sub, b_sub, self.A_log, self.dt_bias,
+                ssm_in_state, m_sub, conv_in, self.conv_kernel_size,
             ))
+            out_s, next_ssm = gated_delta_update(
+                q, k, v, a_sub, b_sub, self.A_log, self.dt_bias, ssm_in_state, m_sub,
+                use_kernel=not self.training,
+            )
+            return out_s, next_conv, next_ssm
 
         n = n_confirmed
         if 0 < n < S:
-            sink(0, n, conv_state, ssm_state)
-            out_c, conv_c, ssm_c = self.recurrent_step(
-                qkv[:, :n], a[:, :n], b[:, :n], conv_state, ssm_state, rows_of(mask, 0, n)
-            )
+            _sc = sink(0, n, conv_state, ssm_state)
+            if _sc is not None:
+                out_c, conv_c, ssm_c = _sc
+            else:
+                out_c, conv_c, ssm_c = self.recurrent_step(
+                    qkv[:, :n], a[:, :n], b[:, :n], conv_state, ssm_state, rows_of(mask, 0, n)
+                )
             if cache is not None:
                 cache.rollback_state = (conv_c, ssm_c)
 
@@ -316,17 +466,25 @@ def _hook_linear_attention(qwen3_5: Any) -> None:
                     return conv_r, ssm_r
 
                 remember_partial_rollback(cache, S - n, rebuild)
-            sink(n, None, conv_c, ssm_c)
-            out_d, conv_last, ssm_last = self.recurrent_step(
-                qkv[:, n:], a[:, n:], b[:, n:], conv_c, ssm_c, rows_of(mask, n)
-            )
+            _sd = sink(n, None, conv_c, ssm_c)
+            if _sd is not None:
+                out_d, conv_last, ssm_last = _sd
+            else:
+                out_d, conv_last, ssm_last = self.recurrent_step(
+                    qkv[:, n:], a[:, n:], b[:, n:], conv_c, ssm_c, rows_of(mask, n)
+                )
             out = mx.concatenate([out_c, out_d], axis=1)
         else:
-            lengths = cache.lengths if cache is not None else None
-            sink(0, None, conv_state, ssm_state)
-            out, conv_last, ssm_last = self.recurrent_step(
-                qkv, a, b, conv_state, ssm_state, mask, lengths=lengths
-            )
+            lengths = _lengths
+            _sa = sink(0, None, conv_state, ssm_state) if lengths is None else None
+            if _sa is not None:
+                out, conv_last, ssm_last = _sa
+            else:
+                if lengths is not None:
+                    sink(0, None, conv_state, ssm_state)
+                out, conv_last, ssm_last = self.recurrent_step(
+                    qkv, a, b, conv_state, ssm_state, mask, lengths=lengths
+                )
 
         if cache is not None:
             cache[0] = conv_last

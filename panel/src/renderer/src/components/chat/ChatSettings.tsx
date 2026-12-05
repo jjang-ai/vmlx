@@ -6,7 +6,7 @@ import { useTranslation } from '../../i18n'
 import { buildChatSettingsCompatibilityWarnings } from './chatSettingsCompatibility'
 import { buildChatSettingsResetOverrides } from '../../../../shared/chatSettingsResetPolicy'
 import { remoteServerBaseUrl } from '../../../../shared/remoteApiUrl'
-import { REASONING_EFFORT_LEVELS } from '../../../../shared/reasoningEffortPolicy'
+import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '../../../../shared/reasoningEffortPolicy'
 import {
   loadChatSettingsCompatibility,
   loadChatSettingsHydration,
@@ -62,7 +62,7 @@ interface ChatOverrides {
   workingDirectory?: string
   thinkingMode?: 'adaptive'
   enableThinking?: boolean
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  reasoningEffort?: ReasoningEffort
   hideToolStatus?: boolean
   webSearchEnabled?: boolean
   braveSearchEnabled?: boolean
@@ -126,8 +126,8 @@ export function ChatSettings({ chatId, session, reasoningParser, onClose, onOver
   const [detectedSupportsThinking, setDetectedSupportsThinking] = useState<boolean | undefined>(undefined)
   const [detectedSupportsAdaptiveThinking, setDetectedSupportsAdaptiveThinking] = useState<boolean | undefined>(undefined)
   const [detectedSupportsInstructMode, setDetectedSupportsInstructMode] = useState<boolean | undefined>(undefined)
-  const [detectedReasoningEfforts, setDetectedReasoningEfforts] = useState<Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'> | undefined>(undefined)
-  const [detectedDefaultReasoningEffort, setDetectedDefaultReasoningEffort] = useState<'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined>(undefined)
+  const [detectedReasoningEfforts, setDetectedReasoningEfforts] = useState<Array<ReasoningEffort> | undefined>(undefined)
+  const [detectedDefaultReasoningEffort, setDetectedDefaultReasoningEffort] = useState<ReasoningEffort | undefined>(undefined)
   const [thinkingBudgetSupported, setThinkingBudgetSupported] = useState<boolean | undefined>(undefined)
   const [supportsThinkingBudget, setSupportsThinkingBudget] = useState<boolean | undefined>(undefined)
   // Does this family's template actually READ enable_thinking? Distinct from
@@ -145,8 +145,11 @@ export function ChatSettings({ chatId, session, reasoningParser, onClose, onOver
   const hydrationCurrent = hydratedKey === hydrationKey
   const displayedDefaultsState = hydrationCurrent ? defaultsState : 'loading'
   const displayedOverrides = hydrationCurrent ? overrides : {}
-  const selectedMode = displayedOverrides.enableThinking === true ? 'thinking'
-    : displayedOverrides.enableThinking === false ? 'instruct_nothinking' : undefined
+  const selectedMode = displayedOverrides.enableThinking === true
+    ? 'thinking'
+    : displayedOverrides.enableThinking === false
+      ? 'instruct_nothinking'
+      : (detectedSupportsThinking === false ? 'instruct_nothinking' : samplingModes?.thinking ? 'thinking' : undefined)
   const displayedModelDefaults = {
     ...(hydrationCurrent ? modelDefaults : persistedModelDefaults),
     ...(hydrationCurrent && selectedMode ? samplingModes?.[selectedMode] : undefined),
@@ -241,7 +244,7 @@ export function ChatSettings({ chatId, session, reasoningParser, onClose, onOver
     ? 2
     : Math.max(2, displayedRepeatPenalty)
   const thinkingDisabledClass = thinkingSupported ? '' : ' opacity-50 cursor-not-allowed'
-  const selectableReasoningEfforts: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'> =
+  const selectableReasoningEfforts: Array<ReasoningEffort> =
     detectedReasoningEfforts ?? (
       detectedFamily === 'hy3'
         ? ['low', 'high']
@@ -252,7 +255,9 @@ export function ChatSettings({ chatId, session, reasoningParser, onClose, onOver
             : isRemote ? [...REASONING_EFFORT_LEVELS] : []
     )
   const showReasoningEffort = selectableReasoningEfforts.length > 0
-  const reasoningEffortLabel = (effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'): string => {
+  const reasoningEffortLabel = (effort: ReasoningEffort): string => {
+    if (effort === 'none') return 'None'
+    if (effort === 'minimal') return 'Minimal'
     if (effort === 'low') return t('chat.settings.effortLow')
     if (effort === 'medium') return t('chat.settings.effortMedium')
     if (effort === 'high') return t('chat.settings.effortHigh')
@@ -372,11 +377,15 @@ export function ChatSettings({ chatId, session, reasoningParser, onClose, onOver
     setDirty(true)
   }
   // An effort level is independent of the thinking switch: MiniMax-M3.1 renders its <effort> tag under Adaptive as
-  // well as On, so picking a level keeps an explicit Adaptive choice instead of silently turning it into On.
+  // well as On, and families with honorsEnableThinking === false (Muse Glimmer, Step-3.7) must never inject
+  // enableThinking: true. Likewise selecting 'none' (Inkling 2) keeps thinking disabled rather than forcing On.
   const selectReasoningEffort = (reasoningEffort: ChatOverrides['reasoningEffort']) => {
-    setOverrides(prev => prev.thinkingMode === 'adaptive'
-      ? { ...prev, reasoningEffort }
-      : { ...prev, enableThinking: true, reasoningEffort, thinkingMode: undefined })
+    setOverrides(prev => {
+      if (prev.thinkingMode === 'adaptive' || !enableThinkingHonored || reasoningEffort === 'none') {
+        return { ...prev, reasoningEffort }
+      }
+      return { ...prev, enableThinking: true, reasoningEffort, thinkingMode: undefined }
+    })
     setDirty(true)
   }
 
@@ -840,10 +849,13 @@ function statusToneClass(status: string): string {
                 </div>
               )}
             </div>
-            {displayedTemperature != null && (
+            {displayedTemperature != null ? (
               <SliderField
                 label={t('chat.settings.temperature')}
                 value={displayedTemperature}
+                isOverride={displayedOverrides.temperature !== undefined}
+                hasModelDefault={displayedModelDefaults.temperature !== undefined}
+                onReset={() => update('temperature', undefined)}
                 onChange={v => {
                   const sanitized = sanitizeTemperatureOverride(v)
                   if (sanitized != null) update('temperature', sanitized)
@@ -852,6 +864,13 @@ function statusToneClass(status: string): string {
                 exactInput={{ min: 0, max: 2 }}
                 help={t('chat.settings.temperatureHelp')}
               />
+            ) : (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{t('chat.settings.temperature')} {t('chat.settings.engineDefault')}</span>
+                <button type="button" onClick={() => update('temperature', 0.7)} className="text-primary hover:underline">
+                  {t('chat.settings.override')}
+                </button>
+              </div>
             )}
             {/* Adaptive MTP keeps the saved/bundle sampler and verifies
                 sampled requests by rejection sampling. */}
@@ -863,10 +882,13 @@ function statusToneClass(status: string): string {
                 {t('chat.settings.mtpTempActive', { temperature: mtpTemperatureNotice.temperature })}
               </p>
             )}
-            {displayedTopP != null && (
+            {displayedTopP != null ? (
               <SliderField
                 label={t('chat.settings.topP')}
                 value={displayedTopP}
+                isOverride={displayedOverrides.topP !== undefined}
+                hasModelDefault={displayedModelDefaults.topP !== undefined}
+                onReset={() => update('topP', undefined)}
                 onChange={v => {
                   const sanitized = sanitizeTopPOverride(v)
                   if (sanitized != null) update('topP', sanitized)
@@ -875,6 +897,13 @@ function statusToneClass(status: string): string {
                 exactInput={{ min: Number.MIN_VALUE, max: TOP_P_MAX }}
                 help={t('chat.settings.topPHelp')}
               />
+            ) : (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{t('chat.settings.topP')} {t('chat.settings.engineDefault')}</span>
+                <button type="button" onClick={() => update('topP', 1.0)} className="text-primary hover:underline">
+                  {t('chat.settings.override')}
+                </button>
+              </div>
             )}
             <NumberField
               label={t('chat.settings.maxTokens')}
@@ -899,10 +928,13 @@ function statusToneClass(status: string): string {
                 help={t('chat.settings.maxThinkingTokensHelp')}
               />
             )}
-            {displayedTopK != null && (
+            {displayedTopK != null ? (
               <SliderField
                 label={t('chat.settings.topK')}
                 value={displayedTopK}
+                isOverride={displayedOverrides.topK !== undefined}
+                hasModelDefault={displayedModelDefaults.topK !== undefined}
+                onReset={() => update('topK', undefined)}
                 // Zero is an explicit and useful override. Clearing it here made
                 // a bundle top-k default immediately snap back on screen and in
                 // the next request, so users could not actually disable top-k.
@@ -917,11 +949,21 @@ function statusToneClass(status: string): string {
                   ? t('chat.settings.topKOff')
                   : Math.round(value).toString()}
               />
+            ) : (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{t('chat.settings.topK')} {t('chat.settings.engineDefault')}</span>
+                <button type="button" onClick={() => update('topK', 20)} className="text-primary hover:underline">
+                  {t('chat.settings.override')}
+                </button>
+              </div>
             )}
-            {displayedMinP != null && (
+            {displayedMinP != null ? (
               <SliderField
                 label={t('chat.settings.minP')}
                 value={displayedMinP}
+                isOverride={displayedOverrides.minP !== undefined}
+                hasModelDefault={displayedModelDefaults.minP !== undefined}
+                onReset={() => update('minP', undefined)}
                 // Unlike top-k, zero must remain an explicit override: omitting
                 // min_p lets the server restore a non-zero bundle default.
                 onChange={v => {
@@ -932,11 +974,21 @@ function statusToneClass(status: string): string {
                 exactInput={{ min: 0, max: 1 }}
                 help={t('chat.settings.minPHelp')}
               />
+            ) : (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{t('chat.settings.minP')} {t('chat.settings.engineDefault')}</span>
+                <button type="button" onClick={() => update('minP', 0.05)} className="text-primary hover:underline">
+                  {t('chat.settings.override')}
+                </button>
+              </div>
             )}
-            {displayedRepeatPenalty != null && (
+            {displayedRepeatPenalty != null ? (
               <SliderField
                 label={t('chat.settings.repetitionPenalty')}
                 value={displayedRepeatPenalty}
+                isOverride={displayedOverrides.repeatPenalty !== undefined}
+                hasModelDefault={displayedModelDefaults.repeatPenalty !== undefined}
+                onReset={() => update('repeatPenalty', undefined)}
                 // 1.0 is an explicit neutral override, distinct from inheriting a
                 // bundle-declared repetition penalty. Reset clears inheritance.
                 onChange={v => {
@@ -947,10 +999,20 @@ function statusToneClass(status: string): string {
                 exactInput={{ min: Number.MIN_VALUE }}
                 help={t('chat.settings.repetitionPenaltyHelp')}
               />
+            ) : (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{t('chat.settings.repetitionPenalty')} {t('chat.settings.engineDefault')}</span>
+                <button type="button" onClick={() => update('repeatPenalty', 1.05)} className="text-primary hover:underline">
+                  {t('chat.settings.override')}
+                </button>
+              </div>
             )}
             <SliderField
               label={t('chat.settings.frequencyPenalty')}
               value={displayedOverrides.frequencyPenalty ?? displayedModelDefaults.frequencyPenalty ?? 0}
+              isOverride={displayedOverrides.frequencyPenalty !== undefined}
+              hasModelDefault={displayedModelDefaults.frequencyPenalty !== undefined}
+              onReset={() => update('frequencyPenalty', undefined)}
               onChange={v => {
                 const sanitized = sanitizeOpenAiTokenPenaltyOverride(v)
                 if (sanitized != null) update('frequencyPenalty', sanitized)
@@ -962,6 +1024,9 @@ function statusToneClass(status: string): string {
             <SliderField
               label={t('chat.settings.presencePenalty')}
               value={displayedOverrides.presencePenalty ?? displayedModelDefaults.presencePenalty ?? 0}
+              isOverride={displayedOverrides.presencePenalty !== undefined}
+              hasModelDefault={displayedModelDefaults.presencePenalty !== undefined}
+              onReset={() => update('presencePenalty', undefined)}
               onChange={v => {
                 const sanitized = sanitizeOpenAiTokenPenaltyOverride(v)
                 if (sanitized != null) update('presencePenalty', sanitized)
@@ -1200,19 +1265,43 @@ function statusToneClass(status: string): string {
 
 // ─── Helper Components ────────────────────────────────────────────────────────
 
-function SliderField({ label, value, onChange, min, max, step, help, format, exactInput, disabled = false }: {
+function SliderField({ label, value, onChange, min, max, step, help, format, exactInput, disabled = false, isOverride = false, hasModelDefault = false, onReset }: {
   label: string; value: number; onChange: (v: number) => void
   min: number; max: number; step: number | 'any'; help: string
   format?: (v: number) => string
   exactInput?: { min?: number; max?: number }
   disabled?: boolean
+  isOverride?: boolean
+  hasModelDefault?: boolean
+  onReset?: () => void
 }) {
   const { t } = useTranslation()
   return (
     <div>
-      <div className="flex justify-between text-sm mb-1">
-        <span>{label}</span>
-        <div className="flex items-center gap-1.5">
+      <div className="flex justify-between items-center text-sm mb-1 gap-1">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="truncate">{label}</span>
+          {isOverride ? (
+            <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-primary/15 text-primary font-medium flex-shrink-0">
+              {t('chat.settings.override')}
+              {onReset && (
+                <button
+                  type="button"
+                  onClick={onReset}
+                  className="hover:underline ml-0.5"
+                  title={t('chat.settings.resetToModelDefault')}
+                >
+                  ↺
+                </button>
+              )}
+            </span>
+          ) : hasModelDefault ? (
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground flex-shrink-0">
+              {t('chat.settings.modelDefault')}
+            </span>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-1.5 flex-shrink-0">
         {format && (
           <span className="text-muted-foreground font-mono text-xs">{format(value)}</span>
         )}

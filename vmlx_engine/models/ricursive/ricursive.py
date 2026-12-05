@@ -42,10 +42,11 @@ class RotatingKVCache(_cache.RotatingKVCache):
             return self._update_concat(keys, values)
         k, v = super().update_and_fetch(keys, values)
         if keys.shape[2] == 1 and self._idx < k.shape[2] and self.offset > self._idx:
-            # A single-row step past the window writes into the ring and the base class hands back the ring in physical
-            # order. Attend in temporal order instead (oldest first, as a multi-row verify row sees its window), so an AR
-            # step and the verify row for the same token reduce over the same keys in the same order. One window copy per
-            # layer per step.
+            # Single-row step past the window: when caller opts into zero-copy
+            # temporal-order ring SDPA, return the physical ring + _idx without
+            # copying 537 MB/token across 64 sliding layers.
+            if getattr(self, "_vmlx_ring_native_read", False):
+                return k, v
             return self._temporal_order(k), self._temporal_order(v)
         return k, v
 
@@ -136,9 +137,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def __call__(self, x: mx.array) -> mx.array:
-        f = x.astype(mx.float32)
-        y = f * mx.rsqrt(mx.mean(f * f, axis=-1, keepdims=True) + self.eps)
-        return self.weight * y.astype(x.dtype)
+        return mx.fast.rms_norm(x, self.weight, self.eps)
 
 
 def lerp(start: mx.array, end: mx.array, weight: mx.array) -> mx.array:
@@ -229,10 +228,14 @@ class Attention(nn.Module):
         if not self.sliding:
             return attend_rows_in_pairs(sdpa, q, keys, values)
         T, rows = keys.shape[2], []
+        from vmlx_engine.metal.ricursive_megakernels import ring_temporal_sdpa_decode
+
         for r in range(L):
             end = T - L + r + 1
             lo = max(0, end - self.window)
-            rows.append(sdpa(q[:, :, r:r + 1], keys[:, :, lo:end], values[:, :, lo:end], None))
+            kr, vr = keys[:, :, lo:end], values[:, :, lo:end]
+            ro = ring_temporal_sdpa_decode(q[:, :, r:r + 1], kr, vr, 0, float(self.scale))
+            rows.append(ro if ro is not None else sdpa(q[:, :, r:r + 1], kr, vr, None))
         return mx.concatenate(rows, axis=2)
 
     def __call__(self, x, value_residual=None, mask=None, cache=None, chunk=None) -> mx.array:
@@ -247,9 +250,42 @@ class Attention(nn.Module):
             if self.sliding:
                 offset = cache.offset if cache is not None else 0
                 q, k = self._rope(q, offset), self._rope(k, offset)
-            if cache is not None:
+            ring_out = None
+            if (
+                cache is not None
+                and self.sliding
+                and L == 1
+                and mask is None
+                and isinstance(cache, RotatingKVCache)
+            ):
+                # Avoid copying 64 x 1024-token sliding rings (537 MB/tok) when
+                # wrapped: attend directly over the circular ring in exact
+                # temporal order ([idx..W) then [0..idx)).
+                cache._vmlx_ring_native_read = True
+                try:
+                    k, v = cache.update_and_fetch(k, v)
+                finally:
+                    cache._vmlx_ring_native_read = False
+                from vmlx_engine.metal.ricursive_megakernels import (
+                    ring_temporal_sdpa_decode,
+                )
+
+                r_idx = (
+                    int(cache._idx)
+                    if (cache._idx < k.shape[2] and cache.offset > cache._idx)
+                    else 0
+                )
+                ring_out = ring_temporal_sdpa_decode(
+                    q, k, v, r_idx, float(self.scale)
+                )
+                if ring_out is None and r_idx > 0:
+                    k, v = cache._temporal_order(k), cache._temporal_order(v)
+            elif cache is not None:
                 k, v = cache.update_and_fetch(k, v)
-            out = self.attend(q, k, v, mask, chunk).transpose(0, 2, 1, 3).reshape(B, L, -1)
+            if ring_out is not None:
+                out = ring_out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+            else:
+                out = self.attend(q, k, v, mask, chunk).transpose(0, 2, 1, 3).reshape(B, L, -1)
         if hasattr(self, "g_proj"):
             g = self.g_proj(x)
             if self.gate_full_precision:
@@ -268,6 +304,11 @@ class MLP(nn.Module):
 
     def __call__(self, x):
         gate, up = self.gate_proj(x), self.up_proj(x)
+        from vmlx_engine.metal.ricursive_megakernels import ricursive_clamped_swiglu
+
+        fused = ricursive_clamped_swiglu(gate, up, self.clamp)
+        if fused is not None:
+            return self.down_proj(fused)
         if self.clamp:
             gate = mx.minimum(gate, self.clamp)
             up = mx.clip(up, -self.clamp, self.clamp)

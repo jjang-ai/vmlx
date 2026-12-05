@@ -846,7 +846,9 @@ def _add_routed_shared(routed: mx.array, shared: mx.array) -> mx.array:
 
 @lru_cache(maxsize=1)
 def _shared_expert_stream():
-    if mx.device_info().get("device_name") == "Apple M5 Ultra":
+    from vmlx_engine.chip_caps import get_chip_caps
+
+    if get_chip_caps().gpu_cores >= 32 and mx.metal.is_available():
         return mx.new_thread_local_stream(mx.gpu)
     return None
 
@@ -946,7 +948,9 @@ class IdentityHyperConnectionPre(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.hc_mult = config.hc_mult
-        self._split = bool(config.jangt) and _METAL_OK and mx.device_info().get("device_name") == "Apple M5 Ultra"
+        from vmlx_engine.chip_caps import get_chip_caps
+
+        self._split = bool(config.jangt) and _METAL_OK and get_chip_caps().gpu_cores >= 32
         self.hc_eps = float(config.hc_eps)
         self.hc_magnitude = float(config.hc_magnitude)
         self.norm_eps = float(config.rms_norm_eps)
@@ -1296,7 +1300,9 @@ class HyV4Attention(DeepseekV32Attention):
         self.q_a_layernorm = nn.RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
         self.kv_a_layernorm = nn.RMSNorm(config.kv_lora_rank, eps=config.rms_norm_eps)
         self.skip_topk = config.indexer_types[layer_idx] == "shared"
-        self._shared_latent = bool(config.jangt) and _METAL_OK and mx.device_info().get("device_name") == "Apple M5 Ultra"
+        from vmlx_engine.chip_caps import get_chip_caps
+
+        self._shared_latent = bool(config.jangt) and _METAL_OK and get_chip_caps().gpu_cores >= 32
         if self.skip_topk:
             self.indexer = None
         else:
@@ -1627,7 +1633,9 @@ class HyV4Model(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.config = config
-        self._stream_verify = bool(config.jangt) and mx.device_info().get("device_name") == "Apple M5 Ultra"
+        from vmlx_engine.chip_caps import get_chip_caps
+
+        self._stream_verify = bool(config.jangt) and get_chip_caps().gpu_cores >= 32
         self.layers = [
             HyV4DecoderLayer(config, index) for index in range(config.num_hidden_layers)
         ]

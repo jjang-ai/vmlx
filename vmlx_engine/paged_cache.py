@@ -1428,16 +1428,37 @@ class PagedCacheManager:
                 and not b.keep_resident
             ]
             candidates.sort(key=lambda b: b.last_access)
-            # Protect the brand-new post-tool-call tip from being wiped to 0 under
-            # constrained M1-M4 memory pressure when older LRU entries exist.
+            # Protect the brand-new post-tool-call tip AND its entire parent_hash
+            # ancestor chain back to root block 0 so tight-RAM pressure eviction
+            # never breaks the active tool-call chain by deleting block 0 first.
             protected_hash = self._protected_tip_hash
             if pressure_overage > 0 and len(candidates) > 1:
                 if protected_hash is None or not any(b.block_hash == protected_hash for b in candidates):
                     protected_hash = candidates[-1].block_hash
+            protected_chain: set = set()
+            if protected_hash is not None:
+                by_hash = {b.block_hash: b for b in self.blocks if b.block_hash is not None}
+                cur_h = protected_hash
+                seen_h: set = set()
+                while cur_h is not None and cur_h not in seen_h:
+                    seen_h.add(cur_h)
+                    protected_chain.add(cur_h)
+                    blk_obj = by_hash.get(cur_h)
+                    cur_h = getattr(blk_obj, "parent_hash", None) if blk_obj is not None else None
+            # Evict leaf blocks first (oldest leaf -> newest leaf) before any parent
+            # block so prefix root blocks are evicted last, never first.
+            resident_parents = {
+                getattr(b, "parent_hash", None)
+                for b in self.blocks
+                if b.cache_data is not None and getattr(b, "parent_hash", None) is not None
+            }
+            candidates.sort(
+                key=lambda b: (1 if b.block_hash in resident_parents else 0, b.last_access)
+            )
             for block in candidates:
                 if self.resident_bytes <= target_resident_bytes:
                     break
-                if pressure_overage > 0 and protected_hash is not None and block.block_hash == protected_hash and len(candidates) > 1:
+                if pressure_overage > 0 and block.block_hash in protected_chain and len(candidates) > len(protected_chain):
                     continue
                 if self._maybe_evict_cached_block(block):
                     evicted += 1
@@ -1592,14 +1613,13 @@ class PagedCacheManager:
             return self._metal_pressure_overage_bytes()
         phys = self._phys_footprint_pressure_overage_bytes()
         if phys is not None:
-            phys_overage, phys_mem = phys
+            phys_overage, _phys_mem = phys
             if phys_overage > 0:
                 return phys_overage
-            # Constrained 16-32 GB M1-M4 guard: real phys_footprint is under 90%
-            # of physical RAM, so do not false-wipe resident cache on allocator
-            # bookkeeping.
-            if phys_mem <= 36 * (1024**3):
-                return 0
+            # Real macOS TASK_VM_INFO.phys_footprint is below 90% of physical RAM:
+            # do not false-wipe resident prefix cache on Metal allocator bookkeeping
+            # (fixes both 16-32 GB M1-M4 Macs and 128 GB M5 Max running 95 GB models!).
+            return 0
         return self._metal_pressure_overage_bytes()
 
     def _metal_pressure_overage_bytes(self) -> int:

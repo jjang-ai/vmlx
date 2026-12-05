@@ -232,7 +232,7 @@ class ARFallback:
     explore_reach = 0.5
 
     def _explore(self) -> bool:
-        return os.environ.get("VMLX_DSPARK_EXPLORE", "").strip().lower() in {"1", "true", "on", "yes"}
+        return os.environ.get("VMLX_DSPARK_EXPLORE", "1").strip().lower() not in {"0", "false", "off", "no"}
 
     def record_acceptance(self, drafted: int, accepted: int) -> None:
         """Per-position acceptance history for planning a width before the round's drafts exist (pipelined rounds)."""
@@ -272,7 +272,16 @@ class ARFallback:
         expected = self.round_seconds(rows) if rows is not None else (
             self.ar_seconds * (1.0 + self.prior_fixed) if self.ar_seconds is not None else None
         )
-        if expected is not None and seconds > max(0.25, self.ar_outlier_ratio * expected):
+        # Skip one-off Metal PSO compile spikes (e.g. 109ms on first width=9 probe when
+        # steady-state neighbors are ~35-41ms) so they never permanently poison width_seconds.
+        if expected is not None and seconds > max(0.08, self.ar_outlier_ratio * expected):
+            return
+        if (
+            rows is not None
+            and rows not in self.width_seconds
+            and expected is not None
+            and seconds > max(0.06, 1.8 * expected)
+        ):
             return
         if rows is not None:
             prev = self.width_seconds.get(rows)

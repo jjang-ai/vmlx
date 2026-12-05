@@ -40,14 +40,14 @@ _THOUGHT_END = _EOC
 _DEGRADED_THOUGHT_START_RE = re.compile(r"(?:^|\n)thought\n")
 
 _PLAIN_THINKING_RE = re.compile(
-    r"^\s*(?:\*\*)?Thinking Process:?(?:\*\*)?\s*",
+    r"^\s*(?:\*\*)?Thinking Process(?:\*\*)?(?::|\s*\n)\s*",
     re.IGNORECASE,
 )
 _PLAIN_THINKING_PREFIXES = (
     "Thinking Process:",
     "**Thinking Process:**",
-    "Thinking Process",
-    "**Thinking Process**",
+    "Thinking Process\n",
+    "**Thinking Process**\n",
 )
 _PLAIN_FINAL_RE = re.compile(
     r"\n\s*(?:\*\*)?(?:Final Answer|Final Response|Answer|Response):(?:\*\*)?\s*",
@@ -140,28 +140,19 @@ class Gemma4ReasoningParser(ReasoningParser):
         return None
 
     @staticmethod
-    def _join_visible_content(prefix: str, suffix: str) -> str | None:
-        """Join visible rails around a thought channel without duplication."""
+    def _join_visible_content(
+        prefix: str,
+        suffix: str,
+        *,
+        streaming: bool = False,
+    ) -> str | None:
+        """Join visible rails around a thought channel without shrinking counters."""
         prefix = prefix.strip()
         suffix = suffix.strip()
         if prefix and suffix:
-            # MONOTONICITY: the caller diffs this against a counter that only
-            # grows, so this join must never SHRINK as the suffix arrives.
-            #
-            # The dedup branches below returned `suffix` alone whenever the
-            # suffix happened to begin with the prefix. Mid-stream that is a
-            # coincidence, not a duplicate: with prefix "Hi" and the suffix rail
-            # opening "Hi\nMore", the join briefly went "Hi\nHi" -> "Hi\nHi\nM"
-            # under the old concat but "Hi" -> "Hi\nM" under the dedup, so the
-            # counter desynced and one character was duplicated while another
-            # was lost: "Hi\nMore" streamed as "Hi\nHore".
-            #
-            # Only dedup on an EXACT whole-string repeat, which cannot shrink
-            # the result. Genuine prefix-repetition is a display concern for the
-            # completed text, not something to resolve while bytes are still
-            # arriving.
-            if suffix == prefix:
-                return suffix
+            # Always preserve both segments identically on streaming & one-shot
+            # so streaming never shrinks "Hi\nH" back to "Hi" mid-flight and
+            # streaming == one-shot holds unconditionally.
             return f"{prefix}\n{suffix}"
         return prefix or suffix or None
 
@@ -275,20 +266,21 @@ class Gemma4ReasoningParser(ReasoningParser):
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
         """Extract reasoning from streaming delta."""
-        if not delta_text:
+        if not delta_text and not finished:
             return None
 
-        # Strip <turn|> from delta (EOS token, not content)
-        clean_delta = delta_text.replace(_EOT, "")
-
         # Parse the full accumulated text to determine state
-        reasoning_text, content_text = self._parse_accumulated(current_text)
+        reasoning_text, content_text = self._parse_accumulated(
+            current_text,
+            finished=finished,
+            streaming=True,
+        )
 
         # Check if we just entered or left thought channel.
-        # Accept both the full SOC marker AND the degraded form where
-        # the detokenizer stripped `<|channel>` but left `thought\n`.
         plain_thinking_in_current = _PLAIN_THINKING_RE.match(current_text or "") is not None
         thought_in_current = (
             self._find_thought_start(current_text) is not None
@@ -304,43 +296,28 @@ class Gemma4ReasoningParser(ReasoningParser):
             self._saw_eoc = True
             self._in_thought = False
 
-        # If we haven't seen any thought channel markers, decide whether the
-        # accumulated text could still be a channel-marker prefix. If not,
-        # emit as content immediately. This avoids dropping short responses
-        # that finish before the legacy 18-char threshold (e.g. "BRAVO" =
-        # 5 chars on /v1/messages with Anthropic-spec enable_thinking=False).
         if not self._saw_thought:
-            # The two channel-prefix candidates are "<|channel>thought\n"
-            # (18 chars) and degraded "thought\n" (8 chars). If accumulated
-            # text is NOT a prefix of either, this is plain content — flush.
             stripped = current_text.lstrip()
-            # The degraded marker is exactly ``thought\n``. A bare
-            # ``startswith(_THOUGHT)`` stayed true FOREVER once an answer began
-            # with the word "thought", so the hold below never released and the
-            # whole reply was dropped — content='' and reasoning='' with no
-            # server-side recovery (both accumulators stay empty, so the
-            # late-flush and answer-pass re-arm branches never fire). Measured:
-            # "thought experiments show that X." and "thoughtful reply here."
-            # both streamed as NOTHING while one-shot returned them intact.
-            # Hold only while the text can still BECOME the marker (a proper
-            # prefix of "thought\n") or already IS it ("thought\n…").
             degraded_marker = _THOUGHT + "\n"
             could_be_channel = (
-                _SOC.startswith(stripped) or stripped.startswith(_SOC)
-                or degraded_marker.startswith(stripped)
-                or stripped.startswith(degraded_marker)
-                or any(
-                    prefix.lower().startswith(stripped.lower())
-                    or stripped.lower().startswith(prefix.lower())
-                    for prefix in _PLAIN_THINKING_PREFIXES
+                not finished
+                and (
+                    _SOC.startswith(stripped) or stripped.startswith(_SOC)
+                    or degraded_marker.startswith(stripped)
+                    or stripped.startswith(degraded_marker)
+                    or any(
+                        prefix.lower().startswith(stripped.lower())
+                        or stripped.lower().startswith(prefix.lower())
+                        for prefix in _PLAIN_THINKING_PREFIXES
+                    )
                 )
             )
             if could_be_channel:
-                # Hold until we resolve which side of the marker we're on
                 return None
-            # Not a thought channel — emit ALL accumulated text as content.
-            content_so_far = self._plain_content_before_possible_thought(
-                current_text
+            content_so_far = (
+                _trim_trailing_eot(current_text).strip()
+                if finished
+                else self._plain_content_before_possible_thought(current_text)
             )
             if content_so_far and len(content_so_far) > self._emitted_content:
                 new = content_so_far[self._emitted_content:]
@@ -349,9 +326,9 @@ class Gemma4ReasoningParser(ReasoningParser):
                     return DeltaMessage(content=new)
             return None
 
-        # Skip the special tokens themselves
-        if delta_text.strip() in (_SOC, _EOC, _EOT, _SOC + _THOUGHT,
-                                   _THOUGHT, f"{_SOC}{_THOUGHT}\n"):
+        # Skip only pure control-tag deltas (never skip ordinary word "thought"
+        # or closing markers that may unlock newly finalized reasoning/content).
+        if delta_text and delta_text.strip() in (_SOC, _SOC + _THOUGHT, f"{_SOC}{_THOUGHT}\n"):
             return None
 
         # Calculate new reasoning/content since last emit
@@ -375,7 +352,13 @@ class Gemma4ReasoningParser(ReasoningParser):
 
         return None
 
-    def _parse_accumulated(self, text: str) -> tuple[str | None, str | None]:
+    def _parse_accumulated(
+        self,
+        text: str,
+        *,
+        finished: bool = False,
+        streaming: bool = False,
+    ) -> tuple[str | None, str | None]:
         """Parse accumulated text into reasoning and content portions.
 
         Handles both the full `<|channel>thought\\n...` marker AND the
@@ -416,12 +399,18 @@ class Gemma4ReasoningParser(ReasoningParser):
                 visible_suffix = visible_suffix[:-len(_EOT)]
             return (
                 reasoning or None,
-                self._join_visible_content(visible_prefix, visible_suffix),
+                self._join_visible_content(
+                    visible_prefix,
+                    visible_suffix,
+                    streaming=streaming,
+                ),
             )
         else:
-            # Still in thought channel — partial reasoning, no content yet
-            # Don't strip trailing partial marker
-            reasoning = self._strip_partial_eoc(after_soc).rstrip()
+            # Still in thought channel — strip consistently on both sides so
+            # leading newlines never inflate _emitted_reasoning and drop the
+            # final reasoning characters once <channel|> arrives.
+            body = after_soc if finished else self._strip_partial_eoc(after_soc)
+            reasoning = body.strip()
             return reasoning or None, visible_prefix or None
 
     @staticmethod
@@ -492,3 +481,25 @@ class Gemma4ReasoningParser(ReasoningParser):
                 return reasoning_prefix or None, last or None
 
         return body, None
+
+    def reasoning_tag_token_seqs(self, tokenizer) -> dict:
+        if tokenizer is None:
+            return {"start": [], "end": []}
+        try:
+            encode = getattr(tokenizer, "encode", None)
+            if encode is None and hasattr(tokenizer, "tokenizer"):
+                encode = getattr(tokenizer.tokenizer, "encode", None)
+            if encode is None:
+                return {"start": [], "end": []}
+            starts = []
+            ends = []
+            for s_tag in (_SOC + _THOUGHT, _SOC):
+                s_ids = list(encode(s_tag, add_special_tokens=False))
+                if s_ids and s_ids not in starts:
+                    starts.append(s_ids)
+            e_ids = list(encode(_EOC, add_special_tokens=False))
+            if e_ids:
+                ends.append(e_ids)
+            return {"start": starts, "end": ends}
+        except Exception:
+            return {"start": [], "end": []}

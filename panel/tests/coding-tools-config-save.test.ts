@@ -33,7 +33,8 @@ describe('coding tool config saving', () => {
           json: async () => ({ max_prompt_tokens: 24576 }),
         } as any
       }
-      if (target.includes('/v1/models/') && target.endsWith('/capabilities')) {
+      if (target.includes('/v1/models/') && target.split('?')[0].endsWith('/capabilities')) {
+        expect(target).toContain('no_wake=1')
         return {
           ok: true,
           json: async () => ({
@@ -147,7 +148,8 @@ describe('coding tool config saving', () => {
           }),
         } as any
       }
-      if (target.includes('/v1/models/') && target.endsWith('/capabilities')) {
+      if (target.includes('/v1/models/') && target.split('?')[0].endsWith('/capabilities')) {
+        expect(target).toContain('no_wake=1')
         return {
           ok: true,
           json: async () => ({

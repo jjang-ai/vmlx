@@ -47,36 +47,41 @@ def build_chat_template_kwargs(
         "add_generation_prompt": add_generation_prompt,
     }
 
-    if model_type and model_type.lower() == "ernie5_5_moe":
+    mt_l = model_type.lower() if isinstance(model_type, str) else ""
+
+    if mt_l == "ernie5_5_moe":
         # ERNIE 5.5 ships a Python renderer (ErnieChatTokenizer.apply_chat_template)
         # that strictly validates kwargs and rejects the generic `thinking` alias.
         include_thinking_alias = False
 
-    if model_type and model_type.lower() in {"hy_v4_flash", "lyber_hy4_text"}:
+    if mt_l in {"hy_v4_flash", "lyber_hy4_text", "lyber_hy4"}:
         # Hy4 / Hy4-flash chat_template.jinja strictly validates `reasoning_effort in ['no_think', 'high']`
-        # and does not inspect `enable_thinking`/`thinking`. Map canonical vMLX flags cleanly.
+        # and does not inspect `enable_thinking`/`thinking`. Map canonical vMLX flags cleanly,
+        # honoring explicit disable effort strings before default enable_thinking.
         include_thinking_alias = False
         raw_effort = (extra or {}).get("reasoning_effort") if extra else None
-        if enable_thinking is False:
+        eff_s = str(raw_effort).strip().lower() if raw_effort is not None else ""
+        if enable_thinking is False or eff_s in {"none", "off", "false", "0", "disabled", "disable", "no_think"}:
             kwargs["reasoning_effort"] = "no_think"
-        elif enable_thinking is True:
+        elif enable_thinking is True or raw_effort is not None:
             kwargs["reasoning_effort"] = "high"
-        elif raw_effort is not None:
-            eff_s = str(raw_effort).strip().lower()
-            kwargs["reasoning_effort"] = "no_think" if eff_s in {"none", "off", "false", "0", "no_think"} else "high"
 
-    if model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"}:
+    if mt_l in {"qwen4_moe", "qwen4_moe_text"}:
         # Qwen4-35B-A3B's Jinja template strictly enforces non-conflicting
         # `enable_thinking` + `reasoning_effort in ('xhigh', 'high', 'low', 'off')`:
         # `enable_thinking=True` with `reasoning_effort='off'` or
         # `enable_thinking=False` with a non-'off' effort raises TemplateError.
         raw_effort = (extra or {}).get("reasoning_effort") if extra else None
         eff_norm = str(raw_effort).strip().lower() if raw_effort is not None else None
-        if eff_norm == "medium":
+        if eff_norm == "minimal":
+            eff_norm = "low"
+        elif eff_norm == "medium":
             eff_norm = "high"
-        elif eff_norm in {"none", "disabled", "false", "0", "no_think"}:
+        elif eff_norm == "max":
+            eff_norm = "xhigh"
+        elif eff_norm in {"none", "disabled", "disable", "false", "0", "no_think"}:
             eff_norm = "off"
-        if enable_thinking is False:
+        if enable_thinking is False or eff_norm == "off":
             kwargs["enable_thinking"] = False
             kwargs["reasoning_effort"] = "off"
         elif enable_thinking is True:
@@ -85,14 +90,33 @@ def build_chat_template_kwargs(
                 kwargs["reasoning_effort"] = eff_norm
             else:
                 kwargs["reasoning_effort"] = "high"
-        elif eff_norm == "off":
-            kwargs["reasoning_effort"] = "off"
         elif eff_norm in {"low", "high", "xhigh"}:
             kwargs["reasoning_effort"] = eff_norm
         include_thinking_alias = False
 
+    if mt_l in {"qwen4_exp", "qwen4_exp_text"}:
+        # Qwen3.8-Flash-Next / Allosaurus (`qwen4_exp`) supports ('low', 'medium', 'xhigh')
+        # and boolean `enable_thinking`; clamp out-of-set tiers cleanly and avoid conflict.
+        raw_effort = (extra or {}).get("reasoning_effort") if extra else None
+        eff_norm = str(raw_effort).strip().lower() if raw_effort is not None else None
+        if eff_norm == "minimal":
+            eff_norm = "low"
+        elif eff_norm in {"high", "max"}:
+            eff_norm = "xhigh"
+        elif eff_norm in {"none", "off", "disabled", "disable", "false", "0", "no_think"}:
+            eff_norm = "off"
+        if enable_thinking is False or eff_norm == "off":
+            kwargs["enable_thinking"] = False
+        elif enable_thinking is True:
+            kwargs["enable_thinking"] = True
+            if eff_norm in {"low", "medium", "xhigh"}:
+                kwargs["reasoning_effort"] = eff_norm
+        elif eff_norm in {"low", "medium", "xhigh"}:
+            kwargs["reasoning_effort"] = eff_norm
+        include_thinking_alias = False
+
     if enable_thinking is not None:
-        if not (model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"}):
+        if mt_l not in {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}:
             thinking_value = bool(enable_thinking)
             kwargs["enable_thinking"] = thinking_value
             if include_thinking_alias:
@@ -104,9 +128,9 @@ def build_chat_template_kwargs(
                 continue
             if enable_thinking is not None and key in ("enable_thinking", "thinking"):
                 continue
-            if model_type and model_type.lower() in {"hy_v4_flash", "lyber_hy4_text", "qwen4_moe", "qwen4_moe_text"} and key == "reasoning_effort":
+            if mt_l in {"hy_v4_flash", "lyber_hy4_text", "lyber_hy4", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"} and key == "reasoning_effort":
                 continue
-            if model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"} and key in ("enable_thinking", "thinking"):
+            if mt_l in {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"} and key in ("enable_thinking", "thinking"):
                 continue
             kwargs[key] = value
 
@@ -418,13 +442,9 @@ def ensure_thinking_off_sentinel(
     """
 
     fam = (family_name or "").lower()
-    name = (model_name or "").lower()
-    is_minimax_m3 = fam in {"minimax_m3", "minimax_m3_vl"} or "minimax-m3" in name
-    is_step3p7 = fam == "step3p7" or "step-3.7" in name
-    is_minimax = (
-        not is_minimax_m3
-        and (fam == "minimax" or "minimax" in name)
-    )
+    is_minimax_m3 = fam in {"minimax_m3", "minimax_m3_vl"}
+    is_step3p7 = fam == "step3p7"
+    is_minimax = not is_minimax_m3 and fam == "minimax"
 
     last_open = trailing_open_think_index(prompt)
     if last_open >= 0:

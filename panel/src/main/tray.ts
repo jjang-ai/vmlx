@@ -138,7 +138,7 @@ function buildMenu(
       type: 'checkbox',
       checked: singleModelMode,
       click: () => {
-        const next = !singleModelMode
+        const next = !apiGateway.singleModelMode
         apiGateway.setSingleModelMode(next)
         try {
           const win = getWindow()
@@ -357,7 +357,7 @@ export function createTray(
     boundListeners.push({ event, fn: sessionRebuild })
   }
 
-  for (const event of ['started', 'stopped']) {
+  for (const event of ['started', 'stopped', 'singleModelModeChanged']) {
     apiGateway.on(event, sessionRebuild)
     boundListeners.push({ event: `gateway:${event}`, fn: sessionRebuild })
   }

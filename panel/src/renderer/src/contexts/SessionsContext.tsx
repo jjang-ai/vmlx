@@ -228,7 +228,10 @@ export function SessionsProvider({ children }: { children: React.ReactNode }) {
     // Standby sessions have a live process — wake them instead of starting fresh
     const standby = current.find(s => s.modelPath === modelPath && s.status === 'standby')
     if (standby) {
-      await window.api.sessions.wake?.(standby.id)
+      const wakeResult = await window.api.sessions.wake?.(standby.id)
+      if (wakeResult && (wakeResult as any).success === false) {
+        throw new Error((wakeResult as any).error || t('sessions.context.startFailed'))
+      }
       // Return immediately — JIT middleware on the server handles the rest
       return { ...standby, status: 'running' }
     }

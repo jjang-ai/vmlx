@@ -186,9 +186,10 @@ def _router_kernel(
         }}
     }}
 """
+    scale_tag = f"{float(routed_scaling_factor):.8g}".replace(".", "p").replace("-", "m")
     return (
         mx.fast.metal_kernel(
-            name=f"vmlx_bailing_router_e{num_experts}_g{n_group}_tg{topk_group}_k{top_k}_n{int(norm_topk_prob)}",
+            name=f"vmlx_bailing_router_e{num_experts}_g{n_group}_tg{topk_group}_k{top_k}_n{int(norm_topk_prob)}_s{scale_tag}",
             input_names=["logits", "bias"],
             output_names=["out_idx", "out_weights"],
             header="#include <metal_stdlib>\nusing namespace metal;\n",

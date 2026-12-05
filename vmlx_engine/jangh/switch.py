@@ -120,7 +120,7 @@ class TQSwitchGLU(nn.Module):
         elif (D, I, E) == (3072, 1024, 256):
             ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3)
         elif (D, I, E) in ((2560, 640, 512), (3072, 1024, 512)):
-            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk == 10 and g.bits in (2, 3, 4) and d.bits in (2, 3, 4)
+            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk == 10 and g.bits in (2, 3, 4, 6) and d.bits in (2, 3, 4, 6)
         else:
             ok_geo = False
         return (
@@ -187,6 +187,8 @@ class TQSwitchGLU(nn.Module):
         """
         limit = getattr(self, "decode_max_tokens", None)
         if limit is None:
+            if int(getattr(getattr(self, "gate_proj", None), "num_experts", 0) or 0) >= 64:
+                return (routed_rows // max(1, int(kk))) > 64
             return routed_rows >= SORT_THRESHOLD
         return (routed_rows // max(1, int(kk))) > int(limit)
 
@@ -252,8 +254,41 @@ class TQSwitchMLP(nn.Module):
     def _use_sorted(self, routed_rows: int, kk: int) -> bool:
         limit = getattr(self, "decode_max_tokens", None)
         if limit is None:
+            if self.fc1.num_experts >= 64:
+                return (routed_rows // max(1, int(kk))) > 64
             return routed_rows >= SORT_THRESHOLD
         return (routed_rows // max(1, int(kk))) > int(limit)
+
+    def routed(self, x, indices, scores):
+        """Weighted routed output (..., D) = sum_k scores[..., k] * fc2(relu2(fc1(x)))."""
+        f1, f2 = self.fc1, self.fc2
+        lead, kk, D = x.shape[:-1], indices.shape[-1], x.shape[-1]
+        xf = x.reshape(-1, D)
+        idx_flat = indices.reshape(-1).astype(mx.uint32)
+        if not self._use_sorted(idx_flat.size, kk):
+            idx2 = indices.reshape(-1, kk).astype(mx.uint32)
+            h = K.gather_qmv(
+                rotate_rows(xf, f1), f1.tq2_packed, f1.tq2_scales, f1._cb,
+                idx_flat, f1.bits, x_per_dispatch=False, slot_fastest=xf.shape[0] > 1,
+            )
+            h = relu2(h).astype(x.dtype)
+            y = K.gather_qmv_weighted_down(
+                rotate_rows(h, f2), f2.tq2_packed, f2.tq2_scales, f2._cb,
+                idx2, scores.reshape(-1, kk), f2.bits, x.dtype,
+                rotate=False, slot_fastest=idx2.shape[0] > 1,
+            )
+            return y.reshape(*lead, D)
+        order = mx.argsort(idx_flat)
+        inv = mx.argsort(order)
+        idx_s = idx_flat[order]
+        xs = rotate_rows(xf, f1)[order // kk]
+        h = relu2(K.gather_qmm_sorted(xs, f1.tq2_packed, f1.tq2_scales, f1._cb, idx_s, f1.bits))
+        y = K.gather_qmm_sorted(rotate_rows(h, f2), f2.tq2_packed, f2.tq2_scales, f2._cb, idx_s, f2.bits)
+        fused = K.weighted_unsort(y, inv, scores.reshape(-1, kk))
+        if fused is not None:
+            return fused.astype(x.dtype).reshape(*lead, D)
+        y = y[inv].reshape(xf.shape[0], kk, D)
+        return (y * scores.reshape(-1, kk)[..., None].astype(y.dtype)).sum(axis=-2).reshape(*lead, D)
 
     def __call__(self, x, indices):
         f1, f2 = self.fc1, self.fc2

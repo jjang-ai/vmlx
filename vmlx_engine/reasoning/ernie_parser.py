@@ -32,6 +32,7 @@ class ErnieReasoningParser(BaseThinkingReasoningParser):
             previous_text,
             current_text,
             delta_text,
+            finished=finished,
         )
 
     def reasoning_tag_token_seqs(self, tokenizer) -> dict:

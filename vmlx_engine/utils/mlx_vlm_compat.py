@@ -89,6 +89,12 @@ def apply() -> None:
         _patch_qwen35_language_mrope_none_delta()
     _patch_gemma4_attention_rope_order()
     _patch_gemma4_proportional_rope_batch_offset()
+    try:
+        from ..cache.kv_growth_patch import install_kv_runtime_speedups
+
+        install_kv_runtime_speedups()
+    except Exception as _kv_err:
+        _logger.debug("mlx_vlm_compat: kv runtime speedups skipped: %s", _kv_err)
 
 
 def _patch_gemma4_proportional_rope_batch_offset() -> None:

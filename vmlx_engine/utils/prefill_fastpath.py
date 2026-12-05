@@ -97,15 +97,16 @@ def _collect_live_cache_arrays(obj: Any, out: List[mx.array], seen: set[int]) ->
             _collect_live_cache_arrays(val, out, seen)
 
 
-def eval_prefill_cache_in_place(caches: Any) -> int:
+def eval_prefill_cache_in_place(caches: Any, *, extra_arrays: Any = None) -> int:
     """Materialize live cache tensors on the active stream without dequantizing compressed caches.
 
     Returns the number of ``mx.array`` buffers evaluated.
     """
-    if caches is None:
-        return 0
     arrays: List[mx.array] = []
-    _collect_live_cache_arrays(caches, arrays, set())
+    if caches is not None:
+        _collect_live_cache_arrays(caches, arrays, set())
+    if extra_arrays is not None:
+        _collect_live_cache_arrays(extra_arrays, arrays, set())
     if arrays:
         mx.eval(*arrays)
     return len(arrays)

@@ -163,8 +163,33 @@ interface HealthData {
   }
   kv_cache_quantization?: {
     enabled: boolean
+    mode?: string
+    dtype?: string
     bits?: number
     group_size?: number
+  }
+  fp8_kv_cache?: {
+    enabled?: boolean
+    mode?: string
+    dtype?: string
+  }
+  speculative_decoding?: {
+    enabled?: boolean
+    active?: boolean
+    kind?: string
+    method?: string
+    lane?: string
+    draft_model?: string | null
+    adaptive?: boolean
+    block_size?: number | null
+    num_draft_tokens?: number | null
+    cycles?: number | null
+    accepted_tokens?: number | null
+    drafted_tokens?: number | null
+    acceptance_rate?: number | null
+    emitted_per_cycle?: number | null
+    widths?: Record<string, number> | null
+    status?: string | null
   }
   turboquant_kv_cache?: {
     enabled: boolean
@@ -528,13 +553,39 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                 value={health.mtp.request_gate.replace(',', ', ')}
               />
             )}
+            {health.speculative_decoding && (health.speculative_decoding.enabled || health.speculative_decoding.active || health.speculative_decoding.kind || health.speculative_decoding.method) && (
+              <InfoCard
+                label={t('sessions.performance.speculative')}
+                value={[
+                  health.speculative_decoding.kind || health.speculative_decoding.method || 'Speculative',
+                  health.speculative_decoding.lane ? `(${health.speculative_decoding.lane})` : null,
+                  health.speculative_decoding.enabled === false ? 'disabled' : (health.speculative_decoding.adaptive ? 'adaptive' : 'active'),
+                  health.speculative_decoding.acceptance_rate != null
+                    ? `${Math.round(Number(health.speculative_decoding.acceptance_rate) * 100)}% accept`
+                    : null,
+                  health.speculative_decoding.emitted_per_cycle != null
+                    ? `${Number(health.speculative_decoding.emitted_per_cycle).toFixed(2)} tok/cyc`
+                    : null,
+                ].filter(Boolean).join(' · ')}
+              />
+            )}
+            {health.speculative_decoding?.draft_model && (
+              <InfoCard
+                label={t('sessions.performance.draftModel')}
+                value={health.speculative_decoding.draft_model.split('/').pop() || health.speculative_decoding.draft_model}
+              />
+            )}
             {(health.mtp?.mtp_tensor_count != null || health.mtp?.vision_tensor_count != null) && (
               <InfoCard
-                label={t('sessions.performance.mtpTensors')}
-                value={t('sessions.performance.mtpTensorsValue', {
-                  mtp: health.mtp?.mtp_tensor_count ?? 0,
-                  vision: health.mtp?.vision_tensor_count ?? 0,
-                })}
+                label={health.mtp?.family === 'nemotron_lilicorr' ? 'LiLiCorr Draft' : t('sessions.performance.mtpTensors')}
+                value={
+                  health.mtp?.family === 'nemotron_lilicorr' || (health.mtp?.mtp_tensor_count === 0 && health.mtp?.runtime_available && health.mtp?.runtime_scope === 'text')
+                    ? `LiLiCorr CPU draft${health.mtp?.vision_tensor_count ? ` · ${health.mtp.vision_tensor_count} vision` : ''}`
+                    : t('sessions.performance.mtpTensorsValue', {
+                        mtp: health.mtp?.mtp_tensor_count ?? 0,
+                        vision: health.mtp?.vision_tensor_count ?? 0,
+                      })
+                }
               />
             )}
             {lastNativeMtp && (
@@ -569,8 +620,18 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                 value={typeof lastNativeMtp.timings_ms.avg_cycle === 'number' ? `${lastNativeMtp.timings_ms.avg_cycle.toFixed(1)} ms/cyc` : t('sessions.performance.notReported')}
               />
             )}
-            {health.kv_cache_quantization?.enabled && (
-              <InfoCard label={t('sessions.performance.kvQuant')} value={`${health.kv_cache_quantization.bits}-bit`} />
+            {(health.fp8_kv_cache?.enabled || health.kv_cache_quantization?.enabled) && (
+              <InfoCard
+                label={t('sessions.performance.kvQuant')}
+                value={
+                  health.fp8_kv_cache?.enabled ||
+                  health.kv_cache_quantization?.mode === 'fp8' ||
+                  health.kv_cache_quantization?.dtype === 'fp8_e4m3fn' ||
+                  (health.kv_cache_quantization?.bits === 8 && Number(health.kv_cache_quantization?.group_size ?? -1) === 0)
+                    ? 'FP8 (E4M3FN)'
+                    : `${health.kv_cache_quantization?.bits ?? 8}-bit`
+                }
+              />
             )}
             {health.native_cache?.cache_type && (
               <InfoCard label={t('sessions.cache.nativeCache')} value={health.native_cache.cache_type} />
@@ -1049,7 +1110,13 @@ function formatMtpDepthRates(
   finalDepth?: number,
 ): string {
   const depth = finalDepth ? ` D${finalDepth}` : ''
-  return `D1 ${formatPercent(rates.d1)} / D2 ${formatPercent(rates.d2)} / D3 ${formatPercent(rates.d3)}${depth}`
+  const entries = Object.entries(rates)
+    .filter(([key]) => /^d\d+$/i.test(key))
+    .sort(([a], [b]) => Number(a.slice(1)) - Number(b.slice(1)))
+  if (entries.length === 0) {
+    return `D1 ${formatPercent(rates.d1)} / D2 ${formatPercent(rates.d2)} / D3 ${formatPercent(rates.d3)}${depth}`
+  }
+  return `${entries.map(([k, v]) => `${k.toUpperCase()} ${formatPercent(v)}`).join(' / ')}${depth}`
 }
 
 function InfoCard({ label, value }: { label: string; value: string }) {

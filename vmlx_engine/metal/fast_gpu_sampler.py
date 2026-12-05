@@ -66,6 +66,15 @@ def supports_fast_gpu_sampler(vocab_size: int, top_k: int, dtype: mx.Dtype) -> b
     )
 
 
+def supports_fast_gpu_temp_sampler(vocab_size: int, dtype: mx.Dtype) -> bool:
+    return (
+        fast_gpu_sampler_enabled()
+        and mx.metal.is_available()
+        and dtype in _DTYPE_TO_MSL
+        and 1 <= int(vocab_size) <= FAST_GPU_SAMPLER_MAX_VOCAB
+    )
+
+
 @functools.lru_cache(maxsize=64)
 def _stage1_kernel(in_dt: str, k_val: int):
     """Extract per-block (max, sum_exp) and exact sorted top-K in one DRAM pass."""
@@ -215,7 +224,7 @@ def _stage2_kernel(k_val: int):
         key1 += 0xBB67AE85u;
       }
       // Map to strictly open (0, 1) in float32 using top 24 bits
-      return (float(x0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
+      return (float(x0 >> 9) + 0.5f) * (1.0f / 8388608.0f);
     }
     """
     src = f"""
@@ -418,6 +427,194 @@ def fast_gpu_sample_top_k(
     s2 = _stage2_kernel(k)
     out = s2(
         inputs=[blk_stats, blk_vals, blk_ids, fparams, seed_u32],
+        grid=(_N_BLOCKS, B, 1),
+        threadgroup=(_N_BLOCKS, 1, 1),
+        output_shapes=[(B,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return out.reshape(orig_shape)
+
+
+_PHILOX_HEADER = """
+    inline float philox_u01(uint c0, uint c1, uint k0, uint k1) {
+      uint x0 = c0, x1 = c1, x2 = 0x9E3779B9u, x3 = 0xBB67AE85u;
+      uint key0 = k0, key1 = k1;
+      for (uint r = 0u; r < 10u; r++) {
+        uint hi0 = metal::mulhi(0xD2511F53u, x0);
+        uint lo0 = 0xD2511F53u * x0;
+        uint hi1 = metal::mulhi(0xCD9E8D57u, x2);
+        uint lo1 = 0xCD9E8D57u * x2;
+        uint nx0 = hi1 ^ x1 ^ key0;
+        uint nx1 = lo1;
+        uint nx2 = hi0 ^ x3 ^ key1;
+        uint nx3 = lo0;
+        x0 = nx0; x1 = nx1; x2 = nx2; x3 = nx3;
+        key0 += 0x9E3779B9u;
+        key1 += 0xBB67AE85u;
+      }
+      return (float(x0 >> 9) + 0.5f) * (1.0f / 8388608.0f);
+    }
+"""
+
+
+@functools.lru_cache(maxsize=16)
+def _temp_stage1_kernel(in_dt: str):
+    """Single-pass full-vocab Philox Gumbel-max per block (zero exp/logsumexp)."""
+    src = f"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const uint blk = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint V = params[0];
+    const float inv_temp = fparams[0];
+    const uint k0 = seed[0];
+    const uint k1 = seed[1];
+
+    const uint chunk = (V + {_N_BLOCKS}u - 1u) / {_N_BLOCKS}u;
+    const uint start = blk * chunk;
+    const uint end = metal::min(start + chunk, V);
+    const size_t row_base = (size_t)row * (size_t)V;
+
+    float best_g = -INFINITY;
+    uint best_id = 0xFFFFFFFFu;
+    for (uint idx = start + tid; idx < end; idx += {_TG_S1}u) {{
+      float v = float(logits[row_base + idx]);
+      if (metal::isfinite(v)) {{
+        float u = philox_u01(row, idx, k0, k1);
+        float g = v * inv_temp - metal::log(-metal::log(u));
+        if (g > best_g || (g == best_g && idx < best_id)) {{
+          best_g = g;
+          best_id = idx;
+        }}
+      }}
+    }}
+
+    for (uint off = 16u; off > 0u; off >>= 1) {{
+      float ov = simd_shuffle_down(best_g, off);
+      uint oid = simd_shuffle_down(best_id, off);
+      if (ov > best_g || (ov == best_g && oid < best_id)) {{
+        best_g = ov;
+        best_id = oid;
+      }}
+    }}
+
+    threadgroup float tg_g[8];
+    threadgroup uint tg_id[8];
+    if (lane == 0u) {{
+      tg_g[sgi] = best_g;
+      tg_id[sgi] = best_id;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+      float wg = tg_g[0];
+      uint wid = tg_id[0];
+      for (uint i = 1u; i < 8u; i++) {{
+        if (tg_g[i] > wg || (tg_g[i] == wg && tg_id[i] < wid)) {{
+          wg = tg_g[i];
+          wid = tg_id[i];
+        }}
+      }}
+      const size_t out_idx = (size_t)row * {_N_BLOCKS}u + (size_t)blk;
+      blk_g[out_idx] = wg;
+      blk_id[out_idx] = wid;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vmlx_sample_temp_s1_{in_dt}",
+        input_names=["logits", "params", "fparams", "seed"],
+        output_names=["blk_g", "blk_id"],
+        source=src,
+        header=_PHILOX_HEADER,
+    )
+
+
+@functools.lru_cache(maxsize=4)
+def _temp_stage2_kernel():
+    """128-way SIMD argmax over per-block Gumbel winners."""
+    src = f"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const size_t idx = (size_t)row * {_N_BLOCKS}u + (size_t)tid;
+    float best_g = blk_g[idx];
+    uint best_id = blk_id[idx];
+
+    for (uint off = 16u; off > 0u; off >>= 1) {{
+      float ov = simd_shuffle_down(best_g, off);
+      uint oid = simd_shuffle_down(best_id, off);
+      if (ov > best_g || (ov == best_g && oid < best_id)) {{
+        best_g = ov;
+        best_id = oid;
+      }}
+    }}
+
+    threadgroup float tg_g[4];
+    threadgroup uint tg_id[4];
+    if (lane == 0u) {{
+      tg_g[sgi] = best_g;
+      tg_id[sgi] = best_id;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+      float wg = tg_g[0];
+      uint wid = tg_id[0];
+      for (uint i = 1u; i < 4u; i++) {{
+        if (tg_g[i] > wg || (tg_g[i] == wg && tg_id[i] < wid)) {{
+          wg = tg_g[i];
+          wid = tg_id[i];
+        }}
+      }}
+      out_tokens[row] = (wid == 0xFFFFFFFFu) ? 0u : wid;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name="vmlx_sample_temp_s2",
+        input_names=["blk_g", "blk_id"],
+        output_names=["out_tokens"],
+        source=src,
+    )
+
+
+def fast_gpu_sample_temp(
+    logits: mx.array,
+    *,
+    temp: float,
+    seed_u32: Optional[mx.array] = None,
+) -> mx.array:
+    """Single-pass Metal Philox Gumbel-max sampler for exact pure-temperature categorical sampling.
+
+    Mathematically identical to ``categorical(logits / temp)`` (and shift-invariant
+    so works identically on raw logits or log-probabilities), reading the full
+    vocabulary from DRAM only ONCE with zero ``logsumexp`` or intermediate vocab arrays.
+    """
+    orig_shape = logits.shape[:-1]
+    V = int(logits.shape[-1])
+    B = max(1, logits.size // V)
+    x2 = mx.contiguous(logits.reshape(B, V))
+    in_dt = _DTYPE_TO_MSL[x2.dtype]
+
+    params = _get_v_param(V)
+    fparams = _get_fparams(1.0 / float(temp), 0.0, -float("inf"))
+    if seed_u32 is None:
+        seed_u32 = mx.random.randint(0, 0x7FFFFFFF, shape=(2,), dtype=mx.uint32)
+    else:
+        seed_u32 = seed_u32.reshape(2).astype(mx.uint32)
+
+    s1 = _temp_stage1_kernel(in_dt)
+    blk_g, blk_id = s1(
+        inputs=[x2, params, fparams, seed_u32],
+        grid=(_N_BLOCKS * _TG_S1, B, 1),
+        threadgroup=(_TG_S1, 1, 1),
+        output_shapes=[(B, _N_BLOCKS), (B, _N_BLOCKS)],
+        output_dtypes=[mx.float32, mx.uint32],
+    )
+    s2 = _temp_stage2_kernel()
+    out = s2(
+        inputs=[blk_g, blk_id],
         grid=(_N_BLOCKS, B, 1),
         threadgroup=(_N_BLOCKS, 1, 1),
         output_shapes=[(B,)],

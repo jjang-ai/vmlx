@@ -423,9 +423,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self, inputs: mx.array
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
         if self.input_group is not None:
-            if inputs.ndim == 3 and inputs.shape[1] == 1:
-                return self.input_group(inputs)
-            return self.input_group.separate(inputs)
+            return self.input_group(inputs)
         if self.qkv_z_group is not None:
             qkv, z = self.qkv_z_group(inputs)
         else:

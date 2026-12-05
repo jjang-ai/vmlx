@@ -40,6 +40,9 @@ export const RUNTIME_VIDEO_CAPABLE_FAMILIES: readonly string[] = Object.freeze([
   // vision + video, <|video|> placeholder in its template.
   'muse-glimmer',
   'muse_glimmer',
+  'ling3-vl',
+  'ling3_vl',
+  'dots3_note',
 ])
 
 export function modalitiesIncludeVideo(modalities?: readonly string[] | null): boolean {

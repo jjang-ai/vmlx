@@ -430,6 +430,17 @@ declare global {
         onSingleModelModeChanged: (
           callback: (data: { singleModelMode: boolean }) => void,
         ) => () => void;
+        onStatusChanged?: (
+          callback: (data: {
+            running: boolean;
+            port: number;
+            host?: string;
+            lanHost?: string;
+            displayHost?: string;
+            activeRequests?: number;
+            singleModelMode: boolean;
+          }) => void,
+        ) => () => void;
       };
       developer: {
         info: (

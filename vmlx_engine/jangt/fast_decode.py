@@ -610,12 +610,28 @@ def _decode_rows(K, L, projs, O, src_names, fold_lines):
     return "\n        ".join(out)
 
 
-def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp):
-    """The K-part loop (nbp blocks) for this simdgroup; accumulators acc_<proj>[r]."""
+def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp, *, ksplit: int = 1):
+    """The K-part loop (nbp blocks) for this simdgroup; accumulators acc_<proj>[r].
+
+    Supports any ``kin % 128 == 0`` (including I=640 Allosaurus/Flash-Next,
+    I=768 Ling-3.2-Air, D=2304/I=1152 Inkling-2-Mini). When ``kin % 512 != 0``,
+    the last K-part executes one guarded tail block over ``lane < tail_lanes``
+    with zero overhead on ``kin % 512 == 0`` models.
+    """
     nw = _nwin(K, L)
+    tail_lanes = (kin % 512) // 16
     fold = lambda acc, r: f"{acc}[{r}] = fma(float(a_.x), x0, {acc}[{r}]); {acc}[{r}] = fma(float(a_.y), x1, {acc}[{r}]);"  # noqa: E731
     names = {(pn, r): f"w{pn}{r}" for pn, _ in projs for r in range(O)}
     decl = " ".join(f"uint {names[(pn, r)]}[{nw}];" for pn, _ in projs for r in range(O))
+    tail_loads = " ".join(_chunk_loads(K, L, "scalar" if wload == "prefetch" else wload, ptrs[pn], names[(pn, r)], r, W, "0") for pn, _ in projs
+                          for r in range(O))
+    tail_body = _decode_rows(K, L, projs, O, names, fold)
+    tail_guard = f"kp == {ksplit - 1}u && lane < {tail_lanes}u" if ksplit > 1 else f"lane < {tail_lanes}u"
+    tail_src = "" if tail_lanes == 0 else f"""
+    if ({tail_guard}) {{
+      {tail_loads}
+      {{ {_xload4()} {tail_body} }}
+    }}"""
     if wload == "prefetch":
         names_b = {k: v + "b" for k, v in names.items()}
         decl += " " + " ".join(f"uint {names_b[(pn, r)]}[{nw}];" for pn, _ in projs for r in range(O))
@@ -637,7 +653,7 @@ def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp):
       {{ {_xload4()} {body_b} }}
       xq4 += 64u; xinv_p += 32u; {adv_all}
     }}
-    if (b < nbp) {{ {_xload4()} {body_a} }}"""
+    if (b < nbp) {{ {_xload4()} {body_a} xq4 += 64u; xinv_p += 32u; {adv_all} }}{tail_src}"""
     loads_now = " ".join(_chunk_loads(K, L, wload, ptrs[pn], names[(pn, r)], r, W, "0") for pn, _ in projs
                          for r in range(O))
     body = _decode_rows(K, L, projs, O, names, fold)
@@ -647,7 +663,7 @@ def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp):
       {loads_now}
       {{ {_xload4()} {body} }}
       xq4 += 64u; xinv_p += 32u; {adv_all}
-    }}"""
+    }}{tail_src}"""
 
 
 @functools.lru_cache(maxsize=None)
@@ -656,10 +672,10 @@ def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str,
     mu, isd = VL.code_stats(L, K)
     PL, adv, _ = MK._lane_geom(K, L)
     NB = kin // 512
-    assert kin % 512 == 0 and 1 <= KSPLIT <= NB, (kin, KSPLIT)
+    assert kin % 128 == 0 and (NB == 0 and KSPLIT == 1 or 1 <= KSPLIT <= max(1, NB)), (kin, KSPLIT)
     nbp = None
     projs = (("g", "g"), ("u", "u"))
-    loop = _main_loop(K, L, kin, projs, {"g": "wp", "u": "up"}, O, W, adv, wload, nbp)
+    loop = _main_loop(K, L, kin, projs, {"g": "wp", "u": "up"}, O, W, adv, wload, nbp, ksplit=KSPLIT)
     outl = "" if n_out == 0 else f"""
     if (kp == 0u && lane < {n_out}u) {{ int c = ocol[(size_t)e * {n_out}u + lane];
       if (c >= 0) {{ float xo = float(x[(size_t)t * {kin}u + uint(c)]);
@@ -740,9 +756,9 @@ def gen_dn4(kin: int, N: int, K, L: int, n_out: int, W: int, hdt: str, O: int = 
     mu, isd = VL.code_stats(L, K)
     PL, adv, _ = MK._lane_geom(K, L)
     NB = kin // 512
-    assert kin % 512 == 0 and 1 <= KSPLIT <= NB, (kin, KSPLIT)
+    assert kin % 128 == 0 and (NB == 0 and KSPLIT == 1 or 1 <= KSPLIT <= max(1, NB)), (kin, KSPLIT)
     nbp = None
-    loop = _main_loop(K, L, kin, (("d", "d"),), {"d": "wp"}, O, W, adv, wload, nbp)
+    loop = _main_loop(K, L, kin, (("d", "d"),), {"d": "wp"}, O, W, adv, wload, nbp, ksplit=KSPLIT)
     outl = "" if n_out == 0 else f"""
     if (kp == 0u && lane < {n_out}u) {{ int c = ocol[(size_t)e * {n_out}u + lane];
       if (c >= 0) {{ float ho = float(h[(size_t)ts * {kin}u + uint(c)]);
@@ -819,66 +835,79 @@ def down4(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, KSPLIT: int = 1, wloa
 # ------------------------------------------------------------------------------------------------ one-launch pack
 @functools.lru_cache(maxsize=None)
 def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool):
-    """pack_rows in ONE launch: one threadgroup per row, one simdgroup per 512-value block (rotate_rows' Hadamard-128
-    arithmetic, the fp16 range guard per 16-value lane chunk, half2 codes), the row's even / odd sums reduced in
-    threadgroup memory in block order."""
-    nb = kin // 512
+    """pack_rows in ONE launch: one threadgroup per row, up to 8 simdgroups tiling 512-value blocks
+    (plus optional 128/256/384-value tail block for kin % 128 == 0) so threadgroup memory stays
+    <= 16 KiB for any kin (fixes 32 KiB TG overflow at kin >= 8192)."""
+    nb = (kin + 511) // 512
+    nsg = min(nb, 8)
+    n_chunks = kin // 16
     sidx = "sidx[r]" if per_row_signs else "0u"
     guard_src = ("float xm = 0.0f; " + f"{_UNROLL} for (uint i = 0; i < 16u; i++) xm = metal::max(xm, metal::abs(xt[i]));"
                  " float xs = xm > 1024.0f ? metal::exp2(-metal::ceil(metal::log2(xm * (1.0f / 1024.0f)))) : 1.0f;"
                  if guard else "float xs = 1.0f;")
     src = f"""
-    uint lane = thread_index_in_simdgroup; uint blk = simdgroup_index_in_threadgroup; uint r = threadgroup_position_in_grid.y;
-    threadgroup float tv[{nb} * 512];
-    threadgroup float red[{nb} * 2];
+    uint lane = thread_index_in_simdgroup; uint sgi = simdgroup_index_in_threadgroup; uint r = threadgroup_position_in_grid.y;
+    threadgroup float tv[{nsg} * 512];
+    threadgroup float red[{nsg} * 2];
     const device float* sv = s + (size_t)({sidx}) * {kin}u;
-    {_UNROLL} for (uint hb = 0; hb < 4u; hb++) {{
-      const uint base = blk * 512u + hb * 128u + lane * 4u;
-      float w4[4];
-      for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)r * {kin}u + base + i]) * sv[base + i];
-      {{ float a = w4[0], b = w4[1]; w4[0] = a + b; w4[1] = a - b; a = w4[2]; b = w4[3]; w4[2] = a + b; w4[3] = a - b; }}
-      {{ float a = w4[0], b = w4[2]; w4[0] = a + b; w4[2] = a - b; a = w4[1]; b = w4[3]; w4[1] = a + b; w4[3] = a - b; }}
-      for (uint d = 1; d < 32u; d <<= 1) {{
-        bool upper = (lane & d) != 0u;
-        for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(w4[i], d); w4[i] = upper ? (o - w4[i]) : (w4[i] + o); }}
+    float sg_se = 0.0f, sg_so = 0.0f;
+    for (uint blk = sgi; blk < {nb}u; blk += {nsg}u) {{
+      {_UNROLL} for (uint hb = 0; hb < 4u; hb++) {{
+        const uint base = blk * 512u + hb * 128u + lane * 4u;
+        if (base < {kin}u) {{
+          float w4[4];
+          for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)r * {kin}u + base + i]) * sv[base + i];
+          {{ float a = w4[0], b = w4[1]; w4[0] = a + b; w4[1] = a - b; a = w4[2]; b = w4[3]; w4[2] = a + b; w4[3] = a - b; }}
+          {{ float a = w4[0], b = w4[2]; w4[0] = a + b; w4[2] = a - b; a = w4[1]; b = w4[3]; w4[1] = a + b; w4[3] = a - b; }}
+          for (uint d = 1; d < 32u; d <<= 1) {{
+            bool upper = (lane & d) != 0u;
+            for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(w4[i], d); w4[i] = upper ? (o - w4[i]) : (w4[i] + o); }}
+          }}
+          for (uint i = 0; i < 4u; i++) tv[sgi * 512u + hb * 128u + lane * 4u + i] = w4[i] * 0.08838834764831845f;
+        }} else {{
+          for (uint i = 0; i < 4u; i++) tv[sgi * 512u + hb * 128u + lane * 4u + i] = 0.0f;
+        }}
       }}
-      for (uint i = 0; i < 4u; i++) tv[base + i] = w4[i] * 0.08838834764831845f;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint c_local = blk * 32u + lane;
+      float se = 0.0f, so = 0.0f;
+      if (c_local < {n_chunks}u) {{
+        float xt[16];
+        {_UNROLL} for (uint i = 0; i < 16u; i++) xt[i] = tv[sgi * 512u + lane * 16u + i];
+        {guard_src}
+        uint q[8];
+        {_UNROLL} for (uint i = 0; i < 8u; i++) {{
+          half2 h = half2(half(xt[2u * i] * xs), half(xt[2u * i + 1u] * xs));
+          q[i] = as_type<uint>(h); se += xt[2u * i]; so += xt[2u * i + 1u];
+        }}
+        const size_t c = (size_t)r * {n_chunks}u + c_local;
+        {_UNROLL} for (uint i = 0; i < 8u; i++) xq[c * 8u + i] = q[i];
+        xinv[c] = 1.0f / xs;
+      }}
+      sg_se += simd_sum(se); sg_so += simd_sum(so);
     }}
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    float xt[16];
-    {_UNROLL} for (uint i = 0; i < 16u; i++) xt[i] = tv[blk * 512u + lane * 16u + i];
-    {guard_src}
-    float se = 0.0f, so = 0.0f;
-    uint q[8];
-    {_UNROLL} for (uint i = 0; i < 8u; i++) {{
-      half2 h = half2(half(xt[2u * i] * xs), half(xt[2u * i + 1u] * xs));
-      q[i] = as_type<uint>(h); se += xt[2u * i]; so += xt[2u * i + 1u];
-    }}
-    const size_t c = (size_t)r * {kin // 16}u + blk * 32u + lane;
-    {_UNROLL} for (uint i = 0; i < 8u; i++) xq[c * 8u + i] = q[i];
-    xinv[c] = 1.0f / xs;
-    se = simd_sum(se); so = simd_sum(so);
-    if (lane == 0u) {{ red[blk * 2u] = se; red[blk * 2u + 1u] = so; }}
+    if (lane == 0u) {{ red[sgi * 2u] = sg_se; red[sgi * 2u + 1u] = sg_so; }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (blk == 0u && lane == 0u) {{
+    if (sgi == 0u && lane == 0u) {{
       float a = 0.0f, b = 0.0f;
-      for (uint k = 0; k < {nb}u; k++) {{ a += red[k * 2u]; b += red[k * 2u + 1u]; }}
+      for (uint k = 0; k < {nsg}u; k++) {{ a += red[k * 2u]; b += red[k * 2u + 1u]; }}
       st[r * 2u] = a; st[r * 2u + 1u] = b;
     }}
     """
     ins = ["x", "s"] + (["sidx"] if per_row_signs else [])
-    return mx.fast.metal_kernel(name=f"jtf_pack1_k{kin}_{xdt}_r{int(per_row_signs)}_g{int(guard)}",
+    return mx.fast.metal_kernel(name=f"jtf_pack1_t_k{kin}_{xdt}_r{int(per_row_signs)}_g{int(guard)}",
                                 input_names=ins, output_names=["xq", "xinv", "st"], source=src)
 
 
 def pack_rows1(x, s, sidx=None, guard: bool = True):
-    """As pack_rows (always rotating), in one launch: (xq, xinv, st)."""
+    """As pack_rows (always rotating), in one launch: (xq, xinv, st). Supports kin % 128 == 0."""
     R, kin = x.shape
-    assert kin % 512 == 0 and kin // 512 <= 32, kin
-    nb = kin // 512
+    nb = (kin + 511) // 512
+    assert kin % 128 == 0 and nb <= 64, kin
+    nsg = min(nb, 8)
     ins = [x, s] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
     return tuple(_pack1_kernel(kin, MK._dt(x), sidx is not None, guard)(
-        inputs=ins, grid=(32 * nb, R, 1), threadgroup=(32 * nb, 1, 1),
+        inputs=ins, grid=(32 * nsg, R, 1), threadgroup=(32 * nsg, 1, 1),
         output_shapes=[(R, kin // 2), (R, kin // 16), (R, 2)], output_dtypes=[mx.uint32, mx.float32, mx.float32]))
 
 
@@ -1121,11 +1150,11 @@ DN_CFG = {"O": 4, "NOG": 2, "wload": "scalar"}
 
 
 def supported_gate_up(U, D: int, I: int) -> bool:
-    """Gate/up JANGT with input width in whole 512-value blocks (e.g. Ling-3.2-Air: D=2560, I=768)."""
+    """Gate/up JANGT with input width in 128-value Hadamard blocks."""
     return (
         U.get("gate") is not None
-        and D % 512 == 0
-        and D // 512 <= 32
+        and D % 128 == 0
+        and (D + 511) // 512 <= 64
         and I % (GU_CFG["NOG"] * GU_CFG["O"]) == 0
         and D % 8 == 0
         and I % 8 == 0
@@ -1133,9 +1162,17 @@ def supported_gate_up(U, D: int, I: int) -> bool:
 
 
 def supported(U, D: int, I: int) -> bool:
-    """Both groups JANGT with input widths in whole 512-value blocks (M3.1: 6144 / 3072)."""
-    return (U.get("gate") is not None and U.get("down") is not None and D % 512 == 0 and I % 512 == 0
-            and D // 512 <= 32 and I // 512 <= 32 and (I // DN_CFG["NOG"]) and D % 8 == 0 and I % 8 == 0)
+    """Both groups JANGT with input widths in 128-value Hadamard blocks (unlocks M3.1, Allosaurus I=640, Flash-Next I=640, Ling I=768, Inkling D=2304/I=1152)."""
+    return (
+        U.get("gate") is not None
+        and U.get("down") is not None
+        and D % 128 == 0
+        and I % 128 == 0
+        and (D + 511) // 512 <= 64
+        and (I + 511) // 512 <= 64
+        and I % (GU_CFG["NOG"] * GU_CFG["O"]) == 0
+        and D % (DN_CFG["NOG"] * DN_CFG["O"]) == 0
+    )
 
 
 def _grouped_verify_enabled() -> bool:
@@ -1158,10 +1195,13 @@ def routed_gate_up(x2, idx2, U, limit, act, alpha):
 def routed_down(h, idx2, w2, U):
     """(T, D) f32 router-weighted down projection of every row."""
     packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
-    if idx2.shape[0] == 1:
-        return down4c(packed, h, idx2, w2, U, **DN_CFG)
-    if _grouped_verify_enabled() and U["down"]["scale"].shape[1] % 8 == 0:
+    T, k = int(idx2.shape[0]), int(idx2.shape[1])
+    if _grouped_verify_enabled() and T >= 2 and U["down"]["scale"].shape[1] % 8 == 0:
         return down4g(packed, h, idx2, w2, U)
+    # In-kernel slot combine (down4c) saves 1 launch + (T*k, D) fp32 DRAM round-trip.
+    # Safe whenever threadgroup size 32 * NOG * k <= 1024 (k <= 16 for NOG=2).
+    if T <= 16 and (32 * DN_CFG["NOG"] * k) <= 1024:
+        return down4c(packed, h, idx2, w2, U, **DN_CFG)
     return down4(packed, h, idx2, w2, U, KSPLIT=1, **DN_CFG)
 
 

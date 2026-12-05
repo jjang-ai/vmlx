@@ -20,8 +20,9 @@ const SERVER_SETTINGS = [
   'enableThinking', 'thinkingMode', 'reasoningEffort', 'imageTokenBudget', 'videoFps', 'videoMaxFrames',
   'videoMaxPixels', 'videoTokenBudget',
   // These are requested execution controls, not a claim that an accelerator ran.
-  'nativeMtpMode',
-  'speculativeModel', 'numDraftTokens', 'omniBackend', 'enableJit',
+  'nativeMtpMode', 'lilicorrMode',
+  'speculativeModel', 'useBundledDflash2', 'useBundledDspark', 'dfly2FastVerify',
+  'numDraftTokens', 'omniBackend', 'enableJit',
 ] as const
 
 function pick(value: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {

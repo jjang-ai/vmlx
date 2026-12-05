@@ -155,6 +155,7 @@ def test_terminal_error_skips_success_capture_and_removes_batch(probe, mode):
                    and ast.unparse(node.test) == "end_idx")
     namespace.update(
         self=owner, req=request, batch=batch, request_id="request", uid=3, i=0,
+        inkling_state=None,
         logprobs=[object()], finish_reason="stop", responses=[], end_idx=[0], keep_idx=[],
         MLLMBatchResponse=lambda **kwargs: SimpleNamespace(**kwargs),
         mx=SimpleNamespace(clear_cache=lambda: trace.append("allocator cleanup")),

@@ -9,6 +9,8 @@
  * tiers, while preserving exact full-precision SSM/Mamba/GDN companion state.
  */
 
+import { normalizeDetectedFamilyName } from './detectedFamilyNames'
+
 export type Fp8KvCacheMode = 'auto' | 'on' | 'off'
 
 /**
@@ -26,6 +28,9 @@ export const CUSTOM_NON_KV_ATTENTION_FAMILIES = new Set([
   'lyber-hy4',
   'zaya',
   'zaya1-vl',
+  'ling3-vl',
+  'ergo',
+  'nanbeige',
 ])
 
 export interface Fp8KvCachePolicyInput {
@@ -43,7 +48,8 @@ export function normalizeFp8KvCacheMode(raw?: string | null): Fp8KvCacheMode {
 }
 
 export function isFp8KvCacheCompatible(input: Fp8KvCachePolicyInput): boolean {
-  const fam = String(input.family || '').trim().toLowerCase()
+  const rawFam = String(input.family || '').trim().toLowerCase()
+  const fam = rawFam ? (normalizeDetectedFamilyName(rawFam) ?? rawFam) : ''
   if (fam && CUSTOM_NON_KV_ATTENTION_FAMILIES.has(fam)) return false
   if (input.isTurboQuant) return false
   return true

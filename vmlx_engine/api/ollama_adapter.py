@@ -97,8 +97,9 @@ def _apply_ollama_thinking(body: dict, req: dict[str, Any]) -> None:
         req["enable_thinking"] = think
     elif think_level in _OLLAMA_THINK_EFFORT_LEVELS:
         req["enable_thinking"] = True
-        # Don't clobber an explicit body-level reasoning_effort.
-        body.setdefault("reasoning_effort", think_level)
+        # Don't mutate caller's body dict; forward effort directly onto req if unset.
+        if body.get("reasoning_effort") is None:
+            req["reasoning_effort"] = think_level
     elif think_level in _OLLAMA_THINK_OFF_LEVELS:
         req["enable_thinking"] = False
     elif enable_thinking is not None:
@@ -317,6 +318,10 @@ def ollama_chat_to_openai(body: dict) -> dict:
         req["stop"] = opts["stop"]
     if opts.get("repeat_penalty") is not None:
         req["repetition_penalty"] = opts["repeat_penalty"]
+    if opts.get("presence_penalty") is not None:
+        req["presence_penalty"] = opts["presence_penalty"]
+    if opts.get("frequency_penalty") is not None:
+        req["frequency_penalty"] = opts["frequency_penalty"]
     _apply_ollama_prompt_context_limit(body, req)
     _apply_ollama_cache_controls(body, req)
     # Forward tools if present (Ollama tool calling)
@@ -380,6 +385,10 @@ def ollama_generate_to_openai(body: dict) -> dict:
         req["min_p"] = opts["min_p"]
     if opts.get("repeat_penalty") is not None:
         req["repetition_penalty"] = opts["repeat_penalty"]
+    if opts.get("presence_penalty") is not None:
+        req["presence_penalty"] = opts["presence_penalty"]
+    if opts.get("frequency_penalty") is not None:
+        req["frequency_penalty"] = opts["frequency_penalty"]
     if opts.get("stop"):
         req["stop"] = opts["stop"]
     _apply_ollama_prompt_context_limit(body, req)
@@ -440,6 +449,10 @@ def ollama_generate_to_openai_chat(body: dict) -> dict:
         req["stop"] = opts["stop"]
     if opts.get("repeat_penalty") is not None:
         req["repetition_penalty"] = opts["repeat_penalty"]
+    if opts.get("presence_penalty") is not None:
+        req["presence_penalty"] = opts["presence_penalty"]
+    if opts.get("frequency_penalty") is not None:
+        req["frequency_penalty"] = opts["frequency_penalty"]
     _apply_ollama_prompt_context_limit(body, req)
     _apply_ollama_cache_controls(body, req)
     _apply_ollama_thinking(body, req)
@@ -714,7 +727,7 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
     thinking_delta = ""
     if choices:
         delta = choices[0].get("delta", {})
-        content = delta.get("content", "")
+        content = delta.get("content") or ""
         # Map delta.reasoning → message.thinking. Without this every streaming
         # chunk of a thinking model produced empty content for Ollama clients
         # (Copilot, Continue.dev) — the model was generating reasoning but the
@@ -807,14 +820,16 @@ def merge_ollama_stream_terminal(
             "role",
             previous_message.get("role", "assistant"),
         ),
-        "content": current_message.get("content")
-        or previous_message.get("content")
-        or "",
+        "content": (previous_message.get("content") or "")
+        + (current_message.get("content") or ""),
     }
-    for key in ("thinking", "tool_calls"):
-        value = current_message.get(key) or previous_message.get(key)
-        if value:
-            message[key] = value
+    _prev_thinking = previous_message.get("thinking") or ""
+    _curr_thinking = current_message.get("thinking") or ""
+    if _prev_thinking or _curr_thinking:
+        message["thinking"] = _prev_thinking + _curr_thinking
+    _tool_calls = current_message.get("tool_calls") or previous_message.get("tool_calls")
+    if _tool_calls:
+        message["tool_calls"] = _tool_calls
     merged["message"] = message
 
     for key in ("eval_count", "prompt_eval_count", "total_duration"):
@@ -901,9 +916,9 @@ def merge_ollama_generate_stream_terminal(
             "done": True,
         }
     )
-    merged["response"] = current.get("response") or merged.get("response") or ""
+    merged["response"] = (merged.get("response") or "") + (current.get("response") or "")
     if current.get("thinking") or merged.get("thinking"):
-        merged["thinking"] = current.get("thinking") or merged.get("thinking")
+        merged["thinking"] = (merged.get("thinking") or "") + (current.get("thinking") or "")
     for key in ("eval_count", "prompt_eval_count", "total_duration"):
         if key in current:
             merged[key] = current[key]

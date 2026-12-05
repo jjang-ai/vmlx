@@ -158,7 +158,12 @@
       "copyFilePath": "Copiar ruta del archivo",
       "copyConfig": "Copiar configuración",
       "startServerHint": "Inicia un servidor de modelo para habilitar los botones de configuración y las instrucciones de configuración manual"
-    }
+    },
+    "loading": "Cargando",
+    "loadingCount": "Cargando {n}...",
+    "onDemand": "Bajo demanda",
+    "readyForAutoLoad": "{n} listo(s) para carga automática",
+    "stopped": "Detenido"
   },
   "endpoints": {
     "title": "Endpoints",
@@ -536,7 +541,11 @@
       "braveGetKey": "Obtener una API key gratuita →",
       "reviewSaved": "Revisa los ajustes de chat guardados",
       "modelDefaultWithValue": "{value} (predeterminado del modelo)",
-      "exactValueAria": "Valor exacto de {label}"
+      "exactValueAria": "Valor exacto de {label}",
+      "engineDefault": "(predeterminado del motor)",
+      "modelDefault": "Predeterminado del modelo",
+      "override": "Personalizado",
+      "resetToModelDefault": "Restablecer al predeterminado del modelo"
     },
     "input": {
       "dropOverlay": "Suelte una imagen, video, audio o archivo de texto para adjuntar",
@@ -1684,14 +1693,17 @@
       "mtpMode": "Modo MTP",
       "mtpModeAdaptive": "Adaptativo",
       "mtpModeAr": "AR (desactivado)",
-      "mtpModeFixed": "Fijo D{depth} (override de benchmark)"
+      "mtpModeFixed": "Fijo D{depth} (override de benchmark)",
+      "speculative": "Especulativa",
+      "draftModel": "Modelo borrador"
     },
     "context": {
       "startTimedOut": "Se agotó el tiempo de inicio de la sesión",
       "startTimedOut5m": "El inicio de la sesión superó el límite de 5 min",
       "createFailed": "No se pudo crear la sesión",
       "createdNotFound": "La sesión se creó pero no se encontró",
-      "sessionFailedToStart": "La sesión no pudo iniciarse"
+      "sessionFailedToStart": "La sesión no pudo iniciarse",
+      "startFailed": "Error al iniciar la sesión"
     },
     "drawer": {
       "restartedToast": "Reiniciado con la nueva configuración.",

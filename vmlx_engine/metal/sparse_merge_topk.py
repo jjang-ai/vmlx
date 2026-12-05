@@ -91,7 +91,11 @@ for (uint rank = lane; rank < length; rank += THREADS) {
 @lru_cache(maxsize=1)
 def _compatible_sort_version() -> bool:
     try:
-        return importlib.metadata.version("mlx") in ("0.32.2", "0.32.3")
+        version = importlib.metadata.version("mlx")
+        return (
+            version in ("0.32.2", "0.32.3", "0.32.4", "0.32.5.dev20261101+360078a8")
+            or version.startswith("0.33.1")
+        )
     except importlib.metadata.PackageNotFoundError:
         return False
 

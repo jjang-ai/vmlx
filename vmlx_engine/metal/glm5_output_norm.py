@@ -53,8 +53,9 @@ _SOURCE = r"""
 @lru_cache(maxsize=1)
 def _compatible_runtime() -> bool:
     try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3")
-                and "Apple M5" in mx.device_info().get("device_name", ""))
+        version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
+        return parts >= (0, 32, 2) and "Apple M" in mx.device_info().get("device_name", "")
     except (importlib.metadata.PackageNotFoundError, RuntimeError):
         return False
 

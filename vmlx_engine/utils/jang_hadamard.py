@@ -226,6 +226,65 @@ def hadamard_spec_from_config(
     return HadamardSpec(block, forward, inverse, mx.float32)
 
 
+@lru_cache(maxsize=32)
+def _blocks_per_row_param(blocks_per_row: int) -> mx.array:
+    arr = mx.array([blocks_per_row], dtype=mx.uint32)
+    mx.eval(arr)
+    return arr
+
+
+_RMSNORM_F32W_F16_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint D = params[0];
+  const float eps = fparams[0];
+
+  const size_t base = (size_t)row * D;
+  const device T* x_row = X + base;
+  float sum_sq = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float v = float(x_row[i]);
+    sum_sq += v * v;
+  }
+  sum_sq = simd_sum(sum_sq);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sg] = sum_sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = simd_sum((tid < 8u) ? sh[tid] : 0.0f);
+  if (tid == 0u) sh[0] = metal::rsqrt(total / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = sh[0];
+
+  device half* dst = Out + base;
+  for (uint i = tid; i < D; i += 256u) {
+    dst[i] = half(float(x_row[i]) * inv * W[i]);
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _rmsnorm_f32w_f16_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_hadamard_rmsnorm_f32w_f16_v1",
+        input_names=["X", "W", "params", "fparams"],
+        output_names=["Out"],
+        source=_RMSNORM_F32W_F16_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=64)
+def _rmsnorm_params(D: int, eps: float):
+    p = mx.array([D], dtype=mx.uint32)
+    fp = mx.array([float(eps)], dtype=mx.float32)
+    mx.eval(p, fp)
+    return p, fp
+
+
 def hadamard_activation(x: mx.array, block: int, signs: mx.array, *, inverse: bool = False, compute_dtype=mx.float32) -> mx.array:
     """Apply ``H(signs*x)`` (forward) or ``signs*H(x)`` (inverse) blockwise."""
     shape, dtype = x.shape, x.dtype
@@ -249,7 +308,7 @@ def hadamard_activation(x: mx.array, block: int, signs: mx.array, *, inverse: bo
             num_blocks = x_c.size // block
             tpg = 128 if block == 1024 else 64
             (out,) = kernel(
-                inputs=[x_c, s_c, mx.array([blocks_per_row], dtype=mx.uint32)],
+                inputs=[x_c, s_c, _blocks_per_row_param(blocks_per_row)],
                 template=[("T", dtype), ("INVERSE", bool(inverse))],
                 grid=(num_blocks * tpg, 1, 1),
                 threadgroup=(tpg, 1, 1),
@@ -536,8 +595,8 @@ class HadamardQuantizedEmbedding(nn.QuantizedEmbedding):
 
 class _HadamardActivationRMSNorm(nn.RMSNorm):
     def __call__(self, x):
-        # Preserve checkpoint weights and FP32 norm arithmetic, not its
-        # accidental promotion of the residual stream and attention KV.
+        # MLX's native multi-TG mx.fast.rms_norm + cast outperforms a 1-TG custom
+        # kernel on B=1 decode (+6% live on Bonsai-2.5-27B M5 Max).
         return super().__call__(x).astype(mx.float16)
 
 

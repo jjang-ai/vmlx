@@ -134,7 +134,8 @@ def _cached_call(tower, base, store, pixel_values, grid_thw, args, kwargs):
     if sum(spans) != int(pixel_values.shape[0]):
         STATS["bypass"] += 1
         return base.__call__(tower, pixel_values, grid_thw, *args, **kwargs)
-    host = np.asarray(pixel_values.astype(mx.float32) if pixel_values.dtype == mx.bfloat16 else pixel_values)
+    # Avoid full BF16 -> FP32 GPU cast + 2x memory copy when hashing raw patch bytes.
+    host = np.asarray(pixel_values.view(mx.uint16) if pixel_values.dtype == mx.bfloat16 else pixel_values)
     grid_dtype = getattr(grid_thw, "dtype", mx.int32)
     feats = []
     offset = 0

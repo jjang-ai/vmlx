@@ -474,21 +474,29 @@ class SingleBatchGenerator:
         return mlx_cache.make_prompt_cache(self.model, max_kv_size=self.max_kv_size)
 
     @staticmethod
-    def _clone_array(value):
+    def _clone_array(value, _pending: Optional[list] = None):
         if value is None:
             return None
         # MLX assignment into cache buffers can mutate the original allocation
         # after this point. Materialize an independent array for the snapshot.
         cloned = 1 * value
-        mx.eval(cloned)
+        if _pending is not None:
+            _pending.append(cloned)
+        else:
+            mx.eval(cloned)
         return cloned
 
     @classmethod
-    def _clone_cache_object(cls, cache_obj):
+    def _clone_cache_object(cls, cache_obj, _pending: Optional[list] = None):
         if cache_obj is None:
             return None
+        copy_fn = (
+            (lambda v: cls._clone_array(v, _pending))
+            if _pending is not None
+            else cls._clone_array
+        )
         if isinstance(cache_obj, mlx_cache.CacheList):
-            cloned_children = [cls._clone_cache_object(c) for c in cache_obj.caches]
+            cloned_children = [cls._clone_cache_object(c, _pending) for c in cache_obj.caches]
             if any(c is None for c in cloned_children):
                 return None
             return mlx_cache.CacheList(*cloned_children)
@@ -499,7 +507,7 @@ class SingleBatchGenerator:
                 return None
             return clone_minimax_m3_sparse(
                 cache_obj,
-                copy_fn=cls._clone_array,
+                copy_fn=copy_fn,
                 require_idx_keys=True,
             )
         if type(cache_obj).__name__ == "OpenPanguV2LayerCache":
@@ -508,7 +516,7 @@ class SingleBatchGenerator:
 
                 return clone_openpangu_layer_cache(
                     cache_obj,
-                    copy_fn=cls._clone_array,
+                    copy_fn=copy_fn,
                 )
             except Exception:
                 return None
@@ -518,7 +526,7 @@ class SingleBatchGenerator:
 
                 return clone_ernie_layer_cache(
                     cache_obj,
-                    copy_fn=cls._clone_array,
+                    copy_fn=copy_fn,
                 )
             except Exception:
                 return None
@@ -528,7 +536,7 @@ class SingleBatchGenerator:
 
                 return clone_hy4_layer_cache(
                     cache_obj,
-                    copy_fn=cls._clone_array,
+                    copy_fn=copy_fn,
                 )
             except Exception:
                 return None
@@ -540,7 +548,7 @@ class SingleBatchGenerator:
 
                 return clone_glm5_next_layer_cache(
                     cache_obj,
-                    copy_fn=cls._clone_array,
+                    copy_fn=copy_fn,
                     copy_is_detached=True,
                 )
             except Exception:
@@ -549,15 +557,15 @@ class SingleBatchGenerator:
             cloned = type(cache_obj)()
             if cache_obj.keys is not None:
                 keys, values = cache_obj.state
-                cloned.state = (cls._clone_array(keys), cls._clone_array(values))
+                cloned.state = (copy_fn(keys), copy_fn(values))
             return cloned
         if isinstance(cache_obj, mlx_cache.ArraysCache):
             cloned = type(cache_obj)(len(cache_obj.cache))
-            cloned.cache = [cls._clone_array(c) for c in cache_obj.cache]
+            cloned.cache = [copy_fn(c) for c in cache_obj.cache]
             if getattr(cache_obj, "lengths", None) is not None:
-                cloned.lengths = cls._clone_array(cache_obj.lengths)
+                cloned.lengths = copy_fn(cache_obj.lengths)
             if getattr(cache_obj, "left_padding", None) is not None:
-                cloned.left_padding = cls._clone_array(cache_obj.left_padding)
+                cloned.left_padding = copy_fn(cache_obj.left_padding)
             return cloned
         if type(cache_obj).__name__ == "DeepseekV41Cache":
             # Bit-exact compact copy: 4-bit pools copied as stored (no dequant/re-quant round-trip).
@@ -658,9 +666,12 @@ class SingleBatchGenerator:
             except Exception as exc:
                 logger.warning("DSV4.1 prompt snapshot clone failed: %s", exc)
                 return None
-        cloned = [cls._clone_cache_object(c) for c in cache]
+        pending_eval: list = []
+        cloned = [cls._clone_cache_object(c, pending_eval) for c in cache]
         if any(c is None for c in cloned):
             return None
+        if pending_eval:
+            mx.eval(*pending_eval)
         return cloned
 
     def _clone_admissible_prompt_cache_snapshot(self, cache):

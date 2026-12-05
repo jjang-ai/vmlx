@@ -191,7 +191,9 @@ def jangh_dense_lane_enabled() -> bool:
 
 
 # Model families whose dense JANGH verify takes the fast routing without any env var.
-DENSE_SPEED_FIRST_FAMILIES = frozenset({"ricursive"})
+# Unlocking qwen3_5 / qwen3_5_moe lets all 336 TQLinear projections on Qwen3.8-27B-JANGH2
+# take Split-K NAX gather_qmm_dense instead of scalar row_exact_verify at S=6..16.
+DENSE_SPEED_FIRST_FAMILIES = frozenset({"ricursive", "qwen3_5", "qwen3_5_moe"})
 
 
 def verify_scope_enabled(model_type: str | None = None) -> bool:
@@ -241,6 +243,13 @@ class _TargetAdapter:
         self.media_embeds = None
         self.media_positions = None
         self.rope_delta = 0
+        self._last_used_gdn_snap = False
+        try:
+            import inspect as _inspect
+
+            self._supports_n_confirmed = "n_confirmed" in _inspect.signature(self.model.__call__).parameters
+        except Exception:
+            self._supports_n_confirmed = False
         self._verify_scope = verify_scope_enabled(getattr(language_model, "model_type", None))
         modules = getattr(language_model, "named_modules", None)
         if callable(modules):
@@ -299,16 +308,42 @@ class _TargetAdapter:
             if self.media_embeds is not None or self.rope_delta
             else {}
         )
-        sink = self.gdn_states if self.capture_gdn_states and not self.last_row_logits else None
-        if sink is not None:
-            sink.clear()
-        hidden = self.model(
-            inputs,
-            cache=cache,
-            **media,
-            gdn_sink=sink,
-            return_unnormed=True,
+        rows = int(inputs.shape[1]) if getattr(inputs, "ndim", 0) >= 2 else 0
+        _snap_enabled = (
+            os.environ.get("VMLX_DFLASH2_GDN_SNAP", "1").strip().lower()
+            not in ("0", "off", "false", "no")
         )
+        use_gdn_snap = (
+            self.capture_gdn_states
+            and not self.last_row_logits
+            and _snap_enabled
+            and self._supports_n_confirmed
+            and cache is not None
+            and 1 <= rows <= 16
+        )
+        if use_gdn_snap:
+            self._last_used_gdn_snap = True
+            self.gdn_states.clear()
+            hidden = self.model(
+                inputs,
+                cache=cache,
+                **media,
+                gdn_sink=None,
+                n_confirmed=1 if rows > 1 else 0,
+                return_unnormed=True,
+            )
+        else:
+            self._last_used_gdn_snap = False
+            sink = self.gdn_states if self.capture_gdn_states and not self.last_row_logits else None
+            if sink is not None:
+                sink.clear()
+            hidden = self.model(
+                inputs,
+                cache=cache,
+                **media,
+                gdn_sink=sink,
+                return_unnormed=True,
+            )
         if getattr(self, "skip_logits", False):
             return None
         hidden = self.model.norm(hidden)
@@ -344,6 +379,36 @@ class _VLMGDNStateCapture:
 
     def rollback(self, cache, accepted, trim) -> None:
         block_size = int(trim) + int(accepted) + 1
+        # Fast O(1) snapshot rollback path: when _TargetAdapter ran gdn_verify_window
+        # (n_confirmed=1, gdn_sink=None) or gdn_fused_step (S=1), every GDN layer
+        # recorded O(1) rollback closures / initial state on its cache entry — zero
+        # GPU gated_delta_update replay on rejection!
+        if getattr(self.adapter, "_last_used_gdn_snap", False):
+            acc = int(accepted)
+            for layer_cache in cache:
+                if layer_cache.is_trimmable():
+                    layer_cache.trim(int(trim))
+                    continue
+                if hasattr(layer_cache, "rollback_recent"):
+                    layer_cache.rollback_recent(int(trim))
+                    continue
+                if acc < 0:
+                    init_st = getattr(layer_cache, "_vmlx_gdn_init_state", None)
+                    if init_st is not None:
+                        layer_cache[0], layer_cache[1] = init_st[0], init_st[1]
+                elif acc == 0:
+                    rb_st = getattr(layer_cache, "rollback_state", None)
+                    if rb_st is not None:
+                        layer_cache[0], layer_cache[1] = rb_st[0], rb_st[1]
+                else:
+                    rb_to = getattr(layer_cache, "rollback_to", None)
+                    if callable(rb_to):
+                        layer_cache[0], layer_cache[1] = rb_to(acc)
+                layer_cache.rollback_to = None
+                layer_cache.rollback_state = None
+                layer_cache._vmlx_gdn_init_state = None
+            return
+
         rollback = getattr(self.adapter._target, "rollback_speculative_cache", None)
         # accepted == -1 (an AR step launched past the last emitted token, _checkpoint_correction) must undo the
         # whole forward. mlx_vlm's rollback would replay q[:, :0] -> a zero-row gated_delta_update whose lazy state
@@ -872,11 +937,11 @@ def _store_session(entry: dict, ram_only: bool = False, parent: Optional[dict] =
             entry.pop("ssd_parent", None)
             if ssd_only or early_chunk_spill:
                 refused = receipt.done() and not (receipt.result() or {}).get("durable")
-                if refused and not hot and not early_chunk_spill:
+                if refused and not hot:
                     _SESSION_STORE.put(entry)
                 if refused or hot:
                     _SESSION_STORE.attach_receipt(entry, receipt)
-                receipt.vmlx_lookup_served_from_ram = bool(refused and not early_chunk_spill)
+                receipt.vmlx_lookup_served_from_ram = bool(refused)
                 return receipt
             # The RAM store above already serves the next lookup of this
             # entry, so the next request need not wait for the SSD copy
@@ -1013,6 +1078,63 @@ def _checkpoint_correction(cycle_committed: int, cycle_kept: int):
         return None
     # accepted+1 positions survive a rollback of block_size=cycle_committed.
     return (int(cycle_kept) - 1, excess)
+
+
+def _prepare_dflash2_q4_draft_head(draft: Any, adapter: Any) -> None:
+    """Optionally bind a proposal-only Q4/g64 lm_head onto a DFlash2DraftModel.
+
+    When the target's lm_head is 8-bit QuantizedLinear with a large vocabulary
+    (>= 100k, e.g. Qwen3.8-27B's 1.27 GB q8/g64 head) and the Mac has >= 32 GiB RAM,
+    requantizing a proposal-only Q4 copy cuts draft head DRAM reads in half (~1.4 ms/cycle)
+    while target verification still uses the exact full-precision target lm_head (100% lossless).
+    Set VMLX_DFLASH2_Q4_DRAFT_HEAD=0 to disable.
+    """
+    if os.environ.get("VMLX_DFLASH2_Q4_DRAFT_HEAD", "1").strip().lower() in ("0", "off", "false", "no"):
+        return
+    try:
+        import mlx.core as mx
+        import mlx.nn as nn
+    except Exception:
+        return
+    src = getattr(draft, "lm_head", None)
+    if not isinstance(src, nn.QuantizedLinear):
+        return
+    if int(getattr(src, "bits", 0) or 0) < 8:
+        return
+    if int(getattr(src, "weight", None).shape[0] if getattr(src, "weight", None) is not None else 0) < 100_000:
+        return
+    cached = getattr(adapter, "_vmlx_dflash2_q4_head", None)
+    if cached is not None:
+        draft.lm_head = cached
+        return
+    # Skip on constrained (< 32 GiB) Macs so we don't spend ~640 MiB on a proposal head.
+    try:
+        info = mx.device_info()
+        if int(info.get("memory_size", 0) or 0) < 30 * (1024 ** 3):
+            return
+    except Exception:
+        return
+    try:
+        dense = mx.dequantize(
+            src.weight, src.scales, src.biases,
+            group_size=src.group_size, bits=src.bits, mode=src.mode,
+        )
+        qw, qs, qb = mx.quantize(dense, group_size=src.group_size, bits=4, mode=src.mode)
+        q4_head = nn.QuantizedLinear(
+            max(64, int(src.group_size)), 64, bias=False,
+            group_size=src.group_size, bits=4, mode=src.mode,
+        )
+        q4_head.weight, q4_head.scales, q4_head.biases = qw, qs, qb
+        mx.eval(q4_head.weight, q4_head.scales, q4_head.biases)
+        del dense
+        adapter._vmlx_dflash2_q4_head = q4_head
+        draft.lm_head = q4_head
+        logger.info(
+            "DFlash2 proposal-only Q4 draft lm_head ready (q%d/g%d -> q4/g%d, vocab=%d)",
+            src.bits, src.group_size, src.group_size, int(src.weight.shape[0]),
+        )
+    except Exception as exc:  # noqa: BLE001 - optional optimization must fail closed
+        logger.debug("DFlash2 Q4 draft head skipped: %s", exc)
 
 
 def _stream_generate_resumable(
@@ -1176,6 +1298,8 @@ def _stream_generate_resumable(
         return r
 
     draft.bind(adapter)
+    if isinstance(draft, runtime.DFlash2DraftModel):
+        _prepare_dflash2_q4_draft_head(draft, adapter)
     _target_can_trim = runtime.can_trim_prompt_cache(target_cache)
     _capture = None
 
@@ -1269,8 +1393,9 @@ def _stream_generate_resumable(
             # Prefill in segments ending at each snapshot cut (system end,
             # assistant tag); a cut costs one extra chunk boundary.
             cuts = [(c, k) for c, k in ((system_cut, "system"), (boundary_cut, "boundary")) if c is not None]
-            from .glm_dflash2 import ssd_only_ram_release_enabled as _ssd_only
-            if reuse_prefix and _SESSION_SSD is not None and _ssd_only():
+            # Enable mid-prefill chunk cuts whenever the SSD tier is active (both SSD-only
+            # and Keep Cache in RAM=ON, where early_chunk_spill prevents duplicate COW views).
+            if reuse_prefix and _SESSION_SSD is not None:
                 _taken = {c for c, _ in cuts}
                 cuts += [(c, "chunk") for c in _chunk_snapshot_cuts(
                     cache_len, boundary_cut if boundary_cut is not None else len(prompt_list), _chunk_snapshot_every(),
@@ -1570,10 +1695,25 @@ def _stream_generate_resumable(
         # tokens): restarting the pipeline at every burst cost ~4 % of AR speed, the floor of hard text.
         ar_pipe = None
         next_action = None
+        pending_draft = None
+        pending_draft_t0 = None
+        _lookup_enabled = (
+            isinstance(draft, runtime.DFlash2DraftModel)
+            and os.environ.get("VMLX_DFLASH2_PROMPT_LOOKUP", "1").strip().lower()
+            not in ("0", "off", "false", "no")
+        )
+        if _lookup_enabled:
+            from .qwen4_dflash2 import PromptLookup4Gram, _rejection_sample_deterministic
+            _lookup = PromptLookup4Gram(prompt_list + [int(t) for t in tokens])
+        else:
+            _lookup = None
+            _rejection_sample_deterministic = None
         while n < max_tokens:
             mode, burst = next_action if next_action is not None else chooser.next_action()
             next_action = None
             if mode == "ar":
+                pending_draft = None
+                pending_draft_t0 = None
                 # AR burst (see _BlockChooser.next_action): plain target steps,
                 # pipelined like the AR lane when no history-dependent sampling
                 # control needs each token on the host first. Each emitted
@@ -1626,10 +1766,14 @@ def _stream_generate_resumable(
                         ar_pipe = (nx2, h2, _ar_t1)
                         launched_past = True
                 hidden = mx.concatenate([hidden] + rows, axis=1)
+                if hidden_limit is not None and hidden.shape[1] > hidden_limit:
+                    hidden = hidden[:, -hidden_limit:]
                 if stop_matcher is None:
                     for t in emitted:
                         detokenizer.add_token(t)
                 tokens.extend(emitted)
+                if _lookup is not None:
+                    _lookup.extend(emitted)
                 n += len(emitted)
                 # Exit-checkpoint bookkeeping: the cache holds confirmed[:-1]
                 # exactly, plus one position when a step was launched past the
@@ -1655,37 +1799,65 @@ def _stream_generate_resumable(
                 resp.drafted = 0
                 yield resp
                 continue
-            bs = min(chooser.width, max_tokens - n + 1)
+            # Lock verify width to chooser.width (never shrink on the final tail cycle
+            # to a random one-off width like 4/6/13 that triggers a ~150-300ms cold Metal
+            # shader compile!). `new_tokens` is clipped to `max_tokens - n` right after verify.
+            bs = int(chooser.width)
             if bs <= 1:
                 break
-            _cycle_t0 = time.perf_counter()
+            _cycle_t0 = pending_draft_t0 if pending_draft_t0 is not None else time.perf_counter()
+            pending_draft_t0 = None
 
-            with mx.stream(runtime.generation_stream):
-                block = mx.array([[tokens[-1]] + [mask_id] * (bs - 1)])
-                if isinstance(draft, runtime.DFlash2DraftModel):
-                    draft_tokens, draft_indices, draft_probs = draft.propose(
-                        block, hidden, draft_cache, temperature, logits_start=1
-                    )
-                else:
-                    draft_logits = draft(block, hidden, draft_cache, logits_start=1)
-                    if temperature > 0:
-                        draft_probs = runtime._sampling_probs(
-                            draft_logits, temperature, top_p, top_k
-                        )
-                        draft_tokens = runtime._sample_probs(draft_probs)
+            used_lookup = False
+            lookup_chain = None
+            if pending_draft is not None:
+                bs, draft_tokens, draft_indices, draft_probs = pending_draft
+                pending_draft = None
+            else:
+                if _lookup is not None and not after_ar:
+                    lookup_chain = _lookup.match(max_len=min(bs - 1, max_tokens - n), min_match=6)
+                if lookup_chain is not None and len(lookup_chain) >= 4:
+                    used_lookup = True
+                    # Pad lookup chain to chooser.width only if short? No — lookup hits at
+                    # min_match=6 are typically full bs-1; keep exact len+1 when it matches
+                    # an existing width in chooser.widths, else fall through to GPU draft to
+                    # avoid triggering a cold Metal shader compile for a random one-off width!
+                    _lk_bs = len(lookup_chain) + 1
+                    if _lk_bs in chooser.widths or _lk_bs == bs:
+                        bs = _lk_bs
+                        draft_tokens = mx.array([lookup_chain], dtype=mx.int32)
                         draft_indices = None
+                        draft_probs = None
                     else:
-                        draft_tokens = mx.argmax(draft_logits, axis=-1)
-                if (trim_n := draft_cache[0].offset - (prompt_arr.size + n - 1)) > 0:
-                    runtime._trim_recent_cache(draft_cache, trim_n)
-            mx.async_eval(draft_tokens)
+                        used_lookup = False
+                        lookup_chain = None
+                if not used_lookup:
+                    with mx.stream(runtime.generation_stream):
+                        block = mx.array([[tokens[-1]] + [mask_id] * (bs - 1)])
+                        if isinstance(draft, runtime.DFlash2DraftModel):
+                            draft_tokens, draft_indices, draft_probs = draft.propose(
+                                block, hidden, draft_cache, temperature, logits_start=1
+                            )
+                        else:
+                            draft_logits = draft(block, hidden, draft_cache, logits_start=1)
+                            if temperature > 0:
+                                draft_probs = runtime._sampling_probs(
+                                    draft_logits, temperature, top_p, top_k
+                                )
+                                draft_tokens = runtime._sample_probs(draft_probs)
+                                draft_indices = None
+                            else:
+                                draft_tokens = mx.argmax(draft_logits, axis=-1)
+                        if (trim_n := draft_cache[0].offset - (prompt_arr.size + n - 1)) > 0:
+                            runtime._trim_recent_cache(draft_cache, trim_n)
+                    mx.async_eval(draft_tokens)
 
             with mx.stream(runtime.generation_stream):
                 verify_input = mx.concatenate(
                     [mx.array([[tokens[-1]]]), draft_tokens], axis=1
                 )
                 logits = adapter(verify_input, target_cache)
-                hidden = mx.concatenate(adapter._hidden_states, axis=-1)
+                hidden_v = mx.concatenate(adapter._hidden_states, axis=-1)
                 if sampling_controls is not None:
                     logits = sampling_controls.process(logits, prompt_list + tokens, draft_tokens)
                 if temperature > 0:
@@ -1699,13 +1871,16 @@ def _stream_generate_resumable(
                         )
                 else:
                     target_tokens = mx.argmax(logits, axis=-1)
-            mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden)
+            mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
 
-            d_list = draft_tokens[0].tolist()
+            d_list = lookup_chain if used_lookup else draft_tokens[0].tolist()
             if temperature > 0:
-                accepted, bonus = runtime._rejection_sample(
-                    draft_tokens, target_probs, draft_probs, draft_indices
-                )
+                if used_lookup:
+                    accepted, bonus = _rejection_sample_deterministic(d_list, target_probs)
+                else:
+                    accepted, bonus = runtime._rejection_sample(
+                        draft_tokens, target_probs, draft_probs, draft_indices
+                    )
             else:
                 t_list = target_tokens[0].tolist()
                 accepted = next(
@@ -1734,6 +1909,11 @@ def _stream_generate_resumable(
                 detokenizer.finalize()
                 tokens.extend(new_tokens)
                 n += len(new_tokens)
+                hidden = (
+                    mx.concatenate([hidden, hidden_v[:, : len(new_tokens), :]], axis=1)
+                    if used_lookup
+                    else hidden_v
+                )
                 # The upstream loop returns before its rollback, leaving all
                 # bs verify positions committed.
                 cycle_committed = bs
@@ -1757,11 +1937,64 @@ def _stream_generate_resumable(
                 for t in new_tokens:
                     detokenizer.add_token(t)
             tokens.extend(new_tokens)
+            if _lookup is not None:
+                _lookup.extend(new_tokens)
             previous_n = n
             n += len(new_tokens)
 
-            if n // 256 > previous_n // 256:
-                mx.clear_cache()
+            # Perform O(1) rollback & slice winning hidden rows BEFORE yielding, then
+            # kick off the next cycle's GPU draft asynchronously BEFORE yield so the
+            # draft forward overlaps with detokenization & SSE emission!
+            trim = bs - accepted - 1
+            if trim > 0:
+                if _target_can_trim:
+                    runtime._trim_recent_cache(target_cache, trim)
+                elif _capture is not None:
+                    _capture.rollback(target_cache, accepted, trim)
+            if used_lookup:
+                hidden = mx.concatenate([hidden, hidden_v[:, : accepted + 1, :]], axis=1)
+                if hidden_limit is not None and hidden.shape[1] > hidden_limit:
+                    hidden = hidden[:, -hidden_limit:]
+            else:
+                hidden = hidden_v[:, : accepted + 1, :]
+            cycle_committed = accepted + 1
+            cycle_kept = len(new_tokens)
+
+            if n < max_tokens:
+                if not used_lookup:
+                    chooser.observe(bs, len(new_tokens), time.perf_counter() - _cycle_t0, after_ar=after_ar)
+                after_ar = False
+                if isinstance(draft, runtime.DFlash2DraftModel):
+                    next_action = chooser.next_action()
+                    if next_action[0] != "ar":
+                        next_bs = int(chooser.width)
+                        _next_lk = (
+                            _lookup.match(max_len=min(next_bs - 1, max_tokens - n), min_match=6)
+                            if _lookup is not None
+                            else None
+                        )
+                        if (
+                            _next_lk is not None
+                            and len(_next_lk) >= 4
+                            and (len(_next_lk) + 1 in chooser.widths or len(_next_lk) + 1 == next_bs)
+                        ):
+                            # Fast CPU lookup hit ready for next cycle — don't launch GPU draft!
+                            mx.async_eval(hidden)
+                        elif next_bs > 1:
+                            pending_draft_t0 = time.perf_counter()
+                            with mx.stream(runtime.generation_stream):
+                                _nblk = mx.array([[tokens[-1]] + [mask_id] * (next_bs - 1)])
+                                _dt, _di, _dp = draft.propose(
+                                    _nblk, hidden, draft_cache, temperature, logits_start=1
+                                )
+                                if (trim_n := draft_cache[0].offset - (prompt_arr.size + n - 1)) > 0:
+                                    runtime._trim_recent_cache(draft_cache, trim_n)
+                            mx.async_eval(_dt)
+                            pending_draft = (next_bs, _dt, _di, _dp)
+                    else:
+                        mx.async_eval(hidden)
+            else:
+                after_ar = False
 
             resp = _respond(
                 detokenizer.last_segment,
@@ -1774,23 +2007,6 @@ def _stream_generate_resumable(
             )
             resp.drafted = bs - 1
             yield resp
-
-            # The cycle is host-synchronous here (draft/target ids were read
-            # with .tolist()), so this wall time is the real cost of a width.
-            # It also includes the consumer's handling of the yield above
-            # (detokenized text -> SSE); that cost is per cycle too, so it
-            # belongs in a tokens-per-second comparison of widths.
-            chooser.observe(bs, len(new_tokens), time.perf_counter() - _cycle_t0, after_ar=after_ar)
-            after_ar = False
-            trim = bs - accepted - 1
-            if trim > 0:
-                if _target_can_trim:
-                    runtime._trim_recent_cache(target_cache, trim)
-                elif _capture is not None:
-                    _capture.rollback(target_cache, accepted, trim)
-            hidden = hidden[:, : accepted + 1, :]
-            cycle_committed = accepted + 1
-            cycle_kept = len(new_tokens)
 
         detokenizer.finalize()
         _checkpoint()
@@ -2098,8 +2314,23 @@ class _BlockChooser:
             if width in self.cost and len(self.catchup_ms) < 8:
                 self.catchup_ms.append(round((seconds - self.cost[width]) * 1000.0))
         else:
+            # Guard against cold Metal PSO compile spikes (e.g. first call at a new context
+            # tier or kernel specialization) poisoning width_ms permanently.
             c = self.cost.get(width)
-            self.cost[width] = seconds if c is None else c + self.cost_alpha * (seconds - c)
+            if c is None:
+                known = [(w, self.cost[w]) for w in self.widths if w in self.cost]
+                if known:
+                    ow, oc = min(known, key=lambda kv: abs(kv[0] - width))
+                    expected_c = oc * (width + 4.0) / (ow + 4.0)
+                    if seconds <= 2.2 * expected_c:
+                        self.cost[width] = seconds
+                else:
+                    self.cost[width] = seconds
+            elif seconds < c:
+                # Fast-heal downward if an earlier sample was slightly elevated
+                self.cost[width] = c + 0.5 * (seconds - c)
+            elif seconds <= 2.0 * c:
+                self.cost[width] = c + self.cost_alpha * (seconds - c)
         self.cycles += 1
         self._last_timed[width] = self.cycles
         if len(self.widths) == 1:
@@ -2285,6 +2516,8 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
     try:
         runtime._patch_model(adapter, draft.config.target_layer_ids)
         draft.bind(adapter)
+        if isinstance(draft, runtime.DFlash2DraftModel):
+            _prepare_dflash2_q4_draft_head(draft, adapter)
         widths = _dflash2_block_plan(int(draft.config.block_size), _lane_flat(adapter), codebook=_codebook_mlp(adapter))
         if len(widths) < 2:
             return None                    # a pinned width has nothing to choose
@@ -2343,7 +2576,9 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
         logger.warning("DFlash2 prewarm skipped: %s", exc)
         return None
     finally:
-        adapter.release_request_state()
+        _release = getattr(adapter, "release_request_state", None)
+        if callable(_release):
+            _release()
     mx.clear_cache()
     logger.info("DFlash2 prewarm: %s ms per width (1 = AR) in %.1f s", measured, time.perf_counter() - t_start)
     return measured
@@ -2472,7 +2707,9 @@ def stream_dflash2_generate(
             min_p=min_p, logit_bias=logit_bias, repetition_penalty=repetition_penalty,
             frequency_penalty=frequency_penalty, presence_penalty=presence_penalty,
         )
-    adapter.release_request_state()
+    _release = getattr(adapter, "release_request_state", None)
+    if callable(_release):
+        _release()
     try:
         with runtime.wired_limit(adapter, [runtime.generation_stream]):
             yield from _stream_generate_resumable(
@@ -2497,4 +2734,6 @@ def stream_dflash2_generate(
                 prefill_step_size=prefill_step_size(),
             )
     finally:
-        adapter.release_request_state()
+        _release = getattr(adapter, "release_request_state", None)
+        if callable(_release):
+            _release()

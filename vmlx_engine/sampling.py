@@ -145,6 +145,12 @@ def make_sampler(
             top_k=top_k,
         )
 
+    _pure_temp = (
+        int(top_k or 0) <= 0
+        and (float(top_p or 0.0) <= 0.0 or float(top_p or 0.0) >= 1.0)
+        and float(min_p or 0.0) <= 0.0
+    )
+
     if seed is not None:
         if int(top_k or 0) > 0:
             return _stamp_sampling_contract(
@@ -163,6 +169,20 @@ def make_sampler(
                     top_p=top_p,
                     top_k=top_k,
                     min_p=min_p,
+                ),
+                temp=temp,
+                top_p=top_p,
+                min_p=min_p,
+                top_k=top_k,
+            )
+        if _pure_temp:
+            return _stamp_sampling_contract(
+                _SamplerWrapper(
+                    _make_seeded_fast_temp_sampler(
+                        temp=float(temp),
+                        seed=int(seed),
+                    ),
+                    accepts_logits=True,
                 ),
                 temp=temp,
                 top_p=top_p,
@@ -199,6 +219,18 @@ def make_sampler(
                 top_p=top_p,
                 top_k=top_k,
                 min_p=min_p,
+            ),
+            temp=temp,
+            top_p=top_p,
+            min_p=min_p,
+            top_k=top_k,
+        )
+
+    if _pure_temp:
+        return _stamp_sampling_contract(
+            _SamplerWrapper(
+                _make_fast_temp_sampler(temp=float(temp)),
+                accepts_logits=True,
             ),
             temp=temp,
             top_p=top_p,
@@ -434,5 +466,55 @@ def _make_compact_top_k_sampler(
                 min_p=min_p,
             )
         return _fallback_sample(logits)
+
+    return _sample
+
+
+def _make_seeded_fast_temp_sampler(
+    *, temp: float, seed: int
+) -> Callable[[mx.array], mx.array]:
+    """Single-pass GPU Gumbel-max sampler for seeded pure-temperature sampling."""
+    from .metal.fast_gpu_sampler import (
+        fast_gpu_sample_temp,
+        supports_fast_gpu_temp_sampler,
+    )
+
+    key = mx.random.key(seed)
+
+    def _next_key():
+        nonlocal key
+        keys = mx.random.split(key)
+        key = keys[0]
+        return keys[1]
+
+    def _categorical(logits: mx.array) -> mx.array:
+        return mx.random.categorical(logits, key=_next_key())
+
+    def _uniform() -> float:
+        return float(mx.random.uniform(key=_next_key()).item())
+
+    def _sample(logits: mx.array) -> mx.array:
+        vocab_size = int(logits.shape[-1])
+        if supports_fast_gpu_temp_sampler(vocab_size, logits.dtype):
+            return fast_gpu_sample_temp(logits, temp=temp, seed_u32=_next_key())
+        return _categorical(logits * (1.0 / temp))
+
+    _sample._vmlx_categorical = _categorical
+    _sample._vmlx_random_uniform = _uniform
+    return _sample
+
+
+def _make_fast_temp_sampler(*, temp: float) -> Callable[[mx.array], mx.array]:
+    """Single-pass GPU Gumbel-max sampler for unseeded pure-temperature sampling."""
+    from .metal.fast_gpu_sampler import (
+        fast_gpu_sample_temp,
+        supports_fast_gpu_temp_sampler,
+    )
+
+    def _sample(logits: mx.array) -> mx.array:
+        vocab_size = int(logits.shape[-1])
+        if supports_fast_gpu_temp_sampler(vocab_size, logits.dtype):
+            return fast_gpu_sample_temp(logits, temp=temp)
+        return mx.random.categorical(logits * (1.0 / temp))
 
     return _sample

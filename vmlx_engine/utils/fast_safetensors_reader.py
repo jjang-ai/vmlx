@@ -26,7 +26,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
 import numpy as np
 
 _F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
@@ -36,20 +35,25 @@ _PARALLEL_THRESHOLD_BYTES = 8 << 20
 _PARALLEL_WORKERS = 4
 
 # Safetensors dtype tag -> (numpy_dtype, mlx_dtype, itemsize, view_as_mlx_dtype)
-_ST_DTYPES: dict[str, tuple[Any, Any, int, bool]] = {
-    "F32": (np.float32, mx.float32, 4, False),
-    "F16": (np.float16, mx.float16, 2, False),
-    "BF16": (np.uint16, mx.bfloat16, 2, True),
-    "I8": (np.int8, mx.int8, 1, False),
-    "U8": (np.uint8, mx.uint8, 1, False),
-    "I16": (np.int16, mx.int16, 2, False),
-    "U16": (np.uint16, mx.uint16, 2, False),
-    "I32": (np.int32, mx.int32, 4, False),
-    "U32": (np.uint32, mx.uint32, 4, False),
-    "I64": (np.int64, mx.int64, 8, False),
-    "U64": (np.uint64, mx.uint64, 8, False),
-    "BOOL": (np.bool_, mx.bool_, 1, False),
-}
+# Resolves live `mlx.core` on every call so unit tests that temporarily stub
+# `sys.modules["mlx.core"]` never poison cached references for later tests.
+def _get_st_dtypes(mx_mod: Any = None) -> dict[str, tuple[Any, Any, int, bool]]:
+    if mx_mod is None:
+        import mlx.core as mx_mod
+    return {
+        "F32": (np.float32, mx_mod.float32, 4, False),
+        "F16": (np.float16, mx_mod.float16, 2, False),
+        "BF16": (np.uint16, mx_mod.bfloat16, 2, True),
+        "I8": (np.int8, mx_mod.int8, 1, False),
+        "U8": (np.uint8, mx_mod.uint8, 1, False),
+        "I16": (np.int16, mx_mod.int16, 2, False),
+        "U16": (np.uint16, mx_mod.uint16, 2, False),
+        "I32": (np.int32, mx_mod.int32, 4, False),
+        "U32": (np.uint32, mx_mod.uint32, 4, False),
+        "I64": (np.int64, mx_mod.int64, 8, False),
+        "U64": (np.uint64, mx_mod.uint64, 8, False),
+        "BOOL": (np.bool_, mx_mod.bool_, 1, False),
+    }
 
 
 def fast_disk_read_enabled() -> bool:
@@ -120,14 +124,17 @@ def fast_load_safetensors(
     path: str | Path,
     *,
     check_finite: bool = False,
-) -> tuple[dict[str, mx.array], dict[str, str]]:
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Load safetensors arrays + metadata via single-pass coalesced pread, fail-closed."""
+    import mlx.core as mx
+
     p = Path(path)
     if not fast_disk_read_enabled():
         arrays, metadata = mx.load(str(p), return_metadata=True)
         mx.eval(*[v for v in arrays.values() if isinstance(v, mx.array)])
         return arrays, metadata
 
+    st_dtypes = _get_st_dtypes(mx)
     fd = os.open(str(p), os.O_RDONLY)
     try:
         try:
@@ -160,7 +167,7 @@ def fast_load_safetensors(
             dtype_tag = spec.get("dtype")
             shape_raw = spec.get("shape")
             offsets = spec.get("data_offsets")
-            if dtype_tag not in _ST_DTYPES:
+            if dtype_tag not in st_dtypes:
                 # Exotic dtype: fall back cleanly to mx.load
                 os.close(fd)
                 fd = -1
@@ -173,7 +180,7 @@ def fast_load_safetensors(
             if any(d < 0 for d in shape):
                 raise ValueError(f"Negative dimension in {name!r}: {shape}")
             off0, off1 = int(offsets[0]), int(offsets[1])
-            _, _, itemsize, _ = _ST_DTYPES[dtype_tag]
+            _, _, itemsize, _ = st_dtypes[dtype_tag]
             expected_bytes = int(math.prod(shape)) * itemsize
             if off0 < 0 or off1 < off0 or off1 > data_limit or (off1 - off0) != expected_bytes:
                 raise ValueError(
@@ -217,7 +224,7 @@ def fast_load_safetensors(
 
         for (s0, _s1, items), buf_mv in zip(spans, span_bufs):
             for off0, off1, name, dtype_tag, shape in items:
-                np_dt, mx_dt, _isz, view_as_mx = _ST_DTYPES[dtype_tag]
+                np_dt, mx_dt, _isz, view_as_mx = st_dtypes[dtype_tag]
                 if off1 == off0:
                     arr = mx.zeros(shape, dtype=mx_dt)
                 else:
@@ -247,6 +254,8 @@ def fast_load_safetensors(
 
 def can_compact_ssm_int8(arr: Any) -> bool:
     """True for FP32 4D GDN/SSM recurrent state tensors eligible for block-32 INT8 compaction."""
+    import mlx.core as mx
+
     return (
         isinstance(arr, mx.array)
         and arr.dtype == mx.float32
@@ -257,8 +266,10 @@ def can_compact_ssm_int8(arr: Any) -> bool:
     )
 
 
-def quantize_ssm_state_block32(state: mx.array) -> tuple[mx.array, mx.array]:
+def quantize_ssm_state_block32(state: Any) -> tuple[Any, Any]:
     """Symmetric block-32 INT8 quantization of FP32 recurrent state -> (int8 codes, fp16 scales)."""
+    import mlx.core as mx
+
     orig_shape = state.shape
     blocks = state.reshape(*orig_shape[:-1], orig_shape[-1] // 32, 32)
     amax = mx.max(mx.abs(blocks), axis=-1, keepdims=True)
@@ -270,8 +281,10 @@ def quantize_ssm_state_block32(state: mx.array) -> tuple[mx.array, mx.array]:
     return q.reshape(orig_shape), scale_f16.squeeze(-1)
 
 
-def dequantize_ssm_state_block32(q: mx.array, scale_f16: mx.array) -> mx.array:
+def dequantize_ssm_state_block32(q: Any, scale_f16: Any) -> Any:
     """Dequantize block-32 INT8 recurrent state back to FP32."""
+    import mlx.core as mx
+
     orig_shape = q.shape
     blocks = q.reshape(*orig_shape[:-1], orig_shape[-1] // 32, 32).astype(mx.float32)
     s = scale_f16.astype(mx.float32)[..., None]

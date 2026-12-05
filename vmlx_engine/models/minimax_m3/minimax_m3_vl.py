@@ -177,7 +177,7 @@ class M3VisionAttention(nn.Module):
         q = mx.expand_dims(q.transpose(1, 0, 2), 0)  # [1,H,L,d]
         k = mx.expand_dims(k.transpose(1, 0, 2), 0)
         v = mx.expand_dims(v.transpose(1, 0, 2), 0)
-        cs = cu_seqlens.tolist()
+        cs = cu_seqlens if isinstance(cu_seqlens, (list, tuple)) else cu_seqlens.tolist()
         outs = []
         for i in range(len(cs) - 1):
             a, b = cs[i], cs[i + 1]
@@ -248,8 +248,8 @@ class MiniMaxM3VisionModel(nn.Module):
         cu = [0]
         for t, h, w in grid_thw.tolist():
             cu.append(cu[-1] + t * h * w)
-        cu_seqlens = mx.array(cu, dtype=mx.int32)
-        x = self.encoder(x, cu_seqlens, rope_emb)
+        # Pass host list directly so 32 encoder layers never perform 32 cu_seqlens.tolist() GPU syncs.
+        x = self.encoder(x, cu, rope_emb)
         return x
 
 

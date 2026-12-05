@@ -1477,8 +1477,11 @@ class Glm5NextIndexer(nn.Module):
             self.k_norm.bias.astype(mx.float32),
             1e-6,
         ).astype(projected.dtype)
-        gate = (x.astype(mx.float32)
-                @ self.index_kpool_compress_gate.astype(mx.float32).T).astype(projected.dtype)
+        g_id = id(self.index_kpool_compress_gate)
+        if getattr(self, "_compress_gate_f32_t_id", None) != g_id or getattr(self, "_compress_gate_f32_t", None) is None:
+            self._compress_gate_f32_t = self.index_kpool_compress_gate.astype(mx.float32).T
+            self._compress_gate_f32_t_id = g_id
+        gate = (x.astype(mx.float32) @ self._compress_gate_f32_t).astype(projected.dtype)
         return mx.concatenate([k, gate], axis=-1).astype(self._state_dtype)
 
     def compress_pool_keys(self, packed: mx.array) -> mx.array:
@@ -1912,13 +1915,11 @@ class MLAAttention(nn.Module):
             w_k, w_v = self._kb_factors()
             q_eff = mx.matmul(q, w_k[None].astype(q.dtype))
         if small_slab and total <= self.index_topk:
-            # speculative-verify slab (2..16 rows): absorbed attention per row, row t attends latent[: past + t + 1]
-            # (causal), instead of expanding kv_b over the whole cached context (the prefill path)
-            rows = [glm5_mla_decode_attn(q_eff[:, :, t:t + 1], latent[:, :, : past + t + 1], self.scale)
-                    for t in range(T)]
-            if all(r_ is not None for r_ in rows):
+            # Speculative-verify slab (2..16 rows): single batched absorbed-MLA Metal launch
+            # covering all T rows with causal r <= past + t (zero per-row Python dispatch loop).
+            attended = glm5_mla_decode_attn(q_eff, latent, self.scale, past_len=past)
+            if attended is not None:
                 self._log_mla_path_once("absorbed-dense-verify-slab", query_tokens=T, total=total)
-                attended = mx.concatenate(rows, axis=2)
                 values = (self._qmm_values(attended, kbq).astype(attended.dtype) if kbq is not None else
                           mx.matmul(attended, w_v[None].swapaxes(-1, -2).astype(attended.dtype)))
                 values = values.transpose(0, 2, 1, 3).reshape(B, T, self.n_heads * self.vd)
@@ -2362,18 +2363,35 @@ class Glm5NextModel(nn.Module):
         # KDA recurrence boundary. Native cache outputs can otherwise keep a
         # completed layer's side graphs alive until the final logits eval.
         # Do not fence decode or short speculative verification forwards.
+        _explicit_fence = os.environ.get("VMLX_GLM5_PREFILL_LAYER_FENCE", "").strip().lower()
         fence_layers = (
             glm5_prefill_layer_fence_enabled()
             and x.shape[1] > 64
             and cache is not None
             and n_confirmed == 0
         )
+        # Avoid 45x synchronous mx.eval barriers per prefill chunk when memory headroom allows:
+        # On 128 GB M5 Max with 99 GB GLM-5.3 weights, active_memory is ~86% of working set,
+        # yet ~15 GB headroom still easily holds 4-8 layers of transient activations.
+        # Previously the <70% check forced fence_stride=1 (45 GPU pipeline drains/chunk -> 19W/963MHz!).
+        fence_stride = 1
+        if fence_layers and _explicit_fence not in {"1", "true", "yes", "on"}:
+            try:
+                _ws_info = mx.device_info(mx.gpu) if hasattr(mx, "device_info") else mx.metal.device_info()
+                _max_ws = int(_ws_info.get("max_recommended_working_set_size", 0) or 0)
+                _free_ws = max(0, _max_ws - int(mx.get_active_memory()))
+                if _max_ws > 0 and _free_ws >= 8 * (1024 ** 3):
+                    fence_stride = 8
+                elif _max_ws > 0 and _free_ws >= 4 * (1024 ** 3):
+                    fence_stride = 4
+            except Exception:
+                fence_stride = 1
         for i, layer in enumerate(self.layers):
             lc = cache[i] if cache is not None else None
             streams = layer(
                 streams, cache=lc, n_confirmed=n_confirmed
             )
-            if fence_layers:
+            if fence_layers and (((i + 1) % fence_stride == 0) or i == len(self.layers) - 1):
                 state = list(lc.state) if lc is not None else []
                 # Realize physical capacity owners too, not only their logical
                 # slices. Neither layout nor retained token count changes.
@@ -2385,6 +2403,10 @@ class Glm5NextModel(nn.Module):
                     "active_bytes=%d peak_bytes=%d",
                     i, x.shape[1], mx.get_active_memory(), mx.get_peak_memory(),
                 )
+            elif x.shape[1] <= 16:
+                # Pipeline decode/verify layers asynchronously so GPU stays saturated
+                # across consecutive layer dispatches without draining.
+                mx.async_eval(streams)
         hidden = mx.mean(streams, axis=2)
         return hidden if return_pre_norm else self.norm(hidden)
 

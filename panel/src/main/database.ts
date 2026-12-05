@@ -219,6 +219,9 @@ class DatabaseManager {
       } catch (_) {}
       this.db = new Database(dbPath);
       this.initialize();
+      this.db
+        .prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
+        .run(GATEWAY_SINGLE_MODEL_MODE_KEY, "true");
       this.recoveryBackupPath = backupPath;
       console.log(
         `[DB] Fresh database created. Corrupt file saved to: ${backupPath}`,

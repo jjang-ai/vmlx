@@ -131,34 +131,62 @@ class Fp8KVCache:
             dtype=self._dtype,
         )
 
+    def reserve(self, total_rows: int) -> None:
+        want = int(total_rows or 0)
+        cur = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
+        if want > cur:
+            self._vmlx_reserved_rows = want
+
+    reserve_rows = reserve
+
+    def clone_full(self) -> "Fp8KVCache":
+        cloned = Fp8KVCache(
+            step=self.step,
+            k_scale=self.fixed_k_scale,
+            v_scale=self.fixed_v_scale,
+        )
+        cloned._dtype = self._dtype
+        cloned.offset = self.offset
+        if self.k_u8 is not None and self.offset > 0:
+            cloned.k_u8 = mx.contiguous(self.k_u8[..., : self.offset, :])
+            cloned.k_scales = mx.contiguous(self.k_scales[..., : self.offset])
+            cloned.v_u8 = mx.contiguous(self.v_u8[..., : self.offset, :])
+            cloned.v_scales = mx.contiguous(self.v_scales[..., : self.offset])
+        return cloned
+
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         """Quantize incoming ``[B, H_kv, L, D]`` K/V into E4M3FN and return ``(_Fp8KVView, _Fp8KVView)``."""
+        from .kv_growth_patch import _next_capacity
+
         self._dtype = keys.dtype
         B, H_kv, L, D_k = [int(d) for d in keys.shape]
         D_v = int(values.shape[-1])
         prev = self.offset
+        need = prev + L
 
         k_q, k_sc = fp8_kv_quantize(keys, fixed_scale=self.fixed_k_scale)
         v_q, v_sc = fp8_kv_quantize(values, fixed_scale=self.fixed_v_scale)
 
-        if self.k_u8 is None or (prev + L) > int(self.k_u8.shape[2]):
-            n_steps = (self.step + L - 1) // self.step
-            grow = n_steps * self.step
+        if self.k_u8 is None or need > int(self.k_u8.shape[2]):
+            reserved = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
             if self.k_u8 is not None:
-                if prev % self.step != 0:
+                if prev != int(self.k_u8.shape[2]):
                     self.k_u8 = self.k_u8[..., :prev, :]
                     self.k_scales = self.k_scales[..., :prev]
                     self.v_u8 = self.v_u8[..., :prev, :]
                     self.v_scales = self.v_scales[..., :prev]
+                new_cap = _next_capacity(prev, need, self.step, reserved)
+                grow = new_cap - prev
                 self.k_u8 = mx.concatenate([self.k_u8, mx.zeros((B, H_kv, grow, D_k), dtype=mx.uint8)], axis=2)
                 self.k_scales = mx.concatenate([self.k_scales, mx.zeros((B, H_kv, grow), dtype=mx.float32)], axis=2)
                 self.v_u8 = mx.concatenate([self.v_u8, mx.zeros((B, H_kv, grow, D_v), dtype=mx.uint8)], axis=2)
                 self.v_scales = mx.concatenate([self.v_scales, mx.zeros((B, H_kv, grow), dtype=mx.float32)], axis=2)
             else:
-                self.k_u8 = mx.zeros((B, H_kv, grow, D_k), dtype=mx.uint8)
-                self.k_scales = mx.zeros((B, H_kv, grow), dtype=mx.float32)
-                self.v_u8 = mx.zeros((B, H_kv, grow, D_v), dtype=mx.uint8)
-                self.v_scales = mx.zeros((B, H_kv, grow), dtype=mx.float32)
+                init_cap = _next_capacity(0, need, self.step, reserved)
+                self.k_u8 = mx.zeros((B, H_kv, init_cap, D_k), dtype=mx.uint8)
+                self.k_scales = mx.zeros((B, H_kv, init_cap), dtype=mx.float32)
+                self.v_u8 = mx.zeros((B, H_kv, init_cap, D_v), dtype=mx.uint8)
+                self.v_scales = mx.zeros((B, H_kv, init_cap), dtype=mx.float32)
 
         self.offset += L
         self.k_u8[..., prev : self.offset, :] = k_q
@@ -307,6 +335,33 @@ class RotatingFp8KVCache(Fp8KVCache):
         self.max_size = int(max_size)
         self.keep = int(keep)
         self.stored_len = 0
+        self._ring_pos = 0
+        self._wrapped = False
+
+    def _ensure_temporal_order(self) -> None:
+        """Materialize temporal order if the O(1) decode ring buffer wrapped."""
+        if not self._wrapped or self.k_u8 is None or self.stored_len == 0:
+            return
+        pos = self._ring_pos % self.stored_len
+        if pos != 0:
+            self.k_u8 = mx.concatenate(
+                [self.k_u8[..., pos : self.stored_len, :], self.k_u8[..., :pos, :]],
+                axis=2,
+            )
+            self.k_scales = mx.concatenate(
+                [self.k_scales[..., pos : self.stored_len], self.k_scales[..., :pos]],
+                axis=2,
+            )
+            self.v_u8 = mx.concatenate(
+                [self.v_u8[..., pos : self.stored_len, :], self.v_u8[..., :pos, :]],
+                axis=2,
+            )
+            self.v_scales = mx.concatenate(
+                [self.v_scales[..., pos : self.stored_len], self.v_scales[..., :pos]],
+                axis=2,
+            )
+        self._ring_pos = self.stored_len % self.max_size
+        self._wrapped = False
 
     @property
     def keys(self) -> Optional[_Fp8KVView]:
@@ -332,10 +387,67 @@ class RotatingFp8KVCache(Fp8KVCache):
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         self._dtype = keys.dtype
-        L = int(keys.shape[2])
+        B, H_kv, L, D_k = [int(d) for d in keys.shape]
+        D_v = int(values.shape[-1])
         k_q, k_sc = fp8_kv_quantize(keys, fixed_scale=self.fixed_k_scale)
         v_q, v_sc = fp8_kv_quantize(values, fixed_scale=self.fixed_v_scale)
 
+        # O(1) in-place ring-buffer fast path for single-token decode (keep == 0).
+        # At L == 1 with stored_len <= max_size, attention over the window is
+        # permutation-invariant (no causal exclusions within the window), avoiding
+        # O(W) 4-tensor concatenations on every decode step.
+        if L == 1 and self.keep == 0 and self.max_size > 0:
+            if self.k_u8 is None:
+                cap = min(self.max_size, self.step)
+                self.k_u8 = mx.zeros((B, H_kv, cap, D_k), dtype=mx.uint8)
+                self.k_scales = mx.ones((B, H_kv, cap), dtype=mx.float32)
+                self.v_u8 = mx.zeros((B, H_kv, cap, D_v), dtype=mx.uint8)
+                self.v_scales = mx.ones((B, H_kv, cap), dtype=mx.float32)
+                self._ring_pos = 0
+                self._wrapped = False
+            cap = int(self.k_u8.shape[2])
+            if not self._wrapped and self.stored_len >= cap and cap < self.max_size:
+                new_cap = min(self.max_size, max(cap + self.step, cap * 2))
+                grow = new_cap - cap
+                self.k_u8 = mx.concatenate([self.k_u8, mx.zeros((B, H_kv, grow, D_k), dtype=mx.uint8)], axis=2)
+                self.k_scales = mx.concatenate([self.k_scales, mx.ones((B, H_kv, grow), dtype=mx.float32)], axis=2)
+                self.v_u8 = mx.concatenate([self.v_u8, mx.zeros((B, H_kv, grow, D_v), dtype=mx.uint8)], axis=2)
+                self.v_scales = mx.concatenate([self.v_scales, mx.ones((B, H_kv, grow), dtype=mx.float32)], axis=2)
+                cap = new_cap
+            if self.stored_len < self.max_size:
+                slot = self.stored_len
+                self.k_u8[..., slot : slot + 1, :] = k_q
+                self.k_scales[..., slot : slot + 1] = k_sc
+                self.v_u8[..., slot : slot + 1, :] = v_q
+                self.v_scales[..., slot : slot + 1] = v_sc
+                self.stored_len += 1
+                self._ring_pos = self.stored_len % self.max_size
+            else:
+                slot = self._ring_pos
+                self.k_u8[..., slot : slot + 1, :] = k_q
+                self.k_scales[..., slot : slot + 1] = k_sc
+                self.v_u8[..., slot : slot + 1, :] = v_q
+                self.v_scales[..., slot : slot + 1] = v_sc
+                self._ring_pos = (slot + 1) % self.max_size
+                self._wrapped = True
+            self.offset += 1
+            return (
+                _Fp8KVView(
+                    self.k_u8[..., : self.stored_len, :],
+                    self.k_scales[..., : self.stored_len],
+                    dtype=self._dtype,
+                    window_size=self.max_size,
+                ),
+                _Fp8KVView(
+                    self.v_u8[..., : self.stored_len, :],
+                    self.v_scales[..., : self.stored_len],
+                    dtype=self._dtype,
+                    window_size=self.max_size,
+                ),
+            )
+
+        # Multi-token (prefill/verify) or keep > 0 path: keep exact temporal order.
+        self._ensure_temporal_order()
         if self.k_u8 is None or self.stored_len == 0:
             k_all, ks_all, v_all, vs_all = k_q, k_sc, v_q, v_sc
         else:
@@ -361,6 +473,8 @@ class RotatingFp8KVCache(Fp8KVCache):
         self.k_u8, self.k_scales = k_all, ks_all
         self.v_u8, self.v_scales = v_all, vs_all
         self.stored_len = int(k_all.shape[2])
+        self._ring_pos = self.stored_len % self.max_size if self.max_size > 0 else 0
+        self._wrapped = False
         self.offset += L
         return (
             _Fp8KVView(self.k_u8, self.k_scales, dtype=self._dtype, window_size=self.max_size),
@@ -368,6 +482,7 @@ class RotatingFp8KVCache(Fp8KVCache):
         )
 
     def clone_full(self) -> "RotatingFp8KVCache":
+        self._ensure_temporal_order()
         out = RotatingFp8KVCache(
             self.max_size,
             self.keep,
@@ -377,6 +492,8 @@ class RotatingFp8KVCache(Fp8KVCache):
         out._dtype = self._dtype
         out.offset = int(self.offset)
         out.stored_len = int(self.stored_len)
+        out._ring_pos = out.stored_len % out.max_size if out.max_size > 0 else 0
+        out._wrapped = False
         if self.stored_len > 0 and self.k_u8 is not None:
             out.k_u8 = mx.contiguous(self.k_u8[..., : self.stored_len, :])
             out.k_scales = mx.contiguous(self.k_scales[..., : self.stored_len])
@@ -386,6 +503,7 @@ class RotatingFp8KVCache(Fp8KVCache):
 
     def clone_sliced(self, target_len: int) -> Optional["RotatingFp8KVCache"]:
         """Slice an un-wrapped temporal RotatingFp8KVCache to ``target_len`` tokens."""
+        self._ensure_temporal_order()
         target = int(target_len)
         if target < 0 or self.offset > self.max_size or target > self.stored_len:
             return None
@@ -400,6 +518,8 @@ class RotatingFp8KVCache(Fp8KVCache):
         out._dtype = self._dtype
         out.offset = target
         out.stored_len = target
+        out._ring_pos = target % out.max_size if out.max_size > 0 else 0
+        out._wrapped = False
         if target > 0 and self.k_u8 is not None:
             out.k_u8 = mx.contiguous(self.k_u8[..., :target, :])
             out.k_scales = mx.contiguous(self.k_scales[..., :target])
@@ -428,6 +548,7 @@ class RotatingFp8KVCache(Fp8KVCache):
 
     @property
     def state(self):
+        self._ensure_temporal_order()
         if self.stored_len == 0 or self.k_u8 is None:
             return []
         return [
@@ -443,9 +564,13 @@ class RotatingFp8KVCache(Fp8KVCache):
             self.k_u8 = self.k_scales = self.v_u8 = self.v_scales = None
             self.stored_len = 0
             self.offset = 0
+            self._ring_pos = 0
+            self._wrapped = False
             return
         self.k_u8, self.k_scales, self.v_u8, self.v_scales = v
         self.stored_len = int(self.k_u8.shape[2])
+        self._ring_pos = self.stored_len % self.max_size if self.max_size > 0 else 0
+        self._wrapped = False
         if self.offset < self.stored_len:
             self.offset = self.stored_len
 
@@ -479,9 +604,11 @@ class RotatingFp8KVCache(Fp8KVCache):
     def trim(self, n: int) -> int:
         if not self.is_trimmable():
             return 0
+        self._ensure_temporal_order()
         n = min(self.stored_len, max(0, int(n)))
         self.stored_len -= n
         self.offset -= n
+        self._ring_pos = self.stored_len % self.max_size if self.max_size > 0 else 0
         return n
 
     def make_mask(self, N: int, return_array: bool = False, window_size: Optional[int] = None, **kwargs):
@@ -553,31 +680,36 @@ class BatchFp8KVCache:
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         self._dtype = keys.dtype
+        from .kv_growth_patch import _next_capacity
+
         B, H_kv, L, D_k = [int(d) for d in keys.shape]
         D_v = int(values.shape[-1])
         prev = self._idx
+        need = prev + L
 
         k_q, k_sc = fp8_kv_quantize(keys, fixed_scale=self.fixed_k_scale)
         v_q, v_sc = fp8_kv_quantize(values, fixed_scale=self.fixed_v_scale)
 
-        if self.k_u8 is None or (prev + L) > int(self.k_u8.shape[2]):
-            n_steps = (self.step + L - 1) // self.step
-            grow = n_steps * self.step
+        if self.k_u8 is None or need > int(self.k_u8.shape[2]):
+            reserved = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
             if self.k_u8 is not None:
-                if prev % self.step != 0:
+                if prev != int(self.k_u8.shape[2]):
                     self.k_u8 = self.k_u8[..., :prev, :]
                     self.k_scales = self.k_scales[..., :prev]
                     self.v_u8 = self.v_u8[..., :prev, :]
                     self.v_scales = self.v_scales[..., :prev]
+                new_cap = _next_capacity(prev, need, self.step, reserved)
+                grow = new_cap - prev
                 self.k_u8 = mx.concatenate([self.k_u8, mx.zeros((B, H_kv, grow, D_k), dtype=mx.uint8)], axis=2)
                 self.k_scales = mx.concatenate([self.k_scales, mx.zeros((B, H_kv, grow), dtype=mx.float32)], axis=2)
                 self.v_u8 = mx.concatenate([self.v_u8, mx.zeros((B, H_kv, grow, D_v), dtype=mx.uint8)], axis=2)
                 self.v_scales = mx.concatenate([self.v_scales, mx.zeros((B, H_kv, grow), dtype=mx.float32)], axis=2)
             else:
-                self.k_u8 = mx.zeros((B, H_kv, grow, D_k), dtype=mx.uint8)
-                self.k_scales = mx.zeros((B, H_kv, grow), dtype=mx.float32)
-                self.v_u8 = mx.zeros((B, H_kv, grow, D_v), dtype=mx.uint8)
-                self.v_scales = mx.zeros((B, H_kv, grow), dtype=mx.float32)
+                init_cap = _next_capacity(0, need, self.step, reserved)
+                self.k_u8 = mx.zeros((B, H_kv, init_cap, D_k), dtype=mx.uint8)
+                self.k_scales = mx.zeros((B, H_kv, init_cap), dtype=mx.float32)
+                self.v_u8 = mx.zeros((B, H_kv, init_cap, D_v), dtype=mx.uint8)
+                self.v_scales = mx.zeros((B, H_kv, init_cap), dtype=mx.float32)
 
         self.offset = self.offset + L
         self._idx += L
@@ -760,10 +892,13 @@ class BatchFp8KVCache:
             if sz <= 0:
                 continue
             if isinstance(c, Fp8KVCache):
-                ku[i : i + 1, :, p : p + sz, :] = c.k_u8[..., :sz, :]
-                ks[i : i + 1, :, p : p + sz] = c.k_scales[..., :sz]
-                vu[i : i + 1, :, p : p + sz, :] = c.v_u8[..., :sz, :]
-                vs[i : i + 1, :, p : p + sz] = c.v_scales[..., :sz]
+                if hasattr(c, "_ensure_temporal_order"):
+                    c._ensure_temporal_order()
+                use_len = int(getattr(c, "stored_len", sz))
+                ku[i : i + 1, :, p : p + use_len, :] = c.k_u8[..., :use_len, :]
+                ks[i : i + 1, :, p : p + use_len] = c.k_scales[..., :use_len]
+                vu[i : i + 1, :, p : p + use_len, :] = c.v_u8[..., :use_len, :]
+                vs[i : i + 1, :, p : p + use_len] = c.v_scales[..., :use_len]
             else:
                 # Promote plain KVCache into FP8 on merge if mixed
                 kq, ksc = fp8_kv_quantize(c.keys[..., :sz, :], fixed_scale=fk)
@@ -798,11 +933,101 @@ class BatchFp8KVCache:
         )
 
 
+class BatchRotatingFp8KVCache(BatchFp8KVCache):
+    """Left-padded continuous-batching sliding-window native E4M3FN KV cache."""
+
+    def __init__(
+        self,
+        left_padding: List[int],
+        *,
+        max_size: int = 4096,
+        keep: int = 0,
+        k_scale: Optional[mx.array] = None,
+        v_scale: Optional[mx.array] = None,
+    ):
+        super().__init__(left_padding, k_scale=k_scale, v_scale=v_scale)
+        self.max_size = int(max_size)
+        self.keep = int(keep)
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array):
+        super().update_and_fetch(keys, values)
+        if self.max_size > 0 and self._idx > self.max_size and self.k_u8 is not None:
+            trim = self._idx - self.max_size
+            self.k_u8 = mx.contiguous(self.k_u8[..., trim : self._idx, :])
+            self.k_scales = mx.contiguous(self.k_scales[..., trim : self._idx])
+            self.v_u8 = mx.contiguous(self.v_u8[..., trim : self._idx, :])
+            self.v_scales = mx.contiguous(self.v_scales[..., trim : self._idx])
+            self.left_padding = mx.maximum(self.left_padding - trim, 0)
+            self._idx = self.max_size
+        return (
+            _Fp8KVView(
+                self.k_u8[..., : self._idx, :],
+                self.k_scales[..., : self._idx],
+                dtype=self._dtype,
+                window_size=self.max_size,
+                left_padding=self.left_padding,
+            ),
+            _Fp8KVView(
+                self.v_u8[..., : self._idx, :],
+                self.v_scales[..., : self._idx],
+                dtype=self._dtype,
+                window_size=self.max_size,
+                left_padding=self.left_padding,
+            ),
+        )
+
+    def extract(self, idx: int) -> RotatingFp8KVCache:
+        cache = RotatingFp8KVCache(
+            max_size=self.max_size,
+            keep=self.keep,
+            k_scale=self.fixed_k_scale,
+            v_scale=self.fixed_v_scale,
+        )
+        cache._dtype = self._dtype
+        padding = int(self.left_padding[idx].item())
+        if self.k_u8 is not None and self._idx > padding:
+            cache.k_u8 = mx.contiguous(self.k_u8[idx : idx + 1, :, padding : self._idx, :])
+            cache.k_scales = mx.contiguous(self.k_scales[idx : idx + 1, :, padding : self._idx])
+            cache.v_u8 = mx.contiguous(self.v_u8[idx : idx + 1, :, padding : self._idx, :])
+            cache.v_scales = mx.contiguous(self.v_scales[idx : idx + 1, :, padding : self._idx])
+            cache.stored_len = int(cache.k_u8.shape[2])
+            cache.offset = max(cache.stored_len, int(self.offset[idx].item()))
+            cache._ring_pos = cache.stored_len % self.max_size if self.max_size > 0 else 0
+            cache._wrapped = False
+        return cache
+
+    @classmethod
+    def merge(cls, caches: list[Any]) -> "BatchRotatingFp8KVCache":
+        ref = next((c for c in caches if isinstance(c, RotatingFp8KVCache)), None)
+        max_sz = int(ref.max_size) if ref is not None else 4096
+        keep = int(ref.keep) if ref is not None else 0
+        fk = ref.fixed_k_scale if ref is not None else None
+        fv = ref.fixed_v_scale if ref is not None else None
+        for c in caches:
+            if hasattr(c, "_ensure_temporal_order"):
+                c._ensure_temporal_order()
+        lengths = [int(getattr(c, "stored_len", c.size())) for c in caches]
+        max_length = max(lengths) if lengths else 0
+        if max_length == 0:
+            return cls([0] * len(caches), max_size=max_sz, keep=keep, k_scale=fk, v_scale=fv)
+        base = BatchFp8KVCache.merge(caches)
+        out = cls([0] * len(caches), max_size=max_sz, keep=keep, k_scale=fk, v_scale=fv)
+        out.k_u8 = base.k_u8
+        out.k_scales = base.k_scales
+        out.v_u8 = base.v_u8
+        out.v_scales = base.v_scales
+        out.left_padding = base.left_padding
+        out.offset = base.offset
+        out._idx = base._idx
+        out._dtype = base._dtype
+        return out
+
+
 def _dispatch_fp8_tuple_sdpa(queries, keys, values, *, scale: float, mask=None, sinks=None, cache=None):
     k_u8, k_sc = keys
     v_u8, v_sc = values
     win = int(getattr(keys, "window_size", 0) or 0)
-    if win == 0 and isinstance(cache, RotatingFp8KVCache):
+    if win == 0 and isinstance(cache, (RotatingFp8KVCache, BatchRotatingFp8KVCache)):
         win = int(cache.max_size)
     left_pad = getattr(keys, "left_padding", None)
     if left_pad is None and isinstance(cache, BatchFp8KVCache):
@@ -867,6 +1092,15 @@ def install_fp8_sdpa_hook() -> bool:
     def _wrap_quantized_sdpa(orig_qfn):
         if getattr(orig_qfn, "_vmlx_fp8_qsdpa_wrapped", False):
             return orig_qfn
+        import inspect
+        try:
+            _qsig = inspect.signature(orig_qfn).parameters
+            _qvar = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _qsig.values())
+            _orig_accepts_mode = _qvar or "mode" in _qsig
+            _orig_accepts_sinks = _qvar or "sinks" in _qsig
+        except Exception:
+            _orig_accepts_mode = False
+            _orig_accepts_sinks = False
 
         def _fp8_aware_qsdpa(queries, q_keys, q_values, scale: float, mask, group_size: int = 64, bits: int = 8, mode: str = "affine", sinks=None):
             if getattr(q_keys, "is_fp8_kv_tuple", False) or (
@@ -875,9 +1109,39 @@ def install_fp8_sdpa_hook() -> bool:
                 return _dispatch_fp8_tuple_sdpa(
                     queries, q_keys, q_values, scale=scale, mask=mask, sinks=sinks
                 )
-            if sinks is not None:
-                return orig_qfn(queries, q_keys, q_values, scale=scale, mask=mask, group_size=group_size, bits=bits, mode=mode, sinks=sinks)
-            return orig_qfn(queries, q_keys, q_values, scale=scale, mask=mask, group_size=group_size, bits=bits, mode=mode)
+            try:
+                from ..metal.quantized_flash_decode import (
+                    quantized_flash_decode,
+                    supports_quantized_flash_decode,
+                )
+
+                if supports_quantized_flash_decode(
+                    queries,
+                    q_keys,
+                    q_values,
+                    mask=mask,
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                ):
+                    return quantized_flash_decode(
+                        queries,
+                        q_keys,
+                        q_values,
+                        scale=scale,
+                        mask=mask,
+                        group_size=group_size,
+                        bits=bits,
+                        sinks=sinks,
+                    )
+            except Exception:
+                pass
+            _q_kw = {"scale": scale, "mask": mask, "group_size": group_size, "bits": bits}
+            if _orig_accepts_mode:
+                _q_kw["mode"] = mode
+            if sinks is not None and _orig_accepts_sinks:
+                _q_kw["sinks"] = sinks
+            return orig_qfn(queries, q_keys, q_values, **_q_kw)
 
         _fp8_aware_qsdpa._vmlx_fp8_qsdpa_wrapped = True
         return _fp8_aware_qsdpa

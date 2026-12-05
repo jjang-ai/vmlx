@@ -446,7 +446,11 @@ class BailingGate(nn.Module):
         self._fused_router = fused_bailing_router_requested()
 
     def __call__(self, x_2d: mx.array) -> tuple[mx.array, mx.array]:
-        logits = x_2d.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        w_id = id(self.weight)
+        if getattr(self, "_w_f32_t_id", None) != w_id or getattr(self, "_w_f32_t", None) is None:
+            self._w_f32_t = self.weight.astype(mx.float32).T
+            self._w_f32_t_id = w_id
+        logits = x_2d.astype(mx.float32) @ self._w_f32_t
         bias = self.expert_bias.astype(mx.float32)
         fused = bailing_group_topk_router(
             logits,
@@ -668,15 +672,30 @@ class BailingMultiLatentAttention(nn.Module):
             # Absorbed MLA: project only L query rows into latent space [B, 32, L, 512],
             # attend directly against 1-head [B, 1, S, 576] / [B, 1, S, 512] in FP32!
             q_abs = q_nope.astype(w_uk.dtype) @ w_uk
-            q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
-            k_sdpa = mx.concatenate([kv_latent, k_pe], axis=-1).astype(mx.float32)
-            v_sdpa = kv_latent.astype(mx.float32)
-            eff_mask = "causal" if (L > 1 and mask is None) else mask
-            if isinstance(eff_mask, mx.array) and eff_mask.dtype not in (mx.bool_, mx.float32):
-                eff_mask = eff_mask.astype(mx.float32)
-            attn_lat = mx.fast.scaled_dot_product_attention(
-                q_sdpa, k_sdpa, v_sdpa, scale=self.scaling, mask=eff_mask
-            )
+            attn_lat = None
+            if B == 1 and L <= 16 and mask is None and x.dtype in (mx.bfloat16, mx.float16):
+                from vmlx_engine.metal.glm5_mla_decode_attn import (
+                    glm5_mla_decode_attn,
+                    mla_decode_attn_requested,
+                )
+
+                if mla_decode_attn_requested():
+                    q_cat = mx.concatenate([q_abs, q_pe.astype(q_abs.dtype)], axis=-1).astype(x.dtype)
+                    k_cat = mx.concatenate([kv_latent.astype(x.dtype), k_pe.astype(x.dtype)], axis=-1)
+                    v_cat = kv_latent.astype(x.dtype)
+                    attn_lat = glm5_mla_decode_attn(
+                        q_cat, k_cat, float(self.scaling), v_latent=v_cat, past_len=S - L
+                    )
+            if attn_lat is None:
+                q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
+                k_sdpa = mx.concatenate([kv_latent, k_pe], axis=-1).astype(mx.float32)
+                v_sdpa = kv_latent.astype(mx.float32)
+                eff_mask = "causal" if (L > 1 and mask is None) else mask
+                if isinstance(eff_mask, mx.array) and eff_mask.dtype not in (mx.bool_, mx.float32):
+                    eff_mask = eff_mask.astype(mx.float32)
+                attn_lat = mx.fast.scaled_dot_product_attention(
+                    q_sdpa, k_sdpa, v_sdpa, scale=self.scaling, mask=eff_mask
+                )
             out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
         else:
             # Prefill FlashAttention: expand latent once over S and run fused FlashAttention
@@ -824,48 +843,51 @@ class BailingKimiDeltaAttention(nn.Module):
                     cache.cache = [cq_next, ck_next, cv_next, rec_next]
                 return self.o_proj(gated)
 
-        # Multi-row speculative verification (`2 <= T <= 8` on a Ling32KDACache):
-        # record per-position `(cq, ck, cv, rec)` for O(1) partial-accept rollback!
-        if cache is not None and isinstance(cache, Ling32KDACache) and 2 <= T <= 8:
-            if B == 1 and rec_in is not None and self._fused_decode and T <= 4:
-                gated_rows = []
-                spec_states = []
-                cur_cq, cur_ck, cur_cv, cur_rec = cq_in, ck_in, cv_in, rec_in
-                fused_ok = True
-                for t_idx in range(T):
-                    step_fused = ling3_kda_fused_decode(
-                        q_raw[:, t_idx : t_idx + 1],
-                        k_raw[:, t_idx : t_idx + 1],
-                        v_raw[:, t_idx : t_idx + 1],
-                        cur_cq,
-                        cur_ck,
-                        cur_cv,
-                        self.q_conv1d.weight,
-                        self.k_conv1d.weight,
-                        self.v_conv1d.weight,
-                        f_raw[:, t_idx : t_idx + 1],
-                        self.dt_bias,
-                        self.A_log,
-                        b_raw[:, t_idx : t_idx + 1],
-                        gate_raw[:, t_idx : t_idx + 1],
-                        self.o_norm.weight,
-                        cur_rec,
-                        heads=H,
-                        key_dim=D,
-                        lower_bound=self.lower_bound,
-                        rms_eps=self.rms_eps,
-                        enabled=True,
-                    )
-                    if step_fused is None:
-                        fused_ok = False
-                        break
-                    g_t, cur_rec, cur_cq, cur_ck, cur_cv = step_fused
-                    gated_rows.append(g_t)
-                    spec_states.append((cur_cq, cur_ck, cur_cv, cur_rec))
-                if fused_ok:
-                    cache.cache = [cur_cq, cur_ck, cur_cv, cur_rec]
-                    cache.set_speculative_states(spec_states)
-                    return self.o_proj(mx.concatenate(gated_rows, axis=1))
+        # Multi-row speculative verification (`2 <= T <= 16` on a Ling32KDACache):
+        # single-launch fused Metal verify reads the 64 KB/head state ONCE across
+        # all T tokens (eliminates T x state traffic and the T=5..8 verify cliff!).
+        if cache is not None and isinstance(cache, Ling32KDACache) and 2 <= T <= 16:
+            if B == 1 and rec_in is not None and self._fused_decode:
+                from vmlx_engine.metal.ling3_kda_fused_decode import ling3_kda_fused_verify
+
+                ver = ling3_kda_fused_verify(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    cq_in,
+                    ck_in,
+                    cv_in,
+                    self.q_conv1d.weight,
+                    self.k_conv1d.weight,
+                    self.v_conv1d.weight,
+                    f_raw,
+                    self.dt_bias,
+                    self.A_log,
+                    b_raw,
+                    gate_raw,
+                    self.o_norm.weight,
+                    rec_in,
+                    heads=H,
+                    key_dim=D,
+                    lower_bound=self.lower_bound,
+                    rms_eps=self.rms_eps,
+                    enabled=True,
+                )
+                if ver is not None:
+                    gated_all, states_all = ver
+                    W_conv = int(self.q_conv1d.weight.reshape(self.q_conv1d.weight.shape[0], -1).shape[1])
+
+                    def _conv_tails(raw, st):
+                        padded = mx.concatenate([st.astype(raw.dtype), raw], axis=1)
+                        return [mx.array(padded[:, t_i + 1 : t_i + W_conv]) for t_i in range(T)]
+
+                    cq_list = _conv_tails(q_raw, cq_in)
+                    ck_list = _conv_tails(k_raw, ck_in)
+                    cv_list = _conv_tails(v_raw, cv_in)
+                    rec_list = [states_all[t_i] for t_i in range(T)]
+                    cache.cache = [cq_list[-1], ck_list[-1], cv_list[-1], rec_list[-1]]
+                    cache.set_speculative_states(list(zip(cq_list, ck_list, cv_list, rec_list)))
+                    return self.o_proj(gated_all)
 
             q, cq_next, cq_list = short_conv_with_states(q_raw, self.q_conv1d.weight, cq_in)
             k, ck_next, ck_list = short_conv_with_states(k_raw, self.k_conv1d.weight, ck_in)

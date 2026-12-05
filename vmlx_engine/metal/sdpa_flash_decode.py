@@ -34,13 +34,14 @@ from typing import Optional
 
 import mlx.core as mx
 
-MAX_ROWS = 8
+MAX_ROWS = 16
 TILE_KEYS = 8
 
 _SPLIT_PASS = r"""
   // ---- geometry ----
   constexpr int FRAG = 8;
-  constexpr int BANDS = (GQA * ROWS) / FRAG;      // 8-qrow bands per KV head
+  constexpr int GQA_PAD = ((GQA + FRAG - 1) / FRAG) * FRAG;
+  constexpr int BANDS = (GQA_PAD * ROWS) / FRAG;  // 8-qrow bands per KV head
   constexpr int QK_BLOCKS = QK_DIM / FRAG;
   constexpr int HALF_BLOCKS = QK_BLOCKS / 2;      // head-dim blocks per half
   constexpr int V_BLOCKS = V_DIM / FRAG / HALVES; // value blocks owned by this simdgroup
@@ -75,32 +76,42 @@ _SPLIT_PASS = r"""
   const int key_begin = split * params[0];
   const int key_end = min(n_keys, key_begin + params[0]);
   const int qrow0 = band * FRAG;
-  const int row = qrow0 / GQA;                    // query row of this band
-  const int head0 = kv_head * GQA + qrow0 % GQA;  // first query head of this band
+  const int row = qrow0 / GQA_PAD;                        // query row of this band
+  const int h_local_base = qrow0 % GQA_PAD;               // first head offset within this KV group
+  const int head0 = kv_head * GQA + h_local_base;         // first global query head of this band
   const int n_heads = KV_HEADS * GQA;
   // MLX's 8x8 fragment layout: this lane holds row frow, columns fcol and fcol + 1.
   const int frow = ((lane / 4) & 4) + ((lane / 2) % 4);
   const int fcol = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+  const int h_local = h_local_base + frow;
+  const bool valid_head = (GQA == GQA_PAD) || (h_local < GQA);
 
   // ---- query fragments, pre-scaled in fp32 ----
   facc q_frag[Q_BLOCKS];
   {
     const float s = scale[0];
-    const device T* qp = queries + batch * queries_strides[0] + (head0 + frow) * queries_strides[1] +
-        row * queries_strides[2];
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < Q_BLOCKS; i++) {
-      const int d = (half_id * Q_BLOCKS + i) * FRAG + fcol;
-      thread auto& e = elems(q_frag[i]);
-      e[0] = s * float(qp[d * queries_strides[3]]);
-      e[1] = s * float(qp[(d + 1) * queries_strides[3]]);
+    if (valid_head) {
+      const device T* qp = queries + batch * queries_strides[0] + (head0 + frow) * queries_strides[1] +
+          row * queries_strides[2];
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < Q_BLOCKS; i++) {
+        const int d = (half_id * Q_BLOCKS + i) * FRAG + fcol;
+        thread auto& e = elems(q_frag[i]);
+        e[0] = s * float(qp[d * queries_strides[3]]);
+        e[1] = s * float(qp[(d + 1) * queries_strides[3]]);
+      }
+    } else {
+      _Pragma("clang loop unroll(full)")
+      for (int i = 0; i < Q_BLOCKS; i++) {
+        q_frag[i] = facc(0);
+      }
     }
   }
 
   // ---- running softmax state of row frow ----
   float run_max = Limits<float>::finite_min;
   float run_sum = 0;
-  if (HAS_SINKS && split == 0) {
+  if (HAS_SINKS && split == 0 && valid_head) {
     run_max = float(sinks[head0 + frow]);
     run_sum = 1;
   }
@@ -293,12 +304,22 @@ _SPLIT_PASS = r"""
 
   // ---- partials of this split: unnormalized output, max, sum ----
   const int out_row0 = (batch * ROWS + row) * n_heads + head0;
-  device float* op = o_part + (size_t(out_row0) * n_splits + split) * V_DIM + half_id * V_BLOCKS * 8;
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < V_BLOCKS; i++) {
-    simdgroup_store(acc[i], op + i * 8, ulong(n_splits) * V_DIM);
+  if (GQA == GQA_PAD) {
+    device float* op = o_part + (size_t(out_row0) * n_splits + split) * V_DIM + half_id * V_BLOCKS * 8;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < V_BLOCKS; i++) {
+      simdgroup_store(acc[i], op + i * 8, ulong(n_splits) * V_DIM);
+    }
+  } else if (valid_head) {
+    device float* row_op = o_part + (size_t(out_row0 + frow) * n_splits + split) * V_DIM + half_id * V_BLOCKS * 8;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < V_BLOCKS; i++) {
+      thread auto& e = elems(acc[i]);
+      row_op[i * 8 + fcol] = e[0];
+      row_op[i * 8 + fcol + 1] = e[1];
+    }
   }
-  if (half_id == 0 && fcol == 0) {
+  if (half_id == 0 && fcol == 0 && valid_head) {
     const size_t at = size_t(out_row0 + frow) * n_splits + split;
     m_part[at] = run_max;
     l_part[at] = run_sum;
@@ -350,10 +371,11 @@ def _merge_kernel():
 
 
 def chunk_size(n_keys: int) -> int:
-    """Keys per split: ``n_keys / 128`` rounded up to a power of two, clamped to [256, 1024]. The same for every row
-    count, so a verify row matches the one-row decode at its position unless the key counts straddle a step."""
+    """Keys per split: ``n_keys / 128`` rounded up to a power of two, clamped to [256, 16384].
+    Keeps splits bounded <= 128 all the way to 1M context (preventing 536 MB/layer FP32 partial
+    blowup at S=1M) while remaining invariant to query row count."""
     c = 1 << max(0, math.ceil(math.log2(max(1, n_keys) / 128)))
-    return max(256, min(1024, c))
+    return max(256, min(16384, c))
 
 
 @lru_cache(maxsize=None)
@@ -417,7 +439,12 @@ def sdpa_flash(q, k, v, scale: float, mask, sinks, tile: int = TILE_KEYS) -> Opt
     if dtype not in (mx.bfloat16, mx.float16) or k.dtype != dtype or v.dtype != dtype:
         return None
     gqa = H // Hk
-    if gqa % 8:
+    if gqa < 1:
+        return None
+    gqa_pad = ((gqa + 7) // 8) * 8
+    bands = gqa_pad * L // 8
+    halves = 2 if L == 1 else 1     # one-row calls: two simdgroups per band (more threads per key tile)
+    if 32 * bands * halves > 1024:
         return None
     causal = isinstance(mask, str)
     if causal and mask != "causal":
@@ -432,8 +459,6 @@ def sdpa_flash(q, k, v, scale: float, mask, sinks, tile: int = TILE_KEYS) -> Opt
 
     chunk = chunk_size(S)
     splits = -(-S // chunk)
-    bands = gqa * L // 8
-    halves = 2 if L == 1 else 1     # one-row calls: two simdgroups per band (more threads per key tile)
     o_part, m_part, l_part = _split_kernel()(
         inputs=[q, k, v, _float_scalar(float(scale)), _int_scalar(int(chunk)), mask_arr, sinks_arr],
         template=[

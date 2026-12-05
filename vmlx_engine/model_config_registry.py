@@ -1110,17 +1110,27 @@ class ModelConfigRegistry:
                     ) from exc
 
             if model_type:
-                # Name-based disambiguation for models sharing model_type:
-                # GLM-Z1 uses model_type "glm4" but needs openai_gptoss reasoning (Harmony protocol)
-                if model_type == "glm4" and re.search(r"glm.?z1", model_name, re.IGNORECASE):
-                    for config in self._configs:
-                        if config.family_name == "glm_z1":
-                            self._match_cache[model_name] = config
-                            return config
-                    logger.warning(f"GLM-Z1 model '{model_name}' detected but 'glm_z1' config not registered — falling back to generic glm4 config")
+                # Config/template-based disambiguation for shared model_types (zero name regex):
+                # GLM-Z1 shares model_type="glm4" but uses Harmony channel tokens in tokenizer/template;
+                # MedGemma shares model_type="gemma2" but declares vision_config / multimodal config.
+                if model_type == "glm4" and resolved_path:
+                    try:
+                        _tok_cfg_p = Path(resolved_path) / "tokenizer_config.json"
+                        _tpl_p = Path(resolved_path) / "chat_template.jinja"
+                        _probe_txt = ""
+                        if _tpl_p.is_file():
+                            _probe_txt += _tpl_p.read_text(errors="ignore")
+                        if _tok_cfg_p.is_file():
+                            _probe_txt += _tok_cfg_p.read_text(errors="ignore")
+                        if "<|channel|>" in _probe_txt or "<|start|>assistant<|channel|>" in _probe_txt:
+                            for config in self._configs:
+                                if config.family_name == "glm_z1":
+                                    self._match_cache[model_name] = config
+                                    return config
+                    except Exception:
+                        pass
 
-                # MedGemma uses gemma2 model_type but is multimodal
-                if model_type == "gemma2" and re.search(r"medgemma", model_name, re.IGNORECASE):
+                if model_type == "gemma2" and has_media_config:
                     for config in self._configs:
                         if config.family_name == "medgemma":
                             self._match_cache[model_name] = config

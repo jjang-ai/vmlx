@@ -193,11 +193,14 @@ def gate_up(block, x2, sig, xr, shared: bool = True, routed: bool = True):
     rows, I, KS = int(x2.shape[0]), sw.I, int(block.top_k)
     targs = template_args(block, rows, x2.dtype, shared, routed)
     g, u = U["gate"], U["up"]
+    # Eliminate 24,512 dead threadgroups when routed=False (fast_decode handles
+    # routed experts): routing-only only needs grid.z == 1, not I // 8 == 384!
+    grid_z = (I // 8) if (routed or shared) else 1
     return _kernel("m3_moe_gate_up")(
         inputs=[_fc(tuple(targs["fc_gate_up"])), sig if xr is None else xr, x2, sig, block.e_score_correction_bias, g["packed"], g["scale"],
                 u["packed"], u["scale"], g["ocol"], g["wout"], u["wout"], sh.gate_proj.weight, sh.gate_proj.scales,
                 sh.gate_proj.biases, sh.up_proj.weight, sh.up_proj.scales, sh.up_proj.biases],
-        template=targs["gate_up"], grid=(64, rows * KS + (rows if shared else 0), I // 8), threadgroup=(64, 1, 1),
+        template=targs["gate_up"], grid=(64, rows * KS + (rows if shared else 0), grid_z), threadgroup=(64, 1, 1),
         output_shapes=[(rows * KS, I), (rows, I), (rows, KS), (rows, KS)],
         output_dtypes=[mx.float32, x2.dtype, mx.uint32, mx.float32])
 

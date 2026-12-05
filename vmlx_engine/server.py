@@ -1346,10 +1346,12 @@ def _reasoning_strength_family() -> bool:
     ``medium`` even when the visible control said Low.
     """
     try:
-        identity = " ".join(str(v or "").lower() for v in (_model_path, _model_name))
+        from .model_config_registry import get_model_config_registry
+
+        _mc = get_model_config_registry().lookup(_model_path or _model_name or "")
+        return getattr(_mc, "family_name", None) == "muse_glimmer"
     except Exception:  # noqa: BLE001
         return False
-    return "muse" in identity and "glimmer" in identity
 
 
 # Muse accepts low/medium/high/xhigh. Map the OpenAI-style effort vocabulary
@@ -1429,8 +1431,11 @@ def _merge_ct_kwargs(
         if explicit is None:
             explicit = getattr(native_request, "_explicit_reasoning_effort", None)
         if explicit is not None and _nemotron_native_medium_contract(_model_path or _model_name):
-            if (enable_thinking if enable_thinking is not None else base.get("enable_thinking")) is not False:
-                tier = str(explicit).strip().lower()
+            tier = str(explicit).strip().lower()
+            if tier in ("off", "none", "disabled", "disable", "no_think", "false", "0"):
+                base["enable_thinking"] = False
+                base.pop("medium_effort", None)
+            elif (enable_thinking if enable_thinking is not None else base.get("enable_thinking")) is not False:
                 # Native tiers are On (full reasoning, the template default) and Medium (medium_effort). Other
                 # explicit efforts are coerced to the nearest native tier and LOGGED, the same contract as every
                 # other stamped family (_apply_stamped_effort_policy); refusing them with a 400 made ordinary
@@ -1522,12 +1527,12 @@ def _family_fallback_for(model_name: str = "") -> tuple[float | None, float | No
         return (None, None, None)
     return _FAMILY_FALLBACK_DEFAULTS.get(family, (None, None, None))
 _THINK_STRIP_RE = re.compile(
-    r"(?:<think>.*?</think>|<mm:think>.*?</mm:think>|\[THINK\].*?\[/THINK\])\s*",
+    r"(?:<think>.*?</think>|<thinking>.*?</thinking>|<mm:think>.*?</mm:think>|<ernie:think>.*?</ernie:think>|<think:opensource>.*?</think:opensource>|\[THINK\].*?\[/THINK\]|<ctrl1>.*?<ctrl2>)\s*",
     re.DOTALL,
 )
 _JANGTQ_PROFILE_BITS_RE = re.compile(r"^JANGTQ([124])(?:$|[_-])", re.IGNORECASE)
 _THINK_MARKER_RE = re.compile(
-    r"[ \t]*(?:\n[ \t]*)?(?:</?think>|</?mm:think>|\[/?THINK\])[ \t]*(?:\n[ \t]*)?",
+    r"[ \t]*(?:\n[ \t]*)?(?:</?think>|</?thinking>|</?mm:think>|</?ernie:think>|</?think:opensource>|\[/?THINK\]|<ctrl[12]>)[ \t]*(?:\n[ \t]*)?",
     re.IGNORECASE,
 )
 
@@ -1544,13 +1549,24 @@ def _strip_think_markers_keep_spacing(text: str) -> str:
     return _THINK_MARKER_RE.sub(_replacement, text)
 
 
+_THINK_ORPHAN_END_TAGS = (
+    "</think>",
+    "</thinking>",
+    "</mm:think>",
+    "</ernie:think>",
+    "</think:opensource>",
+    "[/THINK]",
+    "<ctrl2>",
+)
+
+
 def _strip_think_for_tool_parse(text: str, *, preserve_whitespace: bool = False) -> str:
     """Strip residual think tags before tool call parsing.
 
-    Handles <think>...</think>, <mm:think>...</mm:think>, and
-    [THINK]...[/THINK] forms, plus
-    the truncated case where the opening tag was consumed by streaming
-    but the closing tag remains (partition on </think> or [/THINK]).
+    Handles <think>...</think>, <thinking>...</thinking>, <mm:think>...</mm:think>,
+    <ernie:think>...</ernie:think>, <think:opensource>...</think:opensource>,
+    [THINK]...[/THINK], and <ctrl1>...<ctrl2> forms, plus the truncated case
+    where the opening tag was consumed by streaming but the closing tag remains.
 
     Shared by every tool-call parse site so the behavior stays identical
     across chat completions, Responses API, and their streaming paths.
@@ -1558,10 +1574,8 @@ def _strip_think_for_tool_parse(text: str, *, preserve_whitespace: bool = False)
     if not text:
         return ""
     stripped = _THINK_STRIP_RE.sub("", text)
-    if stripped == text and (
-        "</think>" in text or "</mm:think>" in text or "[/THINK]" in text
-    ):
-        for end_tag in ("</think>", "</mm:think>", "[/THINK]"):
+    if stripped == text and any(end_tag in text for end_tag in _THINK_ORPHAN_END_TAGS):
+        for end_tag in _THINK_ORPHAN_END_TAGS:
             if end_tag in text:
                 _, _, stripped = text.partition(end_tag)
                 break
@@ -1607,10 +1621,10 @@ def _strip_residual_think_markup_for_display(
     if not text:
         return ""
     stripped = _THINK_STRIP_RE.sub("", text)
-    if drop_orphan_close_prefix and stripped == text and (
-        "</think>" in text or "</mm:think>" in text or "[/THINK]" in text
+    if drop_orphan_close_prefix and stripped == text and any(
+        end_tag in text for end_tag in _THINK_ORPHAN_END_TAGS
     ):
-        for end_tag in ("</think>", "</mm:think>", "[/THINK]"):
+        for end_tag in _THINK_ORPHAN_END_TAGS:
             if end_tag in text:
                 _, _, stripped = text.partition(end_tag)
                 break
@@ -2589,7 +2603,7 @@ def _jang_chat_sampling_default(model_name: str, key: str) -> float | None:
         except Exception:
             cache[model_name] = {}
     val = cache[model_name].get(key)
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return None
 
@@ -2612,7 +2626,7 @@ def _generation_config_default(model_name: str, key: str) -> float | None:
         except Exception:
             cache[model_name] = {}
     val = cache[model_name].get(key)
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
         return float(val)
     return None
 
@@ -2992,6 +3006,7 @@ def _normalize_deterministic_sampling_filters(
     *,
     request_top_p: float | None,
     request_top_k: int | None,
+    request_min_p: float | None = None,
 ) -> None:
     """Keep greedy requests from inheriting stochastic bundle filters.
 
@@ -3014,6 +3029,8 @@ def _normalize_deterministic_sampling_filters(
         target["top_p"] = 1.0
     if request_top_k is None and _default_top_k is None:
         target.pop("top_k", None)
+    if request_min_p is None and _default_min_p is None:
+        target.pop("min_p", None)
 
 
 def _resolve_min_p(request_value: float | None, model_name: str = "") -> float:
@@ -3024,10 +3041,26 @@ def _resolve_min_p(request_value: float | None, model_name: str = "") -> float:
         return max(0.0, float(request_value))
     if _default_min_p is not None:
         return max(0.0, float(_default_min_p))
+    if _generation_config_declares_greedy_sampling(model_name):
+        return 0.0
     v = _bundle_sampling_default(model_name, "min_p")
     if v is not None:
         return max(0.0, float(v))
     return 0.0
+
+
+def _resolve_bundle_token_penalty(
+    request_value: float | None,
+    key: str,
+    model_name: str = "",
+) -> float | None:
+    """Resolve OpenAI presence_penalty / frequency_penalty: request > bundle."""
+    if request_value is not None:
+        return float(request_value)
+    v = _bundle_sampling_default(model_name, key)
+    if v is not None and -2.0 <= float(v) <= 2.0:
+        return float(v)
+    return None
 
 
 def _set_resolved_min_p(
@@ -3141,17 +3174,17 @@ def _resolve_dsv4_thinking_policy(
     default_mode: str | None = None,
 ) -> _DSV4ThinkingDecision:
     """Resolve DSV4's public thinking toggle without hidden force-on behavior."""
-    if requested_enable_thinking is True or effort_requested:
-        return _DSV4ThinkingDecision(
-            enable_thinking=True,
-            reasoning_effort_allowed=True,
-            reason="requested_thinking",
-        )
     if requested_enable_thinking is False:
         return _DSV4ThinkingDecision(
             enable_thinking=False,
             reasoning_effort_allowed=False,
             reason="thinking_disabled",
+        )
+    if requested_enable_thinking is True or effort_requested:
+        return _DSV4ThinkingDecision(
+            enable_thinking=True,
+            reasoning_effort_allowed=True,
+            reason="requested_thinking",
         )
     _default_mode = str(default_mode or "").strip().lower()
     if _default_mode in {"thinking", "reasoning", "reasoning_on", "on", "true"}:
@@ -3473,11 +3506,24 @@ def _apply_stamped_effort_policy(
         return
     if _is_hy3_model(model_key) or _is_hy4_model(model_key):
         return
-    if _model_family_for_defaults(model_key) == "deepseek_v4":
+    _eff_fam = _model_family_for_defaults(model_key)
+    if _eff_fam in {"deepseek_v4", "deepseek_v4_1"}:
         return
     levels, stamped_default = _stamped_reasoning_effort_contract(
         _model_path or model_key
     )
+    _mc_eff = None
+    try:
+        from .model_config_registry import get_model_config_registry
+        _mc_eff = get_model_config_registry().lookup(_model_path or model_key)
+    except Exception:
+        _mc_eff = None
+    if not levels and _mc_eff is not None:
+        _cfg_levels = getattr(_mc_eff, "supported_reasoning_efforts", None)
+        if _cfg_levels:
+            levels = tuple(str(x).strip().lower() for x in _cfg_levels if str(x).strip())
+            _cfg_def = (getattr(_mc_eff, "architecture_hints", None) or {}).get("default_reasoning_effort")
+            stamped_default = str(_cfg_def).strip().lower() if isinstance(_cfg_def, str) and _cfg_def.strip() else None
     if not levels:
         return
     if (levels == ("medium",) and stamped_default is None
@@ -3503,7 +3549,18 @@ def _apply_stamped_effort_policy(
             )
         return
     raw = requested.strip().lower()
+    _supports_instruct = getattr(_mc_eff, "supports_instruct_mode", None) if _mc_eff is not None else None
     if raw in {"off", "none", "disabled", "no_think"}:
+        # Native scalar-effort families with `"none"` in their supported effort set
+        # and no boolean instruct mode (e.g. Inkling 2) disable thinking via the
+        # native effort tier `"none"` rather than boolean `enable_thinking=False`.
+        if "none" in levels and _supports_instruct is False:
+            ct_kwargs["reasoning_effort"] = "none"
+            if "reasoning_effort" in chat_kwargs:
+                chat_kwargs["reasoning_effort"] = "none"
+            ct_kwargs.pop("enable_thinking", None)
+            chat_kwargs.pop("enable_thinking", None)
+            return
         # An explicit disable-effort must NEVER be coerced up to a thinking
         # effort tier (e.g. Qwen4-35B-A3B's default_reasoning_effort="high").
         # Align enable_thinking=False so downstream sampling-mode resolution
@@ -3582,11 +3639,25 @@ def _force_answer_pass_direct_rail(
     retry tokens as visible content.
     """
     answer_kwargs["enable_thinking"] = False
-    if family_name != "hy_v3":
-        return
-    answer_kwargs["reasoning_effort"] = "no_think"
     answer_ct_kwargs = dict(answer_kwargs.get("chat_template_kwargs") or {})
-    answer_ct_kwargs["reasoning_effort"] = "no_think"
+    fam_l = str(family_name or "").lower()
+    if fam_l in {"hy_v3", "hy_v4_flash", "lyber_hy4"}:
+        answer_kwargs["reasoning_effort"] = "no_think"
+        answer_ct_kwargs["reasoning_effort"] = "no_think"
+    elif fam_l in {"qwen4_moe", "qwen4_moe_text"}:
+        answer_kwargs["reasoning_effort"] = "off"
+        answer_ct_kwargs["reasoning_effort"] = "off"
+        answer_ct_kwargs["enable_thinking"] = False
+    elif fam_l in {"minimax_m3", "minimax_m3_vl"}:
+        answer_kwargs.pop("reasoning_effort", None)
+        answer_ct_kwargs.pop("reasoning_effort", None)
+        answer_ct_kwargs["thinking_mode"] = "disabled"
+    else:
+        # Clear any stale thinking effort (e.g. DSV4 `high`/`max`) so the
+        # bounded answer retry stays strictly on the direct visible rail.
+        answer_kwargs.pop("reasoning_effort", None)
+        answer_ct_kwargs.pop("reasoning_effort", None)
+        answer_ct_kwargs["enable_thinking"] = False
     answer_kwargs["chat_template_kwargs"] = answer_ct_kwargs
 
 
@@ -4094,6 +4165,8 @@ def _model_effective_defaults_status(model_name: str = "") -> dict[str, Any]:
             "repetition_penalty",
             "repetition_penalty_chat",
             "repetition_penalty_thinking",
+            "presence_penalty",
+            "frequency_penalty",
         )
     }
     sampling_defaults = {
@@ -4104,6 +4177,12 @@ def _model_effective_defaults_status(model_name: str = "") -> dict[str, Any]:
     for integer_key in ("top_k", "max_new_tokens"):
         if integer_key in sampling_defaults:
             sampling_defaults[integer_key] = int(sampling_defaults[integer_key])
+
+    if bundle_key not in _jang_sampling_modes_cache:
+        _sm_chat = _read_bundle_json(bundle_key, "jang_config.json").get("chat")
+        _sm_modes = _sm_chat.get("sampling_modes") if isinstance(_sm_chat, dict) else None
+        _jang_sampling_modes_cache[bundle_key] = _sm_modes if isinstance(_sm_modes, dict) else {}
+    sampling_modes = dict(_jang_sampling_modes_cache.get(bundle_key) or {})
 
     effective_defaults: dict[str, Any] = {
         "temperature": _resolve_temperature(None, bundle_key),
@@ -4119,6 +4198,10 @@ def _model_effective_defaults_status(model_name: str = "") -> dict[str, Any]:
     )
     if repetition_penalty is not None:
         effective_defaults["repetition_penalty"] = repetition_penalty
+    for _pen_key in ("presence_penalty", "frequency_penalty"):
+        _pen_val = _resolve_bundle_token_penalty(None, _pen_key, bundle_key)
+        if _pen_val is not None:
+            effective_defaults[_pen_key] = _pen_val
     effective_defaults = {
         key: value
         for key, value in effective_defaults.items()
@@ -4128,6 +4211,7 @@ def _model_effective_defaults_status(model_name: str = "") -> dict[str, Any]:
     return {
         "sampling_defaults": sampling_defaults,
         "effective_defaults": effective_defaults,
+        "sampling_modes": sampling_modes or None,
         "max_prompt_tokens": (
             int(_max_prompt_tokens) if int(_max_prompt_tokens or 0) > 0 else None
         ),
@@ -4160,11 +4244,16 @@ def _set_resolved_repetition_penalty(
 
 
 def _forward_openai_token_controls(target: dict, request: Any) -> None:
-    """Forward explicit OpenAI token-level controls into generation kwargs."""
+    """Forward OpenAI token-level controls (request > bundle generation_config.json / jang_config.json)."""
+    model_key = _model_path or getattr(request, "model", "") or _model_name or ""
     for field_name in ("frequency_penalty", "presence_penalty"):
-        value = getattr(request, field_name, None)
-        if value is not None:
-            target[field_name] = float(value)
+        val = _resolve_bundle_token_penalty(
+            getattr(request, field_name, None),
+            field_name,
+            model_key,
+        )
+        if val is not None and (getattr(request, field_name, None) is not None or val != 0.0):
+            target[field_name] = float(val)
     logit_bias = getattr(request, "logit_bias", None)
     if logit_bias is not None:
         target["logit_bias"] = dict(logit_bias)
@@ -5560,21 +5649,45 @@ def _resolve_enable_thinking(
         # quant profile cannot safely expose a reasoning rail, stale UI state
         # and raw API kwargs must not resurrect it.
         return False
+    _native_efforts_set: set[str] = set()
+    try:
+        _stamped_l, _ = _stamped_reasoning_effort_contract(_model_path or model_key)
+        _native_efforts_set.update(str(x).strip().lower() for x in (_stamped_l or ()))
+        if _mc is not None:
+            _cfg_l = getattr(_mc, "supported_reasoning_efforts", None) or ()
+            _native_efforts_set.update(str(x).strip().lower() for x in _cfg_l)
+    except Exception:
+        pass
+    _has_native_none_effort = (
+        _mc is not None
+        and getattr(_mc, "supports_instruct_mode", None) is False
+        and ("none" in _native_efforts_set or "off" in _native_efforts_set)
+    )
+
     if request_value is not None:
         if request_value is False:
+            if _has_native_none_effort:
+                ct_kwargs["reasoning_effort"] = "none" if "none" in _native_efforts_set else "off"
+                ct_kwargs.pop("enable_thinking", None)
+                return None
             _reject_unsupported_instruct_mode("the request")
         return request_value
     if "enable_thinking" in ct_kwargs:
         _template_value = bool(ct_kwargs["enable_thinking"])
         if _template_value is False:
+            if _has_native_none_effort:
+                ct_kwargs["reasoning_effort"] = "none" if "none" in _native_efforts_set else "off"
+                ct_kwargs.pop("enable_thinking", None)
+                return None
             _reject_unsupported_instruct_mode("chat_template_kwargs")
         return _template_value
     if _family_l in {"lyber_hy4", "hy_v4_flash"}:
         # The native no_think template already closed the reasoning rail in the prompt.
         # The parser must treat untagged completions as visible text or tool calls.
-        if (reasoning_effort or ct_kwargs.get("reasoning_effort")) == "no_think":
+        _hy4_eff = str(reasoning_effort or ct_kwargs.get("reasoning_effort") or "").strip().lower()
+        if _hy4_eff in {"none", "off", "false", "disabled", "disable", "no_think"}:
             return False
-    _effort = str(reasoning_effort or "").strip().lower()
+    _effort = str(reasoning_effort or ct_kwargs.get("reasoning_effort") or "").strip().lower()
     _supports_thinking = False
     if _mc is not None:
         _supports_explicit = getattr(_mc, "supports_thinking", None)
@@ -5586,8 +5699,15 @@ def _resolve_enable_thinking(
                 or getattr(_mc, "think_in_template", False)
             )
         )
-    _effort_disables = _effort in {"none", "off", "false", "disabled", "no_think"}
-    if _effort and not _effort_disables and _supports_thinking:
+    _effort_disables = _effort in {"none", "off", "false", "disabled", "disable", "no_think"}
+    if _effort_disables:
+        if _has_native_none_effort:
+            ct_kwargs["reasoning_effort"] = "none" if "none" in _native_efforts_set else "off"
+            return None
+        if _mc is None or getattr(_mc, "supports_instruct_mode", None) is not False:
+            return False
+        _reject_unsupported_instruct_mode("reasoning_effort")
+    if _effort and _supports_thinking:
         # A concrete per-request effort is itself an explicit reasoning request.
         # Family-specific normalizers below still own the exact effort dialect.
         return True
@@ -6251,6 +6371,11 @@ def _visual_grounding_display_delta(
         delta = cleaned[len(streamed_display_text) :]
     elif streamed_display_text == cleaned:
         delta = ""
+    elif streamed_display_text:
+        # Non-monotonic cleanup (e.g., partial grounding span retracted after
+        # text was already sent): SSE deltas cannot retract, so never re-emit
+        # the entire accumulated answer from offset 0.
+        delta = ""
     else:
         delta = cleaned
     return delta if delta else None
@@ -6508,6 +6633,27 @@ def _new_request_reasoning_parser(
     return parser
 
 
+_PARSER_ACCEPTS_FINISHED_CACHE: dict[type, bool] = {}
+
+
+def _parser_accepts_finished(parser) -> bool:
+    cls = type(parser)
+    cached = _PARSER_ACCEPTS_FINISHED_CACHE.get(cls)
+    if cached is not None:
+        return cached
+    import inspect
+
+    try:
+        sig = inspect.signature(parser.extract_reasoning_streaming)
+        accepts = "finished" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    _PARSER_ACCEPTS_FINISHED_CACHE[cls] = accepts
+    return accepts
+
+
 def _extract_reasoning_stream_delta(
     parser,
     previous_text: str,
@@ -6516,12 +6662,8 @@ def _extract_reasoning_stream_delta(
     *,
     finished: bool,
 ):
-    """Parse one stream delta, including M3 adaptive boundary resolution.
-
-    Only MiniMax-M3 exposes ``adaptive_stream_pending``. Other parsers retain
-    the exact three-argument contract and behavior they had before this helper.
-    """
-    if getattr(parser, "adaptive_stream_pending", False):
+    """Parse one stream delta, forwarding ``finished`` to parsers that support EOF flushing."""
+    if getattr(parser, "adaptive_stream_pending", False) or _parser_accepts_finished(parser):
         return parser.extract_reasoning_streaming(
             previous_text,
             current_text,
@@ -6672,8 +6814,14 @@ def _rendered_prompt_starts_in_reasoning(rendered: str, marker: str = "__test__"
     # "parser starts in reasoning".
     for start_tag, end_tag in (
         ("<think>", "</think>"),
+        ("<thinking>", "</thinking>"),
+        ("<mm:think>", "</mm:think>"),
         ("<ernie:think>", "</ernie:think>"),
         ("<think:opensource>", "</think:opensource>"),
+        ("[THINK]", "[/THINK]"),
+        ("<ctrl1>", "<ctrl2>"),
+        ("<|channel>thought", "<channel|>"),
+        ("<|content_thinking|>", "<|content_text|>"),
     ):
         cleaned = re.sub(
             re.escape(start_tag) + r"\s*" + re.escape(end_tag),
@@ -6723,13 +6871,17 @@ def _template_always_thinks(tokenizer, model_name: str) -> bool:
     if model_name in _template_always_thinks_cache:
         return _template_always_thinks_cache[model_name]
 
-    # Qwen text models honor enable_thinking=False via the tokenizer template.
-    # But Qwen VL models use a processor that ignores enable_thinking — the
-    # MLLM _apply_chat_template strips <think> tags after rendering, so from
-    # the server's perspective they DON'T always-think (the strip handles it).
-    if "qwen" in model_name.lower():
-        _template_always_thinks_cache[model_name] = False
-        return False
+    # Qwen VL/text families honor enable_thinking=False natively or via the MLLM
+    # post-render strip. Identify via model_config_registry (never model-name substring).
+    try:
+        from .model_config_registry import get_model_config_registry as _mcr_at
+
+        _fam_at = str(getattr(_mcr_at().lookup(_model_path or model_name), "family_name", "") or "").lower()
+        if _fam_at in {"qwen3", "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe"}:
+            _template_always_thinks_cache[model_name] = False
+            return False
+    except Exception:
+        pass
 
     result = False
     try:
@@ -6739,54 +6891,36 @@ def _template_always_thinks(tokenizer, model_name: str) -> bool:
             return False
         renderer = renderers[0]
         test_msgs = [{"role": "user", "content": "__test__"}]
+        _probe_kw: dict[str, Any] = {"enable_thinking": False}
+        try:
+            from .model_config_registry import get_model_config_registry as _mcr_at2
+            _fam_p = str(getattr(_mcr_at2().lookup(_model_path or model_name), "family_name", "") or "").lower()
+            if _fam_p in {"openpangu_v2", "ergo"}:
+                _probe_kw["thinking"] = False
+            elif _fam_p in {"hy_v4_flash", "lyber_hy4", "hy_v3"}:
+                _probe_kw["reasoning_effort"] = "no_think"
+            elif _fam_p in {"minimax_m3", "minimax_m3_vl"}:
+                _probe_kw = {"thinking_mode": "disabled"}
+        except Exception:
+            pass
         try:
             rendered = renderer.apply_chat_template(
                 test_msgs,
-                enable_thinking=False,
                 add_generation_prompt=True,
                 tokenize=False,
+                **_probe_kw,
             )
-        except TypeError:
-            # Tokenizer doesn't accept enable_thinking — render without it
-            # and check if <think> is always present (it's an always-thinking template)
+        except Exception:
             rendered = renderer.apply_chat_template(
                 test_msgs,
                 add_generation_prompt=True,
                 tokenize=False,
             )
-        # Check if an UNCLOSED <think> appears after the user message.
-        # Templates that output <think></think> (empty, closed) ARE honoring
-        # enable_thinking=False — the model won't reason. Only flag templates
-        # that inject an open <think> without immediate </think> (those truly
-        # ignore the flag and the model will reason regardless).
-        after_user = rendered.rsplit("__test__", 1)[-1]
-        has_think = (
-            "<think>" in after_user
-            or "<ernie:think>" in after_user
-            or "<think:opensource>" in after_user
-        )
-        # Strip empty closed think blocks such as <think></think>, <ernie:think></ernie:think>,
-        # and <think:opensource></think:opensource>. Those are proper "no thinking" sentinels,
-        # not evidence that the template ignores enable_thinking=False.
-        cleaned = re.sub(
-            r"<(?:ernie:)?think(?::opensource)?>\s*</(?:ernie:)?think(?::opensource)?>",
-            "",
-            after_user,
-        )
-        result = (
-            "<think>" in cleaned
-            or "<ernie:think>" in cleaned
-            or "<think:opensource>" in cleaned
-        )
+        result = _rendered_prompt_starts_in_reasoning(str(rendered))
         if result:
             logger.info(
-                f"Template for {model_name} always injects <think> "
+                f"Template for {model_name} always injects reasoning open tag "
                 "(ignores enable_thinking=False)"
-            )
-        elif has_think:
-            logger.info(
-                f"Template for {model_name} outputs <think></think> with "
-                "enable_thinking=False (properly handled, not always-thinks)"
             )
     except Exception as e:
         logger.debug(f"_template_always_thinks check failed for {model_name}: {e}")
@@ -6891,14 +7025,15 @@ def _engine_prompt_starts_in_reasoning(
         return False
     renderer = renderers[0]
     _seed_kwargs: dict[str, Any] = {"enable_thinking": bool(enable_thinking)}
-    if str(family_name or "").lower() == "openpangu_v2":
-        # openPangu's template keys on `thinking` and silently ignores
-        # enable_thinking (jinja swallows unknown kwargs — no TypeError).
-        # Render the seed probe with the SAME native kwarg the real prompt
-        # gets, or thinking-off requests are misclassified as reasoning.
+    _fam_seed = str(family_name or "").lower()
+    if _fam_seed in {"openpangu_v2", "ergo"}:
         _seed_kwargs["thinking"] = bool(enable_thinking)
-    elif str(family_name or "").lower() in {"hy_v4_flash", "lyber_hy4"}:
+    elif _fam_seed in {"hy_v4_flash", "lyber_hy4", "hy_v3"}:
         _seed_kwargs["reasoning_effort"] = "high" if enable_thinking else "no_think"
+    elif _fam_seed in {"qwen4_moe", "qwen4_moe_text"}:
+        _seed_kwargs["reasoning_effort"] = "high" if enable_thinking else "off"
+    elif _fam_seed in {"minimax_m3", "minimax_m3_vl"}:
+        _seed_kwargs = {"thinking_mode": "enabled" if enable_thinking else "disabled"}
     try:
         rendered = renderer.apply_chat_template(
             test_msgs,
@@ -6906,7 +7041,7 @@ def _engine_prompt_starts_in_reasoning(
             tokenize=False,
             **_seed_kwargs,
         )
-    except TypeError:
+    except Exception:
         rendered = renderer.apply_chat_template(
             test_msgs,
             add_generation_prompt=True,
@@ -6981,24 +7116,31 @@ def _template_completes_thinking(tokenizer, model_name: str) -> bool:
     try:
         import re
 
+        renderers = _chat_template_renderers(tokenizer)
+        if not renderers:
+            _template_completes_thinking_cache[model_name] = False
+            return False
+        renderer = renderers[0]
         test_msgs = [{"role": "user", "content": "__test__"}]
         try:
-            rendered = tokenizer.apply_chat_template(
+            rendered = renderer.apply_chat_template(
                 test_msgs,
                 enable_thinking=True,
                 add_generation_prompt=True,
                 tokenize=False,
             )
-        except TypeError:
-            # Tokenizer doesn't accept enable_thinking — render without it
-            rendered = tokenizer.apply_chat_template(
+        except Exception:
+            rendered = renderer.apply_chat_template(
                 test_msgs,
                 add_generation_prompt=True,
                 tokenize=False,
             )
-        # Check if generation prompt ends with </think>, </ernie:think>, or </think:opensource> (+ optional whitespace)
+        # Check if generation prompt ends with a closed reasoning tag (+ optional whitespace)
         # This means thinking is completed in the prompt, model outputs plain text
-        if re.search(r"</(?:ernie:)?think(?::opensource)?>\s*$", rendered):
+        if re.search(
+            r"(?:</(?:ernie:|mm:)?think(?::opensource)?>|\[/THINK\]|<ctrl2>|<channel\|>)\s*$",
+            str(rendered),
+        ):
             result = True
             logger.info(
                 f"Template for {model_name} completes thinking in prompt "
@@ -8121,8 +8263,11 @@ async def check_metal_working_set_pressure(request: Request):
     )
 
 
-async def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Verify API key if authentication is enabled."""
+async def verify_api_key(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Verify API key if authentication is enabled (supports Bearer and Anthropic x-api-key)."""
     global _auth_warning_logged
 
     if _api_key is None:
@@ -8135,10 +8280,15 @@ async def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(sec
             _auth_warning_logged = True
         return True  # No auth required
 
-    if credentials is None:
+    supplied = credentials.credentials if credentials is not None else None
+    if not supplied:
+        x_api_key = request.headers.get("x-api-key")
+        if x_api_key:
+            supplied = x_api_key.strip()
+    if not supplied:
         raise HTTPException(status_code=401, detail="API key required")
     # Use constant-time comparison to prevent timing attacks
-    if not secrets.compare_digest(credentials.credentials, _api_key):
+    if not secrets.compare_digest(supplied, _api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
     return True
 
@@ -15286,6 +15436,8 @@ async def health():
         generation_status = _model_effective_defaults_status(bundle_key)
         result["sampling_defaults"] = generation_status["sampling_defaults"]
         result["effective_defaults"] = generation_status["effective_defaults"]
+        if generation_status.get("sampling_modes"):
+            result["sampling_modes"] = generation_status["sampling_modes"]
         routing_status = _model_routing_status(bundle_key)
         if routing_status:
             result["routing"] = routing_status
@@ -18254,6 +18406,16 @@ async def model_capabilities(model_id: str) -> dict:
         reasoning_efforts = list(dsv4_efforts)
         if dsv4_default_effort in dsv4_efforts:
             default_reasoning_effort = dsv4_default_effort
+    elif family == "deepseek_v4_1":
+        supports_thinking = True
+        supported_modes = ["instruct", "reasoning"]
+        stamped_efforts, stamped_default = _stamped_reasoning_effort_contract(bundle_path)
+        if stamped_efforts:
+            reasoning_efforts = list(stamped_efforts)
+            default_reasoning_effort = stamped_default
+        else:
+            reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+            default_reasoning_effort = "high"
     elif supports_thinking:
         supported_modes = (
             ["instruct", "reasoning"] if supports_instruct_mode else ["reasoning"]
@@ -18275,6 +18437,21 @@ async def model_capabilities(model_id: str) -> dict:
                 default_reasoning_effort = cfg_default_effort
         elif family == "hy_v3":
             reasoning_efforts = ["low", "high"]
+        elif family in ("minimax_m3", "minimax_m3_vl"):
+            _m3_tpl = ""
+            try:
+                from pathlib import Path as _P_m3
+                _bp = _P_m3(bundle_path)
+                if (_bp / "chat_template.jinja").is_file():
+                    _m3_tpl = (_bp / "chat_template.jinja").read_text(errors="ignore")
+                elif (_bp / "tokenizer_config.json").is_file():
+                    _m3_tpl = str(json.loads((_bp / "tokenizer_config.json").read_text()).get("chat_template") or "")
+            except Exception:
+                _m3_tpl = ""
+            if "<effort>" in _m3_tpl or "reasoning_effort" in _m3_tpl:
+                reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+            else:
+                reasoning_efforts = []
         elif reasoning_parser in ("openai_gptoss", "mistral"):
             reasoning_efforts = ["low", "medium", "high"]
         else:
@@ -18317,7 +18494,7 @@ async def model_capabilities(model_id: str) -> dict:
     )
     block_disk_store = getattr(paged_cache_manager, "_disk_store", None)
     dsv4_composite_state = bool(
-        family == "deepseek_v4"
+        family in ("deepseek_v4", "deepseek_v4_1")
         and paged_cache_enabled
         and getattr(scheduler, "_uses_dsv4_cache", False)
     )
@@ -18396,6 +18573,11 @@ async def model_capabilities(model_id: str) -> dict:
         # instead, which is why this went unnoticed.
         "supports_thinking_budget": text_supports_budget and native_media is None,
         "supports_instruct_mode": supports_instruct_mode,
+        "honors_enable_thinking": bool(
+            supports_thinking
+            and supports_instruct_mode
+            and family not in {"glm5_next", "muse_glimmer", "inkling2_loop", "step3p7", "ricursive"}
+        ),
         "reasoning_parser": reasoning_parser,
         "think_in_template": think_in_template,
         "supported_modes": supported_modes,
@@ -18415,6 +18597,7 @@ async def model_capabilities(model_id: str) -> dict:
         "routing": routing_status or None,
         "sampling_defaults": generation_status["sampling_defaults"],
         "effective_defaults": generation_status["effective_defaults"],
+        "sampling_modes": generation_status.get("sampling_modes"),
         "max_prompt_tokens": generation_status["max_prompt_tokens"],
     }
 
@@ -18682,7 +18865,14 @@ async def create_anthropic_message(
     _attach_effective_tools_for_tool_parsing(chat_req, _msg_effective_tools)
     if _msg_tool_choice is not None:
         _msg_kwargs["tool_choice"] = _msg_tool_choice
-        _ct_kwargs.setdefault("tool_choice", _msg_tool_choice)
+    _msg_qwen4_spec_tool = _specific_tool_choice_name(_msg_tool_choice)
+    _msg_qwen4_stable_catalog = bool(
+        _msg_qwen4_spec_tool and _is_loaded_qwen4_exp_model(chat_req.model or "")
+    )
+    if _is_required_tool_choice(_msg_tool_choice) and not _msg_qwen4_stable_catalog:
+        _ct_kwargs["tool_choice"] = _msg_tool_choice
+    else:
+        _ct_kwargs.pop("tool_choice", None)
 
     # Forward enable_thinking to engine — without this, the model always thinks
     # internally even when the client sends thinking: {type: "disabled"}
@@ -18721,10 +18911,13 @@ async def create_anthropic_message(
         model_key=_model_path or _model_name or chat_req.model,
         enable_thinking=chat_req.enable_thinking,
     )
+    _msg_diag_id = f"msg-{uuid.uuid4().hex[:12]}"
+    _note_request_diagnostics_id(_msg_diag_id)
     _apply_stamped_effort_policy(
         _msg_kwargs,
         _ct_kwargs,
         model_key=_model_path or _model_name or chat_req.model,
+        request_id=_msg_diag_id,
         native_request=chat_req,
     )
 
@@ -18782,8 +18975,10 @@ async def create_anthropic_message(
         )
         if _stable_effort:
             _ct_kwargs["reasoning_effort"] = _stable_effort
+            _msg_kwargs["reasoning_effort"] = _stable_effort
         else:
             _ct_kwargs.pop("reasoning_effort", None)
+            _msg_kwargs.pop("reasoning_effort", None)
 
     # Video controls reach the engine on this dialect too.
     _msg_kwargs.update(video_control_kwargs(chat_req))
@@ -18805,10 +19000,23 @@ async def create_anthropic_message(
     # build_chat_template_kwargs() treats the top-level flag as authoritative,
     # while renderer/processor wrappers that inspect the raw template kwargs see
     # the same effective On/Off value instead of stale caller input.
+    # Forward resolved template kwargs for every family, not only DSV4. This
+    # covers Mistral/GPT-OSS reasoning_effort, Qwen thinking_budget, and any
+    # model-specific kwargs accepted by the tokenizer template.
     if _ct_kwargs:
         extra_ct = dict(_ct_kwargs)
         if extra_ct:
             _msg_kwargs["chat_template_kwargs"] = extra_ct
+
+    # Inject Harmony analysis prefix and ChatML <|im_end|> stop for GPT-OSS/GLM-Z1
+    # models on Anthropic /v1/messages (parity with /v1/chat/completions & /v1/responses).
+    if isinstance(_reasoning_parser, GptOssReasoningParser):
+        if _msg_kwargs.get("enable_thinking") is True:
+            _msg_kwargs["prompt_suffix"] = "<|start|>assistant<|channel|>analysis<|message|>"
+            _msg_kwargs["skip_generation_prompt"] = True
+        _stop = _msg_kwargs.get("stop") or []
+        if "<|im_end|>" not in _stop:
+            _msg_kwargs["stop"] = list(_stop) + ["<|im_end|>"]
 
     # Kwargs-parity telemetry (campaign #181 arm A5): this was the ONLY
     # dialect that never logged its resolved kwargs, so cross-dialect parity
@@ -18887,12 +19095,15 @@ async def create_anthropic_message(
         cached_prompt_tokens = 0
         finish_reason = "stop"
 
-        async for chunk_str in stream_chat_completion(
-            engine=engine,
-            messages=messages_dump,
-            request=chat_req,
-            fastapi_request=fastapi_request,
-            **_msg_kwargs,
+        async for chunk_str in _terminal_finish_guard(
+            stream_chat_completion(
+                engine=engine,
+                messages=messages_dump,
+                request=chat_req,
+                fastapi_request=fastapi_request,
+                **_msg_kwargs,
+            ),
+            required_tool_call=_is_pending_required_tool_choice(chat_req),
         ):
             if not chunk_str.startswith("data: "):
                 continue
@@ -18927,6 +19138,8 @@ async def create_anthropic_message(
                     },
                 )
 
+            if chunk.get("reasoning_closed_by_eos"):
+                reasoning_text = ""
             choices = chunk.get("choices", [])
             if choices:
                 delta = choices[0].get("delta", {})
@@ -18986,7 +19199,11 @@ async def create_anthropic_message(
             stop_sequence = chat_req._vmlx_stop_sequence
 
         if reasoning_text:
-            content.append({"type": "thinking", "thinking": reasoning_text})
+            content.append({
+                "type": "thinking",
+                "thinking": reasoning_text,
+                "signature": "dm1seA==",
+            })
         if full_text:
             content.append({"type": "text", "text": full_text})
         for tc in tool_calls:
@@ -19665,14 +19882,11 @@ async def ollama_chat(fastapi_request: Request):
         chat_kwargs["enable_thinking"] = _et
         chat_req.enable_thinking = _et
 
-    # Keep Ollama streaming parity with /v1/chat/completions. The non-streaming
-    # Ollama path delegates to create_chat_completion(), but streaming builds
-    # chat_kwargs locally. Without this, fields accepted by the adapter
-    # (reasoning_effort/chat_template_kwargs) reach ChatCompletionRequest but
-    # are silently dropped before the engine sees the template kwargs.
-    if chat_req.reasoning_effort is not None:
-        chat_kwargs["reasoning_effort"] = chat_req.reasoning_effort
-        _ollama_ct_kwargs.setdefault("reasoning_effort", chat_req.reasoning_effort)
+    _forward_reasoning_effort_kwargs(
+        chat_kwargs, _ollama_ct_kwargs, chat_req.reasoning_effort
+    )
+    if getattr(chat_req, "max_thinking_tokens", None) is not None and chat_req.enable_thinking is not False:
+        _ollama_ct_kwargs["thinking_budget"] = int(chat_req.max_thinking_tokens)
     # Video controls on the streaming Ollama route (the non-streaming route
     # delegates to create_chat_completion, which forwards them itself).
     chat_kwargs.update(video_control_kwargs(chat_req))
@@ -19708,10 +19922,13 @@ async def ollama_chat(fastapi_request: Request):
         model_key=_model_path or _model_name or chat_req.model,
         enable_thinking=chat_req.enable_thinking,
     )
+    _ollama_diag_id = f"ollama-{uuid.uuid4().hex[:12]}"
+    _note_request_diagnostics_id(_ollama_diag_id)
     _apply_stamped_effort_policy(
         chat_kwargs,
         _ollama_ct_kwargs,
         model_key=_model_path or _model_name or chat_req.model,
+        request_id=_ollama_diag_id,
         native_request=chat_req,
     )
 
@@ -19775,8 +19992,10 @@ async def ollama_chat(fastapi_request: Request):
         )
         if _stable_effort_o:
             _ollama_ct_kwargs["reasoning_effort"] = _stable_effort_o
+            chat_kwargs["reasoning_effort"] = _stable_effort_o
         else:
             _ollama_ct_kwargs.pop("reasoning_effort", None)
+            chat_kwargs.pop("reasoning_effort", None)
 
     _apply_dsv41_reasoning_policy(
         chat_kwargs, _ollama_ct_kwargs, chat_req, chat_req.model or "", endpoint="/api/chat")
@@ -19801,6 +20020,16 @@ async def ollama_chat(fastapi_request: Request):
     _extra_o = {k: v for k, v in _ollama_ct_kwargs.items() if k != "enable_thinking"}
     if _extra_o:
         chat_kwargs["chat_template_kwargs"] = _extra_o
+
+    # Inject Harmony analysis prefix and ChatML <|im_end|> stop for GPT-OSS/GLM-Z1
+    # models on streaming Ollama /api/chat (parity with /v1/chat/completions).
+    if isinstance(_reasoning_parser, GptOssReasoningParser):
+        if chat_kwargs.get("enable_thinking") is True:
+            chat_kwargs["prompt_suffix"] = "<|start|>assistant<|channel|>analysis<|message|>"
+            chat_kwargs["skip_generation_prompt"] = True
+        _stop = chat_kwargs.get("stop") or []
+        if "<|im_end|>" not in _stop:
+            chat_kwargs["stop"] = list(_stop) + ["<|im_end|>"]
 
     _apply_bundle_sampling_mode(chat_kwargs, chat_req)
     _log_resolved_sampling_kwargs(
@@ -19974,7 +20203,12 @@ async def ollama_chat(fastapi_request: Request):
                                 _chunk["choices"] = _choices
                                 rewritten = f"data: {json.dumps(_chunk)}\n\n"
                                 # If this chunk has nothing useful left, skip it.
-                                if not _delta.get("content") and not _choices[0].get("finish_reason"):
+                                if (
+                                    not _delta.get("content")
+                                    and not _delta.get("reasoning_content")
+                                    and not _delta.get("reasoning")
+                                    and not _choices[0].get("finish_reason")
+                                ):
                                     continue
 
             ndjson = openai_chat_chunk_to_ollama_ndjson(rewritten, model_name)
@@ -20105,6 +20339,9 @@ async def ollama_generate(fastapi_request: Request):
         from starlette.responses import StreamingResponse as _SR
 
         streaming_response = await create_chat_completion(chat_req, fastapi_request)
+        _err_resp = _ollama_returned_error_response(streaming_response)
+        if _err_resp is not None:
+            return _err_resp
 
         async def templated_ndjson_stream():
             pending_done: dict[str, Any] | None = None
@@ -20153,6 +20390,17 @@ async def ollama_generate(fastapi_request: Request):
                             yield ndjson
                             continue
                         if _ndjson_obj.get("done") is True:
+                            if _ndjson_obj.get("response") or _ndjson_obj.get("thinking"):
+                                _payload_obj = dict(_ndjson_obj)
+                                _payload_obj["done"] = False
+                                _payload_obj.pop("done_reason", None)
+                                _payload_obj.pop("eval_count", None)
+                                _payload_obj.pop("prompt_eval_count", None)
+                                if _t_first is None:
+                                    _t_first = time.perf_counter_ns()
+                                yield json.dumps(_payload_obj) + "\n"
+                                _ndjson_obj["response"] = ""
+                                _ndjson_obj.pop("thinking", None)
                             pending_done = merge_ollama_generate_stream_terminal(
                                 pending_done,
                                 _ndjson_obj,
@@ -20234,6 +20482,8 @@ async def ollama_generate(fastapi_request: Request):
     async def ndjson_stream():
         done_sent = False
         stream_errored = False
+        _t0_raw = time.perf_counter_ns()
+        _t_first_raw: int | None = None
         async for sse_line in stream_completions_multi(engine, prompts, comp_req):
             if stream_errored:
                 continue
@@ -20245,10 +20495,18 @@ async def ollama_generate(fastapi_request: Request):
                         stream_errored = True
                         yield ndjson
                         continue
+                    if _ndjson_obj.get("response") and _t_first_raw is None:
+                        _t_first_raw = time.perf_counter_ns()
                     if _ndjson_obj.get("done") is True:
                         if done_sent:
                             continue
                         done_sent = True
+                        _ndjson_obj.update(
+                            ollama_duration_fields(
+                                _t0_raw, _t_first_raw, time.perf_counter_ns(), _ollama_gen_wake_ns
+                            )
+                        )
+                        ndjson = json.dumps(_ndjson_obj) + "\n"
                 except (json.JSONDecodeError, TypeError):
                     pass
                 yield ndjson
@@ -21578,7 +21836,11 @@ async def create_completion(request: CompletionRequest):
                     request,
                 )
                 decision = _resolve_dsv4_thinking_policy(
-                    requested_enable_thinking=True,
+                    requested_enable_thinking=(
+                        request.enable_thinking
+                        if request.enable_thinking is not None
+                        else True
+                    ),
                     effort_requested=False,
                     tools_present=False,
                     tool_choice=None,
@@ -22084,14 +22346,6 @@ async def create_chat_completion(
         enable_thinking=request.enable_thinking,
         native_request=request,
     )
-    _explicit_thinking_off = request.enable_thinking is False or (
-        _ct_kwargs.get("enable_thinking") is False
-    )
-    if _explicit_thinking_off and messages:
-        messages = _strip_prior_reasoning_for_thinking_off(messages)
-    else:
-        messages = _normalize_template_reasoning_separators(messages)
-
     # Prepare kwargs. Preserve explicit zero for validation/error paths:
     # request.max_tokens if request.max_tokens is not None else None
     # feeds `_resolve_max_tokens()` without using a falsy `or` fallback.
@@ -22247,8 +22501,10 @@ async def create_chat_completion(
         )
         if _stable_effort:
             _ct_kwargs["reasoning_effort"] = _stable_effort
+            chat_kwargs["reasoning_effort"] = _stable_effort
         else:
             _ct_kwargs.pop("reasoning_effort", None)
+            chat_kwargs.pop("reasoning_effort", None)
 
     _apply_dsv41_reasoning_policy(
         chat_kwargs, _ct_kwargs, request, request.model or "", endpoint="/v1/chat/completions")
@@ -22256,6 +22512,16 @@ async def create_chat_completion(
         _ct_kwargs, request, _model_path or _model_name or request.model)
     _normalize_openpangu_thinking(
         _ct_kwargs, request, _model_path or _model_name or request.model)
+    _explicit_thinking_off = (
+        request.enable_thinking is False
+        or chat_kwargs.get("enable_thinking") is False
+        or _ct_kwargs.get("enable_thinking") is False
+        or str(_ct_kwargs.get("thinking_mode") or "").strip().lower() == "disabled"
+    )
+    if _explicit_thinking_off and messages:
+        messages = _strip_prior_reasoning_for_thinking_off(messages)
+    else:
+        messages = _normalize_template_reasoning_separators(messages)
     # Resolve the render-relevant tool_choice before snapshotting
     # chat_template_kwargs. Native fallback renderers (notably LFM2) need a
     # required/specific current-request contract, while `none`/`auto` remain
@@ -22653,9 +22919,14 @@ async def create_chat_completion(
             logger.debug(f"think_in_prompt derivation failed non-stream: {_tpe}")
             _think_in_prompt_ns = False
 
+        _adaptive_mode_ns = (
+            (chat_kwargs.get("chat_template_kwargs") or _ct_kwargs or {}).get("thinking_mode")
+            == "adaptive"
+        )
         request_parser.reset_state(
             think_in_prompt=_think_in_prompt_ns,
             harmony_active=_harmony_prefix_active,
+            adaptive_mode=_adaptive_mode_ns,
         )
         # Prefer raw_text (pre-clean) when the engine tracked it — reasoning
         # parsers (esp. Gemma 4 channel markers, Qwen 3.6 think tags) need the
@@ -24977,9 +25248,13 @@ async def _adapt_omni_chat_stream_to_responses(
         )
 
     def _start_reasoning_item_events() -> list[str]:
-        nonlocal reasoning_item_started, reasoning_output_index, next_output_index
-        if reasoning_item_started:
+        nonlocal reasoning_item_started, reasoning_item_finished, reasoning_item_id, reasoning_output_index, next_output_index, current_reasoning_item_text
+        if reasoning_item_started and not reasoning_item_finished:
             return []
+        if reasoning_item_finished:
+            reasoning_item_id = f"rs_{uuid.uuid4().hex[:12]}"
+            reasoning_item_finished = False
+            current_reasoning_item_text = ""
         reasoning_item_started = True
         reasoning_output_index = next_output_index
         next_output_index += 1
@@ -25118,6 +25393,7 @@ async def _adapt_omni_chat_stream_to_responses(
         },
     )
     reasoning_text = ""
+    current_reasoning_item_text = ""
     content_text = ""
     finish_reason = None
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -25125,7 +25401,7 @@ async def _adapt_omni_chat_stream_to_responses(
     stream_failed = False
 
     async def _handle_payload(payload: dict) -> AsyncIterator[str]:
-        nonlocal reasoning_text, content_text, finish_reason, usage, stream_failed
+        nonlocal reasoning_text, current_reasoning_item_text, content_text, finish_reason, usage, stream_failed
         nonlocal next_output_index
         if isinstance(payload.get("error"), dict):
             stream_failed = True
@@ -25154,6 +25430,7 @@ async def _adapt_omni_chat_stream_to_responses(
                 reasoning_text += reasoning_delta
                 for event in _start_reasoning_item_events():
                     yield event
+                current_reasoning_item_text += reasoning_delta
                 yield _sse(
                     "response.reasoning_summary_text.delta",
                     {
@@ -25166,7 +25443,9 @@ async def _adapt_omni_chat_stream_to_responses(
                 )
             if content_delta:
                 if reasoning_item_started and not reasoning_item_finished:
-                    for event in _finish_reasoning_item_events(reasoning_text):
+                    for event in _finish_reasoning_item_events(
+                        current_reasoning_item_text or reasoning_text
+                    ):
                         yield event
                 for event in _start_message_item_events():
                     yield event
@@ -25183,7 +25462,9 @@ async def _adapt_omni_chat_stream_to_responses(
                 )
             for call in delta.get("tool_calls") or []:
                 if reasoning_item_started and not reasoning_item_finished:
-                    for event in _finish_reasoning_item_events(reasoning_text):
+                    for event in _finish_reasoning_item_events(
+                        current_reasoning_item_text or reasoning_text
+                    ):
                         yield event
                 call_index = int(call.get("index", 0))
                 function = call.get("function") or {}
@@ -25289,7 +25570,7 @@ async def _adapt_omni_chat_stream_to_responses(
     )
     if reasoning_text:
         for event in _finish_reasoning_item_events(
-            reasoning_text,
+            current_reasoning_item_text or reasoning_text,
             status=terminal.item_status,
         ):
             yield event
@@ -25648,14 +25929,6 @@ async def create_response(
         enable_thinking=request.enable_thinking,
         native_request=request,
     )
-    _explicit_thinking_off = request.enable_thinking is False or (
-        _ct_kwargs.get("enable_thinking") is False
-    )
-    if _explicit_thinking_off and messages:
-        messages = _strip_prior_reasoning_for_thinking_off(messages)
-    else:
-        messages = _normalize_template_reasoning_separators(messages)
-
     # Build kwargs
     chat_kwargs = {
         "max_tokens": _resolve_max_tokens(request.max_output_tokens, request.model),
@@ -25763,12 +26036,14 @@ async def create_response(
     # /v1/responses would skip the same direct/reasoning policy used by chat
     # completions and could drift back into stale bare-thinking behavior.
     if _is_dsv4_resp_msgs:
+        _cur_resp_effort = _dsv4_requested_reasoning_effort(
+            request,
+            _ct_kwargs,
+        )
+        _ct_kwargs.pop("thinking_mode", None)
         _dsv4_thinking_resp = _resolve_dsv4_thinking_policy(
             requested_enable_thinking=request.enable_thinking,
-            effort_requested=bool(
-                getattr(request, "reasoning_effort", None)
-                or _ct_kwargs.get("reasoning_effort")
-            ),
+            effort_requested=bool(_cur_resp_effort),
             tools_present=bool(getattr(request, "tools", None)),
             tool_choice=getattr(request, "tool_choice", None),
             default_mode=_jang_chat_default_mode(
@@ -25777,11 +26052,7 @@ async def create_response(
         )
         if (
             not _dsv4_thinking_resp.enable_thinking
-            and (
-                request.enable_thinking is True
-                or getattr(request, "reasoning_effort", None)
-                or _ct_kwargs.get("reasoning_effort")
-            )
+            and (request.enable_thinking is True or _cur_resp_effort)
         ):
             logger.info(
                 "DSV4 (/v1/responses): using direct rail because %s.",
@@ -25800,11 +26071,6 @@ async def create_response(
         # (b) Preserve a supported explicit bundle effort. Generic
         #     `thinking_mode=reasoning` selects the bundle-native default;
         #     unsupported explicit tiers fail with a clear 400.
-        _cur_resp_effort = _dsv4_requested_reasoning_effort(
-            request,
-            _ct_kwargs,
-        )
-        _ct_kwargs.pop("thinking_mode", None)
         _stable_resp_effort = (
             _normalize_dsv4_reasoning_effort(
                 _cur_resp_effort,
@@ -25815,8 +26081,10 @@ async def create_response(
         )
         if _stable_resp_effort:
             _ct_kwargs["reasoning_effort"] = _stable_resp_effort
+            chat_kwargs["reasoning_effort"] = _stable_resp_effort
         else:
             _ct_kwargs.pop("reasoning_effort", None)
+            chat_kwargs.pop("reasoning_effort", None)
 
         # (c) Diagnostic log so we can verify what actually goes to the
         #     encoder. Keep explicit logs of effective values.
@@ -25833,6 +26101,16 @@ async def create_response(
         _ct_kwargs, request, _model_path or _model_name or request.model)
     _normalize_openpangu_thinking(
         _ct_kwargs, request, _model_path or _model_name or request.model)
+    _explicit_thinking_off = (
+        request.enable_thinking is False
+        or chat_kwargs.get("enable_thinking") is False
+        or _ct_kwargs.get("enable_thinking") is False
+        or str(_ct_kwargs.get("thinking_mode") or "").strip().lower() == "disabled"
+    )
+    if _explicit_thinking_off and messages:
+        messages = _strip_prior_reasoning_for_thinking_off(messages)
+    else:
+        messages = _normalize_template_reasoning_separators(messages)
     # Resolve the render-relevant tool_choice before snapshotting
     # chat_template_kwargs. Native fallback renderers (notably LFM2) need a
     # required/specific current-request contract, while `none`/`auto` remain
@@ -26348,9 +26626,14 @@ async def create_response(
             logger.debug(f"think_in_prompt derivation failed non-stream: {_tpe}")
             _think_in_prompt_ns = False
 
+        _adaptive_mode_ns = (
+            (chat_kwargs.get("chat_template_kwargs") or _ct_kwargs or {}).get("thinking_mode")
+            == "adaptive"
+        )
         request_parser.reset_state(
             think_in_prompt=_think_in_prompt_ns,
             harmony_active=_harmony_prefix_active,
+            adaptive_mode=_adaptive_mode_ns,
         )
         # Prefer raw_text (pre-clean) when the engine tracked it — reasoning
         # parsers (esp. Gemma 4 channel markers, Qwen 3.6 think tags) need the
@@ -27031,7 +27314,11 @@ async def stream_completions_multi(
                     request,
                 )
                 decision = _resolve_dsv4_thinking_policy(
-                    requested_enable_thinking=True,
+                    requested_enable_thinking=(
+                        request.enable_thinking
+                        if request.enable_thinking is not None
+                        else True
+                    ),
                     effort_requested=False,
                     tools_present=False,
                     tool_choice=None,
@@ -27788,28 +28075,36 @@ async def stream_chat_completion(
     # Priority: top-level field > chat_template_kwargs > server default > auto-detect
     # (None = fall through to template/tokenizer auto-detect below — this site
     # drives SSE parser behavior, not engine kwargs, so no Gemma4+tools override.)
-    _ct_kwargs = _merge_ct_kwargs(
-        request.chat_template_kwargs,
-        getattr(request, "reasoning_effort", None),
-        enable_thinking=request.enable_thinking,
-        native_request=request,
-    )
-    _effective_thinking = _resolve_enable_thinking(
-        request_value=request.enable_thinking,
-        ct_kwargs=_ct_kwargs,
-        tools_present=bool(getattr(request, "tools", None)),
-        model_key=_model_path or _model_name or request.model,
-        engine=engine,
-        auto_detect=True,
-        reasoning_effort=request.reasoning_effort,
-    )
+    # Preserve route-normalized chat_template_kwargs (from Chat/Responses/Anthropic/Ollama
+    # handlers) instead of overwriting them with raw request.chat_template_kwargs.
+    _route_ct = kwargs.get("chat_template_kwargs")
+    if isinstance(_route_ct, dict) and _route_ct:
+        _ct_kwargs = dict(_route_ct)
+    else:
+        _ct_kwargs = _merge_ct_kwargs(
+            request.chat_template_kwargs,
+            getattr(request, "reasoning_effort", None),
+            enable_thinking=request.enable_thinking,
+            native_request=request,
+        )
+    if "enable_thinking" in kwargs and kwargs["enable_thinking"] is not None:
+        _effective_thinking = kwargs["enable_thinking"]
+    else:
+        _effective_thinking = _resolve_enable_thinking(
+            request_value=request.enable_thinking,
+            ct_kwargs=_ct_kwargs,
+            tools_present=bool(getattr(request, "tools", None)),
+            model_key=_model_path or _model_name or request.model,
+            engine=engine,
+            auto_detect=True,
+            reasoning_effort=kwargs.get("reasoning_effort", request.reasoning_effort),
+        )
     if _effective_thinking is not None:
         kwargs["enable_thinking"] = _effective_thinking
         request.enable_thinking = _effective_thinking
-        _ct_kwargs["enable_thinking"] = _effective_thinking
-        kwargs["chat_template_kwargs"] = dict(
-            kwargs.get("chat_template_kwargs") or {}, **_ct_kwargs
-        )
+        if "thinking_mode" not in _ct_kwargs:
+            _ct_kwargs.setdefault("enable_thinking", _effective_thinking)
+        kwargs["chat_template_kwargs"] = _ct_kwargs
 
     # Check if model's chat template injects <think> in the assistant prefix
     # Use _model_name (actual model path) not request.model (which may be "default")
@@ -28327,17 +28622,18 @@ async def stream_chat_completion(
 
             # Use reasoning parser if enabled
             if request_parser and (delta_text or output.finished):
-                if delta_text:
-                    previous_text = accumulated_text[: -len(delta_text)]
-                    delta_msg = _extract_reasoning_stream_delta(
-                        request_parser,
-                        previous_text,
-                        accumulated_text,
-                        delta_text,
-                        finished=bool(output.finished),
-                    )
-                else:
-                    delta_msg = ChatCompletionChunkDelta()
+                previous_text = (
+                    accumulated_text[: -len(delta_text)]
+                    if delta_text
+                    else accumulated_text
+                )
+                delta_msg = _extract_reasoning_stream_delta(
+                    request_parser,
+                    previous_text,
+                    accumulated_text,
+                    delta_text,
+                    finished=bool(output.finished),
+                )
                 if delta_msg is None:
                     # Skip this chunk (e.g., <think> token itself)
                     if output.finished:
@@ -28575,21 +28871,26 @@ async def stream_chat_completion(
                     and not content_was_emitted
                     and emit_content
                     and not emit_content.strip()
+                    and not output.finished
                 ):
-                    if include_usage:
-                        heartbeat = ChatCompletionChunk(
-                            id=response_id,
-                            created=_created_ts,
-                            model=request.model,
-                            choices=[
-                                ChatCompletionChunkChoice(
-                                    delta=ChatCompletionChunkDelta(content=None),
-                                    finish_reason=None,
-                                )
-                            ],
-                        )
-                        yield f"data: {_dump_chat_chunk(heartbeat)}\n\n"
-                    continue
+                    if not accumulated_content.strip():
+                        accumulated_content = ""
+                    emit_content = None
+                    if not emit_reasoning:
+                        if include_usage:
+                            heartbeat = ChatCompletionChunk(
+                                id=response_id,
+                                created=_created_ts,
+                                model=request.model,
+                                choices=[
+                                    ChatCompletionChunkChoice(
+                                        delta=ChatCompletionChunkDelta(content=None),
+                                        finish_reason=None,
+                                    )
+                                ],
+                            )
+                            yield f"data: {_dump_chat_chunk(heartbeat)}\n\n"
+                        continue
 
                 # Once the reasoning parser exposes content, it is real stream
                 # output and must follow the same progressive contract as the
@@ -28752,6 +29053,7 @@ async def stream_chat_completion(
                     and not content_was_emitted
                     and content
                     and not content.strip()
+                    and not output.finished
                 ):
                     if include_usage:
                         heartbeat = ChatCompletionChunk(
@@ -28768,10 +29070,15 @@ async def stream_chat_completion(
                         yield f"data: {_dump_chat_chunk(heartbeat)}\n\n"
                     continue
 
+                _visible_accumulated_text = (
+                    accumulated_text.lstrip()
+                    if (tool_call_active and not content_was_emitted and not streamed_content)
+                    else accumulated_text
+                )
                 if _suppress_markup_display and content:
                     safe_text_prefix = (
                         _tool_safe_stream_prefix(
-                            accumulated_text, finished=output.finished
+                            _visible_accumulated_text, finished=output.finished
                         )
                         if tool_call_active
                         else accumulated_text
@@ -28784,7 +29091,7 @@ async def stream_chat_completion(
                 elif content:
                     safe_text_prefix = (
                         _tool_safe_stream_prefix(
-                            accumulated_text, finished=output.finished
+                            _visible_accumulated_text, finished=output.finished
                         )
                         if tool_call_active
                         else accumulated_text
@@ -30166,6 +30473,7 @@ async def stream_responses_api(
     message_item_started = False
     reasoning_item_started = False
     reasoning_item_finished = False
+    current_reasoning_item_text = ""
     _final_reasoning_item: dict | None = None
     _indexed_output_items: dict[int, dict] = {}
 
@@ -30307,9 +30615,13 @@ async def stream_responses_api(
         return events
 
     def _start_reasoning_item_events() -> list[str]:
-        nonlocal reasoning_item_started, reasoning_output_index, next_output_index
-        if reasoning_item_started:
+        nonlocal reasoning_item_started, reasoning_item_finished, reasoning_item_id, reasoning_output_index, next_output_index, current_reasoning_item_text
+        if reasoning_item_started and not reasoning_item_finished:
             return []
+        if reasoning_item_finished:
+            reasoning_item_id = f"rs_{uuid.uuid4().hex[:12]}"
+            reasoning_item_finished = False
+            current_reasoning_item_text = ""
         reasoning_item_started = True
         reasoning_output_index = next_output_index
         next_output_index += 1
@@ -30452,28 +30764,36 @@ async def stream_responses_api(
     # Priority: top-level field > chat_template_kwargs > server default > auto-detect
     # (None = fall through to template/tokenizer auto-detect below — this site
     # drives SSE parser behavior, not engine kwargs, so no Gemma4+tools override.)
-    _ct_kwargs = _merge_ct_kwargs(
-        request.chat_template_kwargs,
-        getattr(request, "reasoning_effort", None),
-        enable_thinking=request.enable_thinking,
-        native_request=request,
-    )
-    _effective_thinking = _resolve_enable_thinking(
-        request_value=request.enable_thinking,
-        ct_kwargs=_ct_kwargs,
-        tools_present=bool(getattr(request, "tools", None)),
-        model_key=_model_path or _model_name or request.model,
-        engine=engine,
-        auto_detect=True,
-        reasoning_effort=request.reasoning_effort,
-    )
+    # Preserve route-normalized chat_template_kwargs (from Chat/Responses/Anthropic/Ollama
+    # handlers) instead of overwriting them with raw request.chat_template_kwargs.
+    _route_ct = kwargs.get("chat_template_kwargs")
+    if isinstance(_route_ct, dict) and _route_ct:
+        _ct_kwargs = dict(_route_ct)
+    else:
+        _ct_kwargs = _merge_ct_kwargs(
+            request.chat_template_kwargs,
+            getattr(request, "reasoning_effort", None),
+            enable_thinking=request.enable_thinking,
+            native_request=request,
+        )
+    if "enable_thinking" in kwargs and kwargs["enable_thinking"] is not None:
+        _effective_thinking = kwargs["enable_thinking"]
+    else:
+        _effective_thinking = _resolve_enable_thinking(
+            request_value=request.enable_thinking,
+            ct_kwargs=_ct_kwargs,
+            tools_present=bool(getattr(request, "tools", None)),
+            model_key=_model_path or _model_name or request.model,
+            engine=engine,
+            auto_detect=True,
+            reasoning_effort=kwargs.get("reasoning_effort", request.reasoning_effort),
+        )
     if _effective_thinking is not None:
         kwargs["enable_thinking"] = _effective_thinking
         request.enable_thinking = _effective_thinking
-        _ct_kwargs["enable_thinking"] = _effective_thinking
-        kwargs["chat_template_kwargs"] = dict(
-            kwargs.get("chat_template_kwargs") or {}, **_ct_kwargs
-        )
+        if "thinking_mode" not in _ct_kwargs:
+            _ct_kwargs.setdefault("enable_thinking", _effective_thinking)
+        kwargs["chat_template_kwargs"] = _ct_kwargs
 
     # Reasoning parser setup (mirrors stream_chat_completion)
     from .model_config_registry import get_model_config_registry
@@ -30851,20 +31171,17 @@ async def stream_responses_api(
                         _tc_stop_complete_chunks = 0
 
                 # Use reasoning parser if enabled
-                if request_parser:
+                if request_parser and (delta_text or output.finished):
                     previous_text = (
                         full_text[: -len(delta_text)] if delta_text else full_text
                     )
-                    if delta_text:
-                        delta_msg = _extract_reasoning_stream_delta(
-                            request_parser,
-                            previous_text,
-                            full_text,
-                            delta_text,
-                            finished=bool(output.finished),
-                        )
-                    else:
-                        delta_msg = ChatCompletionChunkDelta()
+                    delta_msg = _extract_reasoning_stream_delta(
+                        request_parser,
+                        previous_text,
+                        full_text,
+                        delta_text,
+                        finished=bool(output.finished),
+                    )
                     if delta_msg is None:
                         # Skip this chunk entirely (e.g., <think> token itself)
                         # Must use continue (not pass) to avoid falling through
@@ -30987,6 +31304,7 @@ async def stream_responses_api(
                                     reasoning_was_streamed = True
                                     for _event in _start_reasoning_item_events():
                                         yield _event
+                                    current_reasoning_item_text += _reasoning_delta
                                     yield _sse(
                                         "response.reasoning_summary_text.delta",
                                         {
@@ -31004,7 +31322,11 @@ async def stream_responses_api(
                                 native_delta = native_prefix[len(streamed_text):] if native_prefix.startswith(streamed_text) else ""
                                 if native_delta:
                                     if reasoning_item_started and not reasoning_item_finished:
-                                        for event in _finish_reasoning_item_events(streamed_reasoning_text or accumulated_reasoning):
+                                        for event in _finish_reasoning_item_events(
+                                            current_reasoning_item_text
+                                            or streamed_reasoning_text
+                                            or accumulated_reasoning
+                                        ):
                                             yield event
                                     for event in _start_message_item_events():
                                         yield event
@@ -31059,6 +31381,18 @@ async def stream_responses_api(
                                     else None
                                 )
 
+                            if (
+                                tool_call_active
+                                and not getattr(request_parser, "preserve_native_whitespace", False)
+                                and not content_was_emitted
+                                and emit_content
+                                and not emit_content.strip()
+                                and not output.finished
+                            ):
+                                if not accumulated_content.strip():
+                                    accumulated_content = ""
+                                emit_content = None
+
                             if _suppress_markup_display and emit_content:
                                 safe_content_prefix = (
                                     _tool_safe_stream_prefix(
@@ -31104,6 +31438,7 @@ async def stream_responses_api(
                                 reasoning_was_streamed = True
                                 for _event in _start_reasoning_item_events():
                                     yield _event
+                                current_reasoning_item_text += emit_reasoning
                                 yield _sse(
                                     "response.reasoning_summary_text.delta",
                                     {
@@ -31118,7 +31453,9 @@ async def stream_responses_api(
                             if emit_content:
                                 if reasoning_item_started and not reasoning_item_finished:
                                     for _event in _finish_reasoning_item_events(
-                                        streamed_reasoning_text or accumulated_reasoning
+                                        current_reasoning_item_text
+                                        or streamed_reasoning_text
+                                        or accumulated_reasoning
                                     ):
                                         yield _event
                                 for _event in _start_message_item_events():
@@ -31196,7 +31533,9 @@ async def stream_responses_api(
                         if content:
                             if reasoning_item_started and not reasoning_item_finished:
                                 for _event in _finish_reasoning_item_events(
-                                    streamed_reasoning_text or accumulated_reasoning
+                                    current_reasoning_item_text
+                                    or streamed_reasoning_text
+                                    or accumulated_reasoning
                                 ):
                                     yield _event
                             for _event in _start_message_item_events():
@@ -31388,8 +31727,13 @@ async def stream_responses_api(
     # This keeps strict Responses clients able to correlate every event by ID
     # and output_index instead of receiving deltas attached to a message item.
     if (visible_reasoning_text or _eos_content is not None) and not suppress_reasoning:
+        _closing_reasoning_text = (
+            current_reasoning_item_text
+            if (reasoning_item_started and not reasoning_item_finished and current_reasoning_item_text)
+            else visible_reasoning_text
+        )
         for _event in _finish_reasoning_item_events(
-            visible_reasoning_text,
+            _closing_reasoning_text,
             status=_response_output_status,
             reclassified=_eos_content is not None,
         ):
@@ -31764,7 +32108,10 @@ async def stream_responses_api(
             # already-streamed reasoning_content. Falling back to full_text
             # here was the bug that pollutes history.
             if (
-                not reasoning_was_streamed and not _buffered_reasoning_only
+                not reasoning_was_streamed
+                and not _buffered_reasoning_only
+                and not accumulated_reasoning.strip()
+                and not (request_parser and suppress_reasoning)
                 and not _TOOL_CALL_REJECTED.get()
             ):
                 # A rejected native call may have no reasoning rail. Its
@@ -32071,6 +32418,12 @@ async def stream_responses_api(
                     # design; retaining that stale output incorrectly emitted
                     # response.incomplete even when this pass stopped cleanly.
                     if _ans_last_out is not None:
+                        _prior_reasoning_toks = getattr(last_output, "reasoning_tokens", None) if last_output is not None else None
+                        if _prior_reasoning_toks and not getattr(_ans_last_out, "reasoning_tokens", None):
+                            try:
+                                _ans_last_out.reasoning_tokens = _prior_reasoning_toks
+                            except Exception:
+                                pass
                         last_output = _ans_last_out
                         _resp_finish = getattr(last_output, "finish_reason", None)
                         _note_request_diagnostics_id(response_id)
@@ -32264,14 +32617,12 @@ async def stream_responses_api(
                         logger.warning(
                             f"Stream {response_id}: XML validation failed (strict): {_err}"
                         )
-                        yield _sse(
-                            "error",
-                            {
-                                "type": "error",
-                                "message": f"response_format strict mode: {_err}",
-                                "code": "xml_validation_failed",
-                            },
-                        )
+                        _format_error = {
+                            "type": "error",
+                            "message": f"response_format strict mode: {_err}",
+                            "code": "xml_validation_failed",
+                        }
+                        yield _sse("error", _format_error)
                     else:
                         logger.warning(
                             f"Stream {response_id}: XML validation failed: {_err}"

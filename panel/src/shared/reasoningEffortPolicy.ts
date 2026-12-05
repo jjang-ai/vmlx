@@ -1,6 +1,8 @@
 export const REASONING_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export const ALL_REASONING_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
-export type ReasoningEffort = typeof REASONING_EFFORT_LEVELS[number]
+export type ReasoningEffort = typeof ALL_REASONING_EFFORT_LEVELS[number]
+export type StandardReasoningEffort = typeof REASONING_EFFORT_LEVELS[number]
 export type RemoteReasoningFormat = 'vmlx' | 'openai' | 'openrouter'
 
 /**
@@ -29,7 +31,7 @@ export const MINIMAX_M3_REASONING_EFFORTS: readonly ReasoningEffort[] = ['low', 
  */
 export const DSV41_REASONING_EFFORTS: readonly ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max']
 export const DSV41_DEFAULT_REASONING_EFFORT: ReasoningEffort = 'high'
-export const DSV41_REASONING_BUDGETS: Readonly<Record<ReasoningEffort, number>> = {
+export const DSV41_REASONING_BUDGETS: Readonly<Partial<Record<ReasoningEffort, number>>> = {
   low: 50,
   medium: 62,
   high: 75,
@@ -44,7 +46,7 @@ export function remoteReasoningFormatForUrl(url?: string): RemoteReasoningFormat
   return 'openai'
 }
 
-const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_LEVELS)
+const REASONING_EFFORT_SET = new Set<string>(ALL_REASONING_EFFORT_LEVELS)
 
 export function normalizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
   if (typeof value !== 'string') return undefined

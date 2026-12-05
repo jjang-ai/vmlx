@@ -477,7 +477,15 @@ class MLXLanguageModel:
             from .mllm import _dflash_target_lane_qmm
 
             lm_type = str(getattr(getattr(self.model, "args", None), "model_type", "") or getattr(self.model, "model_type", "") or "")
-            lane, why = _dflash_target_lane_qmm(True, lm_type, False)
+            _has_cb_mlp = any(
+                getattr(_m, "is_jangtq2_dense", False)
+                for _n, _m in (
+                    self.model.language_model.named_modules()
+                    if callable(getattr(self.model.language_model, "named_modules", None))
+                    else ()
+                )
+            )
+            lane, why = _dflash_target_lane_qmm(True, lm_type, False, has_codebook_mlp=_has_cb_mlp)
             if not lane:
                 logger.info("DFlash2 target lane matmul: not installed (%s)", why)
                 return

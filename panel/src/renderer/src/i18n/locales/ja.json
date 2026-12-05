@@ -158,7 +158,12 @@
       "copyFilePath": "ファイルパスをコピー",
       "copyConfig": "設定をコピー",
       "startServerHint": "モデルサーバーを起動すると、設定ボタンと手動セットアップ手順が有効になります"
-    }
+    },
+    "loading": "読み込み中",
+    "loadingCount": "{n}件を読み込み中...",
+    "onDemand": "オンデマンド",
+    "readyForAutoLoad": "{n}件が自動読み込み可能",
+    "stopped": "停止中"
   },
   "endpoints": {
     "title": "エンドポイント",
@@ -536,7 +541,11 @@
       "braveGetKey": "無料 API キーを取得 →",
       "reviewSaved": "保存されたチャット設定を確認してください",
       "modelDefaultWithValue": "{value}（モデルの既定値）",
-      "exactValueAria": "{label} の正確な値"
+      "exactValueAria": "{label} の正確な値",
+      "engineDefault": "(エンジン既定)",
+      "modelDefault": "モデル既定",
+      "override": "上書き",
+      "resetToModelDefault": "モデル既定に戻す"
     },
     "input": {
       "dropOverlay": "画像、動画、音声、またはテキストファイルをドロップして添付",
@@ -1684,14 +1693,17 @@
       "mtpMode": "MTP モード",
       "mtpModeAdaptive": "適応型",
       "mtpModeAr": "AR（オフ）",
-      "mtpModeFixed": "固定 D{depth}（ベンチマーク上書き）"
+      "mtpModeFixed": "固定 D{depth}（ベンチマーク上書き）",
+      "speculative": "投機的デコード",
+      "draftModel": "ドラフトモデル"
     },
     "context": {
       "startTimedOut": "セッションの起動がタイムアウトしました",
       "startTimedOut5m": "セッションの起動が5分でタイムアウトしました",
       "createFailed": "セッションを作成できませんでした",
       "createdNotFound": "セッションは作成されましたが見つかりません",
-      "sessionFailedToStart": "セッションの起動に失敗しました"
+      "sessionFailedToStart": "セッションの起動に失敗しました",
+      "startFailed": "セッションの開始に失敗しました"
     },
     "drawer": {
       "restartedToast": "新しい設定で再起動しました。",

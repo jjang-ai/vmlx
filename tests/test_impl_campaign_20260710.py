@@ -130,7 +130,7 @@ def test_reasoning_effort_never_overrides_explicit_off(monkeypatch):
     ) is False
     assert server._resolve_enable_thinking(
         None, {}, False, "gemma", reasoning_effort="none"
-    ) is None
+    ) is False
 
 
 def test_ollama_streaming_applies_hy3_reasoning_dialect():

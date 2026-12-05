@@ -128,9 +128,16 @@ class Model(nn.Module):
         super().__init__()
         self.model_type = config.model_type
         self.config = config
-        self.no_chunked_prefill = (
+        # Bidirectional attention applies ONLY to vision token spans, NEVER to
+        # text-only prompts. Setting no_chunked_prefill=True unconditionally
+        # forced mlx_vlm.generate_step to prefill 16K+ text prompts in one shot
+        # (5.6x slower!). Track the vision-span requirement separately and set
+        # no_chunked_prefill dynamically in get_input_embeddings based on
+        # whether visual inputs are actually present.
+        self._has_bidirectional_vision = (
             getattr(config.text_config, "use_bidirectional_attention", None) == "vision"
         )
+        self.no_chunked_prefill = False
 
         self.language_model = LanguageModel(config.text_config)
         self.vocab_size = config.text_config.vocab_size
@@ -262,6 +269,14 @@ class Model(nn.Module):
             audio_features = input_features
         if input_features_mask is not None and audio_mask is None:
             audio_mask = input_features_mask
+
+        # Dynamically protect bidirectional vision spans ONLY when image/video
+        # tokens are actually present in this request; text-only prompts always
+        # get fast chunked prefill.
+        self.no_chunked_prefill = bool(
+            getattr(self, "_has_bidirectional_vision", False)
+            and (pixel_values is not None or pixel_values_videos is not None)
+        )
 
         if inputs_embeds is None:
             inputs_embeds = self.language_model.model.embed_tokens(input_ids)

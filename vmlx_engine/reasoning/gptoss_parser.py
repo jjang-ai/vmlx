@@ -115,7 +115,10 @@ class GptOssReasoningParser(ReasoningParser):
         model_output: str,
     ) -> tuple[str | None, str | None]:
         """Extract reasoning from complete GPT-OSS output."""
-        reasoning_parts, content_parts = self._parse_channels(model_output)
+        reasoning_parts, content_parts = self._parse_channels(
+            model_output,
+            streaming=False,
+        )
 
         if not reasoning_parts and not content_parts:
             return None, model_output
@@ -124,7 +127,12 @@ class GptOssReasoningParser(ReasoningParser):
         content = "\n".join(content_parts) if content_parts else None
         return reasoning or None, content or None
 
-    def _parse_channels(self, text: str) -> tuple[list[str], list[str]]:
+    def _parse_channels(
+        self,
+        text: str,
+        *,
+        streaming: bool = True,
+    ) -> tuple[list[str], list[str]]:
         """Parse channel content from text. Returns (reasoning_parts, content_parts).
 
         Stops after the first complete final channel to prevent second-cycle leaks.
@@ -146,9 +154,7 @@ class GptOssReasoningParser(ReasoningParser):
                 start_idx = text.rfind(_START_TAG)
                 if start_idx >= 0:
                     text = text[:start_idx]
-                # Also strip trailing "assistant" that arrives before <|channel|>
-                text = re.sub(r'\s*assistant\s*$', '', text)
-                safe = self._strip_partial_marker(text)
+                safe = self._strip_partial_marker(text) if streaming else text
                 safe = self._clean_protocol_residue(safe)
                 if safe.strip():
                     reasoning_parts.append(safe.strip())
@@ -185,7 +191,7 @@ class GptOssReasoningParser(ReasoningParser):
                         reasoning_parts.append(part)
                     text = text[next_marker:]
                 else:
-                    safe = self._strip_partial_marker(text)
+                    safe = self._strip_partial_marker(text) if streaming else text
                     safe = self._clean_protocol_residue(safe.strip())
                     if safe:
                         reasoning_parts.append(safe)
@@ -201,7 +207,7 @@ class GptOssReasoningParser(ReasoningParser):
                     # Stop here — don't process second cycle
                     break
                 else:
-                    safe = self._strip_partial_marker(text)
+                    safe = self._strip_partial_marker(text) if streaming else text
                     safe = self._clean_protocol_residue(safe.strip())
                     if safe:
                         content_parts.append(safe)
@@ -221,12 +227,17 @@ class GptOssReasoningParser(ReasoningParser):
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
         """Extract reasoning from streaming delta."""
-        if not delta_text:
+        if not delta_text and not finished:
             return None
 
-        reasoning_parts, content_parts = self._parse_channels(current_text)
+        reasoning_parts, content_parts = self._parse_channels(
+            current_text,
+            streaming=not finished,
+        )
 
         if not self._saw_marker and (reasoning_parts or content_parts):
             self._saw_marker = True
@@ -236,15 +247,10 @@ class GptOssReasoningParser(ReasoningParser):
 
         # Fallback: model isn't using Harmony protocol
         if not self._saw_marker:
-            if len(current_text) < self._FALLBACK_THRESHOLD:
-                return None
-            # An analysis channel that has not yet reached its `final` section
-            # parses to nothing, so _saw_marker is still False — and the raw
-            # `<|channel|>analysis<|message|>` header is longer than the
-            # threshold, so the fallback used to publish the MARKERS as answer
-            # text. Text that is (or is still growing into) a Harmony marker is
-            # never plain content, so hold instead of flushing.
-            if _looks_like_harmony(current_text):
+            if not finished and (
+                len(current_text) < self._FALLBACK_THRESHOLD
+                or _looks_like_harmony(current_text)
+            ):
                 return None
             if len(current_text) > self._fallback_emitted:
                 new_content = current_text[self._fallback_emitted:]
@@ -258,20 +264,13 @@ class GptOssReasoningParser(ReasoningParser):
         new_reasoning = None
         new_content = None
 
-        if reasoning_so_far:
-            if len(reasoning_so_far) > self._emitted_reasoning:
-                new_reasoning = reasoning_so_far[self._emitted_reasoning:]
-                self._emitted_reasoning = len(reasoning_so_far)
-            elif len(reasoning_so_far) < self._emitted_reasoning:
-                # Bare marker normalization caused reasoning to shrink
-                # (e.g. "assistant" was emitted then became part of a marker).
-                # Reset to avoid desync.
-                self._emitted_reasoning = len(reasoning_so_far)
+        if reasoning_so_far and len(reasoning_so_far) > self._emitted_reasoning:
+            new_reasoning = reasoning_so_far[self._emitted_reasoning:]
+            self._emitted_reasoning = len(reasoning_so_far)
 
-        if content_so_far:
-            if len(content_so_far) > self._emitted_content:
-                new_content = content_so_far[self._emitted_content:]
-                self._emitted_content = len(content_so_far)
+        if content_so_far and len(content_so_far) > self._emitted_content:
+            new_content = content_so_far[self._emitted_content:]
+            self._emitted_content = len(content_so_far)
 
         if new_reasoning or new_content:
             return DeltaMessage(reasoning=new_reasoning, content=new_content)
@@ -368,18 +367,44 @@ class GptOssReasoningParser(ReasoningParser):
 
     @staticmethod
     def _strip_partial_marker(text: str) -> str:
-        """Strip any trailing partial ``<|start|>`` or ``<|channel|>`` prefix."""
+        """Strip trailing partial Harmony marker prefixes during streaming.
+
+        Only invoked while streaming (never on complete non-streaming output),
+        so completed replies ending in ``"assistant"`` / ``"assist"`` stay
+        intact while in-flight ``<|start|>assistant`` fragments are held.
+        """
         for tag in (_START_TAG, _CHANNEL_TAG, _MESSAGE_TAG):
             for length in range(len(tag) - 1, 0, -1):
                 if text.endswith(tag[:length]):
                     return text[:-length]
-        # Also strip trailing "assistant" (partial <|start|>assistant sequence)
         if text.rstrip().endswith("assistant"):
             text = text.rstrip()
             return text[:-len("assistant")].rstrip()
-        # Strip partial "assistant" at the end (e.g., "assistan", "assist")
         word = "assistant"
-        for length in range(len(word) - 1, 4, -1):  # min 5 chars ("assis") to avoid stripping words like "class"
+        for length in range(len(word) - 1, 4, -1):
             if text.endswith(word[:length]):
                 return text[:-length]
         return text
+
+    def reasoning_tag_token_seqs(self, tokenizer) -> dict:
+        if tokenizer is None:
+            return {"start": [], "end": []}
+        try:
+            encode = getattr(tokenizer, "encode", None)
+            if encode is None and hasattr(tokenizer, "tokenizer"):
+                encode = getattr(tokenizer.tokenizer, "encode", None)
+            if encode is None:
+                return {"start": [], "end": []}
+            starts = []
+            ends = []
+            for marker in (_ANALYSIS_MARKER, f"{_START_TAG}assistant{_ANALYSIS_MARKER}"):
+                s_ids = list(encode(marker, add_special_tokens=False))
+                if s_ids and s_ids not in starts:
+                    starts.append(s_ids)
+            for marker in (_FINAL_MARKER, f"{_START_TAG}assistant{_FINAL_MARKER}"):
+                e_ids = list(encode(marker, add_special_tokens=False))
+                if e_ids and e_ids not in ends:
+                    ends.append(e_ids)
+            return {"start": starts, "end": ends}
+        except Exception:
+            return {"start": [], "end": []}

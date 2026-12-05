@@ -312,6 +312,8 @@ def register_all(registry=None):
                 "audio_input": False,
                 "native_mtp": True,
                 "default_enable_thinking": True,
+                "default_reasoning_effort": "xhigh",
+                "off_effort": "off",
             },
             priority=3,
         )

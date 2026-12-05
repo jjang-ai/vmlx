@@ -1,0 +1,837 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused Metal megakernels for Gemma-4 (26B-A4B MoE & dense variants) on M1–M5 Ultra.
+
+Targets the ~510 tiny per-token GPU launches + D=512 global KV decode bottleneck
+that starved Gemma-4-26B-A4B to 630-914 MHz / 8.8-11 W on M5 Max:
+
+1. ``gemma4_mid_norms``:
+   Fuses ``post_attention_layernorm(attn) + residual -> h`` AND computes all three
+   post-residual RMSNorms in the same registers from ``h``:
+     - ``h1_in = rms_norm(h, w_pre_ffn_1)`` (dense parallel MLP input)
+     - ``h2_in = rms_norm(h, w_pre_ffn_2)`` (MoE experts input)
+     - ``rtr_in = rms_norm(h, w_router_scaled)`` (router input)
+   Collapses 5 separate launches + 4 full-hidden DRAM reads/writes into 1 launch!
+
+2. ``gemma4_router_topk``:
+   Single-simdgroup SIMD Top-K + softmax + ``per_expert_scale[top_k]`` for
+   ``E <= 256, K <= 16`` (Gemma-4 26B: E=128, K=8). Collapses 6 dispatches
+   (argpartition, slice, take_along_axis, softmax, gather, multiply) into 1 launch!
+
+3. ``gemma4_moe_epilogue``:
+   Fuses ``post_ffn_ln_1(h1) + post_ffn_ln_2(h2) -> post_ffn_ln -> + residual -> * layer_scalar``
+   into 1 Metal launch instead of 6 launches!
+
+4. ``gemma4_sdpa_decode_d512``:
+   Two-half Split-K Flash Decode for Gemma-4 global attention (``head_dim = 512``),
+   with explicit ``k_eq_v`` fast path that reads K/V from a SINGLE buffer (cutting
+   global-attention KV DRAM traffic by 2x!) and scales splits dynamically across
+   M1–M5 Ultra via ``chip_caps.scale_splits``.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from typing import Tuple
+
+import mlx.core as mx
+
+
+def gemma4_megakernels_enabled() -> bool:
+    return os.environ.get("VMLX_GEMMA4_MEGAKERNELS", "1").strip().lower() not in {
+        "0", "false", "off", "no"
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 1. Fused Mid-Layer Norms: post_attn_ln + residual + 3 parallel pre-norms
+# --------------------------------------------------------------------------- #
+_MID_NORMS_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint D = params[0];
+  const float eps = fparams[0];
+  const float rtr_root = fparams[1];
+
+  const size_t base = (size_t)row * D;
+  const device T* a_row = attn_out + base;
+  const device T* r_row = residual + base;
+
+  // Pass 1: RMS of attn_out
+  float sum_a = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float v = float(a_row[i]);
+    sum_a += v * v;
+  }
+  sum_a = simd_sum(sum_a);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sg] = sum_a;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_a = (tid < 8u) ? sh[tid] : 0.0f;
+  total_a = simd_sum(total_a);
+  if (tid == 0u) sh[0] = metal::rsqrt(total_a / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_a = sh[0];
+
+  // Pass 2: h = residual + rms_norm(attn_out, w_post_attn), accumulate sum(h^2)
+  device T* h_dst = h_out + base;
+  float sum_h = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float normed_a = float(a_row[i]) * inv_a * float(w_post_attn[i]);
+    T hv = T(float(r_row[i]) + float(T(normed_a)));
+    h_dst[i] = hv;
+    float hf = float(hv);
+    sum_h += hf * hf;
+  }
+  sum_h = simd_sum(sum_h);
+  if (lane == 0u) sh[sg] = sum_h;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_h = (tid < 8u) ? sh[tid] : 0.0f;
+  total_h = simd_sum(total_h);
+  if (tid == 0u) sh[0] = metal::rsqrt(total_h / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_h = sh[0];
+
+  // Pass 3: emit h1_in, h2_in, router_in from h_dst (hot in L1 cache!)
+  device T* d1 = h1_in + base;
+  device T* d2 = h2_in + base;
+  device T* dr = rtr_in + base;
+  for (uint i = tid; i < D; i += 256u) {
+    float hn = float(h_dst[i]) * inv_h;
+    d1[i] = T(hn * float(w_pre1[i]));
+    d2[i] = T(hn * float(w_pre2[i]));
+    dr[i] = T(hn * (float(w_rtr[i]) * rtr_root));
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _mid_norms_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_mid_norms_v1",
+        input_names=[
+            "attn_out", "residual", "w_post_attn",
+            "w_pre1", "w_pre2", "w_rtr", "params", "fparams",
+        ],
+        output_names=["h_out", "h1_in", "h2_in", "rtr_in"],
+        source=_MID_NORMS_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def gemma4_mid_norms(
+    attn_out: mx.array,
+    residual: mx.array,
+    w_post_attn: mx.array,
+    w_pre1: mx.array,
+    w_pre2: mx.array,
+    w_rtr: mx.array,
+    eps: float,
+    root_size: float,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array] | None:
+    if (
+        not gemma4_megakernels_enabled()
+        or attn_out.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or attn_out.dtype != residual.dtype
+        or attn_out.shape != residual.shape
+        or attn_out.size == 0
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kern = _mid_norms_kernel()
+    if kern is None:
+        return None
+    D = int(attn_out.shape[-1])
+    rows = int(attn_out.size // D)
+    shape = attn_out.shape
+    dtype = attn_out.dtype
+    w0 = w_post_attn if w_post_attn.dtype == dtype else w_post_attn.astype(dtype)
+    w1 = w_pre1 if w_pre1.dtype == dtype else w_pre1.astype(dtype)
+    w2 = w_pre2 if w_pre2.dtype == dtype else w_pre2.astype(dtype)
+    wr = w_rtr if w_rtr.dtype == dtype else w_rtr.astype(dtype)
+    h, h1, h2, rtr = kern(
+        inputs=[
+            attn_out, residual, w0, w1, w2, wr,
+            mx.array([D], dtype=mx.uint32),
+            mx.array([float(eps), float(root_size)], dtype=mx.float32),
+        ],
+        template=[("T", dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[shape, shape, shape, shape],
+        output_dtypes=[dtype, dtype, dtype, dtype],
+    )
+    return h, h1, h2, rtr
+
+
+# --------------------------------------------------------------------------- #
+# 2. Fused Router Top-K + Softmax + per_expert_scale (E <= 256, K <= 16)
+# --------------------------------------------------------------------------- #
+_ROUTER_TOPK_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint E = params[0];
+  const uint K = params[1];
+
+  const device T* s_row = scores + (size_t)row * E;
+  // Each lane holds up to 8 candidate experts (32 * 8 = 256 >= E).
+  float vals[8];
+  uint idxs[8];
+  uint count = 0u;
+  for (uint e = lane; e < E; e += 32u) {
+    vals[count] = float(s_row[e]);
+    idxs[count] = e;
+    count++;
+  }
+
+  // Iterative argmax selection across the 32-lane simdgroup (K <= 16).
+  // Exactly selects top-K scores without full sort; softmax is computed in fp32.
+  threadgroup uint top_idx[16];
+  threadgroup float top_val[16];
+
+  for (uint k = 0u; k < K; ++k) {
+    float best_v = -INFINITY;
+    uint best_i = 0xFFFFFFFFu;
+    uint best_slot = 0xFFFFFFFFu;
+    for (uint c = 0u; c < count; ++c) {
+      float v = vals[c];
+      if (v > best_v || (v == best_v && idxs[c] < best_i)) {
+        best_v = v;
+        best_i = idxs[c];
+        best_slot = c;
+      }
+    }
+    // Warp-wide max reduction
+    float warp_max = simd_max(best_v);
+    uint cand_i = (best_v == warp_max) ? best_i : 0xFFFFFFFFu;
+    uint win_i = simd_min(cand_i);
+    if (best_i == win_i && best_slot < count) {
+      vals[best_slot] = -INFINITY;
+    }
+    if (lane == 0u) {
+      top_idx[k] = win_i;
+      top_val[k] = warp_max;
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Softmax over top K + multiply per_expert_scale[idx]
+  if (lane < K) {
+    float m = top_val[0];
+    float sum_e = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+      sum_e += metal::exp(top_val[k] - m);
+    }
+    uint ei = top_idx[lane];
+    float prob = metal::exp(top_val[lane] - m) / sum_e;
+    float w = prob * float(expert_scale[ei]);
+    out_idx[(size_t)row * K + lane] = ei;
+    out_w[(size_t)row * K + lane] = T(w);
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _router_topk_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_router_topk_v1",
+        input_names=["scores", "expert_scale", "params"],
+        output_names=["out_idx", "out_w"],
+        source=_ROUTER_TOPK_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def gemma4_router_topk(
+    expert_scores: mx.array,
+    per_expert_scale: mx.array,
+    top_k: int,
+) -> Tuple[mx.array, mx.array] | None:
+    E = int(expert_scores.shape[-1])
+    if (
+        not gemma4_megakernels_enabled()
+        or E <= 0
+        or E > 256
+        or top_k <= 0
+        or top_k > 16
+        or expert_scores.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or expert_scores.size == 0
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kern = _router_topk_kernel()
+    if kern is None:
+        return None
+    lead = expert_scores.shape[:-1]
+    rows = int(expert_scores.size // E)
+    dtype = expert_scores.dtype
+    es = per_expert_scale if per_expert_scale.dtype == dtype else per_expert_scale.astype(dtype)
+    idx, w = kern(
+        inputs=[
+            expert_scores,
+            es,
+            mx.array([E, int(top_k)], dtype=mx.uint32),
+        ],
+        template=[("T", dtype)],
+        grid=(rows * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(*lead, int(top_k)), (*lead, int(top_k))],
+        output_dtypes=[mx.uint32, dtype],
+    )
+    return idx, w
+
+
+# --------------------------------------------------------------------------- #
+# 3. Fused Post-MoE Epilogue:
+#    post_ffn_ln(post_ffn_ln_1(h1) + post_ffn_ln_2(h2)) + residual -> * layer_scalar
+# --------------------------------------------------------------------------- #
+_MOE_EPILOGUE_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint D = params[0];
+  const float eps = fparams[0];
+  const float scalar = float(layer_scalar[0]);
+
+  const size_t base = (size_t)row * D;
+  const device T* p1 = h1 + base;
+  const device T* p2 = h2 + base;
+  const device T* pr = residual + base;
+
+  // Compute RMS(h1) and RMS(h2) in a single pass
+  float s1 = 0.0f, s2 = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float v1 = float(p1[i]);
+    float v2 = float(p2[i]);
+    s1 += v1 * v1;
+    s2 += v2 * v2;
+  }
+  s1 = simd_sum(s1);
+  s2 = simd_sum(s2);
+  threadgroup float sh1[8], sh2[8];
+  if (lane == 0u) { sh1[sg] = s1; sh2[sg] = s2; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float t1 = simd_sum((tid < 8u) ? sh1[tid] : 0.0f);
+  float t2 = simd_sum((tid < 8u) ? sh2[tid] : 0.0f);
+  if (tid == 0u) {
+    sh1[0] = metal::rsqrt(t1 / float(D) + eps);
+    sh2[0] = metal::rsqrt(t2 / float(D) + eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv1 = sh1[0];
+  const float inv2 = sh2[0];
+
+  // Form h_sum = T(norm1(h1)) + T(norm2(h2)), accumulate RMS(h_sum)
+  device T* dst = out + base;
+  float sc = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    T n1 = T(float(p1[i]) * inv1 * float(w1[i]));
+    T n2 = T(float(p2[i]) * inv2 * float(w2[i]));
+    T hs = T(float(n1) + float(n2));
+    dst[i] = hs;
+    float hsf = float(hs);
+    sc += hsf * hsf;
+  }
+  sc = simd_sum(sc);
+  if (lane == 0u) sh1[sg] = sc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tc = simd_sum((tid < 8u) ? sh1[tid] : 0.0f);
+  if (tid == 0u) sh1[0] = metal::rsqrt(tc / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float invc = sh1[0];
+
+  // Final post_ffn_ln + residual + layer_scalar
+  for (uint i = tid; i < D; i += 256u) {
+    T nc = T(float(dst[i]) * invc * float(wc[i]));
+    T res = T(float(pr[i]) + float(nc));
+    dst[i] = T(float(res) * scalar);
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _moe_epilogue_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_moe_epilogue_v1",
+        input_names=["h1", "h2", "residual", "w1", "w2", "wc", "layer_scalar", "params", "fparams"],
+        output_names=["out"],
+        source=_MOE_EPILOGUE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def gemma4_moe_epilogue(
+    h1: mx.array,
+    h2: mx.array,
+    residual: mx.array,
+    w1: mx.array,
+    w2: mx.array,
+    wc: mx.array,
+    layer_scalar: mx.array | None,
+    eps: float,
+) -> mx.array | None:
+    if (
+        not gemma4_megakernels_enabled()
+        or h1.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or h1.dtype != h2.dtype
+        or h1.dtype != residual.dtype
+        or h1.shape != h2.shape
+        or h1.shape != residual.shape
+        or h1.size == 0
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kern = _moe_epilogue_kernel()
+    if kern is None:
+        return None
+    D = int(h1.shape[-1])
+    rows = int(h1.size // D)
+    dtype = h1.dtype
+    scalar = layer_scalar if layer_scalar is not None else mx.ones((1,), dtype=dtype)
+    scalar = (scalar if scalar.dtype == dtype else scalar.astype(dtype)).reshape(1)
+    w1_c = w1 if w1.dtype == dtype else w1.astype(dtype)
+    w2_c = w2 if w2.dtype == dtype else w2.astype(dtype)
+    wc_c = wc if wc.dtype == dtype else wc.astype(dtype)
+    (out,) = kern(
+        inputs=[
+            h1, h2, residual, w1_c, w2_c, wc_c, scalar,
+            mx.array([D], dtype=mx.uint32),
+            mx.array([float(eps)], dtype=mx.float32),
+        ],
+        template=[("T", dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[h1.shape],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 4. Split-K Flash Decode for D=512 Global Attention (with K==V 2x BW path!)
+# --------------------------------------------------------------------------- #
+# One 32-lane simdgroup (ZERO threadgroup barriers!) owns 16 dims per lane
+# (32 * 16 = 512) using 128-bit coalesced vec<T, 4> loads (4 loads/token),
+# with K_EQ_V=1 reusing loaded K directly as V (2x less KV DRAM traffic!).
+_SDPA_D512_PARTIAL_SRC = r"""
+  const uint lane = thread_index_in_simdgroup; // 0..31
+  const uint qh = threadgroup_position_in_grid.x;
+  const uint sp = threadgroup_position_in_grid.y;
+  const uint b = threadgroup_position_in_grid.z;
+
+  const uint n_heads = params[0];
+  const uint n_kv = params[1];
+  const uint N = params[2];
+  const uint n_splits = params[3];
+  const float scale = fparams[0];
+
+  const uint kv_h = qh / (n_heads / n_kv);
+  const uint chunk = (N + n_splits - 1u) / n_splits;
+  const uint t_start = sp * chunk;
+  const uint t_end = metal::min(N, t_start + chunk);
+
+  // Coalesced layout: 4 strides of 128 (32 lanes x 4 elements = 128 contiguous!)
+  const uint l4 = lane * 4u;
+
+  const size_t q_base = (size_t)b * Q_strides[0] + (size_t)qh * Q_strides[1] + l4;
+  float4 q0 = float4(*(const device vec<T, 4>*)(Q + q_base + 0u)) * scale;
+  float4 q1 = float4(*(const device vec<T, 4>*)(Q + q_base + 128u)) * scale;
+  float4 q2 = float4(*(const device vec<T, 4>*)(Q + q_base + 256u)) * scale;
+  float4 q3 = float4(*(const device vec<T, 4>*)(Q + q_base + 384u)) * scale;
+
+  const size_t k_head_base = (size_t)b * K_strides[0] + (size_t)kv_h * K_strides[1] + l4;
+  const size_t k_t_stride = (size_t)K_strides[2];
+  const size_t v_head_base = (size_t)b * V_strides[0] + (size_t)kv_h * V_strides[1] + l4;
+  const size_t v_t_stride = (size_t)V_strides[2];
+
+  // Fast base-2 online softmax (scale already baked or log2e factor)
+  constexpr float LOG2E = 1.4426950408889634f;
+  q0 *= LOG2E; q1 *= LOG2E; q2 *= LOG2E; q3 *= LOG2E;
+
+  float m_run = -INFINITY;
+  float l_run = 0.0f;
+  float4 a0 = float4(0.f), a1 = float4(0.f), a2 = float4(0.f), a3 = float4(0.f);
+
+  for (uint t = t_start; t < t_end; ++t) {
+    const device T* kp = K + k_head_base + (size_t)t * k_t_stride;
+    float4 k0 = float4(*(const device vec<T, 4>*)(kp + 0u));
+    float4 k1 = float4(*(const device vec<T, 4>*)(kp + 128u));
+    float4 k2 = float4(*(const device vec<T, 4>*)(kp + 256u));
+    float4 k3 = float4(*(const device vec<T, 4>*)(kp + 384u));
+    float dot = metal::dot(q0, k0) + metal::dot(q1, k1)
+              + metal::dot(q2, k2) + metal::dot(q3, k3);
+    float s = simd_sum(dot);
+
+    float m_new = metal::max(m_run, s);
+    float alpha = (m_run == -INFINITY) ? 0.0f : metal::fast::exp2(m_run - m_new);
+    float p = metal::fast::exp2(s - m_new);
+    l_run = l_run * alpha + p;
+    if constexpr (K_EQ_V == 1) {
+      a0 = a0 * alpha + p * k0;
+      a1 = a1 * alpha + p * k1;
+      a2 = a2 * alpha + p * k2;
+      a3 = a3 * alpha + p * k3;
+    } else {
+      const device T* vp = V + v_head_base + (size_t)t * v_t_stride;
+      a0 = a0 * alpha + p * float4(*(const device vec<T, 4>*)(vp + 0u));
+      a1 = a1 * alpha + p * float4(*(const device vec<T, 4>*)(vp + 128u));
+      a2 = a2 * alpha + p * float4(*(const device vec<T, 4>*)(vp + 256u));
+      a3 = a3 * alpha + p * float4(*(const device vec<T, 4>*)(vp + 384u));
+    }
+    m_run = m_new;
+  }
+
+  const size_t slot = ((size_t)b * n_heads + qh) * n_splits + sp;
+  if (lane == 0u) {
+    part_m[slot] = m_run;
+    part_l[slot] = l_run;
+  }
+  device float* po = part_o + slot * 512u + l4;
+  *(device float4*)(po + 0u) = a0;
+  *(device float4*)(po + 128u) = a1;
+  *(device float4*)(po + 256u) = a2;
+  *(device float4*)(po + 384u) = a3;
+"""
+
+_SDPA_D512_REDUCE_SRC = r"""
+  const uint lane = thread_index_in_simdgroup; // 0..31
+  const uint qh = threadgroup_position_in_grid.x;
+  const uint b = threadgroup_position_in_grid.y;
+  const uint n_heads = params[0];
+  const uint n_splits = params[1];
+  const uint l4 = lane * 4u;
+
+  const size_t slot0 = ((size_t)b * n_heads + qh) * n_splits;
+  float m_max = -INFINITY;
+  for (uint sp = 0u; sp < n_splits; ++sp) {
+    m_max = metal::max(m_max, part_m[slot0 + sp]);
+  }
+  float l_tot = 0.0f;
+  float4 a0 = float4(0.f), a1 = float4(0.f), a2 = float4(0.f), a3 = float4(0.f);
+  for (uint sp = 0u; sp < n_splits; ++sp) {
+    float ms = part_m[slot0 + sp];
+    float ls = part_l[slot0 + sp];
+    if (ls <= 0.0f || ms == -INFINITY) continue;
+    float w = metal::fast::exp2(ms - m_max);
+    l_tot += ls * w;
+    const device float* po = part_o + (slot0 + sp) * 512u + l4;
+    a0 += (*(const device float4*)(po + 0u)) * w;
+    a1 += (*(const device float4*)(po + 128u)) * w;
+    a2 += (*(const device float4*)(po + 256u)) * w;
+    a3 += (*(const device float4*)(po + 384u)) * w;
+  }
+  const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+  device T* dst = O + ((size_t)b * n_heads + qh) * 512u + l4;
+  *(device vec<T, 4>*)(dst + 0u) = vec<T, 4>(a0 * inv_l);
+  *(device vec<T, 4>*)(dst + 128u) = vec<T, 4>(a1 * inv_l);
+  *(device vec<T, 4>*)(dst + 256u) = vec<T, 4>(a2 * inv_l);
+  *(device vec<T, 4>*)(dst + 384u) = vec<T, 4>(a3 * inv_l);
+"""
+
+
+@lru_cache(maxsize=1)
+def _sdpa_d512_partial_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_sdpa_d512_partial_v2",
+        input_names=["Q", "K", "V", "params", "fparams"],
+        output_names=["part_o", "part_m", "part_l"],
+        source=_SDPA_D512_PARTIAL_SRC,
+        ensure_row_contiguous=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def _sdpa_d512_reduce_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_sdpa_d512_reduce_v2",
+        input_names=["part_o", "part_m", "part_l", "params"],
+        output_names=["O"],
+        source=_SDPA_D512_REDUCE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def gemma4_sdpa_decode_d512(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    scale: float,
+    *,
+    k_eq_v: bool = False,
+) -> mx.array | None:
+    """Split-K Flash Decode for D=512 global attention (with zero-duplicate K==V path)."""
+    if (
+        not gemma4_megakernels_enabled()
+        or q.ndim != 4
+        or k.ndim != 4
+        or v.ndim != 4
+        or q.shape[2] != 1
+        or q.shape[3] != 512
+        or k.shape[3] != 512
+        or q.dtype != k.dtype
+        or q.dtype != v.dtype
+        or q.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    B, n_heads, _, _ = q.shape
+    n_kv = int(k.shape[1])
+    N = int(k.shape[2])
+    if N < 64 or n_kv <= 0 or (n_heads % n_kv) != 0:
+        return None
+    kp = _sdpa_d512_partial_kernel()
+    kr = _sdpa_d512_reduce_kernel()
+    if kp is None or kr is None:
+        return None
+
+    from ..chip_caps import get_chip_caps
+
+    caps = get_chip_caps()
+    max_sp = caps.scale_splits(64)
+    target_tgs = caps.scale_splits(512)
+    n_splits = max(1, min(max_sp, max(1, target_tgs // max(1, B * n_heads)), N // 32))
+    use_keqv = 1 if (k_eq_v and (k is v)) else 0
+
+    part_o, part_m, part_l = kp(
+        inputs=[
+            q,
+            k,
+            v,
+            mx.array([n_heads, n_kv, N, n_splits], dtype=mx.uint32),
+            mx.array([float(scale)], dtype=mx.float32),
+        ],
+        template=[("T", q.dtype), ("K_EQ_V", use_keqv)],
+        grid=(n_heads * 32, n_splits, B),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (B, n_heads, n_splits, 512),
+            (B, n_heads, n_splits),
+            (B, n_heads, n_splits),
+        ],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    (out,) = kr(
+        inputs=[
+            part_o,
+            part_m,
+            part_l,
+            mx.array([n_heads, n_splits], dtype=mx.uint32),
+        ],
+        template=[("T", q.dtype)],
+        grid=(n_heads * 32, B, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[q.shape],
+        output_dtypes=[q.dtype],
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 5. Model-level installer: fuses DecoderLayer mid-norms, Router top-K,
+#    post-MoE epilogue, dense MLP gate/up, and Attention QKV projections!
+# --------------------------------------------------------------------------- #
+def install_gemma4_megakernels(model) -> dict[str, int]:
+    """Patch Gemma-4 decoder layers in-place to use fused Metal megakernels.
+
+    Works uniformly across ``mlx_vlm.models.gemma4.language``,
+    ``mlx_lm.models.gemma4_text``, and vendored ``_gemma4_text_upstream``
+    without any model-name regex (structural attribute inspection only).
+    """
+    counts = {"layers_fused": 0, "mlp_gate_up": 0, "attn_qkv": 0}
+    if not gemma4_megakernels_enabled() or not mx.metal.is_available():
+        return counts
+
+    lm = getattr(model, "language_model", model)
+    inner = getattr(lm, "model", lm)
+    layers = getattr(inner, "layers", None)
+    if not isinstance(layers, (list, tuple)) or not layers:
+        return counts
+
+    from .quantized_projection_group import (
+        QuantizedProjectionGroup,
+        quantized_projection_group_reason,
+    )
+
+    to_eval: list[mx.array] = []
+
+    for layer in layers:
+        if getattr(layer, "_vmlx_gemma4_fused", False):
+            continue
+        # Verify structural Gemma-4 DecoderLayer attributes
+        if not (
+            hasattr(layer, "self_attn")
+            and hasattr(layer, "mlp")
+            and hasattr(layer, "input_layernorm")
+            and hasattr(layer, "post_attention_layernorm")
+            and hasattr(layer, "pre_feedforward_layernorm")
+            and hasattr(layer, "post_feedforward_layernorm")
+        ):
+            continue
+
+        # 1) Fuse dense MLP (gate_proj, up_proj) into one QuantizedProjectionGroup
+        mlp = layer.mlp
+        if (
+            getattr(mlp, "_vmlx_gate_up_group", None) is None
+            and hasattr(mlp, "gate_proj")
+            and hasattr(mlp, "up_proj")
+            and hasattr(mlp, "down_proj")
+        ):
+            g, u = mlp.gate_proj, mlp.up_proj
+            if quantized_projection_group_reason((g, u)) is None:
+                try:
+                    grp = QuantizedProjectionGroup((g, u))
+                    to_eval.extend(
+                        t for t in (grp.weight, grp.scales, grp.biases) if t is not None
+                    )
+                    mlp._vmlx_gate_up_group = grp
+                    mlp.gate_proj = None
+                    mlp.up_proj = None
+                    counts["mlp_gate_up"] += 1
+
+                    # Use mlx.nn.gelu_approx cleanly via compiled geglu
+                    import mlx.nn as _nn
+                    from functools import partial as _partial
+
+                    @_partial(mx.compile, shapeless=True)
+                    def _geglu(gate, up):
+                        return _nn.gelu_approx(gate) * up
+
+                    orig_mlp_cls = type(mlp)
+
+                    def _mlp_call(self_m, x: mx.array, _orig=orig_mlp_cls) -> mx.array:
+                        grp_m = getattr(self_m, "_vmlx_gate_up_group", None)
+                        if grp_m is not None:
+                            g_out, u_out = grp_m(x)
+                            return self_m.down_proj(_geglu(g_out, u_out))
+                        return _orig.__call__(self_m, x)
+
+                    mlp_cls = getattr(orig_mlp_cls, "_vmlx_gemma4_mlp_cls", None)
+                    if mlp_cls is None:
+                        mlp_cls = type(
+                            f"_VmlxFused{orig_mlp_cls.__name__}",
+                            (orig_mlp_cls,),
+                            {"__call__": _mlp_call},
+                        )
+                        orig_mlp_cls._vmlx_gemma4_mlp_cls = mlp_cls
+                    mlp.__class__ = mlp_cls
+                except Exception:
+                    pass
+
+        # 2) Fuse MoE DecoderLayer mid-norms + router top-K + post-MoE epilogue
+        if (
+            getattr(layer, "enable_moe", False)
+            and hasattr(layer, "router")
+            and hasattr(layer, "experts")
+            and hasattr(layer, "pre_feedforward_layernorm_2")
+            and hasattr(layer, "post_feedforward_layernorm_1")
+            and hasattr(layer, "post_feedforward_layernorm_2")
+        ):
+            orig_cls = type(layer)
+
+            def _fused_layer_call(
+                self_l,
+                x: mx.array,
+                mask=None,
+                cache=None,
+                per_layer_input=None,
+                shared_kv=None,
+                offset=None,
+            ):
+                if self_l.training or not gemma4_megakernels_enabled():
+                    return orig_cls.__call__(
+                        self_l, x, mask, cache,
+                        per_layer_input=per_layer_input,
+                        shared_kv=shared_kv,
+                        offset=offset,
+                    )
+                residual = x
+                h = self_l.input_layernorm(x)
+                attn_out, shared_kv, offset = self_l.self_attn(
+                    h, mask, cache, shared_kv=shared_kv, offset=offset
+                )
+                rtr = self_l.router
+                mid = gemma4_mid_norms(
+                    attn_out,
+                    residual,
+                    self_l.post_attention_layernorm.weight,
+                    self_l.pre_feedforward_layernorm.weight,
+                    self_l.pre_feedforward_layernorm_2.weight,
+                    rtr.scale,
+                    float(self_l.post_attention_layernorm.eps),
+                    float(rtr._root_size),
+                )
+                if mid is not None:
+                    h_mid, h1_in, h2_in, rtr_in = mid
+                    expert_scores = rtr.proj(rtr_in)
+                    tk = gemma4_router_topk(
+                        expert_scores,
+                        rtr.per_expert_scale,
+                        int(rtr.config.top_k_experts),
+                    )
+                    if tk is not None:
+                        top_k_indices, top_k_weights = tk
+                    else:
+                        top_k_indices = mx.argpartition(
+                            expert_scores, kth=-rtr.config.top_k_experts, axis=-1
+                        )[..., -rtr.config.top_k_experts :]
+                        top_k_weights = mx.softmax(
+                            mx.take_along_axis(expert_scores, top_k_indices, axis=-1),
+                            axis=-1,
+                        ) * rtr.per_expert_scale[top_k_indices]
+                    h1 = self_l.mlp(h1_in)
+                    h2 = self_l.experts(h2_in, top_k_indices, top_k_weights)
+                    h_out = gemma4_moe_epilogue(
+                        h1,
+                        h2,
+                        h_mid,
+                        self_l.post_feedforward_layernorm_1.weight,
+                        self_l.post_feedforward_layernorm_2.weight,
+                        self_l.post_feedforward_layernorm.weight,
+                        getattr(self_l, "layer_scalar", None),
+                        float(self_l.post_feedforward_layernorm.eps),
+                    )
+                    if h_out is not None and (
+                        getattr(self_l, "per_layer_input_gate", None) is None
+                        or per_layer_input is None
+                    ):
+                        return h_out, shared_kv, offset
+                return orig_cls.__call__(
+                    self_l, x, mask, cache,
+                    per_layer_input=per_layer_input,
+                    shared_kv=shared_kv,
+                    offset=offset,
+                )
+
+            fused_cls = getattr(orig_cls, "_vmlx_gemma4_fused_cls", None)
+            if fused_cls is None:
+                fused_cls = type(
+                    f"_VmlxFused{orig_cls.__name__}",
+                    (orig_cls,),
+                    {"__call__": _fused_layer_call},
+                )
+                orig_cls._vmlx_gemma4_fused_cls = fused_cls
+            layer.__class__ = fused_cls
+            layer._vmlx_gemma4_fused = True
+            counts["layers_fused"] += 1
+
+    if to_eval:
+        mx.eval(*to_eval)
+        mx.clear_cache()
+    return counts

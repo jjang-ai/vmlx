@@ -307,9 +307,10 @@ _FP8_FLASH_SPLIT_SRC = r"""
   #pragma clang loop unroll(full)
   for (int i = 0; i < V_BLOCKS; ++i) acc[i] = facc(0);
 
-  const size_t k_head_base = ((size_t)batch * KV_HEADS + kv_head) * (size_t)n_keys;
-  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + k_head_base * QK_DIM);
-  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + k_head_base * V_DIM);
+  const size_t ks_head_base = (size_t)batch * k_scales_strides[0] + (size_t)kv_head * k_scales_strides[1];
+  const size_t vs_head_base = (size_t)batch * v_scales_strides[0] + (size_t)kv_head * v_scales_strides[1];
+  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + (size_t)batch * k_u8_strides[0] + (size_t)kv_head * k_u8_strides[1]);
+  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + (size_t)batch * v_u8_strides[0] + (size_t)kv_head * v_u8_strides[1]);
   const int k_d4 = QK_DIM >> 2;
   const int v_d4 = V_DIM >> 2;
 
@@ -324,7 +325,7 @@ _FP8_FLASH_SPLIT_SRC = r"""
         int t = t0 + r;
         half4 kv_val = half4(0);
         if (t < key_end) {
-          float ks = float(k_scales[k_head_base + t]);
+          float ks = float(k_scales[ks_head_base + t]);
           kv_val = half4(e4m3x4_to_float4(k_u32[(size_t)t * k_d4 + c4]) * ks);
         }
         *reinterpret_cast<threadgroup half4*>(k_tile + r * K_PITCH + (c4 << 2)) = kv_val;
@@ -339,7 +340,7 @@ _FP8_FLASH_SPLIT_SRC = r"""
         int t = t0 + r;
         half4 vv_val = half4(0);
         if (t < key_end) {
-          float vs = float(v_scales[k_head_base + t]);
+          float vs = float(v_scales[vs_head_base + t]);
           vv_val = half4(e4m3x4_to_float4(v_u32[(size_t)t * v_d4 + c4]) * vs);
         }
         *reinterpret_cast<threadgroup half4*>(v_tile + r * V_PITCH + (c4 << 2)) = vv_val;
@@ -465,9 +466,10 @@ _FP8_ALLGQA_1SG_SRC = r"""
 
   const uint n_heads = kv_heads * uint(G);
   const uint base_head = kv_head * uint(G) + h_sub;
-  const size_t kv_base = ((size_t)batch * kv_heads + kv_head) * (size_t)n_keys;
-  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + kv_base * QK_DIM);
-  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + kv_base * V_DIM);
+  const size_t kv_base = (size_t)batch * k_scales_strides[0] + (size_t)kv_head * k_scales_strides[1];
+  const size_t vs_base = (size_t)batch * v_scales_strides[0] + (size_t)kv_head * v_scales_strides[1];
+  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + (size_t)batch * k_u8_strides[0] + (size_t)kv_head * k_u8_strides[1]);
+  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + (size_t)batch * v_u8_strides[0] + (size_t)kv_head * v_u8_strides[1]);
   const uint k_d4 = uint(QK_DIM) >> 2;
   const uint v_d4 = uint(V_DIM) >> 2;
 
@@ -512,8 +514,8 @@ _FP8_ALLGQA_1SG_SRC = r"""
     uint vp0[V_ITERS], vp1[V_ITERS];
     float ks0 = float(k_scales[kv_base + t]);
     float ks1 = float(k_scales[kv_base + t + 1u]);
-    float vs0 = float(v_scales[kv_base + t]);
-    float vs1 = float(v_scales[kv_base + t + 1u]);
+    float vs0 = float(v_scales[vs_base + t]);
+    float vs1 = float(v_scales[vs_base + t + 1u]);
     #pragma clang loop unroll(full)
     for (int j = 0; j < QK_ITERS; ++j) {
       uint c4 = lane + uint(j * 32);
@@ -566,7 +568,7 @@ _FP8_ALLGQA_1SG_SRC = r"""
   }
   for (; t < s1; ++t) {
     float ks = float(k_scales[kv_base + t]);
-    float vs = float(v_scales[kv_base + t]);
+    float vs = float(v_scales[vs_base + t]);
     half4 kh[QK_ITERS], vh[V_ITERS];
     #pragma clang loop unroll(full)
     for (int j = 0; j < QK_ITERS; ++j) {
@@ -648,9 +650,10 @@ _FP8_GQA_PASS1_SRC = r"""
 
   const uint n_heads = kv_heads * uint(G);
   const uint base_head = kv_head * uint(G);
-  const size_t kv_base = ((size_t)batch * kv_heads + kv_head) * (size_t)n_keys;
-  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + kv_base * QK_DIM);
-  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + kv_base * V_DIM);
+  const size_t kv_base = (size_t)batch * k_scales_strides[0] + (size_t)kv_head * k_scales_strides[1];
+  const size_t vs_base = (size_t)batch * v_scales_strides[0] + (size_t)kv_head * v_scales_strides[1];
+  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + (size_t)batch * k_u8_strides[0] + (size_t)kv_head * k_u8_strides[1]);
+  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + (size_t)batch * v_u8_strides[0] + (size_t)kv_head * v_u8_strides[1]);
   const uint k_d4 = uint(QK_DIM) >> 2;
   const uint v_d4 = uint(V_DIM) >> 2;
 
@@ -704,8 +707,8 @@ _FP8_GQA_PASS1_SRC = r"""
     uint vp0[V_ITERS], vp1[V_ITERS];
     float ks0 = float(k_scales[kv_base + t]);
     float ks1 = float(k_scales[kv_base + t + 1u]);
-    float vs0 = float(v_scales[kv_base + t]);
-    float vs1 = float(v_scales[kv_base + t + 1u]);
+    float vs0 = float(v_scales[vs_base + t]);
+    float vs1 = float(v_scales[vs_base + t + 1u]);
     #pragma clang loop unroll(full)
     for (int j = 0; j < QK_ITERS; ++j) {
       uint c4 = lane + uint(j * 32);
@@ -758,7 +761,7 @@ _FP8_GQA_PASS1_SRC = r"""
   }
   for (; t < s1; ++t) {
     float ks = float(k_scales[kv_base + t]);
-    float vs = float(v_scales[kv_base + t]);
+    float vs = float(v_scales[vs_base + t]);
     float4 kr[QK_ITERS], vr[V_ITERS];
     #pragma clang loop unroll(full)
     for (int j = 0; j < QK_ITERS; ++j) {
@@ -903,9 +906,10 @@ _FP8_VEC_PASS1_SRC = r"""
   const uint row_in_tg = thread_position_in_threadgroup.z;
   const uint n_heads = kv_heads * gqa;
 
-  const size_t kv_base = ((size_t)batch * kv_heads + kv_head) * (size_t)n_keys;
-  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + kv_base * QK_DIM);
-  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + kv_base * V_DIM);
+  const size_t kv_base = (size_t)batch * k_scales_strides[0] + (size_t)kv_head * k_scales_strides[1];
+  const size_t vs_base = (size_t)batch * v_scales_strides[0] + (size_t)kv_head * v_scales_strides[1];
+  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + (size_t)batch * k_u8_strides[0] + (size_t)kv_head * k_u8_strides[1]);
+  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + (size_t)batch * v_u8_strides[0] + (size_t)kv_head * v_u8_strides[1]);
   const uint k_d4 = uint(QK_DIM) >> 2;
   const uint v_d4 = uint(V_DIM) >> 2;
   const float sc = scale_arr[0];
@@ -958,7 +962,7 @@ _FP8_VEC_PASS1_SRC = r"""
         for (int tk = 0; tk < TK; ++tk) {
           uint t = i + uint(tk);
           ks_arr[tk] = float(k_scales[kv_base + t]);
-          vs_arr[tk] = float(v_scales[kv_base + t]);
+          vs_arr[tk] = float(v_scales[vs_base + t]);
           #pragma clang loop unroll(full)
           for (int j = 0; j < QK_ITERS; ++j) {
             uint c4 = lane + uint(j * 32);
@@ -1006,7 +1010,7 @@ _FP8_VEC_PASS1_SRC = r"""
       // Tail keys (< TK remaining)
       for (; i < hi; ++i) {
         float ks = float(k_scales[kv_base + i]);
-        float vs = float(v_scales[kv_base + i]);
+        float vs = float(v_scales[vs_base + i]);
         float d_raw = 0.0f;
         #pragma clang loop unroll(full)
         for (int j = 0; j < QK_ITERS; ++j) {
@@ -1228,9 +1232,10 @@ _FP8_FLASH_PREFILL_SRC = r"""
   #pragma clang loop unroll(full)
   for (int i = 0; i < V_BLOCKS; ++i) acc[i] = facc(0);
 
-  const size_t k_head_base = ((size_t)batch * kv_heads + kv_head) * (size_t)n_keys;
-  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + k_head_base * QK_DIM);
-  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + k_head_base * V_DIM);
+  const size_t ks_head_base = (size_t)batch * k_scales_strides[0] + (size_t)kv_head * k_scales_strides[1];
+  const size_t vs_head_base = (size_t)batch * v_scales_strides[0] + (size_t)kv_head * v_scales_strides[1];
+  const device uint* k_u32 = reinterpret_cast<const device uint*>(k_u8 + (size_t)batch * k_u8_strides[0] + (size_t)kv_head * k_u8_strides[1]);
+  const device uint* v_u32 = reinterpret_cast<const device uint*>(v_u8 + (size_t)batch * v_u8_strides[0] + (size_t)kv_head * v_u8_strides[1]);
   const int k_d4 = QK_DIM >> 2;
   const int v_d4 = V_DIM >> 2;
 
@@ -1244,7 +1249,7 @@ _FP8_FLASH_PREFILL_SRC = r"""
         int t = t0 + r;
         half4 kv_val = half4(0);
         if (t < key_end) {
-          float ks = float(k_scales[k_head_base + t]);
+          float ks = float(k_scales[ks_head_base + t]);
           kv_val = half4(e4m3x4_to_float4(k_u32[(size_t)t * k_d4 + c4]) * ks);
         }
         *reinterpret_cast<threadgroup half4*>(k_tile + r * K_PITCH + (c4 << 2)) = kv_val;
@@ -1259,7 +1264,7 @@ _FP8_FLASH_PREFILL_SRC = r"""
         int t = t0 + r;
         half4 vv_val = half4(0);
         if (t < key_end) {
-          float vs = float(v_scales[k_head_base + t]);
+          float vs = float(v_scales[vs_head_base + t]);
           vv_val = half4(e4m3x4_to_float4(v_u32[(size_t)t * v_d4 + c4]) * vs);
         }
         *reinterpret_cast<threadgroup half4*>(v_tile + r * V_PITCH + (c4 << 2)) = vv_val;
@@ -1369,9 +1374,8 @@ def _scale_arr_cached(scale: float) -> mx.array:
 
 @lru_cache(maxsize=2048)
 def _u32_params(*vals: int) -> mx.array:
-    a = mx.array(list(vals), dtype=mx.uint32)
-    mx.eval(a)
-    return a
+    # Keep lazy so per-step S increments never trigger a Layer-0 GPU->CPU sync.
+    return mx.array(list(vals), dtype=mx.uint32)
 
 
 @lru_cache(maxsize=None)
@@ -1387,11 +1391,12 @@ def _fp8_allgqa_1sg_kernel(qk_dim: int, v_dim: int, gqa: int, hpt: int, scale: f
         .replace("HPT_V", str(hpt))
     )
     return mx.fast.metal_kernel(
-        name=f"vmlx_fp8_1sg_d{qk_dim}_v{v_dim}_g{gqa}_h{hpt}_s{scale_tag}_{int(has_sinks)}_{int(has_left_pad)}",
+        name=f"vmlx_fp8_1sg_v2_d{qk_dim}_v{v_dim}_g{gqa}_h{hpt}_s{scale_tag}_{int(has_sinks)}_{int(has_left_pad)}",
         input_names=["queries", "k_u8", "k_scales", "v_u8", "v_scales", "sinks", "left_pad", "params"],
         output_names=["partials", "maxs", "sums"],
         source=src,
         header=_FP8_KV_HEADER,
+        ensure_row_contiguous=False,
     )
 
 
@@ -1406,11 +1411,12 @@ def _fp8_flash_prefill_kernel(qk_dim: int, v_dim: int, g_pack: int, has_sinks: b
         + _FP8_FLASH_PREFILL_SRC
     )
     return mx.fast.metal_kernel(
-        name=f"vmlx_fp8_prefill_d{qk_dim}_v{v_dim}_gp{g_pack}_{int(has_sinks)}_{int(has_left_pad)}",
+        name=f"vmlx_fp8_prefill_v2_d{qk_dim}_v{v_dim}_gp{g_pack}_{int(has_sinks)}_{int(has_left_pad)}",
         input_names=["queries", "k_u8", "k_scales", "v_u8", "v_scales", "sinks", "left_pad", "scale_arr", "params"],
         output_names=["out"],
         source=src,
         header=_FP8_KV_HEADER,
+        ensure_row_contiguous=False,
     )
 
 
@@ -1425,11 +1431,12 @@ def _fp8_gqa_pass1_kernel(qk_dim: int, v_dim: int, gqa: int, hpt: int, has_sinks
         .replace("HPT_V", str(hpt))
     )
     return mx.fast.metal_kernel(
-        name=f"vmlx_fp8_gqa1_d{qk_dim}_v{v_dim}_g{gqa}_h{hpt}_{int(has_sinks)}_{int(has_left_pad)}",
+        name=f"vmlx_fp8_gqa1_v2_d{qk_dim}_v{v_dim}_g{gqa}_h{hpt}_{int(has_sinks)}_{int(has_left_pad)}",
         input_names=["queries", "k_u8", "k_scales", "v_u8", "v_scales", "sinks", "left_pad", "scale_arr", "params"],
         output_names=["partials", "maxs", "sums"],
         source=src,
         header=_FP8_KV_HEADER,
+        ensure_row_contiguous=False,
     )
 
 
@@ -1446,11 +1453,12 @@ def _fp8_flash_split_kernel(kv_heads: int, gqa: int, rows: int, qk_dim: int, v_d
         + _FP8_FLASH_SPLIT_SRC
     )
     return mx.fast.metal_kernel(
-        name=f"vmlx_fp8_flash_s_kv{kv_heads}_g{gqa}_r{rows}_d{qk_dim}_v{v_dim}_{int(has_sinks)}_{int(has_left_pad)}",
+        name=f"vmlx_fp8_flash_s_v2_kv{kv_heads}_g{gqa}_r{rows}_d{qk_dim}_v{v_dim}_{int(has_sinks)}_{int(has_left_pad)}",
         input_names=["queries", "k_u8", "k_scales", "v_u8", "v_scales", "sinks", "left_pad", "scale_arr", "params"],
         output_names=["partials", "maxs", "sums"],
         source=src,
         header=_FP8_KV_HEADER,
+        ensure_row_contiguous=False,
     )
 
 
@@ -1464,11 +1472,12 @@ def _fp8_vec_pass1_kernel(qk_dim: int, v_dim: int, tk: int, has_sinks: bool, has
         .replace("TK_V", str(tk))
     )
     return mx.fast.metal_kernel(
-        name=f"vmlx_fp8_vec1_d{qk_dim}_v{v_dim}_tk{tk}_{int(has_sinks)}_{int(has_left_pad)}",
+        name=f"vmlx_fp8_vec1_v2_d{qk_dim}_v{v_dim}_tk{tk}_{int(has_sinks)}_{int(has_left_pad)}",
         input_names=["queries", "k_u8", "k_scales", "v_u8", "v_scales", "sinks", "left_pad", "scale_arr", "params"],
         output_names=["partials", "maxs", "sums"],
         source=src,
         header=_FP8_KV_HEADER,
+        ensure_row_contiguous=False,
     )
 
 
@@ -1548,11 +1557,15 @@ def fp8_scaled_dot_product_attention(
             queries, k_dq, v_dq, scale=scale, mask=mask, sinks=sinks_cast
         )
 
+    # Zero-copy strided KV inputs: Fp8KVCache / BatchFp8KVCache return [..., :offset, :] slices
+    # whose inner (S, D) dims are tightly packed and outer (B, H_kv) dims use backing-capacity strides.
+    # All 5 native FP8 Metal kernels read k_u8_strides/k_scales_strides directly (ensure_row_contiguous=False),
+    # eliminating the 255/256 full-KV DRAM copy on every decode step!
     qc = mx.contiguous(queries)
-    kc = mx.contiguous(k_u8)
-    ksc = mx.contiguous(k_scales.astype(mx.float32)) if k_scales.dtype != mx.float32 else mx.contiguous(k_scales)
-    vc = mx.contiguous(v_u8)
-    vsc = mx.contiguous(v_scales.astype(mx.float32)) if v_scales.dtype != mx.float32 else mx.contiguous(v_scales)
+    kc = k_u8
+    ksc = k_scales.astype(mx.float32) if k_scales.dtype != mx.float32 else k_scales
+    vc = v_u8
+    vsc = v_scales.astype(mx.float32) if v_scales.dtype != mx.float32 else v_scales
     has_sinks = sinks is not None
     sink_buf = mx.contiguous(sinks.astype(mx.float32).reshape(-1)) if has_sinks else _zero_f32()
     has_left_pad = left_padding is not None
@@ -1568,8 +1581,14 @@ def fp8_scaled_dot_product_attention(
     #   native FP8 Flash Prefill kernel!
     if L_q > 8:
         transient_kv_bytes = B * H_kv * S * (D_qk + D_v) * 2
+        try:
+            from ..chip_caps import has_nax as _has_nax
+            _nax_ok = _has_nax()
+        except Exception:
+            _nax_ok = True
         use_nax_prefill = (
-            L_q >= 64
+            _nax_ok
+            and L_q >= 64
             and not has_left_pad
             and window_size == 0
             and transient_kv_bytes <= 64 * 1024 * 1024
@@ -1627,7 +1646,12 @@ def fp8_scaled_dot_product_attention(
     )
     if use_allgqa_1sg:
         n_groups = H_q // hpt_1sg
-        max_sp = 64 if n_groups <= 8 else 32
+        try:
+            from ..chip_caps import get_chip_caps as _gcc
+            _caps = _gcc()
+            max_sp = _caps.scale_splits(B * n_groups, min_splits=4, max_splits=128 if _caps.is_ultra else 64, sg_per_tg=1)
+        except Exception:
+            max_sp = 64 if (B * n_groups) <= 8 else (16 if B >= 8 else 32)
         n_splits, chunk_sz = _choose_splits(S, tile=32, max_splits=max_sp)
         kern1 = _fp8_allgqa_1sg_kernel(D_qk, D_v, gqa, hpt_1sg, float(scale), has_sinks, has_left_pad)
         params1 = _u32_params(S, int(is_causal), int(window_size), H_kv, chunk_sz)
@@ -1680,7 +1704,12 @@ def fp8_scaled_dot_product_attention(
     else:
         # Path 2: Contiguous TK=4 Prefetched L1-shared 2-pass split-K vector FP8 SDPA
         tk = 2 if (D_qk + D_v > 512) else 4
-        max_sp = 64 if H_kv <= 4 else 32
+        try:
+            from ..chip_caps import get_chip_caps as _gcc
+            _caps = _gcc()
+            max_sp = _caps.scale_splits(B * H_kv * max(1, gqa), min_splits=4, max_splits=128 if _caps.is_ultra else 64, sg_per_tg=1)
+        except Exception:
+            max_sp = 64 if (B * H_kv) <= 4 else (16 if B >= 8 else 32)
         n_splits, chunk_sz = _choose_splits(S, tile=32, max_splits=max_sp)
         gqa_tg = min(gqa, 32)
         rows_tg = min(L_q, max(1, 32 // gqa_tg))

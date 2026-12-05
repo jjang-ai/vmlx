@@ -336,11 +336,51 @@ def install_turboquant_live_telemetry() -> None:
     if getattr(TurboQuantKVCache, "_vmlx_compress_telemetry_installed", False):
         return
     original = TurboQuantKVCache.compress
+    original_uaf = TurboQuantKVCache.update_and_fetch
+
+    def _release_redundant_decoded_buffers(cache_obj) -> None:
+        # Once _joined_k/_joined_v holds the decoded prefix, _decoded_k_buffer/_decoded_v_buffer
+        # is a duplicate full-length float copy (2.2x RAM -> 1.2x RAM when cleared).
+        if (
+            getattr(cache_obj, "_joined_k", None) is not None
+            and getattr(cache_obj, "_joined_v", None) is not None
+            and getattr(cache_obj, "_decoded_k_buffer", None) is not None
+        ):
+            cache_obj._decoded_k_buffer = None
+            cache_obj._decoded_v_buffer = None
+
+    def update_and_fetch(self, keys, values):
+        import mlx.core as mx
+
+        if (
+            not getattr(self, "_is_batched", False)
+            and int(getattr(self, "_compressed_tokens", 0) or 0) > 0
+            and getattr(self, "_decoded_k_buffer", None) is None
+            and getattr(self, "_joined_k", None) is not None
+            and (self.offset + int(keys.shape[2])) > int(self._joined_k.shape[2])
+        ):
+            # Grow _joined_k/_joined_v directly from existing _joined_k/_joined_v
+            # without needing _decoded_k_buffer/_decoded_v_buffer resident.
+            B = int(self._joined_k.shape[0])
+            n_kv_heads = int(self._joined_k.shape[1])
+            total_needed = self.offset + int(keys.shape[2])
+            n_steps = (self.step + total_needed - 1) // self.step
+            jk = mx.zeros((B, n_kv_heads, n_steps * self.step, self.key_dim), keys.dtype)
+            jv = mx.zeros((B, n_kv_heads, n_steps * self.step, self.value_dim), values.dtype)
+            if self.offset > 0:
+                jk[..., : self.offset, :] = self._joined_k[..., : self.offset, :]
+                jv[..., : self.offset, :] = self._joined_v[..., : self.offset, :]
+            self._joined_k = jk
+            self._joined_v = jv
+        res = original_uaf(self, keys, values)
+        _release_redundant_decoded_buffers(self)
+        return res
 
     def compress(self, n_tokens=None):
         before = _layer_resident_bytes(self)
         before_tokens = int(getattr(self, "_compressed_tokens", 0) or 0)
         result = original(self, n_tokens)
+        _release_redundant_decoded_buffers(self)
         after = _layer_resident_bytes(self)
         record = {
             "calls": int(
@@ -362,6 +402,7 @@ def install_turboquant_live_telemetry() -> None:
         return result
 
     TurboQuantKVCache.compress = compress
+    TurboQuantKVCache.update_and_fetch = update_and_fetch
     TurboQuantKVCache._vmlx_compress_telemetry_installed = True
 
 

@@ -123,7 +123,7 @@ def routed_contract(config: dict, num_layers: int) -> dict[int, dict]:
 
 def install_routed_units(language_model, contract: dict, gate_cap: float, up_cap: float) -> dict:
     """Replace the routed SwitchGLU of every layer that is not all-native with a JTMixedSwitchGLU (before quantize)."""
-    from vmlx_engine.jangt.switch import JTMixedSwitchGLU
+    from vmlx_engine.jangt.switch import JTMixedSwitchGLU, enable_fast_decode_default
 
     counts = {}
     for L, layer in enumerate(language_model.model.layers):
@@ -137,6 +137,7 @@ def install_routed_units(language_model, contract: dict, gate_cap: float, up_cap
         layer.mlp.switch_mlp = JTMixedSwitchGLU(
             D, I, E, unit["gu"], unit["dn"], unit["n_out_gu"], unit["n_out_dn"], 0.0, "inkling", (gate_cap, up_cap),
         )
+    enable_fast_decode_default(language_model)
     return counts
 
 

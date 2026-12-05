@@ -96,10 +96,12 @@ def test_helper_refusal_never_constructs_kernel(monkeypatch, case):
 
 @pytest.mark.parametrize("device,version,expected", [
     ("Apple M5 Max", "0.32.2", True),
-    ("Apple M5 Pro", "0.32.2", False),
-    ("Apple M5", "0.32.2", False),
-    ("Apple M3 Ultra", "0.32.2", False),
-    ("Apple M5 Max", "0.32.3", False),
+    ("Apple M5 Pro", "0.32.2", True),
+    ("Apple M5", "0.32.2", True),
+    ("Apple M3 Ultra", "0.32.2", True),
+    ("Apple M5 Max", "0.32.3", True),
+    ("Apple M5 Max", "0.32.1", False),
+    ("NVIDIA RTX", "0.32.2", False),
 ])
 def test_runtime_identity_is_exact(monkeypatch, device, version, expected):
     monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
@@ -248,6 +250,8 @@ def layer_case(batch=1, steps=1):
     layer.out_proj = nn.Linear(6144, 64, bias=False)
     layer.out_proj.weight = half((64, 6144), 0.002)
     layer._fused_conv_decode = False
+    layer._gdn_prework = False
+    layer._unified_gdn = False
     layer._unified_gdn_verify = False
     layer.norm._fused_decode = False
     layer.eval()

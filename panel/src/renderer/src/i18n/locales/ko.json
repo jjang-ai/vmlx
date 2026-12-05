@@ -158,7 +158,12 @@
       "copyFilePath": "파일 경로 복사",
       "copyConfig": "구성 복사",
       "startServerHint": "모델 서버를 시작하면 구성 버튼과 수동 설정 안내가 활성화됩니다"
-    }
+    },
+    "loading": "로딩 중",
+    "loadingCount": "{n}개 로딩 중...",
+    "onDemand": "온디맨드",
+    "readyForAutoLoad": "{n}개 자동 로드 준비됨",
+    "stopped": "중지됨"
   },
   "endpoints": {
     "title": "엔드포인트",
@@ -536,7 +541,11 @@
       "braveGetKey": "무료 API 키 받기 →",
       "reviewSaved": "저장된 채팅 설정을 확인하세요",
       "modelDefaultWithValue": "{value} (모델 기본값)",
-      "exactValueAria": "{label} 정확한 값"
+      "exactValueAria": "{label} 정확한 값",
+      "engineDefault": "(엔진 기본값)",
+      "modelDefault": "모델 기본값",
+      "override": "재정의",
+      "resetToModelDefault": "모델 기본값으로 재설정"
     },
     "input": {
       "dropOverlay": "이미지, 비디오, 오디오 또는 텍스트 파일을 드래그하여 첨부",
@@ -1684,14 +1693,17 @@
       "mtpMode": "MTP 모드",
       "mtpModeAdaptive": "적응형",
       "mtpModeAr": "AR (끔)",
-      "mtpModeFixed": "고정 D{depth} (벤치마크 재정의)"
+      "mtpModeFixed": "고정 D{depth} (벤치마크 재정의)",
+      "speculative": "추측 디코딩",
+      "draftModel": "드래프트 모델"
     },
     "context": {
       "startTimedOut": "세션 시작 시간이 초과되었습니다",
       "startTimedOut5m": "세션 시작이 5분 후 시간 초과되었습니다",
       "createFailed": "세션을 생성하지 못했습니다",
       "createdNotFound": "세션이 생성되었지만 찾을 수 없습니다",
-      "sessionFailedToStart": "세션을 시작하지 못했습니다"
+      "sessionFailedToStart": "세션을 시작하지 못했습니다",
+      "startFailed": "세션 시작 실패"
     },
     "drawer": {
       "restartedToast": "새 설정으로 다시 시작되었습니다.",

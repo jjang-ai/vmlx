@@ -36,6 +36,8 @@ export interface JitSuppressionInput {
   fp8KvActive?: boolean
   lagunaMixedSwaTurboQuantActive: boolean
   hybridCacheActive: boolean
+  /** Exact-typed prompt-L2 custom runtimes (openpangu_v2, ernie5_5, hy4-flash) */
+  exactTypedCacheActive?: boolean
 }
 
 /** Runtimes that own their own compiled/fused kernels or path-dependent cache. */
@@ -53,6 +55,7 @@ export function jitSuppressionReason(
   if (input.fp8KvActive) return "fp8_kv"
   if (input.lagunaMixedSwaTurboQuantActive) return "laguna_mixed_swa_turboquant"
   if (input.hybridCacheActive) return "hybrid_cache"
+  if (input.exactTypedCacheActive) return "exact_typed_cache"
   return null
 }
 

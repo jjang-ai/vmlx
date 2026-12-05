@@ -145,39 +145,48 @@ class InklingReasoningParser(ReasoningParser):
         previous_text: str,
         current_text: str,
         delta_text: str,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
-        """Emit only what is newly RESOLVED, routed to the open channel.
+        """Emit only what is newly RESOLVED, routed to the open channel."""
+        hold = 0 if finished else marker_prefix_hold_length(current_text, _MARKERS)
+        stable = current_text[: len(current_text) - hold] if hold else current_text
+        reasoning_raw, visible_raw = _split_channels(stable)
+        reasoning = reasoning_raw.lstrip()
+        visible = visible_raw.lstrip()
 
-        Two things have to be true at once, and the obvious implementation gets
-        the second one wrong:
-
-        1. The channel is recomputed from the whole accumulated text, not from
-           ``delta_text`` — a marker that straddles a chunk boundary would
-           otherwise be routed as if it were prose.
-        2. Only the STABLE prefix is interpreted. A marker arrives a character
-           at a time, so ``<|content_thinking|`` is briefly indistinguishable
-           from text; publishing it is unrecoverable because the emitted
-           counters below only move forward. Char-by-char streaming leaked
-           exactly that marker into visible content before this held it back.
-
-        The counters are per-request state — the server builds a fresh parser
-        with ``_reasoning_parser.__class__()`` for every request — so they do
-        not carry across turns.
-        """
-        stable = current_text[: len(current_text) - marker_prefix_hold_length(current_text, _MARKERS)]
-        reasoning, visible = _split_channels(stable)
-
-        new_reasoning = reasoning[self._emitted_reasoning:]
-        new_visible = visible[self._emitted_visible:]
-        self._emitted_reasoning = len(reasoning)
-        self._emitted_visible = len(visible)
+        new_reasoning = reasoning[self._emitted_reasoning:] if len(reasoning) > self._emitted_reasoning else ""
+        new_visible = visible[self._emitted_visible:] if len(visible) > self._emitted_visible else ""
+        if len(reasoning) > self._emitted_reasoning:
+            self._emitted_reasoning = len(reasoning)
+        if len(visible) > self._emitted_visible:
+            self._emitted_visible = len(visible)
 
         if not new_reasoning and not new_visible:
             return None
-        # The field is `reasoning`; `reasoning_content` is a read-only
-        # backward-compat property on DeltaMessage, so passing it as a kwarg
-        # raises TypeError on EVERY delta.
         return DeltaMessage(
             reasoning=new_reasoning or None,
             content=new_visible or None,
         )
+
+    def reasoning_tag_token_seqs(self, tokenizer) -> dict:
+        if tokenizer is None:
+            return {"start": [], "end": []}
+        try:
+            encode = getattr(tokenizer, "encode", None)
+            if encode is None and hasattr(tokenizer, "tokenizer"):
+                encode = getattr(tokenizer.tokenizer, "encode", None)
+            if encode is None:
+                return {"start": [], "end": []}
+            starts = []
+            ends = []
+            s_ids = list(encode(THINKING_CHANNEL, add_special_tokens=False))
+            if s_ids:
+                starts.append(s_ids)
+            for marker in (VISIBLE_CHANNEL, MESSAGE_END, TOOL_CHANNEL):
+                e_ids = list(encode(marker, add_special_tokens=False))
+                if e_ids:
+                    ends.append(e_ids)
+            return {"start": starts, "end": ends}
+        except Exception:
+            return {"start": [], "end": []}

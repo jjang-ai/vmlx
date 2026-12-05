@@ -48,9 +48,68 @@ def normalize_logit_bias(
     return normalized
 
 
+class TailTokenView:
+    """Zero-copy O(1) view over (prompt_tokens, output_tokens, pending_tokens).
+
+    Avoids O(T) list concatenation + GPU mx.array allocation + CPU numpy copy on every
+    decode step at 128K-1M context (which previously cost 150-300 ms/token).
+    """
+
+    __slots__ = ("_p", "_o", "_pend", "_lp", "_lo", "_lpend")
+
+    def __init__(self, prompt: Sequence[int], output: Sequence[int], pending: Sequence[int] = ()):
+        self._p = prompt
+        self._o = output
+        self._pend = pending
+        self._lp = len(prompt)
+        self._lo = len(output)
+        self._lpend = len(pending)
+
+    def __len__(self) -> int:
+        return self._lp + self._lo + self._lpend
+
+    def __getitem__(self, idx):
+        total = self._lp + self._lo + self._lpend
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(total)
+            if step == 1:
+                out: list[int] = []
+                if start < self._lp and stop > 0:
+                    out.extend(int(t) for t in self._p[start : min(stop, self._lp)])
+                lo_end = self._lp + self._lo
+                if start < lo_end and stop > self._lp:
+                    s = max(0, start - self._lp)
+                    e = min(self._lo, stop - self._lp)
+                    out.extend(int(t) for t in self._o[s:e])
+                if stop > lo_end:
+                    s = max(0, start - lo_end)
+                    e = min(self._lpend, stop - lo_end)
+                    out.extend(int(t) for t in self._pend[s:e])
+                return out
+            return [self[i] for i in range(start, stop, step)]
+        if idx < 0:
+            idx += total
+        if idx < 0 or idx >= total:
+            raise IndexError(idx)
+        if idx < self._lp:
+            return int(self._p[idx])
+        idx -= self._lp
+        if idx < self._lo:
+            return int(self._o[idx])
+        return int(self._pend[idx - self._lo])
+
+    def tail(self, n: int) -> list[int]:
+        total = len(self)
+        if n <= 0 or total == 0:
+            return []
+        return self[max(0, total - n) : total]
+
+
 def _token_list(tokens: Any) -> list[int]:
     if tokens is None:
         return []
+    if isinstance(tokens, TailTokenView):
+        return tokens[0 : len(tokens)]
     if isinstance(tokens, list):
         return [int(token) for token in tokens]
     if isinstance(tokens, tuple):
@@ -134,12 +193,50 @@ def make_openai_token_penalty_processor(
         )
 
     def _processor(tokens: Sequence[int], logits: mx.array) -> mx.array:
-        token_ids = _token_list(tokens) if (frequency or presence) else []
         needs_rebuild = (
             state["adjustment"] is None
             or state["width"] != int(logits.shape[-1])
             or state["dtype"] != logits.dtype
         )
+        # O(1) fast path when tokens is a Sequence / TailTokenView: avoid scanning 1M tokens!
+        if (frequency or presence) and isinstance(tokens, (TailTokenView, list, tuple)):
+            tok_len = len(tokens)
+            prior_length = int(state["length"] or 0)
+            if tok_len < prior_length or (
+                prior_length and int(tokens[prior_length - 1]) != state["last_token"]
+            ):
+                needs_rebuild = True
+            if needs_rebuild:
+                _rebuild(_token_list(tokens), logits)
+            elif tok_len > prior_length:
+                width = int(state["width"])
+                appended = [int(t) for t in tokens[prior_length:tok_len]]
+                invalid = [token for token in appended if token < 0 or token >= width]
+                if invalid:
+                    raise ValueError(
+                        f"token context ID {invalid[0]} is outside vocabulary size {width}"
+                    )
+                updates: dict[int, float] = {}
+                counts = state["counts"]
+                for token in appended:
+                    delta = -frequency
+                    if counts[token] == 0:
+                        delta -= presence
+                    counts[token] += 1
+                    updates[token] = updates.get(token, 0.0) + delta
+                updates = {token: delta for token, delta in updates.items() if delta != 0.0}
+                if updates:
+                    ordered = sorted(updates.items())
+                    indices = mx.array([token for token, _ in ordered], dtype=mx.int32)
+                    values = mx.array(
+                        [delta for _, delta in ordered], dtype=logits.dtype
+                    )
+                    state["adjustment"] = state["adjustment"].at[indices].add(values)
+                state["length"] = tok_len
+                state["last_token"] = appended[-1] if appended else state["last_token"]
+            return logits + state["adjustment"]
+
+        token_ids = _token_list(tokens) if (frequency or presence) else []
         if frequency or presence:
             prior_length = int(state["length"] or 0)
             if len(token_ids) < prior_length or (
@@ -179,4 +276,5 @@ def make_openai_token_penalty_processor(
         return logits + state["adjustment"]
 
     _processor._vmlx_openai_token_penalties = True
+    _processor._vmlx_accepts_token_view = True  # type: ignore[attr-defined]
     return _processor

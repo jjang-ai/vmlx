@@ -35,15 +35,26 @@ BLOCK_FIELDS = ("n_routed_experts", "moe_intermediate_size", "num_experts_per_to
 
 
 _router_patched = False
+_ROUTER_W_CACHE: dict[int, tuple[tuple[int, ...], object]] = {}
 
 
 def _router_logits_fp32(x, weight):
-    """fp32 router logits (HF: F.linear(x.float(), weight.float())). Inside the native-MTP verify scope each row is a
-    separate single-row product: a multi-row fp32 GEMM reduces in a different order than the single-row product AR
-    decode runs, which can reorder near-tied experts (512 experts / top-22 on Super) and break greedy MTP == AR."""
+    """fp32 router logits (HF: F.linear(x.float(), weight.float())). Caches the FP32 transposed weight
+    so decode never recasts/copies the full [E, H] router matrix per token. Inside the native-MTP verify
+    scope each row is a separate single-row product to preserve exact near-tie parity with AR decode."""
     import mlx.core as mx
 
-    xf, wt = x.astype(mx.float32), weight.astype(mx.float32).T
+    w_id = id(weight)
+    w_shape = tuple(weight.shape)
+    cached = _ROUTER_W_CACHE.get(w_id)
+    if cached is not None and cached[0] == w_shape:
+        wt = cached[1]
+    else:
+        wt = weight.astype(mx.float32).T
+        if len(_ROUTER_W_CACHE) > 256:
+            _ROUTER_W_CACHE.clear()
+        _ROUTER_W_CACHE[w_id] = (w_shape, wt)
+    xf = x.astype(mx.float32)
     try:
         from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
         exact = row_exact_scope_active()
@@ -57,6 +68,48 @@ def _router_logits_fp32(x, weight):
     flat = xf.reshape(rows, xf.shape[-1])
     out = mx.concatenate([flat[i:i + 1] @ wt for i in range(rows)], axis=0)
     return out.reshape(*xf.shape[:-1], wt.shape[-1])
+
+
+_mamba2_step_patched = False
+
+
+def patch_mamba2_ssm_chunk_step() -> None:
+    """Shrink Mamba-2 ssm_attn default chunk step 256 -> 64 (16x smaller segsum in L2/SLC on cold prefill)."""
+    global _mamba2_step_patched
+    if _mamba2_step_patched:
+        return
+    import os
+    raw = os.environ.get("VMLX_MAMBA2_CHUNK_STEP", "64").strip()
+    try:
+        target_step = int(raw)
+    except ValueError:
+        target_step = 64
+    if target_step <= 0 or target_step == 256:
+        _mamba2_step_patched = True
+        return
+    try:
+        import importlib
+        ssm_mod = importlib.import_module("mlx_lm.models.ssm")
+        orig_ssm_attn = getattr(ssm_mod, "ssm_attn", None)
+        if not callable(orig_ssm_attn) or getattr(orig_ssm_attn, "_vmlx_step_patched", False):
+            _mamba2_step_patched = True
+            return
+
+        def _fast_ssm_attn(*args, step: int = target_step, **kwargs):
+            return orig_ssm_attn(*args, step=step, **kwargs)
+
+        _fast_ssm_attn._vmlx_step_patched = True
+        ssm_mod.ssm_attn = _fast_ssm_attn
+        try:
+            nh_mod = importlib.import_module("mlx_lm.models.nemotron_h")
+            if getattr(nh_mod, "ssm_attn", None) is orig_ssm_attn:
+                nh_mod.ssm_attn = _fast_ssm_attn
+        except Exception:
+            pass
+        _mamba2_step_patched = True
+        logger.info("Patched Mamba-2 ssm_attn default chunk step 256 -> %d (L2/SLC segsum residency)", target_step)
+    except Exception:
+        pass
 
 
 def is_nemotron_h_moe(config: dict) -> bool:
@@ -94,6 +147,13 @@ def patch_nemotron_h_fp32_router() -> None:
         nemotron_h.MoEGate.__call__ = fp32_call
         _router_patched = True
         logger.info("Patched mlx_lm nemotron_h MoEGate: float32 router logits (HF reference)")
+        patch_mamba2_ssm_chunk_step()
+        try:
+            from vmlx_engine.models import nemotron_mamba_rollback
+
+            nemotron_mamba_rollback.apply()
+        except Exception:
+            pass
 
 
 def has_block_configs(config: dict) -> bool:

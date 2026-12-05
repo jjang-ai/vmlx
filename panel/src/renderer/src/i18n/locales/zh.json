@@ -158,7 +158,12 @@
       "copyFilePath": "复制文件路径",
       "copyConfig": "复制配置",
       "startServerHint": "启动模型服务器以启用配置按钮和手动设置说明"
-    }
+    },
+    "loading": "加载中",
+    "loadingCount": "正在加载 {n} 个...",
+    "onDemand": "按需加载",
+    "readyForAutoLoad": "{n} 个可自动加载",
+    "stopped": "已停止"
   },
   "endpoints": {
     "title": "端点",
@@ -536,7 +541,11 @@
       "braveGetKey": "获取免费 API 密钥 →",
       "reviewSaved": "请检查已保存的聊天设置",
       "modelDefaultWithValue": "{value}（模型默认值）",
-      "exactValueAria": "{label} 精确值"
+      "exactValueAria": "{label} 精确值",
+      "engineDefault": "（引擎默认）",
+      "modelDefault": "模型默认",
+      "override": "已覆盖",
+      "resetToModelDefault": "重置为模型默认值"
     },
     "input": {
       "dropOverlay": "拖放图像、视频、音频或文本文件以附加",
@@ -1684,14 +1693,17 @@
       "mtpMode": "MTP 模式",
       "mtpModeAdaptive": "自适应",
       "mtpModeAr": "AR（关闭）",
-      "mtpModeFixed": "固定 D{depth}（基准覆盖）"
+      "mtpModeFixed": "固定 D{depth}（基准覆盖）",
+      "speculative": "推测解码",
+      "draftModel": "草稿模型"
     },
     "context": {
       "startTimedOut": "会话启动超时",
       "startTimedOut5m": "会话启动在 5 分钟后超时",
       "createFailed": "创建会话失败",
       "createdNotFound": "会话已创建但未找到",
-      "sessionFailedToStart": "会话启动失败"
+      "sessionFailedToStart": "会话启动失败",
+      "startFailed": "会话启动失败"
     },
     "drawer": {
       "restartedToast": "已使用新设置重启。",

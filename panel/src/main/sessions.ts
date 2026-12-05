@@ -990,9 +990,17 @@ function pagedCacheCapacityLogLine(args: string[]): string | null {
   return `In-memory paged-cache capacity: ${blockSize} tokens/block x ${usableBlocks} usable blocks (${maxBlocks} configured; 1 reserved) = ${capacity} tokens. Token capacity is sized by the usable Max Cache Blocks; --cache-memory-mb/--cache-memory-percent set the Apple unified-memory ceiling that evicts free blocks (they bound RAM, not token capacity).\n`
 }
 
-function isZayaCacheStackMigrationTarget(modelPath?: string): boolean {
-  const lower = String(modelPath || '').toLowerCase()
-  return lower.includes('zaya1') || lower.includes('zaya')
+function isZayaCacheStackMigrationTarget(modelPath?: string, detectedFamily?: string): boolean {
+  const fam = normalizeDetectedFamilyName(detectedFamily)
+  if (fam) return fam === 'zaya' || fam === 'zaya1-vl'
+  if (!modelPath) return false
+  try {
+    const det = detectModelConfigFromDir(modelPath)
+    const df = normalizeDetectedFamilyName(det.family)
+    return df === 'zaya' || df === 'zaya1-vl'
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1118,8 +1126,6 @@ function applyLegacyCacheStackMigrations(config: Partial<ServerConfig>, modelPat
     return false
   }
 
-  const zayaCacheMigrationTarget = isZayaCacheStackMigrationTarget(modelPath || config.modelPath)
-  const isM3MigrateTarget = /minimax.?m3/i.test((modelPath || config.modelPath || "").toLowerCase())
   // v8 paged-default-ON: resolve the detected per-family paged capability so the
   // generic-family migration branch flips existing paged-OFF sessions to the new
   // detected default. Best-effort.
@@ -1132,6 +1138,8 @@ function applyLegacyCacheStackMigrations(config: Partial<ServerConfig>, modelPat
   } catch {
     /* detection best-effort; leave undefined -> paged-off in the generic branch */
   }
+  const zayaCacheMigrationTarget = isZayaCacheStackMigrationTarget(modelPath || config.modelPath)
+  const isM3MigrateTarget = migrationDetectedFamily === 'minimax_m3'
   const migrationEffectiveFamily = normalizeDetectedFamilyName(
     resolveEffectiveModelFamily(config.modelFamily, migrationDetectedFamily),
   )
@@ -1570,6 +1578,10 @@ export class SessionManager extends EventEmitter {
   private creationLock: Promise<void> = Promise.resolve()
   /** Serialize manual/UI starts while single-model mode is replacing another local engine. */
   private singleModelStartTransitionPending: Promise<void> = Promise.resolve()
+  private singleModelTransitionDepth = 0
+  private nonInteractiveTransitionDepth = 0
+  private activeSingleModelTargetId: string | null = null
+  private cachedDetectedForAdoption: DetectedProcess[] | null = null
   /** Timestamp of last successful health check per session (used to skip redundant per-message checks) */
   private lastHealthyAt = new Map<string, number>()
   /** Per-session ring buffer for log lines (capped at LOG_BUFFER_MAX_LINES) */
@@ -2122,10 +2134,10 @@ export class SessionManager extends EventEmitter {
    * Uses promise-chaining: each caller atomically chains onto the tail of
    * the previous operation. No TOCTOU window between await and set.
    */
-  private withSessionLock(sessionId: string, fn: () => Promise<void>): Promise<void> {
+  private withSessionLock<T = void>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.operationLocks.get(sessionId) ?? Promise.resolve()
     const next = prev.catch(() => {}).then(() => fn())
-    const tail = next.catch(() => {})
+    const tail = next.then(() => undefined, () => undefined)
     // Store the chain tail so the next caller awaits us
     this.operationLocks.set(sessionId, tail)
     // Clean up once our operation settles (avoids unbounded map growth)
@@ -2219,6 +2231,9 @@ export class SessionManager extends EventEmitter {
           nativeMtpDepthPolicy,
           nativeMtpDepth,
           nativeMtpDisabled,
+          dsparkMode: parsed.dsparkMode,
+          dfly2Verify: parsed.dfly2Verify,
+          fp8KvCache: parsed.fp8KvCache,
           standbyDepth
         })
       }
@@ -2235,6 +2250,9 @@ export class SessionManager extends EventEmitter {
     nativeMtpDepthPolicy?: 'fixed' | 'adaptive'
     nativeMtpDepth?: number
     nativeMtpDisabled?: boolean
+    dsparkMode?: 'auto' | 'on' | 'off'
+    dfly2Verify?: 'fast' | 'exact'
+    fp8KvCache?: 'auto' | 'on' | 'off'
   } | null {
     try {
       const parts = line.trim().split(/\s+/)
@@ -2281,8 +2299,25 @@ export class SessionManager extends EventEmitter {
       const depthMatch = cmdStart.match(/--native-mtp-depth\s+(\d+)/)
       const nativeMtpDepth = depthMatch ? parseInt(depthMatch[1]) : undefined
       const nativeMtpDisabled = /(^|\s)--disable-native-mtp(\s|$)/.test(cmdStart) || undefined
+      const dsparkMatch = cmdStart.match(/--dspark\s+(auto|on|off)/)
+      const dsparkMode = dsparkMatch?.[1] as 'auto' | 'on' | 'off' | undefined
+      const dfly2VerifyMatch = cmdStart.match(/--dfly2-verify\s+(fast|exact)/)
+      const dfly2Verify = dfly2VerifyMatch?.[1] as 'fast' | 'exact' | undefined
+      const fp8KvMatch = cmdStart.match(/--fp8-kv-cache\s+(auto|on|off)/)
+      const fp8KvCache = fp8KvMatch?.[1] as 'auto' | 'on' | 'off' | undefined
 
-      return { pid, port, modelPath, nativeMtpSamplingPolicy, nativeMtpDepthPolicy, nativeMtpDepth, nativeMtpDisabled }
+      return {
+        pid,
+        port,
+        modelPath,
+        nativeMtpSamplingPolicy,
+        nativeMtpDepthPolicy,
+        nativeMtpDepth,
+        nativeMtpDisabled,
+        dsparkMode,
+        dfly2Verify,
+        fp8KvCache,
+      }
     } catch (_) {
       return null
     }
@@ -2669,11 +2704,47 @@ export class SessionManager extends EventEmitter {
     return isImageSession
   }
 
+  /**
+   * Unified single-model transition mutex shared across manual UI starts,
+   * wakes, and API gateway single-model swaps so two local models can never
+   * unload/start concurrently.
+   */
+  async withSingleModelTransition<T>(
+    fn: () => Promise<T>,
+    options?: { nonInteractive?: boolean },
+  ): Promise<T> {
+    const nonInteractive = options?.nonInteractive === true
+    if (this.singleModelTransitionDepth > 0) {
+      if (nonInteractive) this.nonInteractiveTransitionDepth += 1
+      try {
+        return await fn()
+      } finally {
+        if (nonInteractive) this.nonInteractiveTransitionDepth -= 1
+      }
+    }
+    const previous = this.singleModelStartTransitionPending.catch(() => {})
+    let release: () => void = () => {}
+    const current = new Promise<void>(resolve => { release = resolve })
+    this.singleModelStartTransitionPending = previous.then(() => current)
+    await previous
+    this.singleModelTransitionDepth += 1
+    if (nonInteractive) this.nonInteractiveTransitionDepth += 1
+    try {
+      return await fn()
+    } finally {
+      if (nonInteractive) this.nonInteractiveTransitionDepth -= 1
+      this.singleModelTransitionDepth -= 1
+      release()
+    }
+  }
+
   async startSession(
     sessionId: string,
     options?: {
       restartGeneration?: number
       launchOrigin?: 'manual' | 'gateway'
+      skipPreflight?: boolean
+      skipSingleModelTransition?: boolean
     },
   ): Promise<void> {
     // Captured at request entry: if an explicit Stop advances the epoch while
@@ -2720,20 +2791,12 @@ export class SessionManager extends EventEmitter {
       if (isGatewaySettingEnabled(db.getSetting(GATEWAY_SINGLE_MODEL_MODE_KEY))) {
         // Validate before unloading the current model. Without this ordering a
         // stale/malformed target can strand the user with zero loaded models.
-        await this.preflightSessionStart(sessionId)
-        // Single-model mode is a RAM/process contract, not just a DB-state
-        // contract. A prior Electron crash, gateway restart, or stale session
-        // row can leave a healthy vmlx-engine alive while its DB row says
-        // stopped (or points at an old port). Stop those detected engines
-        // before launching the replacement, otherwise the UI can show one
-        // running model while two engines are resident.
-        await this.stopDetectedLocalEnginesForSingleModel(sessionId)
-        // Detection awaited above — an explicit Stop may have landed while it
-        // ran, and adoption below would mark this session running despite it.
-        assertNotSuperseded()
-        if (await this.adoptDetectedTargetProcessForStart(sessionId)) {
-          return
+        if (!options?.skipPreflight && !(this.singleModelTransitionDepth > 0 && options?.launchOrigin === 'gateway')) {
+          await this.preflightSessionStart(sessionId)
         }
+        // Stop DB-tracked active local sessions via stopSession() FIRST so
+        // they go through withSessionLock, killChildProcess, session:abortInference,
+        // and full monitor/bookkeeping cleanup rather than bypassing stopSession.
         const otherLocalSessions = db.getSessions().filter(other =>
           other.id !== sessionId &&
           other.type !== 'remote' &&
@@ -2747,6 +2810,18 @@ export class SessionManager extends EventEmitter {
           // one and silently violate the user-visible one-model RAM contract.
           await this.stopSession(other.id)
         }
+        // Single-model mode is a RAM/process contract, not just a DB-state
+        // contract. A prior Electron crash, gateway restart, or stale session
+        // row can leave a healthy vmlx-engine alive while its DB row says
+        // stopped (or points at an old port). Stop any remaining detected engines
+        // before launching the replacement.
+        await this.stopDetectedLocalEnginesForSingleModel(sessionId)
+        // Detection awaited above — an explicit Stop may have landed while it
+        // ran, and adoption below would mark this session running despite it.
+        assertNotSuperseded()
+        if (await this.adoptDetectedTargetProcessForStart(sessionId)) {
+          return
+        }
       }
 
       // Serialize start/stop operations per session to prevent races.
@@ -2756,8 +2831,18 @@ export class SessionManager extends EventEmitter {
       })
     }
 
-    if (!isGatewaySettingEnabled(db.getSetting(GATEWAY_SINGLE_MODEL_MODE_KEY))) {
-      await startLocalSession()
+    const nonInteractive = options?.launchOrigin === 'gateway'
+    if (
+      options?.skipSingleModelTransition ||
+      this.singleModelTransitionDepth > 0 ||
+      !isGatewaySettingEnabled(db.getSetting(GATEWAY_SINGLE_MODEL_MODE_KEY))
+    ) {
+      if (nonInteractive) this.nonInteractiveTransitionDepth += 1
+      try {
+        await startLocalSession()
+      } finally {
+        if (nonInteractive) this.nonInteractiveTransitionDepth -= 1
+      }
       return
     }
 
@@ -2768,10 +2853,15 @@ export class SessionManager extends EventEmitter {
     let release: () => void = () => {}
     const current = new Promise<void>(resolve => { release = resolve })
     this.singleModelStartTransitionPending = previous.then(() => current)
+
     await previous
+    this.singleModelTransitionDepth += 1
+    if (nonInteractive) this.nonInteractiveTransitionDepth += 1
     try {
       await startLocalSession()
     } finally {
+      if (nonInteractive) this.nonInteractiveTransitionDepth -= 1
+      this.singleModelTransitionDepth -= 1
       release()
     }
   }
@@ -2813,6 +2903,14 @@ export class SessionManager extends EventEmitter {
     return false
   }
 
+  /**
+   * Public cleanup helper for ApiGateway single-model enforcement when target is
+   * already running or in standby (so startSession will not run).
+   */
+  async stopUntrackedLocalEnginesForSingleModel(targetSessionId: string): Promise<void> {
+    await this.stopDetectedLocalEnginesForSingleModel(targetSessionId)
+  }
+
   private async stopDetectedLocalEnginesForSingleModel(targetSessionId: string): Promise<void> {
     const target = db.getSession(targetSessionId)
     if (!target || target.type === 'remote') return
@@ -2821,31 +2919,53 @@ export class SessionManager extends EventEmitter {
     const targetCanBeAdopted = canAdoptExistingLocalEngine(targetPath)
     const detected = await this.detect()
     const allSessions = db.getSessions()
+    const surviving: DetectedProcess[] = []
+    const prevTargetId = this.activeSingleModelTargetId
+    this.activeSingleModelTargetId = targetSessionId
 
-    for (const proc of detected) {
-      const livePath = normalizePath(proc.modelPath)
-      const isHealthyTarget =
-        targetCanBeAdopted &&
-        proc.healthy &&
-        livePath === targetPath &&
-        proc.port === target.port
-      if (isHealthyTarget) continue
+    try {
+      for (const proc of detected) {
+        const livePath = normalizePath(proc.modelPath)
+        const isHealthyTarget =
+          targetCanBeAdopted &&
+          proc.healthy &&
+          livePath === targetPath &&
+          proc.port === target.port
+        if (isHealthyTarget) {
+          surviving.push(proc)
+          continue
+        }
 
-      console.log(
-        `[SESSIONS] single-model mode: stopping detected engine pid=${proc.pid} ` +
-        `port=${proc.port} model=${livePath} before starting ${targetSessionId}`,
-      )
-      await this.terminateDetectedLocalEngine(proc, allSessions)
+        console.log(
+          `[SESSIONS] single-model mode: stopping detected engine pid=${proc.pid} ` +
+          `port=${proc.port} model=${livePath} before starting ${targetSessionId}`,
+        )
+        await this.terminateDetectedLocalEngine(proc, allSessions)
+      }
+      this.cachedDetectedForAdoption = surviving
+    } finally {
+      this.activeSingleModelTargetId = prevTargetId
     }
   }
 
-  private async terminateDetectedLocalEngine(proc: DetectedProcess, sessions = db.getSessions()): Promise<void> {
+  private async terminateDetectedLocalEngine(
+    proc: DetectedProcess,
+    sessions = db.getSessions(),
+  ): Promise<void> {
     const livePath = normalizePath(proc.modelPath)
     const owner = sessions.find(s =>
       s.type !== 'remote' &&
       (normalizePath(s.modelPath) === livePath || s.port === proc.port || s.pid === proc.pid)
     )
+    const interactive = this.nonInteractiveTransitionDepth === 0
     if (owner) {
+      // Abort any active in-app chat streams before SIGTERM so Uvicorn can
+      // flush SSD caches and shut down cleanly without hanging on open SSE.
+      this.emit('session:abortInference', {
+        sessionId: owner.id,
+        host: owner.host,
+        port: owner.port,
+      })
       markImageGenerationServerStopping(owner.id)
       try { await requestImageGenerationServerStop(owner.id) } catch (error) {
         this.pushLog(owner.id, `[WARNING] Image job cancel before Stop failed; terminating the server: ${error}`)
@@ -2853,15 +2973,31 @@ export class SessionManager extends EventEmitter {
     }
     if (owner) {
       this.intentionalStops.set(owner.id, (this.intentionalStops.get(owner.id) || 0) + 1)
-      this.lifecycleEpochs.set(owner.id, (this.lifecycleEpochs.get(owner.id) ?? 0) + 1)
+      // Do NOT advance the target's own lifecycleEpoch when cleaning up an
+      // unhealthy or non-adoptable predecessor of the session currently starting.
+      if (owner.id !== this.activeSingleModelTargetId) {
+        this.lifecycleEpochs.set(owner.id, (this.lifecycleEpochs.get(owner.id) ?? 0) + 1)
+      }
       const managed = this.processes.get(owner.id)
       if (managed) managed.intentionalStop = true
     }
     try {
-      await this.stopAdoptedProcess(proc.pid, proc.modelPath)
+      if (interactive) {
+        await this.stopAdoptedProcess(proc.pid, proc.modelPath)
+      } else {
+        await this.stopAdoptedProcess(proc.pid, proc.modelPath, { interactive: false })
+      }
 
       if (owner) {
         this.processes.delete(owner.id)
+        this.failCounts.delete(owner.id)
+        this.lastRequestAt.delete(owner.id)
+        this.externalWakes.delete(owner.id)
+        this.stopLoadResidentMonitor(owner.id)
+        this.stopWakeHealthPoller(owner.id)
+        this.lifecycleGenerations.delete(owner.id)
+        this.contractSessions.delete(owner.id)
+        this.lastLoadProgressEvents.delete(owner.id)
         db.updateSession(owner.id, {
           status: 'stopped',
           pid: undefined,
@@ -2880,6 +3016,8 @@ export class SessionManager extends EventEmitter {
   }
 
   private async adoptDetectedTargetProcessForStart(sessionId: string): Promise<boolean> {
+    const cached = this.cachedDetectedForAdoption
+    this.cachedDetectedForAdoption = null
     const session = db.getSession(sessionId)
     if (!session || session.type === 'remote') return false
 
@@ -2891,6 +3029,9 @@ export class SessionManager extends EventEmitter {
       )
       return false
     }
+    if (cached !== null && cached.length === 0) {
+      return false
+    }
     const detected = await this.detect()
     const proc = detected.find(p =>
       p.healthy &&
@@ -2899,17 +3040,42 @@ export class SessionManager extends EventEmitter {
     )
     if (!proc) return false
 
-    const status = proc.standbyDepth ? 'standby' : 'running'
+    // Never clobber an already-managed ChildProcess handle for the same live PID.
+    const existingManaged = this.processes.get(session.id)
+    if (existingManaged?.process?.pid !== proc.pid) {
+      this.processes.set(session.id, { process: null, adoptedPid: proc.pid })
+    }
+
+    if (proc.standbyDepth) {
+      const depth = proc.standbyDepth === 'soft' ? 'soft' : 'deep'
+      db.updateSession(session.id, {
+        status: 'standby',
+        pid: proc.pid,
+        port: proc.port,
+        modelPath: targetPath,
+        modelName: proc.modelName || session.modelName,
+        lastStartedAt: Date.now(),
+        standbyDepth: depth,
+      })
+      this.emit('session:standby', { sessionId: session.id, depth })
+      // Caller asked to START this session — wake the adopted standby process
+      // instead of misreporting standby as ready!
+      const wakeResult = await this.wakeSession(session.id)
+      if (!wakeResult.success) {
+        throw new Error(wakeResult.error || 'Failed to wake adopted standby session')
+      }
+      return true
+    }
+
     db.updateSession(session.id, {
-      status,
+      status: 'running',
       pid: proc.pid,
       port: proc.port,
       modelPath: targetPath,
       modelName: proc.modelName || session.modelName,
       lastStartedAt: Date.now(),
-      standbyDepth: proc.standbyDepth || null,
+      standbyDepth: null,
     })
-    this.processes.set(session.id, { process: null, adoptedPid: proc.pid })
     this.emitTerminalLoadProgress(session.id)
     this.emit('session:ready', { sessionId: session.id, port: proc.port, pid: proc.pid })
     return true
@@ -3705,8 +3871,8 @@ export class SessionManager extends EventEmitter {
       this.startLoadResidentMonitor(sessionId, proc.pid, modelFileBytes)
     }
 
-    // Wait for health endpoint — use session timeout (min 120s for large models)
-    const startupTimeoutMs = Math.max((config.timeout || 300) * 1000, 120000)
+    // Wait for health endpoint — honor resolvedEngineTimeoutSeconds (supports 0="No limit" & slow families)
+    const startupTimeoutMs = Math.max(resolvedEngineTimeoutSeconds(config) * 1000, 120000)
     try {
       await this.waitForReady(session.host, session.port, startupTimeoutMs, sessionId)
       // Ready means serving, not resident: the settle phase keeps the bar
@@ -3778,9 +3944,13 @@ export class SessionManager extends EventEmitter {
     throw new Error(`Cannot connect to remote endpoint ${url}: ${lastErr!.message}`)
   }
 
-  async stopSession(sessionId: string): Promise<void> {
+  async stopSession(
+    sessionId: string,
+    options?: { interactive?: boolean },
+  ): Promise<void> {
     const session = db.getSession(sessionId)
     if (!session) throw new Error(`Session ${sessionId} not found`)
+    const interactive = options?.interactive ?? (this.nonInteractiveTransitionDepth === 0)
 
     // Remote sessions just disconnect (no process to kill) — no lock needed
     if (session.type === 'remote') {
@@ -3790,6 +3960,14 @@ export class SessionManager extends EventEmitter {
       this.emit('session:stopped', { sessionId })
       return
     }
+
+    // Abort any in-app chat streams before SIGTERM so Uvicorn enters lifespan
+    // shutdown immediately and flushes SSD caches cleanly without hanging.
+    this.emit('session:abortInference', {
+      sessionId,
+      host: session.host,
+      port: session.port,
+    })
 
     // A global health probe may already be in flight when visible Stop
     // terminates the backend. Keep this fence until `stopped` is durable so
@@ -3820,18 +3998,34 @@ export class SessionManager extends EventEmitter {
       }
 
       if (managed?.process) {
-        await this.killChildProcess(managed.process, session.modelName || session.modelPath)
+        await this.killChildProcess(managed.process, session.modelName || session.modelPath, { interactive })
         this.processes.delete(sessionId)
       } else if (managed?.adoptedPid) {
-        await this.stopAdoptedProcess(managed.adoptedPid, session.modelName || session.modelPath)
+        const stoppedLive = await this.stopAdoptedProcess(
+          managed.adoptedPid,
+          session.modelName || session.modelPath,
+          { interactive },
+        )
         this.processes.delete(sessionId)
+        if (!stoppedLive) {
+          await this.terminateDetectedEngineForSession(session, { interactive })
+        }
       } else if (session.pid) {
-        // Fallback: kill by stored PID
-        await this.stopAdoptedProcess(session.pid, session.modelName || session.modelPath)
+        // Fallback: kill by stored PID; if the stored PID is stale/dead, fall
+        // through to ownership-scoped detection so a replacement engine on the
+        // session's port is still stopped cleanly.
+        const stoppedLive = await this.stopAdoptedProcess(
+          session.pid,
+          session.modelName || session.modelPath,
+          { interactive },
+        )
+        if (!stoppedLive) {
+          await this.terminateDetectedEngineForSession(session, { interactive })
+        }
       } else {
         // Ownership-scoped fallback. Never kill an unrelated app merely
         // because it happens to use this session's saved port.
-        await this.terminateDetectedEngineForSession(session)
+        await this.terminateDetectedEngineForSession(session, { interactive })
       }
 
       db.updateSession(sessionId, {
@@ -4195,8 +4389,16 @@ export class SessionManager extends EventEmitter {
           dsv4ActivationQat: false,
           defaultEnableThinking: undefined,
           ...(() => {
+            const mtpAdapter = (detected as any).nativeMtp?.adapter
             const adopted = adoptNativeMtpConfig(proc, detectedFamily, (detected as any).nativeMtp?.defaultMode)
-            return { nativeMtpMode: adopted.nativeMtpMode }
+            return {
+              ...(mtpAdapter === 'nemotron_lilicorr'
+                ? { lilicorrMode: adopted.nativeMtpMode }
+                : { nativeMtpMode: adopted.nativeMtpMode }),
+              ...(proc.dsparkMode === 'on' ? { useBundledDspark: true } : proc.dsparkMode === 'off' ? { useBundledDspark: false } : {}),
+              ...(proc.dfly2Verify === 'fast' ? { dfly2FastVerify: true } : proc.dfly2Verify === 'exact' ? { dfly2FastVerify: false } : {}),
+              ...(proc.fp8KvCache ? { fp8KvCache: proc.fp8KvCache } : {}),
+            }
           })(),
           enableAutoToolChoice: detected.enableAutoToolChoice
         }
@@ -4786,58 +4988,124 @@ export class SessionManager extends EventEmitter {
 
   /** Wake a session from any sleep state — reload model */
   async wakeSession(sessionId: string): Promise<{ success: boolean; error?: string }> {
-    const session = db.getSession(sessionId)
-    if (!session || session.status !== 'standby') {
+    const initial = db.getSession(sessionId)
+    if (!initial || initial.status !== 'standby') {
       return { success: false, error: 'Session not in standby' }
     }
-    if (session.type === 'remote') {
+    if (initial.type === 'remote') {
       return { success: false, error: 'Cannot wake remote sessions' }
     }
 
-    const standbyDepth = session.standbyDepth === 'soft' ? 'soft' : 'deep'
-    this.wakePending.add(sessionId)
-
-    // admin/wake performs the reload synchronously.  Publishing "loading"
-    // only after fetch() returned left the app visibly stuck at Deep Sleep for
-    // the entire 30-90 second reload and started the RSS progress monitor after
-    // there was nothing left to observe.  Enter loading before the request so
-    // message-triggered and button-triggered wakes share the real progress UI.
-    db.updateSession(sessionId, { status: 'loading', standbyDepth: null })
-    this.beginWakeProgress(session, '[Wake] Waking from sleep — reloading model...')
-    this.emit('session:starting', { sessionId })
-
-    const restoreStandby = (error: string) => {
-      this.wakePending.delete(sessionId)
-      this.stopLoadResidentMonitor(sessionId)
-      this.stopWakeHealthPoller(sessionId)
-      this.loadProgressState.delete(sessionId)
-      this.loadProgressMeta.delete(sessionId)
-      this.lastLoadProgressEvents.delete(sessionId)
-      db.updateSession(sessionId, { status: 'standby', standbyDepth })
-      this.emit('session:standby', { sessionId, depth: standbyDepth })
-      this.pushLog(sessionId, `[Wake] Reload failed — returned to ${standbyDepth} sleep: ${error}`)
-      return { success: false, error }
-    }
-
-    try {
-      const host = connectHost(session.host)
-      const headers = this._adminHeaders(session)
-      // 120s timeout — admin/wake does synchronous model load (JANG mmap ~9s, large models 30-60s)
-      const res = await fetch(`http://${host}:${session.port}/admin/wake`, {
-        method: 'POST',
-        headers,
-        signal: AbortSignal.timeout(120000)
-      })
-      if (res.ok) {
-        this.wakePending.delete(sessionId)
-        // The global monitor will pick up the 'loading' status and wait for /health
-        this.touchSession(sessionId)
-        return { success: true }
+    const runWake = async (): Promise<{ success: boolean; error?: string }> => {
+      if (isGatewaySettingEnabled(db.getSetting(GATEWAY_SINGLE_MODEL_MODE_KEY))) {
+        const otherLocalSessions = db.getSessions().filter(other =>
+          other.id !== sessionId &&
+          other.type !== 'remote' &&
+          ['running', 'loading', 'standby'].includes(other.status)
+        )
+        for (const other of otherLocalSessions) {
+          console.log(
+            `[SESSIONS] single-model mode: stopping session ${other.id} before waking ${sessionId}`
+          )
+          await this.stopSession(other.id)
+        }
+        await this.stopDetectedLocalEnginesForSingleModel(sessionId)
       }
-      return restoreStandby(`Server returned ${res.status}`)
-    } catch (e) {
-      return restoreStandby((e as Error).message)
+
+      return this.withSessionLock(sessionId, async () => {
+        const session = db.getSession(sessionId)
+        if (!session) {
+          return { success: false, error: 'Session not found' }
+        }
+        if (session.status === 'running') {
+          this.touchSession(sessionId)
+          return { success: true }
+        }
+        if (session.status !== 'standby') {
+          return { success: false, error: 'Session not in standby' }
+        }
+
+        const standbyDepth = session.standbyDepth === 'soft' ? 'soft' : 'deep'
+        this.wakePending.add(sessionId)
+
+        let cfg: Partial<ServerConfig> = {}
+        try { cfg = JSON.parse(session.config || '{}') } catch { }
+        const wakeTimeoutMs = Math.max(resolvedEngineTimeoutSeconds(cfg) * 1000, 120000)
+
+        // admin/wake performs the reload synchronously.  Publishing "loading"
+        // only after fetch() returned left the app visibly stuck at Deep Sleep for
+        // the entire 30-90 second reload and started the RSS progress monitor after
+        // there was nothing left to observe.  Enter loading before the request so
+        // message-triggered and button-triggered wakes share the real progress UI.
+        db.updateSession(sessionId, { status: 'loading', standbyDepth: null })
+        this.beginWakeProgress(session, '[Wake] Waking from sleep — reloading model...')
+        this.emit('session:starting', { sessionId })
+
+        const restoreStandby = (error: string) => {
+          this.wakePending.delete(sessionId)
+          this.stopLoadResidentMonitor(sessionId)
+          this.stopWakeHealthPoller(sessionId)
+          this.loadProgressState.delete(sessionId)
+          this.loadProgressMeta.delete(sessionId)
+          this.lastLoadProgressEvents.delete(sessionId)
+          db.updateSession(sessionId, { status: 'standby', standbyDepth })
+          this.emit('session:standby', { sessionId, depth: standbyDepth })
+          this.pushLog(sessionId, `[Wake] Reload failed — returned to ${standbyDepth} sleep: ${error}`)
+          return { success: false, error }
+        }
+
+        try {
+          const host = connectHost(session.host)
+          const headers = this._adminHeaders(session)
+          const res = await fetch(`http://${host}:${session.port}/admin/wake`, {
+            method: 'POST',
+            headers,
+            signal: AbortSignal.timeout(wakeTimeoutMs)
+          })
+          if (res.ok) {
+            this.wakePending.delete(sessionId)
+            // Verify /health readiness directly instead of waiting up to 5-7s
+            // for the periodic global monitor to flip status from 'loading' to 'running'.
+            try {
+              const healthRes = await fetch(`http://${host}:${session.port}/health`, {
+                signal: AbortSignal.timeout(5000),
+              })
+              if (healthRes.ok) {
+                const healthData = await healthRes.json() as { status?: string }
+                if (healthData?.status === 'healthy') {
+                  this.stopWakeHealthPoller(sessionId)
+                  this.emitTerminalLoadProgress(sessionId)
+                  db.updateSession(sessionId, { status: 'running', standbyDepth: null })
+                  this.touchSession(sessionId)
+                  const readyPid = session.pid
+                  this.emit('session:ready', {
+                    sessionId,
+                    port: session.port,
+                    ...(readyPid ? { pid: readyPid } : {}),
+                  })
+                  return { success: true }
+                }
+              }
+            } catch {
+              // Fall back to the global health monitor if /health is still settling.
+            }
+            this.touchSession(sessionId)
+            return { success: true }
+          }
+          return restoreStandby(`Server returned ${res.status}`)
+        } catch (e) {
+          return restoreStandby((e as Error).message)
+        }
+      })
     }
+
+    if (
+      this.singleModelTransitionDepth > 0 ||
+      !isGatewaySettingEnabled(db.getSetting(GATEWAY_SINGLE_MODEL_MODE_KEY))
+    ) {
+      return runWake()
+    }
+    return this.withSingleModelTransition(() => runWake())
   }
 
   /** Check idle sessions and trigger sleep transitions (called from monitor) */
@@ -5249,16 +5517,17 @@ export class SessionManager extends EventEmitter {
       detected.isMultimodal === true &&
       !userForceTextOnly &&
       !detected.forceTextOnly
-    // M3 media uses the text runtime, but an explicit Force Off must still
-    // emit --text-only so native admission and capability reporting agree.
+    // M3 & Hy4-flash media use the text runtime (native VL preprocessing), so
+    // they must NOT pass --is-mllm; explicit Force Off still emits --text-only.
     const m3VlRoute = !!detected.m3VlRoute && !userForceTextOnly && !detected.forceTextOnly
-    const isVLM = dsv4Active || effectiveSmelt || detected.forceTextOnly || userForceTextOnly || m3VlRoute || omniBackendActive ? false
+    const hy4VlRoute = detectedFamily === 'hy4-flash' && !userForceTextOnly && !detected.forceTextOnly
+    const isVLM = dsv4Active || effectiveSmelt || detected.forceTextOnly || userForceTextOnly || m3VlRoute || hy4VlRoute || omniBackendActive ? false
       : detected.isMultimodal ? true
         : config.isMultimodal === true ? true
           : false
     if (isVLM) {
       args.push('--is-mllm')
-    } else if (!dsv4Active && !effectiveSmelt && !m3VlRoute && !omniBackendActive && (detected.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected.forceTextOnly)) {
+    } else if (!dsv4Active && !effectiveSmelt && !m3VlRoute && !hy4VlRoute && !omniBackendActive && (detected.isMultimodal || detectedFamily === 'lyber-hy4') && (userForceTextOnly || detected.forceTextOnly)) {
       // Model autodetects as VL but must run TEXT-ONLY (user Force-Off, or a family
       // whose VL runtime path isn't wired). Omitting --is-mllm is NOT enough — the
       // engine re-autodetects VL from config.json. --text-only forces is_mllm_model->False.
@@ -5470,6 +5739,7 @@ export class SessionManager extends EventEmitter {
       fp8KvActive,
       lagunaMixedSwaTurboQuantActive,
       hybridCacheActive,
+      exactTypedCacheActive: detectedFamily === 'openpangu_v2' || detectedFamily === 'ernie5_5' || detectedFamily === 'hy4-flash',
     })
     args.push(...buildFp8KvCacheLaunchArgs({
       mode: (config as any).fp8KvCache,
@@ -5545,7 +5815,7 @@ export class SessionManager extends EventEmitter {
     const loopedNanbeige = detected.family === 'nanbeige' || detected.architectureHints?.cacheSchema === 'looped_kv_v1'
     const compatibleExternalSpeculative = !!externalSpeculativeModel && (
       dflash2Speculative
-        ? !dsv4Active && isVLM
+        ? !dsv4Active
         : !dsv4Active && !isVLM && !cacheStackActive && !loopedNanbeige
     )
     if (externalSpeculativeModel && !compatibleExternalSpeculative) {
@@ -5857,7 +6127,10 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  private async terminateDetectedEngineForSession(session: Session): Promise<boolean> {
+  private async terminateDetectedEngineForSession(
+    session: Session,
+    options: { interactive?: boolean } = {},
+  ): Promise<boolean> {
     const targetPath = normalizePath(session.modelPath)
     const detected = await this.detect()
     const proc = detected.find(candidate =>
@@ -5865,7 +6138,13 @@ export class SessionManager extends EventEmitter {
       normalizePath(candidate.modelPath) === targetPath
     )
     if (!proc) return false
-    await this.terminateDetectedLocalEngine(proc)
+    const bump = options.interactive === false
+    if (bump) this.nonInteractiveTransitionDepth += 1
+    try {
+      await this.terminateDetectedLocalEngine(proc, db.getSessions())
+    } finally {
+      if (bump) this.nonInteractiveTransitionDepth -= 1
+    }
     return true
   }
 
@@ -5899,7 +6178,11 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  private async stopAdoptedProcess(pid: number, label: string): Promise<void> {
+  private async stopAdoptedProcess(
+    pid: number,
+    label: string,
+    options: { interactive?: boolean } = {},
+  ): Promise<boolean> {
     // Pin the process start time: a PID reused during a long wait is not ours.
     const identity = (): string | null | undefined => {
       try {
@@ -5915,7 +6198,7 @@ export class SessionManager extends EventEmitter {
       }
     }
     const started = identity()
-    if (started === null) return
+    if (started === null) return false
     if (started === undefined) throw new Error(`Cannot verify server process ${pid} before stopping it`)
     const isAlive = () => {
       const current = identity()
@@ -5924,27 +6207,40 @@ export class SessionManager extends EventEmitter {
     const signalOwned = (signal: NodeJS.Signals) => {
       if (identity() === started) this.killPid(pid, signal)
     }
+    const interactive = options.interactive !== false
     await stopProcessGracefully({
       isAlive,
       terminate: () => signalOwned('SIGTERM'),
       forceKill: () => signalOwned('SIGKILL'),
-      onSlow: signal => this.confirmSlowStop(label, signal),
+      graceMs: interactive ? undefined : 30_000,
+      onSlow: interactive
+        ? (signal => this.confirmSlowStop(label, signal))
+        : (async () => 'force'),
       pollMs: 250,
     })
+    return true
   }
 
-  private async killChildProcess(proc: ChildProcess, label = 'vMLX'): Promise<void> {
+  private async killChildProcess(
+    proc: ChildProcess,
+    label = 'vMLX',
+    options: { interactive?: boolean } = {},
+  ): Promise<void> {
     const alive = () => proc.exitCode == null && proc.signalCode == null
     const send = (signal: NodeJS.Signals) => {
       if (!alive()) return
       if (proc.pid) { try { process.kill(-proc.pid, signal); return } catch { } }
       try { proc.kill(signal) } catch { }
     }
+    const interactive = options.interactive !== false
     await stopProcessGracefully({
       isAlive: alive,
       terminate: () => send('SIGTERM'),
       forceKill: () => send('SIGKILL'),
-      onSlow: signal => this.confirmSlowStop(label, signal),
+      graceMs: interactive ? undefined : 30_000,
+      onSlow: interactive
+        ? (signal => this.confirmSlowStop(label, signal))
+        : (async () => 'force'),
     })
   }
 

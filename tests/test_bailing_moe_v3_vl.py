@@ -441,3 +441,133 @@ def test_terminal_wait_ssd_generation_end_cache_reuse_and_restart_persistence(tm
         assert diff < 1e-5
     ssm_ds2.shutdown(timeout=5.0)
     bds2.shutdown()
+
+
+def test_terminal_wait_ssd_generation_end_qsa_sparse_cache(tmp_path):
+    """Verify MiniMaxM3SparseCache (Qwen4 QSA / MiniMax-M3) is captured by
+    _prepare_terminal_wait_generation_end_payload with exact keys/values/idx_keys
+    slicing, zero RAM retention, and full SSD round-trip across restart."""
+    import types
+    from mlx_lm.models.cache import ArraysCache
+    from vmlx_engine.mllm_scheduler import MLLMScheduler
+    from vmlx_engine.models.minimax_m3.cache import MiniMaxM3SparseCache
+    from vmlx_engine.paged_cache import PagedCacheManager
+    from vmlx_engine.prefix_cache import BlockAwarePrefixCache
+    from vmlx_engine.block_disk_store import BlockDiskStore
+    from vmlx_engine.utils.ssm_companion_cache import SSMCompanionCache
+    from vmlx_engine.utils.ssm_companion_disk_store import SSMCompanionDiskStore
+
+    pos = 78
+    prompt_tokens = [(i % 200) + 1 for i in range(45)]
+    assistant_tokens = [((i + 77) % 200) + 1 for i in range(33)]
+    full_turn1 = prompt_tokens + assistant_tokens
+
+    # Layer 0: hybrid SSM ArraysCache; Layer 1: QSA MiniMaxM3SparseCache with over-allocated capacity (256 > 78)
+    ssm_layer = ArraysCache(size=2)
+    ssm_layer.cache = [
+        mx.ones((1, 4, 8), dtype=mx.float16),
+        mx.arange(16, dtype=mx.float32).reshape(1, 2, 2, 4),
+    ]
+    qsa_layer = MiniMaxM3SparseCache()
+    k = mx.arange(1 * 2 * pos * 16, dtype=mx.float16).reshape(1, 2, pos, 16)
+    v = (mx.arange(1 * 2 * pos * 16, dtype=mx.float16) + 1).reshape(1, 2, pos, 16)
+    idx_k = mx.arange(1 * 1 * pos * 8, dtype=mx.float16).reshape(1, 1, pos, 8)
+    qsa_layer.update_and_fetch(k, v)
+    qsa_layer.update_index(idx_k)
+    qsa_layer.derived["ephemeral"] = mx.zeros((1, 4), dtype=mx.float16)
+    assert qsa_layer.offset == pos
+    assert qsa_layer._idx_offset == pos
+    assert int(qsa_layer._keys.shape[2]) >= 256
+    live_cache = [ssm_layer, qsa_layer]
+
+    ssd_dir = tmp_path / "qsa_ssd"
+    ssd_dir.mkdir(parents=True, exist_ok=True)
+    model_id = str(tmp_path / "mini_qsa_model")
+    dummy_lm = types.SimpleNamespace(
+        args=types.SimpleNamespace(num_key_value_heads=2),
+        layers=[types.SimpleNamespace(), types.SimpleNamespace()],
+    )
+    dummy_model = types.SimpleNamespace(language_model=dummy_lm)
+
+    def _build_sched():
+        bds = BlockDiskStore(cache_dir=str(ssd_dir / "blocks"), max_size_gb=1.0, model_id=model_id)
+        pcm = PagedCacheManager(block_size=64, max_blocks=128, disk_store=bds, disk_only=True)
+        bac = BlockAwarePrefixCache(dummy_lm, pcm, model_path=model_id)
+        ssm_ds = SSMCompanionDiskStore(directory=ssd_dir / "ssm", budget_bytes=1024**3)
+        ssm_cache = SSMCompanionCache(max_entries=0, max_bytes=0, model_key=model_id, disk_store=ssm_ds)
+        sched = MLLMScheduler.__new__(MLLMScheduler)
+        sched.block_aware_cache = bac
+        sched.paged_cache_manager = pcm
+        sched._is_hybrid = True
+        sched._uses_zaya_cache = False
+        sched._mixed_attention_cache_model = False
+        sched._kv_cache_bits = 0
+        sched.model = dummy_model
+        sched.batch_generator = types.SimpleNamespace(
+            _hybrid_kv_positions=[1],
+            _ssm_state_cache=ssm_cache,
+        )
+        return sched, bac, pcm, bds, ssm_cache, ssm_ds
+
+    sched1, bac1, pcm1, bds1, ssm1, ssm_ds1 = _build_sched()
+    req1 = types.SimpleNamespace(
+        _bypass_prefix_cache=False,
+        _string_stop_truncated=False,
+        _generation_end_cache=lambda: live_cache,
+        _generation_end_tokens=list(full_turn1),
+        _last_block_aligned_ssm=None,
+        _cache_extra_keys=None,
+    )
+    payload = sched1._prepare_terminal_wait_generation_end_payload(
+        "req-qsa-1",
+        req1,
+        truncated_len=len(prompt_tokens) - 1,
+        media_context=False,
+        media_cache_allowed=False,
+        uses_zaya_cache=False,
+        uses_mixed_attention_cache=False,
+    )
+    assert payload is not None
+    assert payload["pos"] == pos
+    qsa_view = payload["gen_views"][1]
+    assert type(qsa_view).__name__ == "MiniMaxM3SparseCache"
+    assert qsa_view.offset == pos
+    assert qsa_view._idx_offset == pos
+    assert qsa_view.derived == {}
+    assert qsa_view._lane_excl == [False, False, False]
+    assert qsa_layer._lane_excl == [False, False, False]
+    assert int(qsa_view._keys.shape[2]) == pos
+    assert int(qsa_view._idx_keys.shape[2]) == pos
+
+    sched1._publish_terminal_wait_generation_end_payload("req-qsa-1", req1, payload)
+    ssm_ds1.wait_for_pending(timeout=5.0)
+    assert len(ssm1._store) == 0
+    for blk in pcm1.allocated_blocks.values():
+        if not blk.is_null:
+            assert blk.ref_count == 0
+            assert blk.cache_data is None
+    ssm_ds1.shutdown(timeout=5.0)
+    bds1.shutdown()
+
+    # Fresh scheduler after restart restores all 78 tokens including idx_keys from SSD!
+    sched2, bac2, pcm2, bds2, ssm2, ssm_ds2 = _build_sched()
+    tool_resp = [((i + 150) % 200) + 1 for i in range(40)]
+    turn2_tokens = full_turn1 + tool_resp
+    bt2, rem2 = bac2.fetch_cache("req-qsa-2", turn2_tokens)
+    assert bt2 is not None
+    assert bt2.num_tokens == pos
+    assert rem2 == tool_resp
+    reconstructed = bac2.reconstruct_cache(bt2)
+    assert reconstructed is not None and len(reconstructed) == 1
+    assert type(reconstructed[0]).__name__ == "MiniMaxM3SparseCache"
+    rk, rv, ridx = reconstructed[0].state
+    mx.eval(rk, rv, ridx)
+    assert float(mx.max(mx.abs(rk - k)).item()) == 0.0
+    assert float(mx.max(mx.abs(rv - v)).item()) == 0.0
+    assert ridx is not None
+    assert float(mx.max(mx.abs(ridx - idx_k)).item()) == 0.0
+    ssm_hit = ssm2.fetch(turn2_tokens, pos)
+    assert ssm_hit is not None and ssm_hit[1] is True
+    bac2.release_cache("req-qsa-2")
+    ssm_ds2.shutdown(timeout=5.0)
+    bds2.shutdown()

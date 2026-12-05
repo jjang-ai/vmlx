@@ -47,15 +47,11 @@ _SOURCE = r"""
 
 @lru_cache(maxsize=1)
 def _compatible_runtime() -> bool:
-    # A public sum API does not promise its reduction tree. Other MLX/GPU
-    # versions remain on the existing path until separately qualified.
     try:
         version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
         device = mx.device_info().get("device_name", "")
-        return (
-            (version == "0.32.2" and "Apple M5" in device)
-            or (version in ("0.32.3", "0.32.5.dev20261101+360078a8") and device == "Apple M5 Max")
-        )
+        return parts >= (0, 32, 2) and mx.metal.is_available() and ("Apple M" in device)
     except (importlib.metadata.PackageNotFoundError, RuntimeError):
         return False
 
@@ -84,7 +80,7 @@ def glm5_pairwise_sum(left, right, gates, *, enabled: bool):
     if not enabled or _FAILED:
         return None
     if (
-        left.ndim != 4
+        left.ndim not in (4, 5)
         or left.shape != right.shape
         or left.shape != gates.shape
         or tuple(left.shape[-2:]) != (64, 128)
@@ -95,7 +91,10 @@ def glm5_pairwise_sum(left, right, gates, *, enabled: bool):
         or not _compatible_runtime()
     ):
         return None
-    rows = int(left.shape[0]) * int(left.shape[1]) * 64 * 64
+    outer = 1
+    for dim in left.shape[:-2]:
+        outer *= int(dim)
+    rows = outer * 64 * 64
     # Metal's thread-position component is uint32 even though offsets use
     # size_t. Do not permit its flattened dispatch to wrap.
     if rows * 32 >= 2**32:

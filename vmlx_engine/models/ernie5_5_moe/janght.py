@@ -361,9 +361,9 @@ class ErnieSwitchGLU(nn.Module):
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
         routes = idx_2d.reshape(-1)
-        use_sorted = (routes.size >= self.SORT_THRESHOLD) and (
-            (not self._gu_is_jt or nax_prefill()) and (not self._dn_is_jt or nax_prefill())
-        )
+        # Both NAX (M5) and Metal 3 Steel (M1-M4 via gather_qmm_sorted_jt) support sorted prefill;
+        # keep small decode/verify windows (T <= 32) on the parallel gather decode kernels.
+        use_sorted = T > 32 and routes.size >= self.SORT_THRESHOLD
 
         x2 = x.reshape(T, K_in)
         if use_sorted:
@@ -379,11 +379,25 @@ class ErnieSwitchGLU(nn.Module):
         slot_fastest = T > 1
         act_caps = (self.beta, self.linear_beta)
 
-        # --- Gate + Up + SiTU (FUSED E4M3+ROT + 1-PASS JANGT/JANGH!) ---
+        # --- Gate + Up + SiTU (FUSED E4M3 + JANGT v4 fast_decode / JANGH!) ---
+        from vmlx_engine.jangt import fast_decode as _FD
+
+        _use_jt_fast = os.environ.get("VMLX_JANGT_FAST", "1").strip().lower() not in {"0", "false", "off", "no"}
         if self._gu_is_jt:
             U = self._jt_gu_bundle
             assert U is not None
-            if self._jt_gu_fused_ok and self._jt_gu_layer_su is not None:
+            if (
+                _use_jt_fast
+                and self._jt_gu_fused_ok
+                and self._jt_gu_layer_su is not None
+                and _FD.supported_gate_up(U, K_in, int(U["gate"]["scale"].shape[1]))
+            ):
+                x_q = round_e4m3_per128(x2)
+                U_fast = {**U, "su_gu": self._jt_gu_layer_su}
+                mid = _FD.routed_gate_up(
+                    x_q, idx_2d, U_fast, 0.0, "inkling", act_caps
+                ).astype(dtype)
+            elif self._jt_gu_fused_ok and self._jt_gu_layer_su is not None:
                 x_q, xr = round_e4m3_and_rot128(x2, self._jt_gu_layer_su)
                 mid = jt_kernels.gather_gate_up_swiglu_v3(
                     xr, x_q, idx_2d, U, out_dtype=dtype,
@@ -413,13 +427,25 @@ class ErnieSwitchGLU(nn.Module):
                 rotate=False, slot_fastest=slot_fastest, act="inkling", alpha=act_caps,
             ).astype(dtype)
 
-        # --- Weighted Down Combine (FUSED E4M3+ROT + WEIGHTED DOWN!) ---
+        # --- Weighted Down Combine (FUSED E4M3 + JANGT v4 down4c / JANGH!) ---
         if self._dn_is_jt:
             Ud = self._jt_dn_bundle
             assert Ud is not None
+            H_mid = int(mid.shape[1])
+            D_out = int(self.down_proj.output_dims)
+            if (
+                _use_jt_fast
+                and H_mid % 128 == 0
+                and (H_mid + 511) // 512 <= 64
+                and D_out % (_FD.DN_CFG["NOG"] * _FD.DN_CFG["O"]) == 0
+            ):
+                mid_q = round_e4m3_per128(mid)
+                Ud_fast = {**Ud, "sv_dn": self._jt_dn_signs}
+                out = _FD.routed_down(mid_q, idx_2d, rw_2d, Ud_fast)
+                return out.astype(dtype).reshape(*lead, D_out)
             mid_q, hr = round_e4m3_and_rot128(mid, self._jt_dn_signs, routes)
             out = jt_kernels.gather_down_weighted_v3(hr, mid_q, idx_2d, rw_2d, Ud, slot_fastest=False)
-            return out.astype(dtype).reshape(*lead, self.down_proj.output_dims)
+            return out.astype(dtype).reshape(*lead, D_out)
         else:
             dp = self.down_proj
             din = round_e4m3_and_h32(mid, mx.float32) if dp.rotated else round_e4m3_per128(mid)

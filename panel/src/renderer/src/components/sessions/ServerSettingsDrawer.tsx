@@ -68,6 +68,10 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
   const [detectedMaxContext, setDetectedMaxContext] = useState<number | undefined>()
   const [detectedNativeMtp, setDetectedNativeMtp] = useState<any>(undefined)
   const [singleModelMode, setSingleModelMode] = useState(false)
+  const [singleModelReady, setSingleModelReady] = useState(false)
+  const [singleModelPending, setSingleModelPending] = useState(false)
+  const singleModelMounted = useRef(true)
+  const singleModelRevision = useRef(0)
   const restartingRef = useRef(false)
   const sessionIdRef = useRef(session.id)
   const resetRequestRef = useRef(0)
@@ -179,16 +183,27 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
   }, [session.id, session.config, session.pendingConfig, session.host, session.port, session.modelPath])
 
   useEffect(() => {
-    window.api.gateway?.getStatus?.()
-      .then((status: any) => setSingleModelMode(!!status?.singleModelMode))
-      .catch(() => {})
-  }, [])
-
-  useEffect(() => {
+    singleModelMounted.current = true
     const unsubscribe = window.api.gateway?.onSingleModelModeChanged?.((data: { singleModelMode: boolean }) => {
+      singleModelRevision.current += 1
       setSingleModelMode(!!data?.singleModelMode)
+      setSingleModelReady(true)
     })
-    return () => { unsubscribe?.() }
+    const requestedRevision = singleModelRevision.current
+    window.api.gateway?.getStatus?.()
+      .then((status: any) => {
+        if (singleModelMounted.current && singleModelRevision.current === requestedRevision) {
+          setSingleModelMode(!!status?.singleModelMode)
+          setSingleModelReady(true)
+        }
+      })
+      .catch(() => {
+        if (singleModelMounted.current) setSingleModelReady(true)
+      })
+    return () => {
+      singleModelMounted.current = false
+      unsubscribe?.()
+    }
   }, [])
 
   // Listen for restart completion
@@ -290,6 +305,7 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
         if (!resetStillCurrent()) return
         if (detected && detected.family !== 'unknown') {
           base.nativeMtpMode = resolveNativeMtpStartupMode(detected.family, undefined, detected.nativeMtp?.defaultMode)
+          base.lilicorrMode = undefined
           base.enableAutoToolChoice = undefined
           if (detected.family === 'deepseek-v4') {
             base.dsv4PrefixCache = true
@@ -368,16 +384,29 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
   }
 
   const handleGatewaySingleModelModeToggle = async () => {
+    if (!singleModelReady || singleModelPending) return
     const next = !singleModelMode
+    setSingleModelPending(true)
     setSingleModelMode(next)
+    const requestedRevision = singleModelRevision.current
     try {
       const status = await window.api.gateway?.setSingleModelMode?.(next)
-      if (typeof status?.singleModelMode === 'boolean') {
+      if (
+        singleModelMounted.current &&
+        singleModelRevision.current === requestedRevision &&
+        typeof status?.singleModelMode === 'boolean'
+      ) {
         setSingleModelMode(status.singleModelMode)
       }
     } catch (e) {
-      setSingleModelMode(!next)
-      setMessage({ type: 'error', text: (e as Error).message })
+      if (singleModelMounted.current) {
+        if (singleModelRevision.current === requestedRevision) {
+          setSingleModelMode(!next)
+        }
+        setMessage({ type: 'error', text: (e as Error).message })
+      }
+    } finally {
+      if (singleModelMounted.current) setSingleModelPending(false)
     }
   }
 
@@ -436,9 +465,11 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
               <button
                 data-vmlx-control="gateway-single-model-mode"
                 aria-pressed={singleModelMode}
+                aria-busy={singleModelPending || !singleModelReady}
+                disabled={singleModelPending || !singleModelReady}
                 onClick={handleGatewaySingleModelModeToggle}
                 aria-label={t('main.tray.singleModelMode')}
-                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors flex-shrink-0 ${singleModelMode ? 'bg-primary' : 'bg-muted'}`}
+                className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors flex-shrink-0 disabled:opacity-50 ${singleModelMode ? 'bg-primary' : 'bg-muted'}`}
               >
                 <span
                   className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${singleModelMode ? 'translate-x-[18px]' : 'translate-x-0.5'}`}

@@ -208,11 +208,15 @@ def test_default_policy_selects_dispatch_without_claiming_gpu_execution(monkeypa
 @pytest.mark.parametrize("version,device,expected", [
     ("0.32.2", "Apple M5 Max", True),
     ("0.32.3", "Apple M5 Max", True),
+    ("0.32.4", "Apple M5 Max", True),
+    ("0.32.4", "Apple M5 Ultra", True),
     ("0.32.5.dev20261101+360078a8", "Apple M5 Max", True),
-    ("0.32.5.dev20261101+360078a8", "Apple M5 Ultra", False),
+    ("0.32.5.dev20261101+360078a8", "Apple M5 Ultra", True),
+    ("0.33.1.dev20261201+ef8d893c", "Apple M5 Max", True),
     ("0.32.1", "Apple M5 Max", False),
-    ("0.32.4", "Apple M5 Max", False),
-    ("0.32.3", "Apple M4 Max", False),
+    ("0.33.0", "Apple M5 Max", True),
+    ("0.32.3", "Apple M4 Max", True),
+    ("0.32.3", "NVIDIA RTX", False),
 ])
 def test_qualified_runtime_versions_only(monkeypatch, version, device, expected):
     monkeypatch.setattr(hc.importlib.metadata, "version", lambda name: version)

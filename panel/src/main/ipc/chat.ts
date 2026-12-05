@@ -2870,16 +2870,36 @@ export function registerChatHandlers(
         // tokens). Flushed at every iteration boundary and before finalize, so
         // ordinary prose that merely ends in "<" is never lost.
         let toolTagHoldback = "";
+        let clientSideStripLeadingContentWs = false;
 
         const normalizeThinkingMarkers = (content: string) =>
           content
+            .replace(/<thinking>/g, "<think>")
+            .replace(/<\/thinking>/g, "</think>")
             .replace(/<mm:think>/g, "<think>")
             .replace(/<\/mm:think>/g, "</think>")
+            .replace(/<ernie:think>/g, "<think>")
+            .replace(/<\/ernie:think>/g, "</think>")
+            .replace(/<think:opensource>/g, "<think>")
+            .replace(/<\/think:opensource>/g, "</think>")
             .replace(/\[THINK\]/g, "<think>")
             .replace(/\[\/THINK\]/g, "</think>");
 
         const thinkMarkerHoldbackLength = (content: string) => {
-          const markers = ["<think>", "</think>"];
+          const markers = [
+            "<think>",
+            "</think>",
+            "<thinking>",
+            "</thinking>",
+            "<mm:think>",
+            "</mm:think>",
+            "<ernie:think>",
+            "</ernie:think>",
+            "<think:opensource>",
+            "</think:opensource>",
+            "[THINK]",
+            "[/THINK]",
+          ];
           let hold = 0;
           for (const marker of markers) {
             const max = Math.min(marker.length - 1, content.length);
@@ -2940,13 +2960,13 @@ export function registerChatHandlers(
           // Harmony <|start|><|channel|><|message|> protocol. Without this guard, these
           // regexes would strip legitimate prose like "assistant analysis" from all models.
           if (isHarmonyModel) {
-            delta = delta.replace(/<\/?(?:assistant|analysis|final)+/gi, "");
+            delta = delta.replace(/<\/?(?:assistant|analysis|final)+\b/gi, "");
             delta = delta.replace(
-              /(?:assistant\s*){1,3}(?:analysis|final)/gi,
+              /\b(?:assistant\s*){1,3}(?:analysis|final)\b/gi,
               "",
             );
             delta = delta.replace(
-              /(?:analysis|final)\s*(?:assistant\s*){1,3}/gi,
+              /\b(?:analysis|final)\s*(?:assistant\s*){1,3}\b/gi,
               "",
             );
             if (!delta) return;
@@ -3054,7 +3074,9 @@ export function registerChatHandlers(
           if (!isReasoningDelta && suppressVisibleToolDelta) return;
 
           const displayContent = isReasoningDelta
-            ? currentReasoningContent()
+            ? currentReasoningContent().trim()
+              ? currentReasoningContent()
+              : null
             : visibleToolStreamContent(allGeneratedContent, fullContent);
           // Keep token/TPS accounting above, but do not publish whitespace that
           // a tool-only pass will discard. Preserve meaningful leading whitespace
@@ -3633,6 +3655,9 @@ export function registerChatHandlers(
                         const reasoningPart = content.slice(0, endIdx);
                         content = content.slice(endIdx + 8); // 8 = '</think>'.length
                         clientSideThinkParsing = false;
+                        if (!fullContent.trim()) {
+                          clientSideStripLeadingContentWs = true;
+                        }
                         if (reasoningPart) emitWithCount(reasoningPart, true);
                       } else {
                         emitWithCount(content, true);
@@ -3641,18 +3666,33 @@ export function registerChatHandlers(
                     } else {
                       const startIdx = content.indexOf("<think>");
                       if (startIdx >= 0) {
-                        const preContent = content.slice(0, startIdx);
+                        let preContent = content.slice(0, startIdx);
                         content = content.slice(startIdx + 7); // 7 = '<think>'.length
+                        if (clientSideStripLeadingContentWs && !fullContent.trim()) {
+                          preContent = preContent.replace(/^\s+/, "");
+                          if (preContent) clientSideStripLeadingContentWs = false;
+                        }
                         if (preContent) emitWithCount(preContent, false);
                         clientSideThinkParsing = true;
                       } else {
-                        emitWithCount(content, false);
+                        let visContent = content;
                         content = "";
+                        if (clientSideStripLeadingContentWs && !fullContent.trim()) {
+                          visContent = visContent.replace(/^\s+/, "");
+                          if (visContent) clientSideStripLeadingContentWs = false;
+                        }
+                        if (visContent) emitWithCount(visContent, false);
                       }
                     }
                   }
                 } else {
-                  emitDelta(choice.content, false, !!reasoning);
+                  const pendingHoldback = clientSideThinkHoldback;
+                  clientSideThinkHoldback = "";
+                  emitDelta(
+                    pendingHoldback + (choice.content as string),
+                    false,
+                    !!reasoning,
+                  );
                 }
               }
 
@@ -3805,7 +3845,24 @@ export function registerChatHandlers(
         // tag is ordinary prose (an answer ending in "<" holds back one char),
         // so it must be emitted, not dropped - and it has to reach the renderer
         // as well as fullContent or the live view and the saved record diverge.
+        const flushClientSideThinkHoldback = () => {
+          if (!clientSideThinkHoldback) return;
+          const pending = clientSideThinkHoldback;
+          clientSideThinkHoldback = "";
+          if (clientSideThinkParsing) {
+            emitDelta(pending, true, true, true);
+          } else {
+            let visPending = pending;
+            if (clientSideStripLeadingContentWs && !fullContent.trim()) {
+              visPending = visPending.replace(/^\s+/, "");
+              if (visPending) clientSideStripLeadingContentWs = false;
+            }
+            if (visPending) emitDelta(visPending, false, true, false);
+          }
+        };
+
         const flushToolTagHoldback = () => {
+          flushClientSideThinkHoldback();
           if (!toolTagHoldback) return;
           const pending = toolTagHoldback;
           toolTagHoldback = "";
@@ -4523,6 +4580,7 @@ export function registerChatHandlers(
             clientToolMarkupBuffering = false;
             clientSideThinkParsing = false;
             clientSideThinkHoldback = "";
+            clientSideStripLeadingContentWs = false;
             cumulativeTokenOffset += iterationTokenCount; // Save completed iteration tokens for cumulative total
             iterationTokenCount = 0;
             tpsSnapshots.length = 0;
@@ -4631,6 +4689,7 @@ export function registerChatHandlers(
             clientToolMarkupBuffering = false;
             clientSideThinkParsing = false;
             clientSideThinkHoldback = "";
+            clientSideStripLeadingContentWs = false;
             receivedToolCalls = [];
             // Reset content offset tracker to match the accumulated content position
             lastEmittedContentLength = allGeneratedContent.length
@@ -4803,18 +4862,22 @@ export function registerChatHandlers(
         const preSanitizeContent = fullContent.trim();
         fullContent = fullContent.replace(TEMPLATE_TOKEN_REGEX, "");
         // Strip Harmony protocol residue (concatenated protocol words after template token removal)
-        fullContent = fullContent.replace(
-          /<\/?(?:assistant|analysis|final)+/gi,
-          "",
-        );
-        fullContent = fullContent.replace(
-          /(?:assistant\s*){1,3}(?:analysis|final)/gi,
-          "",
-        );
-        fullContent = fullContent.replace(
-          /(?:analysis|final)\s*(?:assistant\s*){1,3}/gi,
-          "",
-        );
+        // ONLY for Harmony-protocol models so ordinary prose like "My assistant finally replied"
+        // is never corrupted on non-Harmony models.
+        if (isHarmonyModel) {
+          fullContent = fullContent.replace(
+            /<\/?(?:assistant|analysis|final)+\b/gi,
+            "",
+          );
+          fullContent = fullContent.replace(
+            /\b(?:assistant\s*){1,3}(?:analysis|final)\b/gi,
+            "",
+          );
+          fullContent = fullContent.replace(
+            /\b(?:analysis|final)\s*(?:assistant\s*){1,3}\b/gi,
+            "",
+          );
+        }
         // Strip leaked tool call blocks that server didn't parse (various model
         // formats), including orphan closing tags with no opening tag — those
         // were reaching the screen as visible prose.

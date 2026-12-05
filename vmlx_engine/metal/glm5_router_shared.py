@@ -130,7 +130,7 @@ def glm5_router_shared_status():
 
 @lru_cache(maxsize=1)
 def _compatible_runtime():
-    return _router_runtime() and mx.device_info().get("device_name") == "Apple M5 Max"
+    return _router_runtime() and "Apple M" in str(mx.device_info().get("device_name") or "")
 
 
 def admission_reason(x, router_weight, group, *, enabled, training=False):

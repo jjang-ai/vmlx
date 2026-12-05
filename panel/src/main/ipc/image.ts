@@ -194,6 +194,30 @@ export function registerImageHandlers(): void {
   if (handlersRegistered) return
   handlersRegistered = true
 
+  // Keep activeImageSessionId synchronized with gateway single-model swaps
+  // and JIT image session starts/stops.
+  const clearIfStopped = (data: any) => {
+    if (data?.sessionId && data.sessionId === activeImageSessionId) {
+      activeImageSessionId = null
+    }
+  }
+  if (typeof (sessionManager as any).on === 'function') {
+    sessionManager.on('session:stopped', clearIfStopped)
+    sessionManager.on('session:deleted', clearIfStopped)
+    sessionManager.on('session:error', clearIfStopped)
+    sessionManager.on('session:ready', (data: any) => {
+      if (!data?.sessionId) return
+      try {
+        const s = db.getSession(data.sessionId)
+        if (!s || s.type === 'remote') return
+        const cfg = JSON.parse(s.config || '{}')
+        if (cfg.modelType === 'image') {
+          activeImageSessionId = s.id
+        }
+      } catch {}
+    })
+  }
+
   ipcMain.handle('image:getRuntimeSettings', (_, sessionId: string, adoptLegacy = false) =>
     loadImageRuntimeSettings(db, imageSettingsOwner(sessionId), adoptLegacy === true))
   ipcMain.handle('image:saveRuntimeSettings', (_, sessionId: string, settings: unknown) =>
@@ -909,7 +933,19 @@ export function registerImageHandlers(): void {
 
   ipcMain.handle('image:stopServer', async () => {
     try {
-      if (activeImageSessionId) {
+      let targetSessionId = activeImageSessionId
+      if (!targetSessionId) {
+        const liveImg = db.getSessions().find((s) => {
+          if (s.type === 'remote' || !['running', 'loading', 'standby'].includes(s.status)) return false
+          try {
+            return JSON.parse(s.config || '{}').modelType === 'image'
+          } catch {
+            return false
+          }
+        })
+        targetSessionId = liveImg?.id ?? null
+      }
+      if (targetSessionId) {
         // Cancel any in-flight generation before stopping
         const controller = getActiveImageGenerationController()
         if (controller) {
@@ -919,8 +955,8 @@ export function registerImageHandlers(): void {
         }
         clearImageGenerationAfterLocalAbort(controller)
         clearImageGenerationSessionHistory()
-        await sessionManager.stopSession(activeImageSessionId)
-        activeImageSessionId = null
+        await sessionManager.stopSession(targetSessionId)
+        if (activeImageSessionId === targetSessionId) activeImageSessionId = null
       }
       return { success: true }
     } catch (error) {

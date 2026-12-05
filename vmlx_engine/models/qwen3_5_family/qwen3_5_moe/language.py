@@ -33,12 +33,25 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         x: mx.array,
     ) -> mx.array:
         gates = self.gate(x)
-        gates = mx.softmax(gates, axis=-1, precise=True)
-
         k = self.top_k
-        inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
-        scores = mx.take_along_axis(gates, inds, axis=-1)
-        scores = scores / scores.sum(axis=-1, keepdims=True)
+        routed_fused = None
+        if not self.training:
+            from vmlx_engine.metal.qwen4_moe_epilogue import (
+                fused_moe_epilogue_requested,
+                moe_router_topk,
+            )
+
+            if fused_moe_epilogue_requested():
+                routed_fused = moe_router_topk(
+                    gates, top_k=k, norm_topk_prob=True
+                )
+        if routed_fused is not None:
+            inds, scores = routed_fused[0], routed_fused[1]
+        else:
+            gates = mx.softmax(gates, axis=-1, precise=True)
+            inds = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+            scores = mx.take_along_axis(gates, inds, axis=-1)
+            scores = scores / scores.sum(axis=-1, keepdims=True)
 
         if hasattr(self.switch_mlp, "routed"):
             y = self.switch_mlp.routed(x, inds, scores)
@@ -51,7 +64,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
             from vmlx_engine.metal.qwen4_moe_epilogue import shared_gate_dot_add_fused
 
             fused_out = shared_gate_dot_add_fused(
-                x, y, shared_y, self.shared_expert_gate.weight
+                x, self.shared_expert_gate.weight, y, shared_y
             )
             if fused_out is not None:
                 return fused_out

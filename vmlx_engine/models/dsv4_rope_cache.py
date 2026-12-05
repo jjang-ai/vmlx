@@ -159,27 +159,28 @@ def _install_class_wrapper(rope_class: type) -> bool:
                 positions=positions,
             )
 
-        key = (int(offset), length, str(x.dtype))
+        end_pos = int(offset) + int(length)
+        dtype_key = ("table", str(x.dtype))
         try:
             with group.lock:
-                entry = group.tables.get(key)
-                if entry is None:
-                    pos = mx.arange(offset, offset + length, dtype=mx.float32)
+                tbl = group.tables.get(dtype_key)
+                if tbl is None or int(tbl[0].shape[0]) < end_pos:
+                    # Geometric precomputed cos/sin table — zero per-step mx.eval syncs!
+                    prev_cap = int(tbl[0].shape[0]) if tbl is not None else 0
+                    new_cap = max(4096, end_pos)
+                    if prev_cap > 0:
+                        new_cap = max(new_cap, min(prev_cap * 2, prev_cap + 65536))
+                    pos = mx.arange(0, new_cap, dtype=mx.float32)
                     freqs = pos[:, None] * self.inv_freq[None, :]
-                    cos = mx.cos(freqs).astype(x.dtype)
-                    sin = mx.sin(freqs).astype(x.dtype)
-                    mx.eval(cos, sin)
-                    entry = (cos, sin)
-                    maximum = _positive_env(
-                        "VMLX_DSV4_ROPE_CACHE_MAX_ENTRIES",
-                        _DEFAULT_MAX_ENTRIES,
-                    )
-                    while len(group.tables) >= maximum:
-                        group.tables.popitem(last=False)
-                    group.tables[key] = entry
+                    cos_t = mx.cos(freqs).astype(x.dtype)
+                    sin_t = mx.sin(freqs).astype(x.dtype)
+                    tbl = (cos_t, sin_t)
+                    group.tables[dtype_key] = tbl
                 else:
-                    group.tables.move_to_end(key)
-            return _rotate_with_tables(x, entry[0], entry[1], inverse)
+                    group.tables.move_to_end(dtype_key)
+                cos_slice = tbl[0][int(offset) : end_pos]
+                sin_slice = tbl[1][int(offset) : end_pos]
+            return _rotate_with_tables(x, cos_slice, sin_slice, inverse)
         except Exception as exc:
             global _MISS_FAILURE_WARNINGS
             if _MISS_FAILURE_WARNINGS < _MISS_FAILURE_WARNING_LIMIT:

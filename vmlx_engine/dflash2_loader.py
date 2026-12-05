@@ -30,18 +30,20 @@ def apply_no_rope_layers(draft, cfg) -> list:
 # runs the draft with --speculative-draft-window-size 16384 and refuses a smaller window (the draft was trained on
 # 16K-token rows), so the window may be larger here but never smaller.
 DRAFT_CONTEXT_WINDOWS = {"ricursive": 16384}
+DEFAULT_FULL_ATTN_DRAFT_WINDOW = 4096
 
 
 def draft_context_window(draft, target_type) -> int | None:
     """The draft context window for a drafter with a full-attention layer, or None (unbounded / all-sliding).
 
-    ``VMLX_DFLASH2_DRAFT_WINDOW`` overrides the family value (0 = unbounded, the previous behaviour)."""
+    Defaults to 4096 for full-attention drafters not explicitly configured (bounds 1M-context prompt hidden
+    retention and draft KV memory). ``VMLX_DFLASH2_DRAFT_WINDOW`` overrides (0 = unbounded)."""
     import os
 
     layer_types = tuple(getattr(draft.config, "layer_types", ()) or ())
     if not layer_types or all(t == "sliding_attention" for t in layer_types):
         return None
-    window = DRAFT_CONTEXT_WINDOWS.get(str(target_type or ""))
+    window = DRAFT_CONTEXT_WINDOWS.get(str(target_type or ""), DEFAULT_FULL_ATTN_DRAFT_WINDOW)
     raw = os.environ.get("VMLX_DFLASH2_DRAFT_WINDOW", "").strip()
     if raw:
         try:

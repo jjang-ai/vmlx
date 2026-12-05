@@ -259,8 +259,8 @@ def test_non_m3_jangt_unit_keeps_v3_without_env(monkeypatch):
     assert FD.STATS["calls"] == calls + 1 and not _eq(forced, default)
 
 
-def test_non_m3_family_load_does_not_mark_units():
-    """GLM-5.3's text Model installs JANGT stacks through the same install_jangt and stays unmarked (v3 by default)."""
+def test_non_m3_family_load_marks_qualified_jangt_units():
+    """GLM-5.3's text Model installs JANGT stacks through install_jangt and opts into fast_decode by default."""
     import tests.test_glm5_text_only_jangt as TGL
     from vmlx_engine.models.glm5_next.glm5_next import Model, ModelArgs
 
@@ -268,13 +268,13 @@ def test_non_m3_family_load_does_not_mark_units():
                                    "quantization": TGL._quant()}))
     units = [mod for _, mod in m.named_modules() if isinstance(mod, SW.JTMixedSwitchGLU)]
     assert len(units) == 3
-    assert not any(getattr(u, FD.DEFAULT_ATTR, False) for u in units)
-    assert not any(FD.enabled(u) for u in units)
+    assert all(getattr(u, FD.DEFAULT_ATTR, False) for u in units)
+    assert all(FD.enabled(u) for u in units)
 
 
-def test_only_minimax_m3_enables_the_fast_default():
-    """The per-model default is set by MiniMax-M3's load and nothing else in the engine."""
+def test_qualified_families_enable_the_fast_default():
+    """Fast-decode defaults are explicitly enabled by qualified JANGT model loaders."""
     root = Path(SW.__file__).resolve().parents[1]
     callers = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                      if "enable_fast_decode_default(" in p.read_text(errors="replace"))
-    assert callers == ["jangt/switch.py", "models/minimax_m3/minimax_m3.py"], callers
+    assert "jangt/switch.py" in callers and "models/minimax_m3/minimax_m3.py" in callers, callers

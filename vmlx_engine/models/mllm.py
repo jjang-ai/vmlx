@@ -559,13 +559,23 @@ def _install_mimo_v2_affine_switchglu_decode_fast_path() -> bool:
     return True
 
 
-def _dflash_target_lane_qmm(dflash2_enabled: bool, lm_type: str, is_mimo_v2: bool) -> tuple[bool, str]:
+def _dflash_target_lane_qmm(
+    dflash2_enabled: bool,
+    lm_type: str,
+    is_mimo_v2: bool,
+    *,
+    has_codebook_mlp: bool = False,
+) -> tuple[bool, str]:
     """Whether a DFlash2 target's affine projections go through the lane matmul (metal/lane_qmm.py), and why not.
 
     The lane kernel costs about the same for 1..16 rows, which makes wide verifies nearly free on targets whose verify
-    cost is those projections (Qwen3.8 27B). It is not used for:
+    cost is those projections (all-affine Qwen3.8 27B JANG_4D: 68.6 vs 212.3 ms at 16 rows). It is not used for:
     - glm5_next: it corrupts the target from the first token (served DFlash2 lane answered "17 x 15" for 17 x 19 at
       temperature 0; VMLX_LANE_QMM=0 restored the exact answer, 2026-10-10);
+    - qwen3_5 with dense JANGH codebook MLP (TQLinear): its 192 MLP projections already run NAX split-K TQLinear,
+      and the remaining 304 8-bit affine GDN/Attn projections run faster on MLX NAX quantized_matmul at EVERY width
+      (measured M5 Max 1610 MHz clock-matched: S=1 30.82 vs 35.79 ms, S=8 47.09 vs 51.84 ms, S=16 50.25 vs 55.56 ms);
+      VMLX_QWEN35_JANGH_LANE_QMM=1 opts back in for A/B. All-affine Qwen3.5 (JANG_4D) keeps lane_qmm (3.1x faster!).
     - qwen3_5_moe: wider verifies benefit, but single-token forwards are slower and low-acceptance text spends
       most tokens in adaptive AR fallback. Keep native kernels until a full workload qualifies the lane;
       VMLX_QWEN_MOE_LANE_QMM=1 opts into the comparison without changing draft-width adaptation.
@@ -589,6 +599,10 @@ def _dflash_target_lane_qmm(dflash2_enabled: bool, lm_type: str, is_mimo_v2: boo
         "VMLX_QWEN4_LANE_QMM", "0"
     ).strip().lower() not in ("1", "on", "true", "yes"):
         return False, "Qwen4 keeps its fused Metal kernels; VMLX_QWEN4_LANE_QMM=1 opts into the lane"
+    if has_codebook_mlp and lm_type in {"qwen3_5", "qwen3_5_text"} and os.environ.get(
+        "VMLX_QWEN35_JANGH_LANE_QMM", "0"
+    ).strip().lower() not in ("1", "on", "true", "yes"):
+        return False, "qwen3_5 dense JANGH keeps MLX NAX 8-bit projections; VMLX_QWEN35_JANGH_LANE_QMM=1 opts in"
     if lm_type in {"qwen3_5_moe", "qwen3_5_moe_text"} and os.environ.get(
         "VMLX_QWEN_MOE_LANE_QMM", "0"
     ).strip().lower() not in ("1", "on", "true", "yes"):
@@ -4931,6 +4945,14 @@ class MLXMultimodalLM:
                         "ungrouped/unfused: %s",
                         exc,
                     )
+            try:
+                from ..metal.gemma4_megakernels import install_gemma4_megakernels
+
+                _g4_counts = install_gemma4_megakernels(self.model)
+                if any(_g4_counts.values()):
+                    logger.info("Gemma-4 Metal megakernels installed: %s", _g4_counts)
+            except Exception as _g4_err:
+                logger.debug("Gemma-4 megakernel install skipped: %s", _g4_err)
             # DFlash2 decodes ONLY through 5..8-row verify forwards.  MLX's
             # quantized_matmul switches kernels with the row count (27B JANG_4D:
             # 5 rows 53 ms, 8 rows 79 ms); the lane matmul (metal/lane_qmm.py,
@@ -4941,9 +4963,19 @@ class MLXMultimodalLM:
                 from ..speculative import is_dflash2_enabled
 
                 _lm_type = str(getattr(getattr(self.model, "config", None), "model_type", "") or "")
-                # Which targets keep their native kernels (glm5_next, MiMo-V2) and why: _dflash_target_lane_qmm.
+                _lm_root = getattr(self.model, "language_model", self.model)
+                _has_cb_mlp = any(
+                    getattr(_m, "is_jangtq2_dense", False)
+                    for _n, _m in (
+                        _lm_root.named_modules() if callable(getattr(_lm_root, "named_modules", None)) else ()
+                    )
+                )
+                # Which targets keep their native kernels (glm5_next, MiMo-V2, JANGH qwen3_5) and why: _dflash_target_lane_qmm.
                 _lane, _why = _dflash_target_lane_qmm(
-                    is_dflash2_enabled(), _lm_type, _is_mimo_v2_runtime_object_or_name(self.model, resolved_name)
+                    is_dflash2_enabled(),
+                    _lm_type,
+                    _is_mimo_v2_runtime_object_or_name(self.model, resolved_name),
+                    has_codebook_mlp=_has_cb_mlp,
                 )
                 if not _lane and _why:
                     logger.info("DFlash2 target lane matmul: not installed (%s)", _why)
@@ -6954,9 +6986,24 @@ class MLXMultimodalLM:
                 prompt_cache = None
 
         # Extract sampling params not natively supported by mlx_vlm.generate()
-        # (top_k, min_p require a custom sampler; they're silently ignored otherwise)
+        # (top_k, min_p require a custom sampler; presence/frequency penalty & logit_bias
+        # require an OpenAI token-penalty logits processor).
         top_k = kwargs.pop("top_k", 0)
         min_p = kwargs.pop("min_p", 0.0)
+        _freq_pen = kwargs.pop("frequency_penalty", None)
+        _pres_pen = kwargs.pop("presence_penalty", None)
+        _logit_bias = kwargs.pop("logit_bias", None)
+        if (_freq_pen and _freq_pen != 0.0) or (_pres_pen and _pres_pen != 0.0) or _logit_bias:
+            from ..utils.token_logits_processors import make_openai_token_penalty_processor
+            _existing_lp = list(kwargs.get("logits_processors") or [])
+            _pen_proc = make_openai_token_penalty_processor(
+                frequency_penalty=float(_freq_pen or 0.0),
+                presence_penalty=float(_pres_pen or 0.0),
+                logit_bias=_logit_bias,
+            )
+            if _pen_proc is not None:
+                _existing_lp.append(_pen_proc)
+                kwargs["logits_processors"] = _existing_lp
         if (top_k and top_k > 0) or (min_p and min_p > 0.0):
             from ..sampling import make_sampler
             top_p = kwargs.pop("top_p", 1.0)
@@ -8171,6 +8218,20 @@ class MLXMultimodalLM:
         # Extract sampling params not natively supported by mlx_vlm.stream_generate()
         top_k = kwargs.pop("top_k", 0)
         min_p = kwargs.pop("min_p", 0.0)
+        _freq_pen = kwargs.pop("frequency_penalty", None)
+        _pres_pen = kwargs.pop("presence_penalty", None)
+        _logit_bias = kwargs.pop("logit_bias", None)
+        if (_freq_pen and _freq_pen != 0.0) or (_pres_pen and _pres_pen != 0.0) or _logit_bias:
+            from ..utils.token_logits_processors import make_openai_token_penalty_processor
+            _existing_lp = list(kwargs.get("logits_processors") or [])
+            _pen_proc = make_openai_token_penalty_processor(
+                frequency_penalty=float(_freq_pen or 0.0),
+                presence_penalty=float(_pres_pen or 0.0),
+                logit_bias=_logit_bias,
+            )
+            if _pen_proc is not None:
+                _existing_lp.append(_pen_proc)
+                kwargs["logits_processors"] = _existing_lp
         if (top_k and top_k > 0) or (min_p and min_p > 0.0):
             from ..sampling import make_sampler
             top_p = kwargs.pop("top_p", 1.0)

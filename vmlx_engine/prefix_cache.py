@@ -6983,13 +6983,6 @@ class BlockAwarePrefixCache:
                                     and _disk_only
                                     and getattr(self, "_ssd_write_behind", False)
                                     and block_chain_hash in disk_only_fallbacks
-                                    and not (
-                                        has_dsv4_cache_data
-                                        or has_dsv4_delta_cache_data
-                                        or has_zaya_cca_cache_data
-                                        or has_native_quantized
-                                        or _has_native_tq
-                                    )
                                 ):
                                     # SSD-only write-behind: the block keeps the
                                     # payload the writer was given (for plain,
@@ -8643,17 +8636,28 @@ class BlockAwarePrefixCache:
                 elif getattr(block, "cache_data_from_disk", False):
                     disk_backed_block_ids.add(block_id)
                 elif block.block_hash is not None:
-                    disk_store = getattr(self.paged_cache, "_disk_store", None)
-                    if disk_store is not None:
-                        try:
-                            has_block = getattr(disk_store, "has_block", None)
-                            if callable(has_block):
-                                if has_block(block.block_hash):
+                    # Skip per-block SQLite has_block() round-trips on hot RAM
+                    # hits when the block is already evictable in RAM-resident
+                    # mode; only query L2 when disk_only/paged_frugal needs to
+                    # release the payload or the block has not yet been marked
+                    # evictable.
+                    _need_l2_check = (
+                        bool(getattr(self.paged_cache, "disk_only", False))
+                        or bool(getattr(self.paged_cache, "paged_frugal", False))
+                        or not bool(getattr(block, "cache_data_evictable", False))
+                    )
+                    if _need_l2_check:
+                        disk_store = getattr(self.paged_cache, "_disk_store", None)
+                        if disk_store is not None:
+                            try:
+                                has_block = getattr(disk_store, "has_block", None)
+                                if callable(has_block):
+                                    if has_block(block.block_hash):
+                                        l2_readable_block_ids.add(block_id)
+                                elif disk_store.read_block(block.block_hash) is not None:
                                     l2_readable_block_ids.add(block_id)
-                            elif disk_store.read_block(block.block_hash) is not None:
-                                l2_readable_block_ids.add(block_id)
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
                 all_block_data.append(block_data)
                 if _block_payload_needs_native_residency(block_data):
                     native_resident_block_ids.add(block_id)
@@ -10014,6 +10018,10 @@ class BlockAwarePrefixCache:
             self._last_reconstruct_disk_blocks = len(disk_backed_block_ids)
             self._last_reconstruct_tq_blocks = tq_native_entry_count
             reconstruction_succeeded = True
+            if block_table.block_ids:
+                _tip_block = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
+                if _tip_block is not None and _tip_block.block_hash is not None:
+                    self.paged_cache.mark_protected_tip(_tip_block.block_hash)
             if getattr(self, "_reconstruct_memo_arm", False) and memo_signature:
                 self._reconstruct_memo_arm = False
                 if not self._reconstruct_memo_fits_in_headroom(reconstructed_caches):

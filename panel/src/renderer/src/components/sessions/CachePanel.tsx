@@ -416,7 +416,13 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Cache Stats Overview */}
       {dflash2Cache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{stats?.dspark_cache ? 'DSpark' : 'DFlash2'}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+            {stats?.dspark_cache
+              ? (stats?.dspark_cache?.method === 'dfly2' || stats?.dspark_cache?.lane === 'dfly2' || nativeCache?.family === 'lyber_hy4' || nativeCache?.family === 'hy_v4_flash'
+                  ? 'DFly2'
+                  : 'DSpark')
+              : 'DFlash2'}
+          </h4>
           {dflash2Cache.ssd?.budget_scope === 'bundle' && (
             <p className="text-xs text-muted-foreground mb-2">{t('sessions.cache.dflash2BundleBudgetNote')}</p>
           )}
@@ -976,10 +982,16 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
             )}
             {kvQuant && !tqStoredPrefix && (
               <StatCard
-                label={t('sessions.cache.storedKvQuant')}
+                label={
+                  kvQuant?.enabled && (kvQuant?.mode === 'fp8' || kvQuant?.dtype === 'fp8_e4m3fn' || Number(kvQuant?.group_size ?? -1) === 0 || stats?.fp8_kv_cache?.enabled)
+                    ? 'Live KV Quant'
+                    : t('sessions.cache.storedKvQuant')
+                }
                 value={
                   kvQuant?.enabled
-                    ? t('sessions.cache.storedKvQuantValue', { bits: kvQuant.bits, groupSize: kvQuant.group_size })
+                    ? (kvQuant?.mode === 'fp8' || kvQuant?.dtype === 'fp8_e4m3fn' || Number(kvQuant?.group_size ?? -1) === 0 || stats?.fp8_kv_cache?.enabled)
+                      ? 'FP8 (E4M3FN)'
+                      : t('sessions.cache.storedKvQuantValue', { bits: kvQuant.bits, groupSize: kvQuant.group_size })
                     : t('sessions.cache.statusDisabled')
                 }
               />

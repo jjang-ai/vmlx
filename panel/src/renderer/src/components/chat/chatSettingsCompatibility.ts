@@ -1,6 +1,8 @@
+import type { ReasoningEffort } from '../../../../shared/reasoningEffortPolicy'
+
 export interface ChatSettingsCompatibilityOverrides {
   enableThinking?: boolean
-  reasoningEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  reasoningEffort?: ReasoningEffort
   builtinToolsEnabled?: boolean
 }
 
@@ -12,7 +14,7 @@ export interface ChatSettingsCompatibilityInput {
   reasoningParser?: string
   toolParser?: string
   detectedFamily?: string
-  supportedReasoningEfforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>
+  supportedReasoningEfforts?: Array<ReasoningEffort>
   isRemote?: boolean
 }
 
@@ -29,7 +31,7 @@ function samePath(a?: string, b?: string): boolean {
 function parserUsesEffortLevels(
   parser?: string,
   detectedFamily?: string,
-  supportedReasoningEfforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>,
+  supportedReasoningEfforts?: Array<ReasoningEffort>,
 ): boolean {
   if (supportedReasoningEfforts !== undefined) return supportedReasoningEfforts.length > 0
   if (detectedFamily === 'hy3') return true
@@ -40,10 +42,10 @@ function parserAcceptsEffort(
   effort: string,
   parser?: string,
   detectedFamily?: string,
-  supportedReasoningEfforts?: Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>,
+  supportedReasoningEfforts?: Array<ReasoningEffort>,
 ): boolean {
   if (supportedReasoningEfforts !== undefined) {
-    return supportedReasoningEfforts.includes(effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max')
+    return supportedReasoningEfforts.includes(effort as ReasoningEffort)
   }
   if (detectedFamily === 'hy3') {
     return effort === 'low' || effort === 'high'

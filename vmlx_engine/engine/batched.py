@@ -590,6 +590,7 @@ class BatchedEngine(BaseEngine):
         videos: list | None,
         *,
         enable_thinking: bool | None = None,
+        thinking_mode: str | None = None,
         tools: list[dict] | None = None,
     ):
         """Run the MiniMax processor for image and/or video content."""
@@ -604,6 +605,7 @@ class BatchedEngine(BaseEngine):
             extra_images=images or None,
             extra_videos=videos or None,
             enable_thinking=enable_thinking,
+            thinking_mode=thinking_mode,
             tools=tools,
         )
 
@@ -3236,10 +3238,10 @@ class BatchedEngine(BaseEngine):
         prompt_suffix = kwargs.pop("prompt_suffix", None)
         skip_gen_prompt = kwargs.pop("skip_generation_prompt", False)
         if reasoning_effort:
-            extra_tpl = extra_tpl or {}
-            extra_tpl["reasoning_effort"] = reasoning_effort
+            extra_tpl = dict(extra_tpl) if extra_tpl else {}
+            extra_tpl.setdefault("reasoning_effort", reasoning_effort)
 
-        thinking_enabled = kwargs.pop("enable_thinking", True)
+        thinking_enabled = kwargs.pop("enable_thinking", None)
 
         prompt = self._apply_chat_template(
             messages,
@@ -3308,6 +3310,7 @@ class BatchedEngine(BaseEngine):
                 all_images,
                 all_videos,
                 enable_thinking=thinking_enabled,
+                thinking_mode=(extra_tpl or {}).get("thinking_mode"),
                 tools=template_tools,
             )
             if _m3 is not None:
@@ -3465,10 +3468,10 @@ class BatchedEngine(BaseEngine):
         prompt_suffix = kwargs.pop("prompt_suffix", None)
         skip_gen_prompt = kwargs.pop("skip_generation_prompt", False)
         if reasoning_effort:
-            extra_tpl = extra_tpl or {}
-            extra_tpl["reasoning_effort"] = reasoning_effort
+            extra_tpl = dict(extra_tpl) if extra_tpl else {}
+            extra_tpl.setdefault("reasoning_effort", reasoning_effort)
 
-        thinking_enabled = kwargs.pop("enable_thinking", True)
+        thinking_enabled = kwargs.pop("enable_thinking", None)
 
         prompt = self._apply_chat_template(
             messages,
@@ -3530,6 +3533,7 @@ class BatchedEngine(BaseEngine):
                 all_images,
                 all_videos,
                 enable_thinking=thinking_enabled,
+                thinking_mode=(extra_tpl or {}).get("thinking_mode"),
                 tools=template_tools,
             )
             if _m3 is not None:

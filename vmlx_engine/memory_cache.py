@@ -811,22 +811,17 @@ class MemoryAwarePrefixCache:
             _CacheList = None
 
         def _copy_positional_slice(value):
-            """Materialize a KV slice so cache hits are worker-stream safe."""
+            """Materialize an isolated MLX array slice without CPU NumPy round-trip."""
             try:
                 import mlx.core as mx
                 import numpy as np
 
                 if isinstance(value, np.ndarray):
                     return value.copy()
-
-                orig_dtype = getattr(value, "dtype", None)
-                if orig_dtype == mx.bfloat16:
-                    copied = mx.array(np.array(value.astype(mx.float32))).astype(
-                        mx.bfloat16
-                    )
-                else:
-                    copied = mx.array(np.array(value))
-                return copied
+                if isinstance(value, mx.array):
+                    # Native MLX copy avoids BF16->FP32->CPU->GPU->BF16 500ms-3s L1 hit stall.
+                    return mx.contiguous(mx.array(value))
+                return value
             except Exception:
                 return value
 
@@ -901,6 +896,7 @@ class MemoryAwarePrefixCache:
                 if not allow_cumulative_clone:
                     return None
                 try:
+                    import mlx.core as mx
                     from .models.bailing_moe_v3_vl.language import (
                         clone_ling32_layer_cache,
                     )

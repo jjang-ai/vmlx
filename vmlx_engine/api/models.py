@@ -38,7 +38,7 @@ def _validate_strict_media_envelopes(data):
     return data
 
 
-_NO_REASONING_EFFORTS = {"none", "off", "false", "disabled", "disable", "0"}
+_NO_REASONING_EFFORTS = {"none", "off", "false", "disabled", "disable", "0", "no_think"}
 
 
 def _input_reasoning_effort(request) -> str | None:
@@ -48,7 +48,7 @@ def _input_reasoning_effort(request) -> str | None:
         effort = request.reasoning.get("effort")
     if effort is None:
         mode = str(request.thinking_mode or "").strip().lower().replace("-", "_")
-        if mode in {"medium", "high", "max", "max_thinking", "maximum"}:
+        if mode in {"minimal", "low", "medium", "high", "xhigh", "max", "max_thinking", "maximum"}:
             effort = "max" if mode in {"max_thinking", "maximum"} else mode
     return effort if isinstance(effort, str) else None
 
@@ -451,13 +451,25 @@ class ChatCompletionRequest(BaseModel):
         # still opts into thinking when no explicit effort is present.
         if self.reasoning is not None and self.reasoning_effort is None:
             eff = self.reasoning.get("effort")
-            if _is_no_reasoning_effort(eff):
+            r_type = str(self.reasoning.get("type") or "").strip().lower()
+            r_enabled = self.reasoning.get("enabled")
+            if (
+                _is_no_reasoning_effort(eff)
+                or r_type in {"disabled", "off", "none"}
+                or r_enabled is False
+            ):
                 if self.enable_thinking is None:
                     self.enable_thinking = False
             elif isinstance(eff, str) and eff:
                 self.reasoning_effort = eff
-            elif self.enable_thinking is None and not adaptive:
-                # No effort but reasoning object present → opt-in to thinking
+            elif self.enable_thinking is None and not adaptive and (
+                r_type == "enabled"
+                or r_enabled is True
+                or self.reasoning.get("budget_tokens") is not None
+                or self.reasoning.get("max_tokens") is not None
+                or bool(self.reasoning)
+            ):
+                # Non-empty reasoning object without disable signal → opt-in to thinking
                 self.enable_thinking = True
         if _is_no_reasoning_effort(self.reasoning_effort):
             self.reasoning_effort = None
@@ -467,7 +479,7 @@ class ChatCompletionRequest(BaseModel):
             mode = self.thinking_mode.strip().lower().replace("-", "_").replace(" ", "_")
             if mode == "adaptive":
                 pass  # Capability validation belongs to the loaded runtime.
-            elif mode in ("instruct", "instruction", "chat", "off", "none", "false"):
+            elif mode in ("instruct", "instruction", "chat", "off", "none", "false", "no_think"):
                 if self.enable_thinking is None:
                     self.enable_thinking = False
                 if self.reasoning_effort is None:
@@ -477,7 +489,7 @@ class ChatCompletionRequest(BaseModel):
                     self.enable_thinking = True
                 if self.reasoning_effort is None:
                     self.reasoning_effort = "medium"
-            elif mode in ("medium", "high"):
+            elif mode in ("minimal", "low", "medium", "high", "xhigh"):
                 if self.enable_thinking is None:
                     self.enable_thinking = True
                 if self.reasoning_effort is None:
@@ -489,7 +501,7 @@ class ChatCompletionRequest(BaseModel):
                     self.reasoning_effort = "max"
             else:
                 raise ValueError(
-                    "thinking_mode must be one of: instruct, reasoning, max, adaptive"
+                    "thinking_mode must be one of: instruct, reasoning, minimal, low, medium, high, xhigh, max, adaptive"
                 )
         if self.top_logprobs is not None and self.logprobs is False:
             raise ValueError("top_logprobs requires logprobs=true")
@@ -1217,12 +1229,24 @@ class ResponsesRequest(BaseModel):
         adaptive = _normalize_adaptive_thinking_mode(self)
         if self.reasoning is not None and self.reasoning_effort is None:
             eff = self.reasoning.get("effort")
-            if _is_no_reasoning_effort(eff):
+            r_type = str(self.reasoning.get("type") or "").strip().lower()
+            r_enabled = self.reasoning.get("enabled")
+            if (
+                _is_no_reasoning_effort(eff)
+                or r_type in {"disabled", "off", "none"}
+                or r_enabled is False
+            ):
                 if self.enable_thinking is None:
                     self.enable_thinking = False
             elif isinstance(eff, str) and eff:
                 self.reasoning_effort = eff
-            elif self.enable_thinking is None and not adaptive:
+            elif self.enable_thinking is None and not adaptive and (
+                r_type == "enabled"
+                or r_enabled is True
+                or self.reasoning.get("budget_tokens") is not None
+                or self.reasoning.get("max_tokens") is not None
+                or bool(self.reasoning)
+            ):
                 self.enable_thinking = True
         if _is_no_reasoning_effort(self.reasoning_effort):
             self.reasoning_effort = None
@@ -1232,7 +1256,7 @@ class ResponsesRequest(BaseModel):
             mode = self.thinking_mode.strip().lower().replace("-", "_").replace(" ", "_")
             if mode == "adaptive":
                 pass  # Capability validation belongs to the loaded runtime.
-            elif mode in ("instruct", "instruction", "chat", "off", "none", "false"):
+            elif mode in ("instruct", "instruction", "chat", "off", "none", "false", "no_think"):
                 if self.enable_thinking is None:
                     self.enable_thinking = False
                 if self.reasoning_effort is None:
@@ -1242,7 +1266,7 @@ class ResponsesRequest(BaseModel):
                     self.enable_thinking = True
                 if self.reasoning_effort is None:
                     self.reasoning_effort = "medium"
-            elif mode in ("medium", "high"):
+            elif mode in ("minimal", "low", "medium", "high", "xhigh"):
                 if self.enable_thinking is None:
                     self.enable_thinking = True
                 if self.reasoning_effort is None:
@@ -1254,7 +1278,7 @@ class ResponsesRequest(BaseModel):
                     self.reasoning_effort = "max"
             else:
                 raise ValueError(
-                    "thinking_mode must be one of: instruct, reasoning, max, adaptive"
+                    "thinking_mode must be one of: instruct, reasoning, minimal, low, medium, high, xhigh, max, adaptive"
                 )
         return self
 

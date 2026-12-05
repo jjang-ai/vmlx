@@ -878,6 +878,23 @@ def is_mllm_model(model_name: str, force_mllm: bool = False, force_text_only: bo
         return _IS_MLLM_CACHE[_cache_key]
 
     def _resolve() -> bool:
+        # qwen4_exp / qwen4_moe bundles (including text-only Allosaurus variants
+        # with stripped vision towers) own an SSD-backed PLE runtime exclusively
+        # in vmlx_engine/models/qwen4_exp (no mlx_lm text loader exists). Its
+        # loader handles vision_tower=None cleanly, so always route through the
+        # MLLM loader boundary rather than crashing in mlx_lm.
+        try:
+            from ..models.qwen4_exp.loader import is_qwen4_exp_bundle
+
+            if is_qwen4_exp_bundle(local_path):
+                _logger.info(
+                    "is_mllm_model(%s): tier=qwen4_exp_ple_runtime result=True",
+                    model_name,
+                )
+                return True
+        except Exception:
+            pass
+
         # JANG models: jang_config.has_vision is authoritative.
         # When explicitly set, it overrides config.json vision_config
         # (e.g., Mistral 4 text-only JANG has vision_config in config.json

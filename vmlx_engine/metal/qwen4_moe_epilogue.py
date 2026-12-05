@@ -17,7 +17,7 @@ from functools import lru_cache
 import mlx.core as mx
 
 
-_MAX_ROWS = 16
+_MAX_ROWS = 4096
 _MAX_EXPERTS = 512
 _MAX_TOPK = 16
 
@@ -344,7 +344,7 @@ def shared_gate_dot_add_fused(
     for d in lead:
         rows *= int(d)
     hidden = int(routed.shape[-1])
-    if not (1 <= rows <= 64) or hidden <= 0 or int(gate_w.size) != hidden:
+    if not (1 <= rows <= _MAX_ROWS) or hidden <= 0 or int(gate_w.size) != hidden:
         return None
     out = _shared_dot_add_kernel()(
         inputs=[

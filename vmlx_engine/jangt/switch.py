@@ -82,7 +82,12 @@ def jangt_runtime_identity() -> str:
         digest.update(b"\0")
         digest.update(path.read_bytes())
     try:
-        route = "nax" if nax_prefill() else "decode"
+        if nax_prefill():
+            route = "nax"
+        elif os.environ.get("JANGT_STEEL_PREFILL", "1") != "0":
+            route = "steel"
+        else:
+            route = "decode"
     except Exception:
         route = "unknown"
     return "jangt=" + digest.hexdigest() + ";jangt_prefill=" + route
@@ -517,13 +522,23 @@ def enable_fast_decode_default(model: nn.Module) -> int:
     n = 0
     raw_dmt = os.environ.get("JANGT_DECODE_MAX_TOKENS", "").strip()
     dmt_override = int(raw_dmt) if raw_dmt.isdigit() else None
+    try:
+        from vmlx_engine.chip_caps import get_chip_caps
+        _caps = get_chip_caps()
+    except Exception:
+        _caps = None
     for _, module in model.named_modules():
         if isinstance(module, JTMixedSwitchGLU):
             object.__setattr__(module, DEFAULT_ATTR, True)
-            if module.E >= 128:
-                # Measured on M5 Max (E=256..512): fast_decode beats sorted NAX prefill
-                # through B=64 concurrent decode steps (2.60x at B=8, 2.26x at B=32, 1.55x at B=64).
-                object.__setattr__(module, "decode_max_tokens", dmt_override if dmt_override is not None else 64)
+            if module.E >= 100:
+                # Chip-aware crossover: fast_decode beats sorted NAX prefill through B=64 on M5 Max
+                # and up to B=96 on 80-core M5 Ultra (1228 GB/s).
+                dmt_val = (
+                    dmt_override
+                    if dmt_override is not None
+                    else (_caps.moe_decode_max_tokens(module.E, default_max=64) if _caps is not None else 64)
+                )
+                object.__setattr__(module, "decode_max_tokens", dmt_val)
             n += 1
     return n
 

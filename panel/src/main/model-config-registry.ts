@@ -2193,23 +2193,61 @@ function resolveJangMultimodal(jangCfg: any, parsedConfig: any, modelPath: strin
  * treated as "does not honour it", or a control would be hidden on missing
  * data rather than on evidence.
  */
-function bundleReadsEnableThinking(modelPath: string, modelType: string): boolean | undefined {
-  let sawTemplate = false
-  for (const name of ['chat_template.jinja', 'tokenizer_config.json']) {
-    const file = join(modelPath, name)
-    if (!existsSync(file)) continue
+function readBundleChatTemplateText(modelPath: string): string | undefined {
+  const jinjaFile = join(modelPath, 'chat_template.jinja')
+  if (existsSync(jinjaFile)) {
     try {
-      const text = readFileSync(file, 'utf-8')
-      sawTemplate = true
-      if (text.includes('enable_thinking')) return true
-      // HY4 translates the boolean into the template's high/no_think effort.
-      if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash')
-          && text.includes('reasoning_effort') && text.includes('no_think')) return true
+      const text = readFileSync(jinjaFile, 'utf-8')
+      if (text.trim().length > 0) return text
+    } catch {
+      // fall through to tokenizer_config.json
+    }
+  }
+  const tokCfgFile = join(modelPath, 'tokenizer_config.json')
+  if (existsSync(tokCfgFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(tokCfgFile, 'utf-8'))
+      if (typeof parsed?.chat_template === 'string' && parsed.chat_template.trim().length > 0) {
+        return parsed.chat_template
+      }
+      if (Array.isArray(parsed?.chat_template)) {
+        const joined = parsed.chat_template
+          .map((e: any) => (typeof e?.template === 'string' ? e.template : ''))
+          .join('\n')
+        if (joined.trim().length > 0) return joined
+      }
     } catch {
       // unreadable file tells us nothing; fall through to "unknown"
     }
   }
-  return sawTemplate ? false : undefined
+  return undefined
+}
+
+function bundleReadsEnableThinking(modelPath: string, modelType: string): boolean | undefined {
+  const templateText = readBundleChatTemplateText(modelPath)
+  if (templateText === undefined) {
+    const sawFile =
+      existsSync(join(modelPath, 'chat_template.jinja')) ||
+      existsSync(join(modelPath, 'tokenizer_config.json'))
+    return sawFile ? false : undefined
+  }
+  if (templateText.includes('enable_thinking')) return true
+  // Families whose chat template branches on a native switch that the vMLX
+  // server translates from the public `enable_thinking` boolean:
+  if ((modelType === 'ergo' || modelType === 'openpangu_v2') && templateText.includes('thinking')) {
+    return true
+  }
+  if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash' || modelType === 'hy_v3')
+      && templateText.includes('reasoning_effort') && templateText.includes('no_think')) {
+    return true
+  }
+  if ((modelType === 'mistral4' || modelType === 'mistral3') && templateText.includes('reasoning_effort')) {
+    return true
+  }
+  if (modelType === 'ernie5_5_moe' && (templateText.includes('thinking') || templateText.includes('ernie:think'))) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -2219,14 +2257,9 @@ function bundleReadsEnableThinking(modelPath: string, modelType: string): boolea
  * levels there would be buttons that change nothing.
  */
 function bundleTemplateRendersReasoningEffort(modelPath: string): boolean {
-  const file = join(modelPath, 'chat_template.jinja')
-  if (!existsSync(file)) return false
-  try {
-    const text = readFileSync(file, 'utf-8')
-    return text.includes('reasoning_effort') && text.includes('<effort>')
-  } catch {
-    return false
-  }
+  const templateText = readBundleChatTemplateText(modelPath)
+  if (!templateText) return false
+  return templateText.includes('reasoning_effort') && templateText.includes('<effort>')
 }
 
 function detectFp8CheckpointMetadata(
@@ -2351,13 +2384,16 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
       }
       if (familyName) {
 
-        // Name-based disambiguation for models sharing model_type:
-        // GLM-Z1 uses model_type "glm4" but needs deepseek_r1 reasoning (not plain glm4)
-        if (modelType === 'glm4' && /glm.?z1/i.test(modelPath)) {
-          familyName = 'glm47'
+        // Config/template-based disambiguation for shared model_types (zero name regex):
+        // GLM-Z1 shares model_type "glm4" but uses Harmony channel tokens in its template;
+        // MedGemma shares model_type "gemma2" but declares vision/media config.
+        if (modelType === 'glm4') {
+          const tplText = readBundleChatTemplateText(modelPath) ?? ''
+          if (tplText.includes('<|channel|>') || tplText.includes('<|start|>assistant<|channel|>')) {
+            familyName = 'glm47'
+          }
         }
-        // MedGemma uses gemma2 model_type but is multimodal
-        if (modelType === 'gemma2' && /medgemma/i.test(modelPath)) {
+        if (modelType === 'gemma2' && configDeclaresMedia(parsed)) {
           familyName = 'medgemma'
         }
         // Mistral Small 4 VLM uses a Pixtral-style `mistral3` wrapper around
@@ -2394,11 +2430,16 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
             // be hidden on evidence, never on missing data.
             {
               const readsIt = bundleReadsEnableThinking(modelPath, modelType)
-              if (familyName === 'minimax_m3') {
-                // The server maps the public boolean to M3's native
-                // enabled/disabled thinking_mode, including VL preprocessing.
-                // Looking only for enable_thinking in Jinja hides working
-                // controls for a translated native dialect.
+              if (
+                familyName === 'minimax_m3' ||
+                familyName === 'ergo' ||
+                familyName === 'ernie5_5' ||
+                familyName === 'mistral4' ||
+                familyName === 'hy3'
+              ) {
+                // Server maps public `enable_thinking` onto each family's native
+                // template switch (M3 thinking_mode, Ergo thinking, ERNIE-5.5
+                // native rail, Mistral4/Hy3 reasoning_effort).
                 detected.honorsEnableThinking = true
               } else if (modelType === 'deepseek_v41' && existsSync(join(modelPath, 'encoding', 'encoding.py'))) {
                 // V4.1 ships no Jinja template: the server renders every turn

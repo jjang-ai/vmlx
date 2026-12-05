@@ -28,7 +28,7 @@ import mlx.core as mx
 logger = logging.getLogger(__name__)
 _OBSERVED = False
 
-_MAX_ROWS = 16
+_MAX_ROWS = 32
 _PARTITIONS = 16
 
 
@@ -39,11 +39,13 @@ def sparse_packed_qsa_requested() -> bool:
 
 
 _PARTIALS_SRC = r"""
-    // Grid: (32 * G, S, H_KV * P), threadgroup: (32 * G, 1, 1)
+    // Grid: (32 * G, B * S, H_KV * P), threadgroup: (32 * G, 1, 1)
     // D = 256 -> 8 floats per lane.
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
-    const uint s = threadgroup_position_in_grid.y;
+    const uint bs = threadgroup_position_in_grid.y;
+    const uint b = bs / (uint)S;
+    const uint s = bs % (uint)S;
     const uint z = threadgroup_position_in_grid.z;
     const uint kv = z / (uint)P;
     const uint part = z % (uint)P;
@@ -51,8 +53,8 @@ _PARTIALS_SRC = r"""
 
     float query[8];
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    const float sc = scale_arr[0];
-    const size_t q_base = (size_t)head * q_strides[1] + (size_t)s * q_strides[2];
+    const float sc = scale_arr[0] * 1.4426950408889634f;
+    const size_t q_base = (size_t)b * q_strides[0] + (size_t)head * q_strides[1] + (size_t)s * q_strides[2];
     for (uint j = 0u; j < 8u; ++j) {
         query[j] = sc * float(q[q_base + (size_t)(lane * 8u + j) * q_strides[3]]);
     }
@@ -63,18 +65,23 @@ _PARTIALS_SRC = r"""
     const uint b_per_p = ((uint)K_BLK + (uint)P - 1u) / (uint)P;
     const uint b_start = part * b_per_p;
     const uint b_end = metal::min(b_start + b_per_p, (uint)K_BLK);
-    const size_t kv_h_base_k = (size_t)kv * k_strides[1];
-    const size_t kv_h_base_v = (size_t)kv * v_strides[1];
+    const size_t kv_h_base_k = (size_t)b * k_strides[0] + (size_t)kv * k_strides[1];
+    const size_t kv_h_base_v = (size_t)b * v_strides[0] + (size_t)kv * v_strides[1];
     const size_t k_t_stride = k_strides[2];
     const size_t v_t_stride = v_strides[2];
     const size_t k_d_stride = k_strides[3];
     const size_t v_d_stride = v_strides[3];
+    const uint tail_start = meta[s * 4u];
+    const uint tail_end = meta[s * 4u + 1u];
+    const uint tree_offset = meta[s * 4u + 2u];
+    const uint anc_bits = meta[s * 4u + 3u];
 
     for (uint bi = b_start; bi < b_end; ++bi) {
-        const size_t sel_idx = (size_t)s * (uint)K_BLK + bi;
+        const size_t sel_idx = (size_t)bs * (uint)K_BLK + bi;
         if (!valid[sel_idx]) continue;
         const uint blk = uint(selected[sel_idx]);
         const uint tok0 = blk * 4u;
+        if (HAS_TREE && tok0 >= tail_start) continue;
         for (uint off = 0u; off < 4u; ++off) {
             const uint pos = tok0 + off;
             const size_t ki = kv_h_base_k + (size_t)pos * k_t_stride;
@@ -85,21 +92,29 @@ _PARTIALS_SRC = r"""
             }
             score = simd_sum(score);
             const float new_max = metal::max(max_score, score);
-            const float factor = metal::exp(max_score - new_max);
-            const float exp_s = metal::exp(score - new_max);
-            max_score = new_max;
-            sum_exp = sum_exp * factor + exp_s;
+            if (new_max > max_score) {
+                const float factor = metal::fast::exp2(max_score - new_max);
+                sum_exp *= factor;
+                for (uint j = 0u; j < 8u; ++j) {
+                    acc[j] *= factor;
+                }
+                max_score = new_max;
+            }
+            const float exp_s = metal::fast::exp2(score - max_score);
+            sum_exp += exp_s;
             for (uint j = 0u; j < 8u; ++j) {
-                acc[j] = acc[j] * factor + exp_s * float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]);
+                acc[j] = fma(exp_s, float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]), acc[j]);
             }
         }
     }
 
-    // Final partition also processes the causal tail [tail_start, tail_end).
+    // Final partition also processes the causal / tree tail [tail_start, tail_end).
     if (part == (uint)P - 1u) {
-        const uint tail_start = meta[s * 2u];
-        const uint tail_end = meta[s * 2u + 1u];
         for (uint pos = tail_start; pos < tail_end; ++pos) {
+            if (HAS_TREE && pos >= tree_offset) {
+                const uint rel = pos - tree_offset;
+                if (rel >= 32u || ((anc_bits >> rel) & 1u) == 0u) continue;
+            }
             const size_t ki = kv_h_base_k + (size_t)pos * k_t_stride;
             const size_t vi = kv_h_base_v + (size_t)pos * v_t_stride;
             float score = 0.0f;
@@ -108,17 +123,23 @@ _PARTIALS_SRC = r"""
             }
             score = simd_sum(score);
             const float new_max = metal::max(max_score, score);
-            const float factor = metal::exp(max_score - new_max);
-            const float exp_s = metal::exp(score - new_max);
-            max_score = new_max;
-            sum_exp = sum_exp * factor + exp_s;
+            if (new_max > max_score) {
+                const float factor = metal::fast::exp2(max_score - new_max);
+                sum_exp *= factor;
+                for (uint j = 0u; j < 8u; ++j) {
+                    acc[j] *= factor;
+                }
+                max_score = new_max;
+            }
+            const float exp_s = metal::fast::exp2(score - max_score);
+            sum_exp += exp_s;
             for (uint j = 0u; j < 8u; ++j) {
-                acc[j] = acc[j] * factor + exp_s * float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]);
+                acc[j] = fma(exp_s, float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]), acc[j]);
             }
         }
     }
 
-    const size_t slot = ((size_t)s * (uint)H_Q + head) * (uint)P + part;
+    const size_t slot = ((size_t)bs * (uint)H_Q + head) * (uint)P + part;
     if (lane == 0u) {
         sums[slot] = sum_exp;
         maxs[slot] = max_score;
@@ -131,16 +152,18 @@ _PARTIALS_SRC = r"""
 
 
 _FINISH_SRC = r"""
-    // Grid: (32, S, H_Q), threadgroup: (32, 1, 1). P <= 32 (here P = 16).
+    // Grid: (32, B * S, H_Q), threadgroup: (32, 1, 1). P <= 32 (here P = 16).
     const uint lane = thread_index_in_simdgroup;
-    const uint s = threadgroup_position_in_grid.y;
+    const uint bs = threadgroup_position_in_grid.y;
+    const uint b = bs / (uint)S;
+    const uint s = bs % (uint)S;
     const uint head = threadgroup_position_in_grid.z;
-    const size_t slot0 = ((size_t)s * (uint)H_Q + head) * (uint)P;
+    const size_t slot0 = ((size_t)bs * (uint)H_Q + head) * (uint)P;
 
     const float my_m = (lane < (uint)P) ? maxs[slot0 + lane] : -3.402823466e+38f;
     const float my_s = (lane < (uint)P) ? sums[slot0 + lane] : 0.0f;
     const float global_max = simd_max(my_m);
-    const float my_w = (lane < (uint)P && my_s > 0.0f) ? metal::exp(my_m - global_max) : 0.0f;
+    const float my_w = (lane < (uint)P && my_s > 0.0f) ? metal::exp2(my_m - global_max) : 0.0f;
     const float denom = simd_sum(my_w * my_s);
     const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
@@ -153,8 +176,8 @@ _FINISH_SRC = r"""
             acc[j] = fma(wp, partials[pbase + j], acc[j]);
         }
     }
-    // Output shape [1, H_Q, S, 256]
-    const size_t obase = ((size_t)head * (uint)S + s) * 256u + lane * 8u;
+    // Output shape [B, H_Q, S, 256]
+    const size_t obase = (((size_t)b * (uint)H_Q + head) * (uint)S + s) * 256u + lane * 8u;
     for (uint j = 0u; j < 8u; ++j) {
         out[obase + j] = T(acc[j] * inv_denom);
     }
@@ -164,7 +187,7 @@ _FINISH_SRC = r"""
 @lru_cache(maxsize=1)
 def _partials_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_sparse_qsa_partials_v1",
+        name="vmlx_qwen4_sparse_qsa_partials_v2",
         input_names=["q", "k", "v", "selected", "valid", "meta", "scale_arr"],
         output_names=["partials", "sums", "maxs"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -176,7 +199,7 @@ def _partials_kernel():
 @lru_cache(maxsize=1)
 def _finish_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_sparse_qsa_finish_v1",
+        name="vmlx_qwen4_sparse_qsa_finish_v2",
         input_names=["partials", "sums", "maxs"],
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -197,6 +220,7 @@ def sparse_packed_qsa_supported(
     *,
     ratio: int,
     block_topk: int,
+    tree_mask: mx.array | None = None,
 ) -> bool:
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return False
@@ -206,7 +230,9 @@ def sparse_packed_qsa_supported(
         return False
     b, h_q, s, d = q.shape
     bk, h_kv, t, dk = k.shape
-    if b != 1 or bk != 1 or d != 256 or dk != 256:
+    if b < 1 or b != bk or d != 256 or dk != 256:
+        return False
+    if tree_mask is not None and b != 1:
         return False
     if not (1 <= s <= _MAX_ROWS) or t <= block_topk * ratio:
         return False
@@ -226,30 +252,65 @@ def sparse_packed_qsa_attention(
     *,
     offset: int,
     scale: float,
+    tree_mask: mx.array | None = None,
 ) -> mx.array:
-    """Compute exact sparse QSA attention reading only selected blocks + causal tail.
+    """Compute exact sparse QSA attention reading only selected blocks + causal/tree tail.
 
     Args:
-        q: ``[1, H_q, S, 256]``
-        k, v: ``[1, H_kv, T, 256]``
-        selected: ``[S, K_BLK]`` int32 block indices
-        valid: ``[S, K_BLK]`` bool mask of complete blocks ``< ncb(p)``
+        q: ``[B, H_q, S, 256]``
+        k, v: ``[B, H_kv, T, 256]``
+        selected: ``[S, K_BLK]`` (for B=1) or ``[B, S, K_BLK]`` int32 block indices
+        valid: ``[S, K_BLK]`` or ``[B, S, K_BLK]`` bool mask of complete blocks ``< ncb(p)``
         offset: absolute token position of query row 0
         scale: attention scale (``256 ** -0.5``)
+        tree_mask: optional ``[1, 1, S, T]`` additive tree mask (0.0 for allowed, -inf for masked)
     """
-    _, h_q, s, _ = q.shape
+    b, h_q, s, _ = q.shape
     _, h_kv, _, _ = k.shape
     k_blk = int(selected.shape[-1])
     groups = h_q // h_kv
+    has_tree = tree_mask is not None
 
-    # Build tiny [S, 2] metadata directly (S <= 16) instead of 4 GPU ops (arange/div/mul/stack).
-    meta = mx.array(
-        [[((offset + 1 + i) // 4) * 4, offset + 1 + i] for i in range(s)],
-        dtype=mx.uint32,
-    )
+    # Build [S, 4] uint32 metadata: (tail_start, tail_end, tree_offset, tree_anc_bits)
+    if has_tree:
+        if int(tree_mask.shape[-1]) == s:
+            tail_cols = tree_mask[0, 0, :, :] == 0
+        else:
+            tail_cols = tree_mask[0, 0, :, offset : offset + s] == 0
+        bits_vec = (mx.array(1, dtype=mx.uint32) << mx.arange(s, dtype=mx.uint32))[None, :]
+        anc_bits = mx.sum(mx.where(tail_cols, bits_vec, mx.array(0, dtype=mx.uint32)), axis=-1).astype(mx.uint32)
+        tree_tail_start = (int(offset) // 4) * 4
+        tail_starts = mx.full((s,), tree_tail_start, dtype=mx.uint32)
+        tail_ends = mx.full((s,), int(offset + s), dtype=mx.uint32)
+        tree_offs = mx.full((s,), int(offset), dtype=mx.uint32)
+        meta = mx.stack([tail_starts, tail_ends, tree_offs, anc_bits], axis=-1)
+    else:
+        meta = mx.array(
+            [[((offset + 1 + i) // 4) * 4, offset + 1 + i, 0, 0] for i in range(s)],
+            dtype=mx.uint32,
+        )
+
     sel_i32 = selected if selected.dtype == mx.int32 else selected.astype(mx.int32)
+    if sel_i32.ndim == 2:
+        sel_i32 = sel_i32.reshape(b * s, k_blk) if b == 1 else mx.broadcast_to(sel_i32[None], (b, s, k_blk)).reshape(b * s, k_blk)
+    else:
+        sel_i32 = sel_i32.reshape(b * s, k_blk)
     val_b = valid if valid.dtype == mx.bool_ else valid.astype(mx.bool_)
+    if val_b.ndim == 2:
+        val_b = val_b.reshape(b * s, k_blk) if b == 1 else mx.broadcast_to(val_b[None], (b, s, k_blk)).reshape(b * s, k_blk)
+    else:
+        val_b = val_b.reshape(b * s, k_blk)
 
+    bs = b * s
+    # Scale partitions up to 32 (1 full simdgroup in _FINISH_SRC = zero extra finish cost)
+    # so 80-core M5 Ultra stays saturated when H_kv * B * S is small.
+    try:
+        from ..chip_caps import get_chip_caps
+        _caps = get_chip_caps()
+        partitions = 32 if (_caps.is_ultra or (h_kv * bs <= 4 and _caps.gpu_cores >= 32)) else _PARTITIONS
+    except Exception:
+        partitions = _PARTITIONS
+    partitions = min(32, max(1, min(partitions, k_blk)))
     partials, sums, maxs = _partials_kernel()(
         inputs=[
             q,
@@ -257,38 +318,40 @@ def sparse_packed_qsa_attention(
             v,
             mx.contiguous(sel_i32),
             mx.contiguous(val_b),
-            meta,
+            mx.contiguous(meta),
             _scale_arr(float(scale)),
         ],
         template=[
             ("G", groups),
             ("H_Q", h_q),
-            ("P", _PARTITIONS),
+            ("S", s),
+            ("P", partitions),
             ("K_BLK", k_blk),
+            ("HAS_TREE", 1 if has_tree else 0),
         ],
-        grid=(32 * groups, s, h_kv * _PARTITIONS),
+        grid=(32 * groups, bs, h_kv * partitions),
         threadgroup=(32 * groups, 1, 1),
         output_shapes=[
-            (s, h_q, _PARTITIONS, 256),
-            (s, h_q, _PARTITIONS),
-            (s, h_q, _PARTITIONS),
+            (bs, h_q, partitions, 256),
+            (bs, h_q, partitions),
+            (bs, h_q, partitions),
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     out = _finish_kernel()(
         inputs=[partials, sums, maxs],
-        template=[("T", q.dtype), ("H_Q", h_q), ("S", s), ("P", _PARTITIONS)],
-        grid=(32, s, h_q),
+        template=[("T", q.dtype), ("H_Q", h_q), ("S", s), ("P", partitions)],
+        grid=(32, bs, h_q),
         threadgroup=(32, 1, 1),
-        output_shapes=[(1, h_q, s, 256)],
+        output_shapes=[(b, h_q, s, 256)],
         output_dtypes=[q.dtype],
     )[0]
     global _OBSERVED
     if not _OBSERVED:
         _OBSERVED = True
         logger.info(
-            "Qwen4 direct sparse QSA active: H_q=%d H_kv=%d S=%d T=%d blocks=%d partitions=%d dtype=%s",
-            h_q, h_kv, s, int(k.shape[2]), k_blk, _PARTITIONS, q.dtype,
+            "Qwen4 direct sparse QSA active: B=%d H_q=%d H_kv=%d S=%d T=%d blocks=%d tree=%s partitions=%d dtype=%s",
+            b, h_q, h_kv, s, int(k.shape[2]), k_blk, has_tree, partitions, q.dtype,
         )
     return out
 

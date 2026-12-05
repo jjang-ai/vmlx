@@ -80,15 +80,22 @@ _SOURCE = r"""
           float gt = static_cast<float>(g_[hv_idx]);
 
           // Partials mirror the generic kernel: each 4-element chain is one
-          // original lane's sequential accumulation.
+          // original lane's sequential accumulation. Vectorized vec<InT, 4>
+          // loads cut K/Q global memory instructions by 4x while staying
+          // bit-identical in reduction order.
           float part[partials_per_lane];
           for (int pb = 0; pb < partials_per_lane; ++pb) {
+            const vec<InT, 4> kv = *(const device vec<InT, 4>*)(k_ + pb * 4);
+            const int b0 = pb * 4;
             float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-              int e = pb * 4 + i;
-              state[e] = state[e] * gt;
-              acc += state[e] * static_cast<float>(k_[e]);
-            }
+            state[b0 + 0] = state[b0 + 0] * gt;
+            acc += state[b0 + 0] * static_cast<float>(kv[0]);
+            state[b0 + 1] = state[b0 + 1] * gt;
+            acc += state[b0 + 1] * static_cast<float>(kv[1]);
+            state[b0 + 2] = state[b0 + 2] * gt;
+            acc += state[b0 + 2] * static_cast<float>(kv[2]);
+            state[b0 + 3] = state[b0 + 3] * gt;
+            acc += state[b0 + 3] * static_cast<float>(kv[3]);
             part[pb] = acc;
           }
           // Butterfly levels xor 1,2,4 stay inside this lane (commutative
@@ -104,12 +111,18 @@ _SOURCE = r"""
               static_cast<float>(beta_[hv_idx]);
 
           for (int pb = 0; pb < partials_per_lane; ++pb) {
+            const vec<InT, 4> kv = *(const device vec<InT, 4>*)(k_ + pb * 4);
+            const vec<InT, 4> qv = *(const device vec<InT, 4>*)(q_ + pb * 4);
+            const int b0 = pb * 4;
             float acc = 0.0f;
-            for (int i = 0; i < 4; ++i) {
-              int e = pb * 4 + i;
-              state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-              acc += state[e] * static_cast<float>(q_[e]);
-            }
+            state[b0 + 0] = state[b0 + 0] + static_cast<float>(kv[0]) * delta;
+            acc += state[b0 + 0] * static_cast<float>(qv[0]);
+            state[b0 + 1] = state[b0 + 1] + static_cast<float>(kv[1]) * delta;
+            acc += state[b0 + 1] * static_cast<float>(qv[1]);
+            state[b0 + 2] = state[b0 + 2] + static_cast<float>(kv[2]) * delta;
+            acc += state[b0 + 2] * static_cast<float>(qv[2]);
+            state[b0 + 3] = state[b0 + 3] + static_cast<float>(kv[3]) * delta;
+            acc += state[b0 + 3] * static_cast<float>(qv[3]);
             part[pb] = acc;
           }
           float out =

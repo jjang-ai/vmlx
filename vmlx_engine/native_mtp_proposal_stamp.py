@@ -164,7 +164,9 @@ def _derive_plan(source: dict[str, Any], family: str) -> dict[str, Any]:
 # still use the in-process verdict, but a persistent stamp lands in a user's
 # bundle only when the bundle's own config confirms it is one of these.
 _STAMPABLE_MODEL_TYPES: dict[str, frozenset[str]] = {
-    "qwen4_exp": frozenset({"qwen4_exp", "qwen4_exp_text"}),
+    "qwen4_exp": frozenset(
+        {"qwen4_exp", "qwen4_exp_text", "qwen4_exp_vl", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl"}
+    ),
     "qwen3_5": frozenset(
         {"qwen3_5", "qwen3_5_text", "qwen3_5_vl", "qwen3_5_moe", "qwen3_5_moe_text"}
     ),

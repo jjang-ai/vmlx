@@ -311,13 +311,14 @@ def test_unified_gdn_layer_keeps_existing_rollback_and_auxiliary_cache(
 
 
 @pytest.mark.parametrize("case", [
-    "off", "mask", "lengths", "no_confirmed", "width_two", "checkpoint",
-    "other_conv", "other_norm", "geometry",
+    "off", "mask", "lengths", "no_confirmed", "width_one", "width_seventeen",
+    "checkpoint", "geometry",
 ])
 def test_unified_gdn_layer_preserves_unsupported_or_disabled_path(case):
     from mlx_lm.models.cache import ArraysCache
 
-    layer, inputs, conv, state = _unified_gdn_layer_case(2 if case == "width_two" else 4)
+    steps = 1 if case == "width_one" else (17 if case == "width_seventeen" else 4)
+    layer, inputs, conv, state = _unified_gdn_layer_case(steps)
     cache = ArraysCache(size=2)
     cache[0], cache[1] = conv, state
     layer._unified_gdn_verify = case != "off"
@@ -330,10 +331,6 @@ def test_unified_gdn_layer_preserves_unsupported_or_disabled_path(case):
         kwargs["n_confirmed"] = 0
     if case == "checkpoint":
         kwargs.update(n_confirmed=0, prefill_checkpoint_steps=(1, 3))
-    if case == "other_conv":
-        layer._fused_conv_decode = True
-    if case == "other_norm":
-        layer.norm._fused_decode = True
     if case == "geometry":
         # Same flattened projection size is not the same head topology.
         layer.num_k_heads, layer.head_k_dim = 32, 64
@@ -374,6 +371,8 @@ def test_unified_gdn_explicit_opt_in_and_actual_dtype_guards(monkeypatch):
     )
 
     monkeypatch.delenv("VMLX_QWEN4_UNIFIED_GDN_VERIFY", raising=False)
+    assert gdn_verify_window_requested()
+    monkeypatch.setenv("VMLX_QWEN4_UNIFIED_GDN_VERIFY", "0")
     assert not gdn_verify_window_requested()
     monkeypatch.setenv("VMLX_QWEN4_UNIFIED_GDN_VERIFY", "1")
     assert gdn_verify_window_requested()
@@ -2062,7 +2061,7 @@ def test_small_row_sigmoid_gated_rmsnorm_refuses_prefill_width():
         sigmoid_gated_rmsnorm_small_rows,
     )
 
-    x = mx.ones((1, 9, 2, 64), dtype=mx.float16)
+    x = mx.ones((1, 17, 2, 64), dtype=mx.float16)
     assert sigmoid_gated_rmsnorm_small_rows(
         x,
         x,
@@ -2073,8 +2072,8 @@ def test_small_row_sigmoid_gated_rmsnorm_refuses_prefill_width():
 
 
 def test_qwen4_exp_gdn_projection_fusion_stops_at_the_verify_width(monkeypatch):
-    """Decode (1 row) and verification windows (up to 8 rows: MTP depth+1 and
-    copy-draft windows) take the grouped projection; prefill-width chunks keep
+    """Decode (1 row) and verification windows (up to 16 rows: DFlash2/MTP
+    verify windows) take the grouped projection; prefill-width chunks keep
     the stock per-projection QMMs."""
     from vmlx_engine.models.qwen4_exp.language import (
         _decode_quantized_linears_fused,
@@ -2086,8 +2085,8 @@ def test_qwen4_exp_gdn_projection_fusion_stops_at_the_verify_width(monkeypatch):
         nn.Linear(64, 64, bias=False).to_quantized(group_size=64, bits=4)
         for _ in range(4)
     )
-    assert _decode_quantized_linears_fused(linears, mx.zeros((1, 8, 64))) is not None
-    assert _decode_quantized_linears_fused(linears, mx.zeros((1, 9, 64))) is None
+    assert _decode_quantized_linears_fused(linears, mx.zeros((1, 16, 64))) is not None
+    assert _decode_quantized_linears_fused(linears, mx.zeros((1, 17, 64))) is None
     assert _decode_quantized_linears_fused(linears, mx.zeros((1, 64, 64))) is None
 
 
@@ -2149,7 +2148,7 @@ def test_qwen4_exp_gdn_conv_fusion_refuses_prefill():
     from vmlx_engine.metal.gdn_conv_decode import qwen4_gdn_conv_decode
 
     assert qwen4_gdn_conv_decode(
-        mx.zeros((1, 2, 64), dtype=mx.float16),
+        mx.zeros((1, 17, 64), dtype=mx.float16),
         mx.zeros((1, 3, 64), dtype=mx.float16),
         mx.zeros((64, 4, 1), dtype=mx.float16),
         enabled=True,
@@ -2228,6 +2227,8 @@ def test_qwen4_exp_projection_group_preparation_walks_nested_modules():
     assert prepare_quantized_projection_groups(holder) == {
         "qsa_qkv": 1,
         "shared_gate_up": 1,
+        "gdn_proj": 0,
+        "moe_gate": 0,
     }
     assert holder.attention.qkv_group is not None
     assert holder.shared.gate_up_group is not None
@@ -2597,7 +2598,7 @@ def test_qwen4_exp_ple_fused_decode_conv_matches_stock(runtime_dtype):
 def test_qwen4_exp_ple_fused_decode_conv_refuses_prefill():
     from vmlx_engine.metal.ple_conv_decode import qwen4_ple_conv_decode
 
-    token = mx.zeros((1, 2, 256), dtype=mx.bfloat16)
+    token = mx.zeros((1, 17, 256), dtype=mx.bfloat16)
     state = mx.zeros((1, 9, 256), dtype=mx.bfloat16)
     weight = mx.zeros((256, 4), dtype=mx.bfloat16)
     assert qwen4_ple_conv_decode(
@@ -2964,8 +2965,8 @@ def test_qwen4_exp_hyper_compile_is_decode_only_and_numerically_equivalent():
         raise AssertionError("prefill must not use the short-chunk compiled path")
 
     module._compiled_forward = forbidden_decode
-    # verify windows reach 8 rows (copy drafts); 9+ rows is prefill
-    prefill = module(mx.zeros((1, 9, 256), dtype=mx.float32))
+    # verify windows reach 16 rows (DFlash2/MTP verify); 17+ rows is prefill
+    prefill = module(mx.zeros((1, 17, 256), dtype=mx.float32))
     mx.eval(*prefill)
 
 

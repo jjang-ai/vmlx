@@ -83,20 +83,44 @@ def _tree_mode_enabled() -> bool:
 
 
 class PromptLookup4Gram:
-    """Lightweight rolling 4-gram suffix lookup for lossless copy/edit acceleration (< 0.1 ms)."""
+    """Lightweight rolling 4-gram suffix lookup for lossless copy/edit acceleration (< 0.1 ms).
 
-    __slots__ = ("_tokens", "_index", "_max_positions")
+    Bounded to the trailing ``max_tokens`` window (default 32768) so 1M-context prompts keep
+    O(1) RAM and sub-millisecond rebuild/lookup cost.
+    """
 
-    def __init__(self, initial_tokens: list[int], *, max_positions: int = 4):
+    __slots__ = ("_tokens", "_index", "_max_positions", "_max_tokens")
+
+    def __init__(self, initial_tokens: list[int], *, max_positions: int = 4, max_tokens: int = 32768):
         self._tokens: list[int] = []
         self._index: dict[tuple[int, int, int, int], list[int]] = {}
         self._max_positions = int(max_positions)
+        self._max_tokens = max(256, int(max_tokens))
         if initial_tokens:
-            self.extend(initial_tokens)
+            self.extend(initial_tokens[-self._max_tokens :] if len(initial_tokens) > self._max_tokens else initial_tokens)
+
+    def _rebuild_window(self) -> None:
+        self._tokens = self._tokens[-self._max_tokens :]
+        self._index.clear()
+        toks = self._tokens
+        idx = self._index
+        mp = self._max_positions
+        for pos in range(0, len(toks) - 3):
+            key = (toks[pos], toks[pos + 1], toks[pos + 2], toks[pos + 3])
+            bucket = idx.get(key)
+            if bucket is None:
+                idx[key] = [pos]
+            else:
+                bucket.append(pos)
+                if len(bucket) > mp:
+                    del bucket[0]
 
     def extend(self, new_tokens: list[int]) -> None:
         start = len(self._tokens)
         self._tokens.extend(int(t) for t in new_tokens)
+        if len(self._tokens) > self._max_tokens * 2:
+            self._rebuild_window()
+            return
         end = len(self._tokens)
         toks = self._tokens
         idx = self._index
@@ -170,8 +194,14 @@ class _ActiveVocabProposer:
 
     def observe_token(self, token_id: int) -> None:
         if self.enabled and self.prefix <= int(token_id) < self.suffix:
-            self.enabled = False
-            logger.info("Qwen4 DFlash2 active-vocab subset auto-disabled (token %d in middle band)", token_id)
+            self._mid_hits = getattr(self, "_mid_hits", 0) + 1
+            if self._mid_hits >= 4:
+                self.enabled = False
+                logger.info(
+                    "Qwen4 DFlash2 active-vocab subset auto-disabled (%d middle-band tokens, last=%d)",
+                    self._mid_hits,
+                    token_id,
+                )
 
     def _subset_logits(self, hidden: mx.array) -> Optional[mx.array]:
         head = self.draft.lm_head
@@ -293,7 +323,7 @@ class _ActiveVocabProposer:
             mx.stack(q_rows, axis=1) if q_rows else None,
         )
 
-    def propose_tree_lattice(
+    def launch_tree_lattice(
         self,
         anchor_id: int,
         mask_id: int,
@@ -301,8 +331,8 @@ class _ActiveVocabProposer:
         target_hidden: mx.array,
         cache,
         temperature: float,
-    ) -> Optional[tuple[list[list[int]], list[float], list[list[list[float]]], list[list[float]], list[list[int]]]]:
-        """Run 1 drafter forward on [anchor, MASK*(L-1)] and return compact Markov log-probs for tree search."""
+    ) -> Optional[tuple[mx.array, mx.array, Optional[mx.array], mx.array, Optional[mx.array]]]:
+        """Launch 1 drafter forward on [anchor, MASK*(L-1)] + Markov edges asynchronously (mx.async_eval)."""
         import dflash.model_mlx as runtime
         from .models.inkling2.dflash2_kernels import dflash2_topk
 
@@ -345,7 +375,7 @@ class _ActiveVocabProposer:
         if _tree_t_env:
             temp_eff = max(0.25, float(_tree_t_env))
         else:
-            temp_eff = max(float(temperature), 1.0) if temperature > 0 else 1.5
+            temp_eff = max(float(temperature), 0.85) if temperature > 0 else 0.75
         inv_t = 1.0 / temp_eff
 
         # Position 0 (depth 1): single known predecessor = anchor_id
@@ -380,6 +410,17 @@ class _ActiveVocabProposer:
             edges_d = mx.matmul(ph_d, succ_all[1:].astype(mx.float32).transpose(0, 2, 1))
             scores_d = (u0[1:, None, :] + edges_d) * inv_t
             lp_d = scores_d - mx.logsumexp(scores_d, axis=-1, keepdims=True)  # [n_pos-1, B_PREV, K]
+            mx.async_eval(cand0, lp0, lp_d, lp_u, prev_ids)
+            return (cand0, lp0, lp_d, lp_u, prev_ids)
+        mx.async_eval(cand0, lp0, lp_u)
+        return (cand0, lp0, None, lp_u, None)
+
+    @staticmethod
+    def finish_tree_lattice(
+        pending: tuple[mx.array, mx.array, Optional[mx.array], mx.array, Optional[mx.array]],
+    ) -> tuple[list[list[int]], list[float], list[list[list[float]]], list[list[float]], list[list[int]]]:
+        cand0, lp0, lp_d, lp_u, prev_ids = pending
+        if lp_d is not None and prev_ids is not None:
             mx.eval(cand0, lp0, lp_d, lp_u, prev_ids)
             return (
                 cand0.tolist(),
@@ -390,6 +431,23 @@ class _ActiveVocabProposer:
             )
         mx.eval(cand0, lp0, lp_u)
         return (cand0.tolist(), lp0.tolist(), [], lp_u.tolist(), [])
+
+    def propose_tree_lattice(
+        self,
+        anchor_id: int,
+        mask_id: int,
+        lattice_width: int,
+        target_hidden: mx.array,
+        cache,
+        temperature: float,
+    ) -> Optional[tuple[list[list[int]], list[float], list[list[list[float]]], list[list[float]], list[list[int]]]]:
+        """Run 1 drafter forward on [anchor, MASK*(L-1)] and return compact Markov log-probs for tree search."""
+        pending = self.launch_tree_lattice(
+            anchor_id, mask_id, lattice_width, target_hidden, cache, temperature
+        )
+        if pending is None:
+            return None
+        return self.finish_tree_lattice(pending)
 
 
 def build_dflash2_tree(
@@ -533,7 +591,13 @@ def build_dflash2_tree(
 def _build_tree_attention_mask(
     tree_parents: list[int], offset: int, dtype: mx.Dtype
 ) -> mx.array:
-    """Build [1, 1, S, offset + S] additive tree attention mask (0.0 on prefix & ancestors, -inf elsewhere)."""
+    """Build additive tree attention mask (0.0 on prefix & ancestors, -inf elsewhere).
+
+    At long contexts past the dense/sparse QSA boundary (offset > 2048), return the
+    compact [1, 1, S, S] tree submatrix directly so we never allocate O(T) zeros per
+    verify cycle; sparse_packed_qsa_attention reads the SxS tail natively and the dense
+    fallback pads prefix zeros on demand.
+    """
     S = len(tree_parents)
     neg_inf = -float("inf")
     mat = [[neg_inf] * S for _ in range(S)]
@@ -543,7 +607,7 @@ def _build_tree_attention_mask(
             mat[i][cur] = 0.0
             cur = tree_parents[cur]
     tree_part = mx.array(mat, dtype=dtype)  # [S, S]
-    if offset > 0:
+    if 0 < offset <= 2048:
         prefix = mx.zeros((S, int(offset)), dtype=dtype)
         full = mx.concatenate([prefix, tree_part], axis=1)
     else:
@@ -1045,7 +1109,15 @@ class _TreeWidthChooser:
             c = self.cost.get(width)
             if c is None:
                 if not after_ar:
-                    self.cost[width] = seconds
+                    # Guard against first-measured cold-compile / SSD spikes poisoning a new width.
+                    known = [(w, self.cost[w]) for w in self.widths if w in self.cost]
+                    if known:
+                        ow, oc = min(known, key=lambda kv: abs(kv[0] - width))
+                        expected_c = oc * (14.0 + width) / (14.0 + ow)
+                        if seconds <= 1.8 * expected_c:
+                            self.cost[width] = seconds
+                    else:
+                        self.cost[width] = seconds
             elif seconds < c:
                 # Always allow faster warmed timings (even after_ar!) to heal any cold-SSD spike!
                 self.cost[width] = c + 0.5 * (seconds - c)
@@ -1106,33 +1178,47 @@ def _prefill_qwen4(
     start = 0
     total = int(prompt.size)
     logits = None
-    while start < total:
-        raise_if_generation_cancelled()
-        end = min(start + step_size, total)
-        is_last = end == total
-        need_taps = hidden_limit is None or end > (total - hidden_limit)
-        logits = target.forward(
-            prompt[None, start:end],
-            cache,
-            verify=False,
-            taps=need_taps,
-            last_row=is_last,
-            need_logits=is_last,
-        )
-        if need_taps:
-            h = target.hidden()
-            if hidden_limit is None:
-                hidden_chunks.append(h)
-            else:
+    _prefetch_fn = getattr(target.lm, "prefetch_next_ple_chunk", None)
+    _clear_prefetch_fn = getattr(target.lm, "clear_next_ple_chunk", None)
+    try:
+        while start < total:
+            raise_if_generation_cancelled()
+            end = min(start + step_size, total)
+            is_last = end == total
+            # Overlap next chunk's SSD PLE read behind the current chunk's GPU prefill!
+            if not is_last and callable(_prefetch_fn):
+                next_end = min(end + step_size, total)
+                prev_tail = prompt[None, max(start, end - 3):end]
+                _prefetch_fn(prompt[None, end:next_end], prev_tokens_tail=prev_tail)
+            need_taps = hidden_limit is None or end > (total - hidden_limit)
+            logits = target.forward(
+                prompt[None, start:end],
+                cache,
+                verify=False,
+                taps=need_taps,
+                last_row=is_last,
+                need_logits=is_last,
+            )
+            if need_taps:
+                h = target.hidden()
+                if hidden_limit is None:
+                    hidden_chunks.append(h)
+                else:
+                    if hidden_chunks:
+                        h = mx.concatenate((hidden_chunks[0], h), axis=1)
+                    hidden_chunks = [h[:, -hidden_limit:]]
+            if not is_last:
+                # Evaluate cache state + tapped hidden in ONE GPU sync instead of two.
                 if hidden_chunks:
-                    h = mx.concatenate((hidden_chunks[0], h), axis=1)
-                hidden_chunks = [h[:, -hidden_limit:]]
-        if not is_last:
-            eval_prefill_cache_in_place(cache)
-            if hidden_chunks:
-                mx.eval(hidden_chunks[-1])
-            mx.clear_cache()
-        start = end
+                    eval_prefill_cache_in_place(cache, extra_arrays=[hidden_chunks[-1]])
+                else:
+                    eval_prefill_cache_in_place(cache)
+                if end >= 8192:
+                    mx.clear_cache()
+            start = end
+    finally:
+        if callable(_clear_prefetch_fn):
+            _clear_prefetch_fn()
     hidden = (
         hidden_chunks[0]
         if len(hidden_chunks) == 1
@@ -1266,7 +1352,20 @@ def stream_qwen4_dflash2(
         return r
 
     draft.bind(target)
+    # Reuse already-loaded Q4 proposal head (zero extra RAM!) for DFlash2 drafting when available:
+    # full 248K vocab runs in ~3.5ms (zero missed middle-band English tokens) while target verifies
+    # against its exact original lm_head (100% lossless).
+    _q4_head_used = False
+    if os.environ.get("VMLX_QWEN4_DFLASH2_Q4_HEAD", "1").strip().lower() not in ("0", "false", "no", "off"):
+        _mtp_state = getattr(target.lm, "_mtp_draft_head_state", None)
+        _q4_head = getattr(_mtp_state, "head", None) if _mtp_state is not None else None
+        if _q4_head is not None:
+            draft.lm_head = _q4_head
+            _q4_head_used = True
     proposer = _ActiveVocabProposer(draft, int(target.inner.args.vocab_size))
+    if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in ("1", "true", "yes", "on"):
+        # Full 248K Q4 head is ~3.5ms and avoids missing common English tokens in [98304..248032).
+        proposer.enabled = False
     lookup = PromptLookup4Gram(prompt_list) if _prompt_lookup_enabled() else None
 
     boundary_cut = dr._assistant_tag_cut(tokenizer, prompt_list, cache_len) if reuse_prefix else None
@@ -1300,8 +1399,23 @@ def stream_qwen4_dflash2(
     try:
         tic = time.perf_counter()
         with mx.stream(runtime.generation_stream):
+            # Reserve full KV + QSA index capacity once before prefill chunks to avoid O(N^2/C) reallocations.
+            _reserve_span = int(delta.size) + 256
+            for _slot in (target_cache or ()):
+                _res_fn = getattr(_slot, "reserve", None)
+                if callable(_res_fn):
+                    try:
+                        _res_fn(_reserve_span)
+                    except Exception:
+                        pass
             _all_sliding = all(t == "sliding_attention" for t in draft.config.layer_types)
-            hidden_limit = draft.config.sliding_window - 1 if _all_sliding else None
+            _ctx_win = getattr(draft, "_vmlx_context_window", None)
+            if _all_sliding:
+                hidden_limit = draft.config.sliding_window - 1
+            elif _ctx_win is not None and int(_ctx_win) > 1:
+                hidden_limit = int(_ctx_win) - 1
+            else:
+                hidden_limit = None
             cuts = [(c, k) for c, k in ((system_cut, "system"), (boundary_cut, "boundary")) if c is not None]
             if cuts:
                 parts, start = [], cache_len
@@ -1495,10 +1609,14 @@ def stream_qwen4_dflash2(
 
         ar_pipe = None
         next_action = None
+        pending_lat = None
+        pending_lat_t0 = None
         while n < max_tokens:
             mode, burst = next_action if next_action is not None else chooser.next_action()
             next_action = None
             if mode == "ar":
+                pending_lat = None
+                pending_lat_t0 = None
                 k = min(int(burst), max_tokens - n)
                 pipelined = sampling_controls is None
                 emitted: list[int] = []
@@ -1554,6 +1672,8 @@ def stream_qwen4_dflash2(
                         launched_past = True
                         last_ar_saved = sp2
                 hidden = mx.concatenate([hidden] + rows, axis=1)
+                if hidden_limit is not None and hidden.shape[1] > hidden_limit:
+                    hidden = hidden[:, -hidden_limit:]
                 if stop_matcher is None:
                     for t in emitted:
                         detokenizer.add_token(t)
@@ -1592,27 +1712,26 @@ def stream_qwen4_dflash2(
                 bs = min(chooser.width, max_tokens - n + 1)
                 if bs <= 1:
                     break
-            _cycle_t0 = time.perf_counter()
+            _cycle_t0 = pending_lat_t0 if pending_lat_t0 is not None else time.perf_counter()
+            pending_lat_t0 = None
 
             if use_tree:
-                # Branching DFlash2 Tree Verify:
-                # Keep in-distribution lattice_w <= 12 on normal code/prose (optimal branching),
-                # and unlock full lattice_w = bs (16, max_depth=15) on high-acceptance runs
-                # (ema_tok >= 7.5) so easy prose/code hits 14-16 tok/cycle (400-500+ tok/s)!
-                high_acc_regime = (
-                    bs > 12
-                    and isinstance(chooser, _TreeWidthChooser)
-                    and max(chooser.ema_tok.values(), default=0.0) >= 7.5
-                )
-                lattice_w = bs if high_acc_regime else min(max(8, bs), 12)
-                tree_max_depth = (bs - 1) if high_acc_regime else min(11, bs - 1)
-                with mx.stream(runtime.generation_stream):
-                    lat = proposer.propose_tree_lattice(
-                        tokens[-1], mask_id, lattice_w, hidden, draft_cache, temperature
-                    )
-                    trim_d = int(draft_cache[0].offset) - (int(prompt_arr.size) + n - 1)
-                    if trim_d > 0:
-                        runtime._trim_recent_cache(draft_cache, trim_d)
+                # Always run full lattice_w = bs (power-of-2 w=16 is faster than w=12 on GPU!)
+                # and allow full depth (bs - 1) so high-acceptance runs hit 14-16 tok/cycle immediately
+                # while calibrated tree_temp=0.75 still forks cleanly on uncertain prose/code positions.
+                lattice_w = max(8, bs)
+                tree_max_depth = bs - 1
+                if pending_lat is not None:
+                    lat = proposer.finish_tree_lattice(pending_lat)
+                    pending_lat = None
+                else:
+                    with mx.stream(runtime.generation_stream):
+                        lat = proposer.propose_tree_lattice(
+                            tokens[-1], mask_id, lattice_w, hidden, draft_cache, temperature
+                        )
+                        trim_d = int(draft_cache[0].offset) - (int(prompt_arr.size) + n - 1)
+                        if trim_d > 0:
+                            runtime._trim_recent_cache(draft_cache, trim_d)
                 if lat is None:
                     use_tree = False
                 else:
@@ -1703,7 +1822,9 @@ def stream_qwen4_dflash2(
                         yield resp
                         return
 
-                    # Commit winning tree path & gather winning hidden rows BEFORE yielding!
+                    # Commit winning tree path & gather winning hidden rows BEFORE yielding,
+                    # then kick off the next cycle's GPU draft forward asynchronously BEFORE
+                    # yield so the ~3.5ms draft overlaps with detokenization & SSE emission!
                     keep_path = path[: len(new_tokens)]
                     with mx.stream(runtime.generation_stream):
                         target.commit_tree(target_cache, keep_path, tree_size)
@@ -1719,8 +1840,27 @@ def stream_qwen4_dflash2(
                     previous_n = n
                     n += len(new_tokens)
 
-                    if n // 256 > previous_n // 256:
-                        mx.clear_cache()
+                    if n < max_tokens:
+                        chooser.observe(
+                            tree_size, len(new_tokens), time.perf_counter() - _cycle_t0, after_ar=after_ar
+                        )
+                        after_ar = False
+                        next_action = chooser.next_action()
+                        if next_action[0] != "ar" and use_tree:
+                            next_lw = max(8, int(chooser.width))
+                            pending_lat_t0 = time.perf_counter()
+                            with mx.stream(runtime.generation_stream):
+                                pending_lat = proposer.launch_tree_lattice(
+                                    tokens[-1], mask_id, next_lw, hidden, draft_cache, temperature
+                                )
+                                trim_d = int(draft_cache[0].offset) - (int(prompt_arr.size) + n - 1)
+                                if trim_d > 0:
+                                    runtime._trim_recent_cache(draft_cache, trim_d)
+                        else:
+                            mx.async_eval(hidden)
+                    else:
+                        mx.async_eval(hidden)
+                        after_ar = False
 
                     resp = _respond(
                         detokenizer.last_segment, new_tokens, len(new_tokens),
@@ -1729,10 +1869,6 @@ def stream_qwen4_dflash2(
                     resp.drafted = tree_size - 1
                     yield resp
 
-                    chooser.observe(
-                        tree_size, len(new_tokens), time.perf_counter() - _cycle_t0, after_ar=after_ar
-                    )
-                    after_ar = False
                     cycle_committed = 0
                     cycle_kept = 0
                     continue
@@ -1856,6 +1992,8 @@ def stream_qwen4_dflash2(
             target.rollback_verify(target_cache, accepted, bs)
             if used_lookup:
                 hidden = mx.concatenate([hidden, hidden_v[:, : accepted + 1, :]], axis=1)
+                if hidden_limit is not None and hidden.shape[1] > hidden_limit:
+                    hidden = hidden[:, -hidden_limit:]
             else:
                 hidden = hidden_v[:, : accepted + 1, :]
             cycle_committed = accepted + 1

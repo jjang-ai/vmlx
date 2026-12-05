@@ -92,8 +92,31 @@ _SAFETENSORS_NUMPY_DTYPE_CODES = {
 try:
     import mlx.core as mx
     HAS_MLX = True
+    _ORIG_MX_LOAD = mx.load
 except ImportError:
     HAS_MLX = False
+    _ORIG_MX_LOAD = None
+
+
+def _load_safetensors_fast(file_path: Path) -> Dict[str, Any]:
+    """Single-pass coalesced pread safetensors loader (VMLX_DISK_CACHE_FAST_READ=1).
+
+    Falls back cleanly to ``mx.load`` when disabled, on exotic dtypes, or when
+    ``mx.load`` is monkeypatched in tests.
+    """
+    if HAS_MLX and mx.load is _ORIG_MX_LOAD:
+        try:
+            from .utils.fast_safetensors_reader import (
+                fast_disk_read_enabled,
+                fast_load_safetensors,
+            )
+
+            if fast_disk_read_enabled():
+                arrays, _meta = fast_load_safetensors(file_path)
+                return arrays
+        except Exception:
+            pass
+    return mx.load(str(file_path))
 
 
 def _json_safe(obj: Any) -> Any:
@@ -1378,7 +1401,7 @@ class BlockDiskStore:
             if self._payload_verified_plain(hash_hex, identity):
                 return True
             try:
-                data = mx.load(str(file_path))
+                data = _load_safetensors_fast(file_path)
                 if self._evict_incompatible_tq_block(
                     hash_hex,
                     file_path,
@@ -1824,7 +1847,7 @@ class BlockDiskStore:
         """Member ``hash_hex``'s tensor dict from its group file, loading the group once per file identity."""
         entry = self._group_cache.get(identity)
         if entry is None:
-            group = mx.load(str(file_path))
+            group = _load_safetensors_fast(file_path)
             group_meta = _decode_group_meta(group.pop(_GROUP_META_KEY, None))
             if group_meta is None:
                 raise ValueError("group file has no valid group metadata")
@@ -2032,7 +2055,7 @@ class BlockDiskStore:
             if group_size > 1:
                 data = self._group_member_data(file_path, identity, hash_hex)
             elif selective_payload is None:
-                data = mx.load(str(file_path))
+                data = _load_safetensors_fast(file_path)
             else:
                 data, omitted_rotating_layers = selective_payload
             cache_data = _deserialize_block(data, dtype)
@@ -4132,6 +4155,27 @@ class BlockDiskStore:
                                 if metadata and metadata[0] is not None
                                 else None
                             )
+                            replace_existing = (
+                                bool(metadata[2])
+                                if len(metadata) > 2
+                                else False
+                            )
+                            # Coalesce directory fsync + SQLite commit across consecutive
+                            # _GroupMember writes sharing the same staged group file (16x
+                            # fewer APFS/WAL fsyncs at 256K-1M without relaxing durability).
+                            _next_item = batch[idx + 1] if idx + 1 < len(batch) else None
+                            _same_group_next = (
+                                isinstance(payload, _GroupMember)
+                                and not replace_existing
+                                and _next_item is not None
+                                and not isinstance(_next_item[0], str)
+                                and len(_next_item) > 1
+                                and isinstance(_next_item[1], _GroupMember)
+                                and _next_item[1].path == payload.path
+                                and not (len(_next_item) > 8 and bool(_next_item[8]))
+                            )
+                            if not hasattr(self, "_deferred_group_dirs"):
+                                self._deferred_group_dirs = set()
                             written_bytes = self._write_block(
                                 write_conn,
                                 block_hash,
@@ -4140,12 +4184,10 @@ class BlockDiskStore:
                                 num_layers,
                                 token_count,
                                 parent_hash,
-                                replace_existing=(
-                                    bool(metadata[2])
-                                    if len(metadata) > 2
-                                    else False
-                                ),
+                                replace_existing=replace_existing,
                                 fence_id=fence_id,
+                                defer_sync=_same_group_next,
+                                deferred_dirs=self._deferred_group_dirs,
                             )
                             net_payload_bytes += written_bytes
                             if written_bytes > 0:
@@ -4233,6 +4275,13 @@ class BlockDiskStore:
                         # Drop loop references before eviction/fence accounting.
                         payload = None
                         item = None
+
+                if getattr(self, "_deferred_group_dirs", None):
+                    for d in list(self._deferred_group_dirs):
+                        self._fsync_directory(d)
+                    self._deferred_group_dirs.clear()
+                if write_conn.in_transaction:
+                    write_conn.commit()
 
                 access_rows.extend(self._take_pending_access_rows())
                 if access_rows:
@@ -4742,6 +4791,8 @@ class BlockDiskStore:
         *,
         replace_existing: bool = False,
         fence_id: Optional[str] = None,
+        defer_sync: bool = False,
+        deferred_dirs: Optional[set[Path]] = None,
     ) -> int:
         """Write and publish a frozen block (background writer thread only)."""
         hash_hex = block_hash.hex()
@@ -4801,6 +4852,13 @@ class BlockDiskStore:
                     "block hash already exists with different parent ancestry"
                 )
             if not replace_existing:
+                if not defer_sync:
+                    if deferred_dirs:
+                        for d in list(deferred_dirs):
+                            self._fsync_directory(d)
+                        deferred_dirs.clear()
+                    if conn.in_transaction:
+                        conn.commit()
                 self._pin_write_fence_block_locked(conn, fence_id, block_hash)
                 return 0
             replaced_file_size = max(0, int(existing_file_size or 0))
@@ -4813,7 +4871,16 @@ class BlockDiskStore:
         try:
             self._write_payload_file(tmp_path, payload)
             os.replace(str(tmp_path), str(file_path))
-            self._fsync_directory(file_path.parent)
+            if defer_sync and deferred_dirs is not None:
+                deferred_dirs.add(file_path.parent)
+            else:
+                if deferred_dirs:
+                    deferred_dirs.add(file_path.parent)
+                    for d in list(deferred_dirs):
+                        self._fsync_directory(d)
+                    deferred_dirs.clear()
+                else:
+                    self._fsync_directory(file_path.parent)
         except Exception:
             # Clean up partial file
             try:
@@ -4875,7 +4942,8 @@ class BlockDiskStore:
                 )
                 if pin_new:
                     self._insert_write_fence_pin_locked(conn, str(fence_id), block_hash)
-                conn.commit()
+                if not defer_sync:
+                    conn.commit()
             except Exception:
                 # A COMMIT exception can occur before OR after durability.
                 # Roll back pending SQL and invalidate this attempted new hash
@@ -4883,6 +4951,8 @@ class BlockDiskStore:
                 # preexisting block here: replacements use the branch above.
                 try:
                     conn.rollback()
+                    if deferred_dirs:
+                        deferred_dirs.clear()
                     self._cleanup_entry(conn, hash_hex)
                     file_path.unlink(missing_ok=True)
                     self._fsync_directory(file_path.parent)

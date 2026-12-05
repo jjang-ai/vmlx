@@ -146,8 +146,8 @@ _Q_SOURCE = r"""
     for (uint g = 0u; g < C; ++g) {
         size_t row_idx = (size_t)g * H + d;
         const device uint32_t* wrow = w_up + row_idx * PACK_WORDS;
-        const device T* srow = w_scales + row_idx * GROUPS;
-        const device T* brow = w_biases + row_idx * GROUPS;
+        const device ST* srow = w_scales + row_idx * GROUPS;
+        const device ST* brow = w_biases + row_idx * GROUPS;
 
         float dot_r[ROWS];
         for (uint r = 0u; r < (uint)ROWS; ++r) dot_r[r] = 0.0f;
@@ -260,7 +260,12 @@ def _q_reason(combined, normed, w_up_mod, hc_count, lowrank, hidden, *, use_comb
     w = w_up_mod.weight
     sc = w_up_mod.scales
     bi = getattr(w_up_mod, "biases", None)
-    if bi is None or w.dtype != mx.uint32 or sc.dtype != normed.dtype or bi.dtype != normed.dtype:
+    if (
+        bi is None
+        or w.dtype != mx.uint32
+        or sc.dtype not in (mx.float16, mx.bfloat16)
+        or bi.dtype != sc.dtype
+    ):
         return "quant tensor dtypes"
     if tuple(w.shape) != (hc_count * hidden, lowrank * bits // 32):
         return f"w_up shape {tuple(w.shape)}"
@@ -358,6 +363,7 @@ def hc_mix_fused_quantized(
         ],
         template=[
             ("T", normed.dtype),
+            ("ST", w_up_mod.scales.dtype),
             ("H", hidden),
             ("R", lowrank),
             ("C", hc_count),
