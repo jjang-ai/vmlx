@@ -760,6 +760,26 @@ class MLLMScheduler:
             _model_uses_zaya_cache_contract(lang_model)
             or _model_uses_zaya_cache_contract(self.model)
         )
+        # Models with sparse indexer caches (e.g. qwen4_exp QSA, MiniMax-M3 MSA)
+        # use MiniMaxM3SparseCache (a KVCache subclass carrying idx_keys +
+        # update_index). Generic q4/q8/fp8 storage quantization cannot preserve
+        # idx_keys and dequantizes back to a plain KVCache, crashing prefill.
+        self._uses_m3_msa_cache = (
+            self._model_uses_m3_msa_cache(lang_model)
+            or self._model_uses_m3_msa_cache(self.model)
+        )
+        if (
+            self._uses_m3_msa_cache
+            and self.config.kv_cache_quantization != "none"
+        ):
+            logger.warning(
+                "Sparse indexer cache (MiniMaxM3SparseCache / idx_keys) "
+                "detected — disabling generic KV cache quantization (was: %s). "
+                "Generic q4/q8/fp8 KV quantization cannot preserve the sparse "
+                "indexer lane.",
+                self.config.kv_cache_quantization,
+            )
+            self.config.kv_cache_quantization = "none"
         self._is_hybrid = False
         try:
             self._is_hybrid = self._is_hybrid_model(lang_model)
@@ -1512,6 +1532,24 @@ class MLLMScheduler:
                 "detection; refusing to classify it as plain KV"
             ) from exc
 
+    @staticmethod
+    def _model_uses_m3_msa_cache(model: Any) -> bool:
+        """Return True when model.make_cache() contains MiniMaxM3SparseCache (MSA/QSA).
+
+        Models such as ``qwen4_exp`` (QSA) and ``minimax_m3`` (MSA) use
+        ``MiniMaxM3SparseCache``, a ``KVCache`` subclass carrying an append-only
+        ``idx_keys`` lane and ``update_index()`` method that generic q4/q8/fp8
+        KV quantization cannot preserve.
+        """
+        if not hasattr(model, "make_cache"):
+            return False
+        try:
+            return "MiniMaxM3SparseCache" in expand_cache_class_names(
+                model.make_cache() or []
+            )
+        except Exception:
+            return False
+
     def _mllm_request_has_media_cache_context(
         self,
         request: Any,
@@ -2043,10 +2081,26 @@ class MLLMScheduler:
         group_size = self._kv_cache_group_size
         result = []
         for layer_cache in cache:
+            if (
+                type(layer_cache).__name__ == "MiniMaxM3SparseCache"
+                or callable(getattr(type(layer_cache), "update_index", None))
+            ):
+                # Sparse indexer caches (MiniMax-M3 MSA / qwen4_exp QSA)
+                # subclass KVCache with an extra idx_keys lane; converting them
+                # to QuantizedKVCache drops idx_keys and dequantizes back to a
+                # plain KVCache lacking update_index().
+                result.append(layer_cache)
+                continue
             if _CacheList is not None and isinstance(layer_cache, _CacheList):
                 # MoE: quantize each sub-cache independently
                 quantized_subs = []
                 for sc in layer_cache.caches:
+                    if (
+                        type(sc).__name__ == "MiniMaxM3SparseCache"
+                        or callable(getattr(type(sc), "update_index", None))
+                    ):
+                        quantized_subs.append(sc)
+                        continue
                     if (
                         isinstance(sc, KVCache)
                         and not isinstance(sc, QuantizedKVCache)
