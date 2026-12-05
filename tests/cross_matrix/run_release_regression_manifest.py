@@ -478,6 +478,10 @@ SCOPED_V1688_MODELS = SCOPED_V1687_MODELS | {
     "lfm25-8b-mxfp8-fp8kv",
     "qwen38-flash-next-vl-mtp",
 }
+SCOPED_V1689_SCHEMA = "vmlx-scoped-prepackage-v12"
+SCOPED_V1689_MODELS = SCOPED_V1688_MODELS | {
+    "qwen4-35b-a3b-janght23",
+}
 # Keep the checkpoint's native runtime, transport, UI and resource owners explicit.
 # The wider DFlash/MTP campaign remains available as v5.
 SCOPED_RUNTIME_SCHEMA = "vmlx-scoped-prepackage-v5"
@@ -682,7 +686,7 @@ def validate_scoped_prepackage(
             SCOPED_PREPACKAGE_SCHEMA, SCOPED_DFLASH_SCHEMA, SCOPED_DSPARK_SCHEMA,
             SCOPED_DSV41_SCHEMA, SCOPED_RUNTIME_SCHEMA, SCOPED_CHECKPOINT_SCHEMA,
             SCOPED_RIPPLE_SCHEMA, SCOPED_INKLING_SCHEMA, SCOPED_V1686_SCHEMA,
-            SCOPED_V1687_SCHEMA, SCOPED_V1688_SCHEMA,
+            SCOPED_V1687_SCHEMA, SCOPED_V1688_SCHEMA, SCOPED_V1689_SCHEMA,
         }:
             raise ValueError("unsupported scoped prepackage schema")
         dsv41 = data["schema"] == SCOPED_DSV41_SCHEMA
@@ -692,7 +696,11 @@ def validate_scoped_prepackage(
         v1686 = data["schema"] == SCOPED_V1686_SCHEMA
         v1687 = data["schema"] == SCOPED_V1687_SCHEMA
         v1688 = data["schema"] == SCOPED_V1688_SCHEMA
-        runtime = data["schema"] == SCOPED_RUNTIME_SCHEMA or checkpoint or ripple or inkling or v1686 or v1687 or v1688
+        v1689 = data["schema"] == SCOPED_V1689_SCHEMA
+        runtime = (
+            data["schema"] == SCOPED_RUNTIME_SCHEMA
+            or checkpoint or ripple or inkling or v1686 or v1687 or v1688 or v1689
+        )
         dspark = data["schema"] == SCOPED_DSPARK_SCHEMA
         expanded = dspark or data["schema"] == SCOPED_DFLASH_SCHEMA
         required_models = SCOPED_DSPARK_MODELS if dspark else (SCOPED_DFLASH_MODELS if expanded else SCOPED_MODELS)
@@ -715,6 +723,8 @@ def validate_scoped_prepackage(
             required_models, required_receipts = SCOPED_V1687_MODELS, SCOPED_V1686_RECEIPTS
         if v1688:
             required_models, required_receipts = SCOPED_V1688_MODELS, SCOPED_V1686_RECEIPTS
+        if v1689:
+            required_models, required_receipts = SCOPED_V1689_MODELS, SCOPED_V1686_RECEIPTS
         if data.get("phase") != "prepackage" or data.get("version") != expected_version:
             raise ValueError("scoped phase/version mismatch")
         if set(data.get("models", [])) != required_models:
@@ -755,7 +765,7 @@ def validate_scoped_prepackage(
             result["quality_limits"] = _validate_dsv41_scope(scope, bound_file)
             result["retained_stream_capture_limits"] = scope["retained_stream_capture_limits"]
         if runtime:
-            _validate_runtime_scope(scope, bound_file, required_models, allow_chat_sse=(inkling or v1686 or v1687 or v1688))
+            _validate_runtime_scope(scope, bound_file, required_models, allow_chat_sse=(inkling or v1686 or v1687 or v1688 or v1689))
         if checkpoint:
             if scope.get("checkpoint_focus") != "deepseek-minimax-text-tools-cache-adaptive":
                 raise ValueError("checkpoint requires explicit text/tool/cache/adaptive scope")
