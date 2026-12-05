@@ -19132,6 +19132,16 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post(
+    "/v1/systemone",
+    dependencies=[Depends(verify_api_key), Depends(check_rate_limit)],
+)
+async def create_systemone(request: Request):
+    from .systemone import proxy_systemone
+
+    return await proxy_systemone(request)
+
+
 # =============================================================================
 # Rerank Endpoint
 # =============================================================================
