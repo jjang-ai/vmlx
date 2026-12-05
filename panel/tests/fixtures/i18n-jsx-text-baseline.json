@@ -30,7 +30,6 @@
   "components/sessions/SessionConfigForm.tsx: [placeholder] filesystem__write_file",
   "components/sessions/SessionConfigForm.tsx: pip install vmlx && vmlx-worker --secret YOUR_SECRET",
   "components/setup/SetupScreen.tsx: curl -LsSf https://astral.sh/uv/install.sh | sh",
-  "components/tools/ModelConverter.tsx: NF4",
   "components/tools/ModelConverter.tsx: bfloat16",
   "components/tools/ModelConverter.tsx: float16"
 ]
