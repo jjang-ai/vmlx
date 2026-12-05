@@ -24,13 +24,14 @@ def encoder_sequence_limit(tokenizer, config, fallback: int = 512) -> int:
 
 
 def apply_modernbert_attention_compat(model) -> None:
-    """Keep padded rows finite in mlx-embeddings 0.1.0 (upstream issue #80)."""
+    """Keep ModernBERT padded rows finite on affected mlx-embeddings versions."""
     from importlib.metadata import version
 
     config = getattr(model, "config", None)
     if getattr(config, "model_type", None) != "modernbert":
         return
-    if version("mlx-embeddings") != "0.1.0":
+    # Keep the workaround limited to versions with a reproduced failure.
+    if version("mlx-embeddings") not in {"0.0.5", "0.1.0"}:
         return
     encoder = getattr(model, "model", None)
     if encoder is not None and hasattr(encoder, "_update_attention_mask"):
@@ -40,7 +41,8 @@ def apply_modernbert_attention_compat(model) -> None:
 def _finite_modernbert_attention_masks(encoder, attention_mask):
     import mlx.core as mx
 
-    dtype = encoder.embeddings.tok_embeddings.weight.dtype
+    # Norm weights stay floating point even when token weights are packed.
+    dtype = encoder.embeddings.norm.weight.dtype
     # The stock -1e9 becomes -inf in fp16. Fully masked local-attention
     # rows can then return NaN and contaminate other tokens in later layers.
     floor = mx.array(-60000.0, dtype=dtype)
