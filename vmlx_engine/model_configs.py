@@ -97,6 +97,31 @@ def register_all(registry=None):
             registry.register(config)
             existing.add(config.family_name)
 
+    # Amazon Ergo (`ergo`): 64-layer hybrid SWA (window=512, RoPE) + every-4th
+    # Global NoPE attention, 256-expert top-8 ReLU^2 MoE + shared expert,
+    # `<ctrl1>..<ctrl2>` reasoning, `<ctrl3>..<ctrl4>` JSON tool calls,
+    # `<ctrl100>` EOS, and optional bundled DSpark speculative drafter.
+    _register(
+        ModelConfig(
+            family_name="ergo",
+            model_types=["ergo"],
+            cache_type="kv",
+            cache_subtype="mixed_swa_kv",
+            eos_tokens=["<ctrl100>"],
+            tool_parser="ergo",
+            reasoning_parser="ergo",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supports_native_tools=True,
+            is_mllm=False,
+            architecture_hints={
+                "default_enable_thinking": True,
+                "thinking_param": "thinking",
+            },
+        )
+    )
+
     # ERNIE 5.5 Flash (`ernie5_5_moe`): 43-layer hybrid HCA (local sliding 128
     # + 128x pooled KV) and sparse MLA-DSA + mHC hyper-connections + LatentMoE.
     # Uses `<ernie:think>...</ernie:think>` reasoning tags, `<ernie:tool_call>`

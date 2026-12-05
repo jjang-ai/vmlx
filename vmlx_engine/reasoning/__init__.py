@@ -87,6 +87,7 @@ def _register_builtin_parsers():
     from .inkling_parser import InklingReasoningParser
     from .ernie_parser import ErnieReasoningParser
     from .hy4_parser import Hy4ReasoningParser
+    from .ergo_parser import ErgoReasoningParser
 
     register_parser("qwen3", Qwen3ReasoningParser)
     register_parser("deepseek_r1", DeepSeekR1ReasoningParser)
@@ -137,6 +138,8 @@ def _register_builtin_parsers():
     # rail and "to=user" (or no recipient) is the visible answer.
     register_parser("muse_glimmer", MuseGlimmerReasoningParser)
     register_parser("muse", MuseGlimmerReasoningParser)
+    # Amazon Ergo uses <ctrl1>...</ctrl2> reasoning blocks (opened in prompt)
+    register_parser("ergo", ErgoReasoningParser)
 
 
 # Register built-in parsers on module load
