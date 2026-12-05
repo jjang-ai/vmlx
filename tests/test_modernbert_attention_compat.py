@@ -9,15 +9,22 @@ from vmlx_engine.encoder_compat import apply_modernbert_attention_compat
 
 
 @pytest.mark.parametrize("sequence_length", [128, 255, 256, 257, 512])
-def test_mixed_length_attention_mask_stays_finite(monkeypatch, sequence_length):
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("dependency_version", ["0.0.5", "0.1.0"])
+def test_mixed_length_attention_mask_stays_finite(
+    monkeypatch, sequence_length, quantized, dependency_version
+):
     import importlib.metadata
 
     mx = pytest.importorskip("mlx.core")
-    monkeypatch.setattr(importlib.metadata, "version", lambda _: "0.1.0")
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: dependency_version)
     encoder = SimpleNamespace(
         _update_attention_mask=lambda _: (),
         embeddings=SimpleNamespace(
-            tok_embeddings=SimpleNamespace(weight=mx.zeros((1, 1), dtype=mx.float16))
+            tok_embeddings=SimpleNamespace(
+                weight=mx.zeros((1, 1), dtype=mx.uint32 if quantized else mx.float16)
+            ),
+            norm=SimpleNamespace(weight=mx.ones((1,), dtype=mx.float16)),
         ),
         config=SimpleNamespace(local_attention=128),
     )
