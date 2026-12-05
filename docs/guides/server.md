@@ -181,6 +181,12 @@ print(response.data[0].embedding[:5])  # First 5 dimensions
 
 See [Embeddings Guide](embeddings.md) for details.
 
+### System One decisions
+
+The optional `POST /v1/systemone` route forwards typed decision requests to a System One runtime on the same machine. Start a compatible runtime such as [`hindsight-decision serve --engine mlx`](https://huggingface.co/hindsight-ai/hs-decide-1-flash), then set `VMLX_SYSTEMONE_BACKEND_PORT` to its loopback port in the vMLX engine environment. If the runtime requires a bearer key, set `VMLX_SYSTEMONE_BACKEND_API_KEY`. vMLX applies its own request authentication independently.
+
+The route forwards the request and the backend's JSON status and response. The decision runtime owns model loading and inference. An unset backend port returns HTTP 404. For a self-hosted Hindsight `typesafe` provider, use the vMLX engine URL without a `/v1` suffix.
+
 ### Request Cancellation
 
 ```bash
