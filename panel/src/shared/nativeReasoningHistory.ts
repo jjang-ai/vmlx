@@ -5,7 +5,7 @@
  * replayed reasoning or the leading tool-epoch note rewrote the whole history and re-prefilled it (GLM-5.3, 31.6k-token
  * chat: cached 0, 78 s TTFT, 2026-10-12).
  */
-const HISTORY_STABLE_FAMILIES = new Set(['naive_n05_flash', 'qwen3.5', 'qwen4-exp', 'glm5-next'])
+const HISTORY_STABLE_FAMILIES = new Set(['naive_n05_flash', 'qwen3.5', 'qwen4-exp', 'qwen4-moe', 'glm5-next'])
 
 export function historyIsStableAcrossToolAuthorization(detectedFamily: string | undefined): boolean {
   return detectedFamily !== undefined && HISTORY_STABLE_FAMILIES.has(detectedFamily)

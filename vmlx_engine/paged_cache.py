@@ -843,6 +843,7 @@ class PagedCacheManager:
         # mirroring MemoryAwarePrefixCache. Prevents the paged pool from
         # ratcheting resident GPU memory upward with distinct prefixes.
         self.max_resident_bytes = max(0, int(max_resident_bytes or 0))
+        self._protected_tip_hash: Optional[BlockHash] = None
         self.resident_bytes = 0
         self.transient_disk_promotions = 0
         self.transient_disk_peak_bytes = 0
@@ -1188,6 +1189,11 @@ class PagedCacheManager:
             self.resident_bytes += nbytes - block.resident_bytes
             block.resident_bytes = nbytes
 
+    def mark_protected_tip(self, block_hash: Optional[BlockHash]) -> None:
+        """Explicitly protect a post-tool-call tip block from full pressure wipes."""
+        with self._lock:
+            self._protected_tip_hash = block_hash
+
     def _release_resident(self, block: CacheBlock) -> None:
         """Drop ``block``'s resident-byte attribution (called when cache_data is freed)."""
         if block.resident_bytes:
@@ -1391,9 +1397,8 @@ class PagedCacheManager:
         if not self.enforces_byte_budget:
             return 0
         required_bytes = max(0, int(required_bytes or 0))
-        # Metal query stays outside the lock: cheap allocator-counter reads,
-        # and the device limit is static.
-        pressure_overage = self._metal_pressure_overage_bytes()
+        # Pressure query stays outside the lock: cheap Mach/allocator reads.
+        pressure_overage = self._effective_pressure_overage_bytes()
         evicted = 0
         with self._lock:
             target_resident_bytes = (
@@ -1423,29 +1428,42 @@ class PagedCacheManager:
                 and not b.keep_resident
             ]
             candidates.sort(key=lambda b: b.last_access)
+            # Protect the brand-new post-tool-call tip from being wiped to 0 under
+            # constrained M1-M4 memory pressure when older LRU entries exist.
+            protected_hash = self._protected_tip_hash
+            if pressure_overage > 0 and len(candidates) > 1:
+                if protected_hash is None or not any(b.block_hash == protected_hash for b in candidates):
+                    protected_hash = candidates[-1].block_hash
             for block in candidates:
                 if self.resident_bytes <= target_resident_bytes:
                     break
+                if pressure_overage > 0 and protected_hash is not None and block.block_hash == protected_hash and len(candidates) > 1:
+                    continue
                 if self._maybe_evict_cached_block(block):
                     evicted += 1
 
             forced = 0
             if self.resident_bytes > target_resident_bytes:
                 forced = self._force_drop_undrainable_locked(
-                    target_resident_bytes
+                    target_resident_bytes,
+                    protect_hash=protected_hash if pressure_overage > 0 else None,
                 )
                 evicted += forced
         if evicted and pressure_overage > 0:
             logger.info(
-                "Paged L1 Metal-pressure eviction: evicted %d block(s) "
-                "(%.2fGB overage) to keep active Metal memory under the "
-                "working-set guard threshold",
+                "Paged L1 pressure eviction: evicted %d oldest block(s) "
+                "(%.2fGB overage, protected newest tip) to stay under memory ceiling",
                 evicted,
                 pressure_overage / 1024**3,
             )
         return evicted
 
-    def _force_drop_undrainable_locked(self, target_resident_bytes: int) -> int:
+    def _force_drop_undrainable_locked(
+        self,
+        target_resident_bytes: int,
+        *,
+        protect_hash: Optional[BlockHash] = None,
+    ) -> int:
         """Shed payloads that can never reach L2. Lock held.
 
         Covers ordinary KV as well as ``keep_resident`` natives — see the note
@@ -1512,6 +1530,8 @@ class PagedCacheManager:
             for block in leaves:
                 if self.resident_bytes <= target_resident_bytes:
                     break
+                if protect_hash is not None and block.block_hash == protect_hash:
+                    continue
                 if self._maybe_evict_cached_block(block, force=True):
                     dropped += 1
                     progressed = True
@@ -1529,6 +1549,58 @@ class PagedCacheManager:
                 else "L2 writes are failing",
             )
         return dropped
+
+    def _phys_footprint_pressure_overage_bytes(self) -> Optional[tuple[int, int]]:
+        """Return ``(overage_bytes, physical_memory_bytes)`` from macOS TASK_VM_INFO, or None."""
+        if not paged_metal_pressure_evict_enabled():
+            return None
+        if os.environ.get("VMLX_CACHE_PRESSURE_SOURCE", "").strip().lower() == "metal":
+            return None
+        try:
+            from .utils.memory_limits import (
+                compute_phys_footprint_pressure_overage_bytes,
+                get_phys_footprint_limit_fraction,
+                get_physical_memory_bytes,
+                get_process_phys_footprint_bytes,
+            )
+
+            phys_fp = get_process_phys_footprint_bytes()
+            phys_mem = get_physical_memory_bytes()
+            if phys_fp is None or phys_mem is None or phys_mem <= 0:
+                return None
+            overage = compute_phys_footprint_pressure_overage_bytes(
+                phys_fp,
+                phys_mem,
+                limit_fraction=get_phys_footprint_limit_fraction(0.90),
+            )
+            return overage, phys_mem
+        except Exception:
+            return None
+
+    def _effective_pressure_overage_bytes(self) -> int:
+        """Resolve resident-cache pressure overage for ``enforce_byte_budget()``.
+
+        On constrained 16-32 GB Macs (<= 36 GiB physical RAM), uses real macOS
+        ``TASK_VM_INFO.phys_footprint`` vs ``0.90 * physicalMemory`` so Metal
+        allocator bookkeeping against Safe Auto's 70% limit cannot silently wipe
+        active tool-call checkpoints. On larger Macs, respects both real
+        ``phys_footprint`` (> 90%) and the 98% Metal working-set guard.
+        If ``_metal_pressure_overage_bytes`` is overridden on the instance
+        (e.g. unit test double), honors it directly.
+        """
+        if "_metal_pressure_overage_bytes" in self.__dict__:
+            return self._metal_pressure_overage_bytes()
+        phys = self._phys_footprint_pressure_overage_bytes()
+        if phys is not None:
+            phys_overage, phys_mem = phys
+            if phys_overage > 0:
+                return phys_overage
+            # Constrained 16-32 GB M1-M4 guard: real phys_footprint is under 90%
+            # of physical RAM, so do not false-wipe resident cache on allocator
+            # bookkeeping.
+            if phys_mem <= 36 * (1024**3):
+                return 0
+        return self._metal_pressure_overage_bytes()
 
     def _metal_pressure_overage_bytes(self) -> int:
         """Query Metal and return the current pressure overage in bytes.

@@ -37,6 +37,7 @@ _SLOW_FAMILY_TIMEOUTS = {
     "ernie5_5": 900,
     "hy_v4_flash": 900,
     "lyber_hy4": 900,
+    "ergo": 900,
     # Hybrid SSM+attention families chunk their prefill, so a long prompt takes
     # minutes before the first token. FOUND LIVE IN THE APP, not by API testing:
     # a 101,502-token prompt to Qwen3.6-27B rendered "Message failed — Request
@@ -47,6 +48,7 @@ _SLOW_FAMILY_TIMEOUTS = {
     "qwen3_5": 900,
     "qwen3_5_moe": 900,
     "qwen3_next": 900,
+    "qwen4_moe": 900,
     "nemotron_h": 900,
 }
 #: Default block-disk (SSD / L2) cache budget, as a percent of the cache

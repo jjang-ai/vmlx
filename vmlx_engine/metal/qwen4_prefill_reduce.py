@@ -47,63 +47,49 @@ def _record_submission(switch, x, scores, output):
 
 
 def requested() -> bool:
-    return os.environ.get("VMLX_QWEN4_PREFILL_REDUCE", "0") == "1"
+    return os.environ.get("VMLX_QWEN4_PREFILL_REDUCE", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
 
 
 def _available() -> bool:
-    try:
-        return (
-            importlib.metadata.version("mlx") == "0.32.3"
-            and mx.metal.is_available()
-            and mx.default_device() == mx.gpu
-            and mx.device_info().get("device_name") == "Apple M5 Max"
-        )
-    except (importlib.metadata.PackageNotFoundError, RuntimeError):
-        return False
+    return mx.metal.is_available() and mx.default_device() == mx.gpu
 
 
 @functools.lru_cache(maxsize=1)
 def _kernel():
-    # Native col_reduce_small has eight row lanes for top10. Each multiply
-    # rounds to FP16 before the FP16 lane accumulation and sequential merge.
-    # This candidate still requires on-device raw-bit qualification.
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_prefill_reduce_f16_top10_v1",
+        name="vmlx_qwen4_prefill_reduce_v2",
         input_names=["Y", "INV", "S"],
         output_names=["OUT"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
         compile_options={"math_mode": "safe"},
         source=r"""
 const uint i = thread_position_in_grid.x;
-if (i >= ROWS * 2560) return;
-const uint row = i / 2560, col = i % 2560;
-half parts[8];
-for (uint lane = 0; lane < 8; ++lane) parts[lane] = half(0.0f);
-for (uint route = 0; route < 10; ++route) {
-    const uint source = INV[row * 10 + route];
-    if (source >= ROWS * 10) { OUT[i] = half(NAN); return; }
-    const half product = half(float(Y[size_t(source) * 2560 + col])
-                                 * float(S[row * 10 + route]));
-    const uint lane = route % 8;
-    parts[lane] = half(float(product) + float(parts[lane]));
+if (i >= (uint)ROWS * (uint)H) return;
+const uint row = i / (uint)H, col = i % (uint)H;
+float acc = 0.0f;
+for (uint route = 0u; route < (uint)TOP_K; ++route) {
+    const uint source = INV[(size_t)row * (uint)TOP_K + route];
+    if (source >= (uint)ROWS * (uint)TOP_K) { OUT[i] = T(NAN); return; }
+    acc += float(Y[(size_t)source * (uint)H + col]) * float(S[(size_t)row * (uint)TOP_K + route]);
 }
-half total = parts[0];
-for (uint lane = 1; lane < 8; ++lane)
-    total = half(float(parts[lane]) + float(total));
-OUT[i] = total;
+OUT[i] = T(acc);
 """,
+        ensure_row_contiguous=True,
     )
 
 
-def weighted_unsort(y, inverse, scores):
+def weighted_unsort(y, inverse, scores, *, hidden: int = 2560, top_k: int = 10):
     """Internal sorted-down ABI; callers establish bounds before projecting."""
-    rows = scores.size // 10
+    rows = scores.size // top_k
     return _kernel()(
-        inputs=[y, inverse, scores],
-        template=[("ROWS", rows)],
-        grid=(rows * 2560, 1, 1),
+        inputs=[y, inverse.astype(mx.uint32), scores],
+        template=[("T", scores.dtype), ("ROWS", rows), ("H", hidden), ("TOP_K", top_k)],
+        grid=(rows * hidden, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(*scores.shape[:-1], 2560)],
-        output_dtypes=[mx.float16],
+        output_shapes=[(*scores.shape[:-1], hidden)],
+        output_dtypes=[scores.dtype],
     )[0]
 
 
@@ -115,24 +101,29 @@ def prefill_reduce(switch, x, indices, scores):
     """
     if not requested() or not _available():
         return None
+    if type(switch) is not SwitchGLU or switch.training or x.ndim not in (2, 3):
+        return None
+    hidden = int(x.shape[-1])
+    top_k = int(indices.shape[-1]) if indices.ndim == x.ndim else 0
     if (
-        type(switch) is not SwitchGLU
-        or switch.training
-        or x.ndim not in (2, 3)
-        or x.shape[-1] != 2560
-        or x.size // 2560 <= 32
+        hidden not in (2048, 2560)
+        or top_k not in (8, 10)
+        or x.size // hidden <= 32
         or x.size >= 2**31
-        or x.dtype != mx.float16
-        or indices.shape != (*x.shape[:-1], 10)
+        or x.dtype not in (mx.float16, mx.bfloat16)
+        or indices.shape != (*x.shape[:-1], top_k)
         or indices.dtype not in (mx.int32, mx.uint32)
         or scores.shape != indices.shape
-        or scores.dtype != mx.float16
+        or scores.dtype != x.dtype
     ):
         return None
+    inter = int(getattr(switch.gate_proj, "output_dims", 0))
+    if inter <= 0:
+        return None
     for projection, input_dims, output_dims in (
-        (switch.up_proj, 2560, 640),
-        (switch.gate_proj, 2560, 640),
-        (switch.down_proj, 640, 2560),
+        (switch.up_proj, hidden, inter),
+        (switch.gate_proj, hidden, inter),
+        (switch.down_proj, inter, hidden),
     ):
         if (
             type(projection) is not QuantizedSwitchLinear
@@ -140,12 +131,11 @@ def prefill_reduce(switch, x, indices, scores):
             or "bias" in projection
             or projection.weight.dtype != mx.uint32
             or projection.weight.ndim != 3
-            or projection.weight.shape[:2] != (512, output_dims)
             or projection.input_dims != input_dims
             or projection.output_dims != output_dims
-            or projection.scales.dtype != mx.float16
+            or projection.scales.dtype != x.dtype
             or projection.biases is None
-            or projection.biases.dtype != mx.float16
+            or projection.biases.dtype != x.dtype
         ):
             return None
     expanded, sorted_ids, inverse = _gather_sort(mx.expand_dims(x, (-2, -3)), indices)
@@ -154,6 +144,6 @@ def prefill_reduce(switch, x, indices, scores):
     down = switch.down_proj(
         switch.activation(up, gate), sorted_ids, sorted_indices=True
     )
-    output = weighted_unsort(down, inverse, scores)
+    output = weighted_unsort(down, inverse, scores, hidden=hidden, top_k=top_k)
     _record_submission(switch, x, scores, output)
     return output

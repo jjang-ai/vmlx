@@ -20,6 +20,8 @@ _FALSE_VALUES = {"", "0", "false", "no", "off", "disabled", "none"}
 _FAMILY_ALIASES = {
     "qwen4_exp": "qwen4_exp",
     "qwen4_exp_text": "qwen4_exp",
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp",
     "qwen3_5": "qwen3_5",
     "qwen3_5_text": "qwen3_5",
     "qwen3_5_moe": "qwen3_5_moe",

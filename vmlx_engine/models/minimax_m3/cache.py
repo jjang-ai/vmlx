@@ -261,6 +261,23 @@ class MiniMaxM3SparseCache(KVCache):
             self._truncate_derived()
         return trimmed
 
+    def compact_tree_path(self, path: list[int], tree_size: int) -> None:
+        """Compact trailing ``tree_size`` speculative verify rows down to the winning ``path``."""
+        keep = len(path)
+        old_off = int(self.offset) - int(tree_size)
+        if old_off < 0:
+            raise ValueError(f"tree_size={tree_size} exceeds cache offset={self.offset}")
+        if path != list(range(keep)):
+            idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+            self.keys[..., old_off : old_off + keep, :] = mx.take(self.keys, idx, axis=2)
+            self.values[..., old_off : old_off + keep, :] = mx.take(self.values, idx, axis=2)
+            if self.__dict__.get("_idx_keys") is not None:
+                self.idx_keys[..., old_off : old_off + keep, :] = mx.take(self.idx_keys, idx, axis=2)
+        self.offset = old_off + keep
+        if self.__dict__.get("_idx_keys") is not None:
+            self._idx_offset = self.offset
+        self._truncate_derived()
+
     # ── metadata without exposing a lane ──
     @property
     def nbytes(self):  # type: ignore[override]

@@ -20,6 +20,8 @@ export const REASONING_PARSERS_FOR_CLI = new Set([
   'ernie',
   // Hy4-flash <think:opensource>...</think:opensource> reasoning rail.
   'hy4',
+  // Amazon Ergo <ctrl1>...</ctrl2> reasoning rail.
+  'ergo',
 ])
 
 export function canonicalizeReasoningParserForCli(parser?: string): string | undefined {

@@ -37,8 +37,18 @@ def delta_safe_reasoning_marker_view(
     """
 
     usable_markers = tuple(marker for marker in markers if marker)
+    if not usable_markers:
+        safe_delta = current_text[len(previous_text) :] if current_text.startswith(previous_text) else ""
+        return previous_text, current_text, safe_delta
+    max_hold = max(len(m) - 1 for m in usable_markers)
+    lead_chars = frozenset(m[0] for m in usable_markers)
 
     def _safe_prefix(text: str) -> str:
+        if not text or max_hold <= 0:
+            return text
+        tail = text[-max_hold:]
+        if not any(ch in tail for ch in lead_chars):
+            return text
         held = 0
         for marker in usable_markers:
             max_prefix = min(len(text), len(marker) - 1)

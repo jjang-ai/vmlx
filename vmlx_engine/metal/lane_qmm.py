@@ -395,6 +395,8 @@ _AVAILABLE = None
 
 def available() -> bool:
     """Metal 4 tensor ops compile here and give the right answer (checked once per process)."""
+    if os.environ.get("VMLX_EMULATE_NO_NAX", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
     global _AVAILABLE
     if _AVAILABLE is None:
         try:

@@ -23,10 +23,12 @@ export const RUNTIME_VIDEO_CAPABLE_FAMILIES: readonly string[] = Object.freeze([
   'qwen3-vl',
   'qwen3.5',
   'qwen3.5-moe',
-  // Qwen3.8 Flash-Next (engine family qwen4_exp): native video path,
-  // live-proven with per-request fps / frame / pixel / token controls.
+  // Qwen3.8 Flash-Next (engine family qwen4_exp) and Qwen4-35B-A3B MoE
+  // (engine family qwen4_moe): native video path with per-request controls.
   'qwen4-exp',
   'qwen4_exp',
+  'qwen4-moe',
+  'qwen4_moe',
   'qwen2-vl',
   'gemma4',
   'nemotron-h',

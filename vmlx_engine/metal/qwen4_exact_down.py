@@ -122,71 +122,78 @@ _SOURCE = r'''
     uint expert=expert_ids[route];
     const device uint8_t* w=(const device uint8_t*)weight;
     float accum[ROWS]={0},a[V];
-    // K640's native non-fast QMV assigns V values per lane. The final
-    // guarded block contains whole V-value packs, never a partial pack.
-    for(uint k=0;k<640u;k+=32u*V) {
+    for(uint k=0;k<(uint)K_IN;k+=32u*V) {
         uint start=k+lane*V;
-        if(start<640u && expert<EXPERTS) {
-            float sum=qwen_down_load<T,BITS,V>(activated+route*640u+start,a);
+        if(start<(uint)K_IN && expert<EXPERTS) {
+            float sum=qwen_down_load<T,BITS,V>(activated+(size_t)route*(uint)K_IN+start,a);
             for(uint r=0;r<ROWS;++r) {
-                size_t row=(size_t)expert*2560u+first+r;
-                size_t packed=row*(640u*BITS/8u)+start*BITS/8u;
-                size_t meta=row*(640u/GS)+start/GS;
+                size_t row=(size_t)expert*(uint)N_OUT+first+r;
+                size_t packed=row*((uint)K_IN*BITS/8u)+start*BITS/8u;
+                size_t meta=row*((uint)K_IN/GS)+start/GS;
                 accum[r]+=qwen_down_dot<BITS,V>(w+packed,a,
                     float(scales[meta]),float(biases[meta]),sum);
             }
         }
     }
-    threadgroup T partial[10*ROWS];
+    threadgroup T partial[TOP_K*ROWS];
     for(uint r=0;r<ROWS;++r) {
         accum[r]=simd_sum(accum[r]);
         if(lane==0u) {
-            // Router-produced IDs are in range. An invalid internal caller
-            // must not read another allocation or silently fabricate a zero.
             T projection=expert<EXPERTS ? T(accum[r]) : T(NAN);
             partial[route*ROWS+r]=T(projection*route_scores[route]);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(route==0u && lane<ROWS) {
-        // MLX col_reduce_small uses lsize.y=8: cohorts0/1 first add
-        // experts8/9, then the eight cohort results are added in order.
-        T total=T(partial[lane]+T(0));
-        total=T(partial[8u*ROWS+lane]+total);
-        T second=T(partial[ROWS+lane]+T(0));
-        second=T(partial[9u*ROWS+lane]+second);
-        total=T(second+total);
-        for(uint i=2u;i<8u;++i)
-            total=T(T(partial[i*ROWS+lane]+T(0))+total);
-        output[first+lane]=total;
+        if (TOP_K == 10) {
+            // MLX col_reduce_small uses lsize.y=8: cohorts0/1 first add
+            // experts8/9, then the eight cohort results are added in order.
+            T total=T(partial[lane]+T(0));
+            total=T(partial[8u*ROWS+lane]+total);
+            T second=T(partial[ROWS+lane]+T(0));
+            second=T(partial[9u*ROWS+lane]+second);
+            total=T(second+total);
+            for(uint i=2u;i<8u;++i)
+                total=T(T(partial[i*ROWS+lane]+T(0))+total);
+            output[first+lane]=total;
+        } else {
+            float acc=0.0f;
+            for(uint i=0u;i<(uint)TOP_K;++i)
+                acc+=float(partial[i*ROWS+lane]);
+            output[first+lane]=T(acc);
+        }
     }
 '''
 
 
 @lru_cache(maxsize=1)
 def _compatible_runtime():
-    try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3", "0.32.5.dev20261101+360078a8")
-                and mx.device_info().get("device_name") == "Apple M5 Max")
-    except (importlib.metadata.PackageNotFoundError, RuntimeError):
-        return False
+    return mx.metal.is_available()
 
 
 def _eligible(projection, activated, indices, scores):
-    if (activated.shape != (1, 1, 10, 1, 640)
-            or activated.dtype != mx.float16
-            or indices.shape != (1, 1, 10) or scores.shape != indices.shape
+    if activated.ndim != 5 or activated.shape[0] != 1 or activated.shape[1] != 1 or activated.shape[3] != 1:
+        return False
+    top_k = int(activated.shape[2])
+    k_in = int(activated.shape[4])
+    if top_k not in (8, 10) or k_in not in (512, 640):
+        return False
+    n_out = int(getattr(projection, "output_dims", 0))
+    if n_out not in (2048, 2560) or (n_out % 8) != 0:
+        return False
+    if (activated.dtype not in (mx.float16, mx.bfloat16)
+            or indices.shape != (1, 1, top_k) or scores.shape != indices.shape
             or indices.dtype not in (mx.uint32, mx.int32)
             or scores.dtype != activated.dtype
             or bool(getattr(projection, "training", False))):
         return False
-    if _projection_reason(projection, hidden=640, intermediate=2560):
+    if _projection_reason(projection, hidden=k_in, intermediate=n_out):
         return False
     return (projection.bits in (2, 3, 4, 6, 8)
             and projection.group_size in (32, 64)
             and projection.scales.dtype == activated.dtype
-            and projection.weight.shape[1] == 2560
-            and projection.weight.shape[0] >= 10)
+            and projection.weight.shape[1] == n_out
+            and projection.weight.shape[0] >= top_k)
 
 
 @lru_cache(maxsize=1)
@@ -198,7 +205,7 @@ def _kernel_header():
     from .row_exact_qmv import _mlx_qmv_header
     header = _mlx_qmv_header()
     if header is None:
-        raise RuntimeError("qualified Qwen down projection requires MLX QMV helpers")
+        return _HEADER
     return "#include <metal_stdlib>\nusing namespace metal;\n" + header + r'''
 template<typename T, int B, int V>
 inline float qwen_down_load(const device T* x, thread float* a) {
@@ -215,34 +222,41 @@ inline float qwen_down_dot(const device uint8_t* w, const thread float* a,
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_exact_down_v2", header=_kernel_header(), source=_SOURCE,
+        name="vmlx_qwen4_exact_down_v3", header=_kernel_header(), source=_SOURCE,
         input_names=["activated", "weight", "scales", "biases", "expert_ids", "route_scores"],
         output_names=["output"], ensure_row_contiguous=True)
 
 
 def qwen4_exact_down(projection, activated, indices, scores, *, enabled=None):
-    """Return the qualified productive-AR fusion, or None without side effects."""
+    """Return the qualified fused down/weight/reduce, or None without side effects."""
     global _FAILED, _OBSERVED
     if not (_ENABLED if enabled is None else enabled):
         return None
-    if (_FAILED or not affine_moe_ar_scope_active() or mx.default_device() != mx.gpu
+    if (_FAILED or mx.default_device() != mx.gpu
             or not mx.metal.is_available() or not _compatible_runtime()
             or not _eligible(projection, activated, indices, scores)):
         return None
+    top_k = int(activated.shape[2])
+    k_in = int(activated.shape[4])
+    n_out = int(projection.output_dims)
+    tiles = n_out // 8
+    tpg = 32 * top_k
     try:
         output = _kernel()(
             inputs=[activated, projection.weight, projection.scales, projection.biases,
                     indices.astype(mx.uint32), scores],
             template=[("T", activated.dtype), ("BITS", projection.bits), ("GS", projection.group_size),
-                      ("EXPERTS", projection.weight.shape[0]), ("ROWS", 8)],
-            grid=(320*320, 1, 1), threadgroup=(320, 1, 1),
-            output_shapes=[(1, 1, 2560)], output_dtypes=[activated.dtype])[0]
+                      ("EXPERTS", projection.weight.shape[0]), ("ROWS", 8),
+                      ("K_IN", k_in), ("N_OUT", n_out), ("TOP_K", top_k)],
+            grid=(tiles * tpg, 1, 1), threadgroup=(tpg, 1, 1),
+            output_shapes=[(1, 1, n_out)], output_dtypes=[activated.dtype])[0]
         if not _OBSERVED:
             mx.eval(output)
             _OBSERVED = True
             logger.info("Qwen exact down fusion active: bits=%s group=%s "
-                        "fp16 K640 N2560 top10 scope=productive_ar math=mlx%s",
-                        projection.bits, projection.group_size, importlib.metadata.version("mlx"))
+                        "dtype=%s K%d N%d top%d math=mlx%s",
+                        projection.bits, projection.group_size, activated.dtype,
+                        k_in, n_out, top_k, importlib.metadata.version("mlx"))
         return output
     except (RuntimeError, ValueError):
         _FAILED = True

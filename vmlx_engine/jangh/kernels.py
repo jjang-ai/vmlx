@@ -167,8 +167,8 @@ METAL_FUNC void tq_gather_qmm_nax(
     const device uint32_t* indices, device T* y, const int M, const int N, const int K, const float lim,
     threadgroup T* Wg, threadgroup T* Wu, uint3 tid, uint simd_group_id, uint simd_lane_id,
     const device int* expert_offsets = nullptr, const device int* tile_offsets = nullptr, const int E = 0, const float h32_scale = 0.0f) {
-  static_assert(!H32 || (FUSED && EXPERT_ALIGNED && metal::is_same<T, bfloat16_t>::value),
-                "H32 requires BF16 fused expert tiles");
+  static_assert(!H32 || (FUSED && EXPERT_ALIGNED && (metal::is_same<T, bfloat16_t>::value || metal::is_same<T, half>::value)),
+                "H32 requires FP16/BF16 fused expert tiles");
   constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
@@ -385,17 +385,18 @@ def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=Non
     fused = packed_u is not None
     starts, tiles = plan
     if rotate_output:
-        expected_packed = (288, 2048, 4096 * bits // 32)
-        if not (fused and scales_u is not None and bits in (2, 3) and x.dtype == mx.bfloat16
-                and (width, columns, experts) == (4096, 2048, 288) and M >= 64
+        expected_packed = (experts, columns, width * bits // 32)
+        if not (fused and scales_u is not None and bits in (2, 3, 4)
+                and x.dtype in (mx.bfloat16, mx.float16)
+                and width % 64 == 0 and columns % 64 == 0 and M >= 1
                 and packed.shape == packed_u.shape == expected_packed
                 and packed.dtype == packed_u.dtype == mx.uint32
-                and scales.shape == scales_u.shape == (288, 2048)
+                and scales.shape == scales_u.shape == (experts, columns)
                 and scales.dtype == scales_u.dtype == mx.float16
                 and idx.dtype == mx.uint32 and idx.size == M
-                and starts.shape == tiles.shape == (289,)
+                and starts.shape == tiles.shape == (experts + 1,)
                 and starts.dtype == tiles.dtype == mx.int32 and nax_available()):
-            raise ValueError("JANGH H32 requires qualified BF16 GLM expert tiles")
+            raise ValueError("JANGH H32 requires qualified 64-aligned expert tiles")
     if fused and act != "silu":
         from vmlx_engine.jangt import moe_kernels as MK
         act = MK.check_act(act)
@@ -474,7 +475,10 @@ def _steel_kernel(bits: int, tname: str):
 @functools.lru_cache(maxsize=None)
 def nax_available() -> bool:
     """Mirror of MLX metal::is_nax_available(): macOS >= 26.2 and GPU generation >= 17 (>= 18 for 'p' parts).
+    VMLX_EMULATE_NO_NAX=1 forces the M1-M4 Metal 3 path on M5 hardware for parity testing.
     Env override JANGTQ2_PREFILL=steel|nax for A/B tests only (never needed in production)."""
+    if os.environ.get("VMLX_EMULATE_NO_NAX", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
     from .runtime_identity import PREFILL
 
     forced = PREFILL

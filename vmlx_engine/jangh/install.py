@@ -123,11 +123,13 @@ def install_jangh(model: nn.Module, config: dict) -> int:
 
         if (D, I, E) == (3072, 1024, 256) and gu["rotation"] == dn["rotation"] == "hadamard32" \
                 and _os.environ.get("JANGH_ORNITH_EXPERT_TILES", "1").strip() != "0":
-            # Expert-aligned NAX prefill tiles at this geometry (Ornith-1.5-122B): same tq_gather_qmm_nax arithmetic as
-            # the generic sorted route, only the tile -> row plan differs, so outputs are bit-identical (measured,
-            # tests/test_jangh_expert_tiles_d3072.py); expert GEMMs 1.10-1.29x faster at 2-4k-row prefill segments.
+            # Expert-aligned NAX prefill tiles + H32 output epilogue + fused weighted unsort (Ornith-1.5-122B).
             # switch._use_expert_tiles re-checks shapes, bits, rotation and NAX on every call.
             replacement.use_expert_tiles = True
+            replacement.use_gateup_h32 = True
+            replacement.use_weighted_unsort = True
+            for _lin in (replacement.gate_proj, replacement.up_proj, replacement.down_proj):
+                _lin.use_h32_rows = True
         if (D, I, E) == (3072, 1024, 256) and dn["rotation"] == "hadamard32":
             # Decode/sorted switch by TOKENS from the measured crossover at this geometry (M5 Max, synthetic codes,
             # sorted route with expert tiles): per-row gather wins at every count through 96 tokens (8 tokens: 0.54 vs

@@ -42,8 +42,13 @@ def register_qwen4_exp_runtime() -> bool:
         except AttributeError:
             pass
         raise
+    # Also register Qwen4-MoE (`qwen4_moe`, `qwen4_moe_text`) against the same
+    # vMLX-owned runtime package so mlx_vlm model/processor resolution works natively.
+    for alias in ("qwen4_moe", "qwen4_moe_text"):
+        sys.modules[f"mlx_vlm.models.{alias}"] = module
+        setattr(parent, alias, module)
     _REGISTERED = True
-    logger.info("Registered vMLX-owned qwen4_exp MLX-VLM runtime")
+    logger.info("Registered vMLX-owned qwen4_exp / qwen4_moe MLX-VLM runtime")
     return True
 
 

@@ -1438,8 +1438,6 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                     "Amazon Ergo bundle detected (%s) — routing to vendored Ergo JANGHT/MLX loader",
                     Path(local_model_path).name,
                 )
-                os.environ.setdefault("JANGT_FP16_GUARD", "1")
-                os.environ.setdefault("VMLX_JANGT_FAST", "1")
                 from ..models.ergo import load_ergo_bundle, load_ergo_tokenizer
 
                 _m, _cfg_ergo = load_ergo_bundle(local_model_path, lazy=False)

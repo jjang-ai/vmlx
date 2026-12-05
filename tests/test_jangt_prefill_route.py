@@ -78,17 +78,31 @@ def test_prefill_size_batch_matches_the_decode_kernels(dn_mode, n_out):
     assert rel < 2e-2, f"routed prefill disagrees with the decode kernels: rel-L2 {rel:.4f} (nax={JK.nax_available()})"
 
 
-def test_without_nax_every_batch_takes_the_decode_kernels(monkeypatch):
+def test_without_nax_never_enters_nax_kernels(monkeypatch):
+    from vmlx_engine.jangt import prefill as JP
+
     m = _module("jangh", 3, seed=3)
     x, idx, w = _inputs(48, seed=5)
     monkeypatch.setattr(JK, "nax_available", lambda: False)
 
-    def boom(*args, **kwargs):
+    def boom_nax(*args, **kwargs):
         raise AssertionError("NAX-only JANGT prefill entered on a GPU without NAX")
 
-    monkeypatch.setattr(m, "_prefill", boom)
-    got = _routed(m, x, idx, w)
-    np.testing.assert_allclose(got, _decode_reference(m, x, idx, w), rtol=0, atol=0)
+    monkeypatch.setattr(JP, "gather_qmm_sorted_jt", boom_nax)
+    monkeypatch.setattr(JP, "gather_gate_up_sorted_jt", boom_nax)
+    monkeypatch.setattr(JP, "gather_down_sorted_jt", boom_nax)
+
+    # Default non-NAX path uses Metal 3 Steel tiled prefill (never NAX) and matches decode closely
+    got_steel = _routed(m, x, idx, w)
+    ref = _decode_reference(m, x, idx, w)
+    rel = float(np.linalg.norm(got_steel - ref) / np.linalg.norm(ref))
+    assert rel < 2e-2, f"non-NAX Steel prefill diverged from decode ref: rel={rel:.4f}"
+
+    # Opt-out JANGT_STEEL_PREFILL=0 falls back to decode kernels bit-identically
+    monkeypatch.setenv("JANGT_STEEL_PREFILL", "0")
+    monkeypatch.setattr(m, "_prefill", boom_nax)
+    got_dec = _routed(m, x, idx, w)
+    np.testing.assert_allclose(got_dec, ref, rtol=0, atol=0)
 
 
 def test_prefill_route_is_part_of_the_cache_identity(monkeypatch):

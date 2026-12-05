@@ -84,6 +84,7 @@
     "installFailed": "安装失败",
     "installCancelled": "已取消安装。",
     "installEngine": "安装引擎",
+    "useRemoteServer": "使用远程服务器",
     "checkAgain": "重新检查",
     "cancel": "取消",
     "noInstallers": "未找到兼容的包管理器(uv 或带 Python 3.10+ 的 pip)。请手动安装:",

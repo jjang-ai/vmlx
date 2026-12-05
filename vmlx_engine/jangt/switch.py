@@ -33,7 +33,7 @@ import numpy as np
 from vmlx_engine.jangt import moe_kernels as MK
 from vmlx_engine.jangt import v2l as VL
 
-SORT_THRESHOLD = 72      # > 64 so an 8-token speculative verify block (8 x top-8 = 64 slots) stays on the decode kernels
+SORT_THRESHOLD = 136     # > 128 so up to 16-token speculative verify blocks (16 x top-8 = 128 slots) stay on grouped decode kernels
 PREFILL_EXPERT_GROUP = 64
 # native projection groups: mode -> (group_size, bits), the MLX quantization modes a routed group may keep as stored
 NATIVE_MODES = {"nvfp4": (16, 4), "mxfp8": (32, 8)}
@@ -146,6 +146,7 @@ class JTMixedSwitchGLU(nn.Module):
         else:
             self.down_proj = TQSwitchLinear(I, D, E, dn["bits"], dn.get("rotation", "hadamard32"))
         self._U = None
+        self._fused_combine = True
 
     # native groups (MLX quantized switch projections): the per-(row, slot) GEMV route for decode / verify rows (each
     # product is its own M = 1 gather, so a row's result never depends on the other rows), sorted for prefill
@@ -316,9 +317,23 @@ class JTMixedSwitchGLU(nn.Module):
                                           d.bits, out_dtype, rotate=in_kernel, slot_fastest=idx2.shape[0] > 1)
 
     def _jt_mm(self, xs_rot, xs_raw, idx_s, P, plan=None):
-        """Expert-sorted JANGT projection: NAX trellis tiles (jangt.prefill) + outlier columns. fp32 out."""
-        from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt
-        y = gather_qmm_sorted_jt(xs_rot.astype(mx.bfloat16), P, idx_s, plan=plan).astype(mx.float32)
+        """Expert-sorted JANGT projection: NAX (or Metal 3 steel on M1-M4) trellis tiles + outlier columns. fp32 out."""
+        use_nax = nax_prefill()
+        if (
+            use_nax
+            and 0 < P["n_out"] <= 16
+            and xs_rot.shape[0] <= 32768
+            and FUSED_DN_PREFILL
+            and os.environ.get("JANGT_FUSED_DN_PREFILL", "1") != "0"
+        ):
+            from vmlx_engine.jangt.prefill import gather_down_sorted_jt
+            return gather_down_sorted_jt(xs_rot.astype(mx.bfloat16), xs_raw, P, idx_s, plan=plan).astype(mx.float32)
+        if use_nax:
+            from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt
+            y = gather_qmm_sorted_jt(xs_rot.astype(mx.bfloat16), P, idx_s, plan=plan).astype(mx.float32)
+        else:
+            from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel
+            y = gather_qmm_sorted_jt_steel(xs_rot.astype(mx.bfloat16), P, idx_s).astype(mx.float32)
         if P["n_out"]:
             # fp32 widening per call (exact; transient, (E, n_out, N) per layer) instead of a resident fp32 transposed
             # copy of every layer's wout: those copies kept Naive 0.66 GiB above its weights.
@@ -333,8 +348,9 @@ class JTMixedSwitchGLU(nn.Module):
         flat = idx2.reshape(-1); order = mx.argsort(flat); idx_s = flat[order].astype(mx.uint32); tok = order // k
         # expert-aligned tiles (the JANGH prefill schedule): one GPU-side plan per layer, shared by gate/up and down;
         # a 64-row tile never mixes two experts' rows, so no simdgroup decodes a weight tile it does not use
+        use_nax = nax_prefill()
         plan = None
-        if EXPERT_TILES and os.environ.get("JANGT_EXPERT_TILES", "1") != "0":      # env read per call: in-process A/B
+        if use_nax and EXPERT_TILES and os.environ.get("JANGT_EXPERT_TILES", "1") != "0":      # env read per call: in-process A/B
             from vmlx_engine.jangh import kernels as JK
             plan = JK.expert_tile_plan(idx_s, self.E)
         # JANGT gate/up feeding a JANGH down: the fused pass stores the activations Hadamard-32 rotated (H32 epilogue),
@@ -347,16 +363,16 @@ class JTMixedSwitchGLU(nn.Module):
             h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
         elif self.gu_fmt == "jangt":
             U = self._unit(); xr = MK.rotate_rows(x2, U["su_gu"])
-            ro = (plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
+            ro = (use_nax and plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
-            if FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
+            if use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
                 # one NAX pass: both weight tiles + outlier columns in the epilogue (jangt/prefill.py)
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt
                 xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
                 h_s = gather_gate_up_sorted_jt(xr.astype(mx.bfloat16)[tok], xo, U["gate"], U["up"], idx_s, limit=self.limit,
                                                plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
                 h_rot = ro
-            elif FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
+            elif use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt      # no outliers: plain fused SwiGLU pass
                 h_s = gather_qmm_sorted_jt(xr.astype(mx.bfloat16)[tok], U["gate"], idx_s, U["up"], limit=self.limit,
                                            plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
@@ -423,8 +439,14 @@ class JTMixedSwitchGLU(nn.Module):
     def routed(self, x, indices, scores, *, force_decode: bool = False):
         lead, kk = x.shape[:-1], indices.shape[-1]
         x2 = x.reshape(-1, self.D); idx2 = indices.reshape(-1, kk).astype(mx.int32); w2 = scores.reshape(-1, kk).astype(mx.float32)
-        sort_thresh = 136 if self.act == "inkling" else SORT_THRESHOLD
-        if force_decode or idx2.size < sort_thresh or not nax_prefill():
+        decode_max_toks = getattr(self, "decode_max_tokens", None)
+        if decode_max_toks is not None:
+            use_decode = (x2.shape[0] <= int(decode_max_toks))
+        else:
+            sort_thresh = 136 if self.act == "inkling" else SORT_THRESHOLD
+            use_decode = (idx2.size < sort_thresh)
+        steel_prefill = (not nax_prefill()) and os.environ.get("JANGT_STEEL_PREFILL", "1") != "0" and self.D % 32 == 0 and self.I % 32 == 0
+        if force_decode or use_decode or (not nax_prefill() and not steel_prefill):
             if self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
                 from vmlx_engine.jangt import fast_decode as FD
 
@@ -458,6 +480,7 @@ class JTMixedSwitchGLU(nn.Module):
 ROUND_H_CONTROL = False
 BMM_COMBINE = os.environ.get("JANGT_BMM_COMBINE", "1") != "0"
 FUSED_GU_PREFILL = os.environ.get("JANGT_FUSED_GU_PREFILL", "1") != "0"
+FUSED_DN_PREFILL = os.environ.get("JANGT_FUSED_DN_PREFILL", "1") != "0"
 EXPERT_TILES = os.environ.get("JANGT_EXPERT_TILES", "1") != "0"       # expert-aligned prefill tiles (2026-10-10)
 H32_EPILOGUE = os.environ.get("JANGT_H32_EPILOGUE", "1") != "0"       # rotated gate/up store for JANGH downs
 
@@ -492,9 +515,15 @@ def enable_fast_decode_default(model: nn.Module) -> int:
     from vmlx_engine.jangt.fast_decode import DEFAULT_ATTR
 
     n = 0
+    raw_dmt = os.environ.get("JANGT_DECODE_MAX_TOKENS", "").strip()
+    dmt_override = int(raw_dmt) if raw_dmt.isdigit() else None
     for _, module in model.named_modules():
         if isinstance(module, JTMixedSwitchGLU):
             object.__setattr__(module, DEFAULT_ATTR, True)
+            if module.E >= 128:
+                # Measured on M5 Max (E=256..512): fast_decode beats sorted NAX prefill
+                # through B=64 concurrent decode steps (2.60x at B=8, 2.26x at B=32, 1.55x at B=64).
+                object.__setattr__(module, "decode_max_tokens", dmt_override if dmt_override is not None else 64)
             n += 1
     return n
 

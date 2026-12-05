@@ -25,7 +25,7 @@ from typing import Any
 import mlx.core as mx
 
 
-_MAX_ROWS = 8
+_MAX_ROWS = 16
 _KERNEL: Any | None = None
 _EPS_SCALARS: dict[float, mx.array] = {}
 _OBSERVED = False
@@ -63,9 +63,9 @@ _SOURCE = """
 
 
 def fused_gated_rmsnorm_requested() -> bool:
-    """Resolve the process-start diagnostic switch once per model instance."""
+    """Resolve the process-start switch once per model instance."""
 
-    value = os.environ.get("VMLX_FUSED_GATED_RMSNORM", "0").strip().lower()
+    value = os.environ.get("VMLX_FUSED_GATED_RMSNORM", "1").strip().lower()
     return value not in {"", "0", "false", "off", "no"}
 
 

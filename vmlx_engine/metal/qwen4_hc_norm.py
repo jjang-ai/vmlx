@@ -1,10 +1,10 @@
-"""Guarded FP16 HC residual combine followed by grouped native-order RMS.
+"""Guarded FP16/BF16 HC residual combine followed by grouped native-order RMS.
 
 Fused boundary: the pending HC residual combine is read inside the norm
-kernel. Reduction adapted from Apple MLX 0.32.2 (1f8e74e3),
-mlx/backend/metal/kernels/rms_norm.metal and normalization.cpp: N_READS=4,
-640 threads for axis2560, two SIMD sums, precise rsqrt, FP16 norm output.
-The caller's affine norm weight multiply is AFTER that FP16 rounding.
+kernel across 1..16 rows and any hidden dimension divisible by 4 (up to 4096).
+Reduction adapted from Apple MLX rms_norm.metal and normalization.cpp:
+N_READS=4, H/4 threads per (row, stream), two SIMD sums, precise rsqrt,
+activation-dtype norm output before the affine norm weight multiply.
 
 Apple reduction license (MIT): Copyright (c) 2023-2024 Apple Inc.
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -25,80 +25,89 @@ SOFTWARE.
 """
 
 from functools import lru_cache
-import importlib.metadata
 import logging
 import math
 import os
 
 import mlx.core as mx
 
-from .affine_moe_pair_decode import affine_moe_ar_scope_active
+
+_MAX_ROWS = 64
 
 
 def hc_combine_norm_requested():
-    return os.environ.get("VMLX_QWEN4_HC_COMBINE_NORM", "1") == "1"
-
-
-@lru_cache(maxsize=1)
-def _compatible_runtime():
-    try:
-        return (importlib.metadata.version("mlx") in ("0.32.2", "0.32.3", "0.32.5.dev20261101+360078a8")
-                and mx.device_info().get("device_name") == "Apple M5 Max")
-    except (importlib.metadata.PackageNotFoundError, RuntimeError, OSError):
-        return False
+    return os.environ.get("VMLX_QWEN4_HC_COMBINE_NORM", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
 
 
 def hc_combine_norm_eligible(residual, block, inject, weight, *, eps, group_size):
-    """Metadata-only admission; does not inspect/evaluate tensor contents."""
-    return (
-        group_size == 2560
-        and residual.shape == (1, 1, 10240)
-        and block.shape == (1, 1, 2560)
-        and inject.shape == (1, 1, 4)
-        and weight.shape == (10240,)
-        and all(x.dtype == mx.float16 for x in (residual, block, inject, weight))
-        and isinstance(eps, (int, float)) and math.isfinite(eps) and eps >= 0
-    )
+    """Metadata-only admission; supports B*S in 1..64 for batched decode & verify."""
+    if residual.ndim != 3 or block.ndim != 3 or inject.ndim != 3 or weight.ndim != 1:
+        return False
+    b, s, ch = residual.shape
+    rows = int(b) * int(s)
+    streams = int(inject.shape[-1])
+    if b < 1 or not (1 <= rows <= _MAX_ROWS) or streams < 1 or streams > 8:
+        return False
+    if group_size <= 0 or group_size % 4 != 0 or (group_size // 4) > 1024:
+        return False
+    if ch != streams * group_size:
+        return False
+    if block.shape != (b, s, group_size) or inject.shape != (b, s, streams):
+        return False
+    if weight.shape != (ch,):
+        return False
+    dtype = residual.dtype
+    if dtype not in (mx.float16, mx.bfloat16):
+        return False
+    if block.dtype != dtype or inject.dtype != dtype or weight.dtype != dtype:
+        return False
+    return isinstance(eps, (int, float)) and math.isfinite(eps) and eps >= 0
 
 
 _SOURCE = r'''
     {
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
-    constexpr uint H = 2560;
-    constexpr uint N_READS = 4;
+    constexpr uint N_READS = 4u;
     uint group = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
     uint lid = thread_position_in_threadgroup.x;
     uint lane = thread_index_in_simdgroup;
     uint simd_group = simdgroup_index_in_threadgroup;
     uint feature = lid * N_READS;
-    uint base = group * H + feature;
+    size_t row_ch = (size_t)row * (uint(C) * uint(H));
+    size_t base = row_ch + (size_t)group * uint(H) + feature;
+    size_t w_base = (size_t)group * uint(H) + feature;
+    size_t blk_base = (size_t)row * uint(H) + feature;
+    float inj_val = float(inject[(size_t)row * uint(C) + group]);
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[32];
-    float acc = 0;
+    float acc = 0.0f;
     float thread_x[N_READS];
-    for (uint i = 0; i < N_READS; ++i) {
-        // Two separate native elementwise FP16 rounding boundaries.
-        half product = half(float(block[feature + i]) * float(inject[group]));
-        half value = half(float(residual[base + i]) + float(product));
+    for (uint i = 0u; i < N_READS; ++i) {
+        // Two separate native elementwise rounding boundaries.
+        T product = T(float(block[blk_base + i]) * inj_val);
+        T value = T(float(residual[base + i]) + float(product));
         combined[base + i] = value;
         thread_x[i] = float(value);
         acc += thread_x[i] * thread_x[i];
     }
     acc = simd_sum(acc);
-    if (simd_group == 0) local_sums[lane] = 0;
+    if (simd_group == 0u) local_sums[lane] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane == 0) local_sums[simd_group] = acc;
+    if (lane == 0u) local_sums[simd_group] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group == 0) {
+    if (simd_group == 0u) {
         acc = simd_sum(local_sums[lane]);
-        if (lane == 0) local_inv_mean[0] = metal::precise::rsqrt(acc / uint(axis_size[0]) + eps[0]);
+        if (lane == 0u) local_inv_mean[0] = metal::precise::rsqrt(acc / uint(axis_size[0]) + eps[0]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < N_READS; ++i) {
-        // rms_norm(x, None) outputs FP16 before GroupedRMSNorm's multiply.
-        half normed = half(thread_x[i] * local_inv_mean[0]);
-        weighted[base + i] = half(float(normed) * float(weight[base + i]));
+    for (uint i = 0u; i < N_READS; ++i) {
+        // rms_norm(x, None) rounds to T before GroupedRMSNorm's weight multiply.
+        T normed = T(thread_x[i] * local_inv_mean[0]);
+        weighted[base + i] = T(float(normed) * float(weight[w_base + i]));
     }
     }
 '''
@@ -107,9 +116,10 @@ _SOURCE = r'''
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_hc_combine_norm_f16_2560_v1",
+        name="vmlx_qwen4_hc_combine_norm_v2",
         input_names=["residual", "block", "inject", "weight", "eps", "axis_size"],
         output_names=["combined", "weighted"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=_SOURCE,
         ensure_row_contiguous=True,
         compile_options={"math_mode": "safe"},
@@ -121,10 +131,9 @@ def _epsilon(value):
     return mx.array([value], dtype=mx.float32)
 
 
-@lru_cache(maxsize=1)
-def _axis_size():
-    # Keep the native runtime divisor rather than a compile-time reciprocal.
-    return mx.array([2560], dtype=mx.uint32)
+@lru_cache(maxsize=16)
+def _axis_size(group_size: int):
+    return mx.array([int(group_size)], dtype=mx.uint32)
 
 
 _OBSERVED = False
@@ -136,23 +145,29 @@ def hc_combine_norm(residual, block, inject, weight, *, eps, group_size, enabled
     No evaluation, host readback, cache mutation or exception retry. An admitted
     kernel's errors propagate; the owning forward must not replay cache updates.
     """
-    if (not enabled or not affine_moe_ar_scope_active()
+    if (not enabled
             or not hc_combine_norm_eligible(residual, block, inject, weight,
                                            eps=eps, group_size=group_size)
-            or mx.default_device() != mx.gpu or not mx.metal.is_available()
-            or not _compatible_runtime()):
+            or mx.default_device() != mx.gpu or not mx.metal.is_available()):
         return None
+    b, s, ch = residual.shape
+    rows = int(b) * int(s)
+    streams = int(inject.shape[-1])
+    threads = int(group_size) // 4
     result = _kernel()(
-        inputs=[residual, block, inject, weight, _epsilon(float(eps)), _axis_size()],
-        grid=(4 * 640, 1, 1), threadgroup=(640, 1, 1),
-        output_shapes=[(1, 1, 10240), (1, 1, 10240)],
-        output_dtypes=[mx.float16, mx.float16],
+        inputs=[residual, block, inject, weight, _epsilon(float(eps)), _axis_size(int(group_size))],
+        template=[("T", residual.dtype), ("H", int(group_size)), ("C", streams)],
+        grid=(streams * threads, rows, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(b, s, ch), (b, s, ch)],
+        output_dtypes=[residual.dtype, residual.dtype],
     )
     global _OBSERVED
     if not _OBSERVED:
         logging.getLogger(__name__).info(
-            "Qwen HC combine/norm fusion graph: rows=1 streams=4 hidden=2560 "
-            "dtype=float16 native_rms_reads=4 threads=640 stream=caller"
+            "Qwen HC combine/norm fusion graph: rows=%d streams=%d hidden=%d "
+            "dtype=%s native_rms_reads=4 threads=%d stream=caller",
+            rows, streams, group_size, residual.dtype, threads,
         )
         _OBSERVED = True
     return tuple(result)

@@ -45,11 +45,14 @@ const ENGINE_FAMILY_TO_REGISTRY: Readonly<Record<string, string>> = Object.freez
   qwen3_5_moe: 'qwen3.5-moe',
   qwen3_next: 'qwen3-next',
   qwen4_exp: 'qwen4-exp',
+  qwen4_moe: 'qwen4-moe',
+  qwen4_moe_text: 'qwen4-moe',
   nemotron_h: 'nemotron-h',
   glm5_next: 'glm5-next',
   glm5_next_text: 'glm5-next',
   hy_v4_flash: 'hy4-flash',
   lyber_hy4: 'lyber-hy4',
+  ergo: 'ergo',
 })
 
 export function normalizeDetectedFamilyName(family?: string): string | undefined {

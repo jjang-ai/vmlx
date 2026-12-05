@@ -1,0 +1,371 @@
+"""Fused small-row Metal kernels for Qwen4 / Qwen3.5 MoE routing & epilogues.
+
+Collapses three dispatch-bound chains on decode and speculative verify (S=1..16):
+  1. ``moe_router_topk``: exact fp32 softmax + top-k selection + optional
+     normalization (+ optional fused shared_expert_gate sigmoid from column E).
+  2. ``swiglu_split_fused``: fused split + SiLU(gate) * up on packed gate_up.
+  3. ``shared_gate_add_fused``: routed + sigmoid(shared_gate) * shared.
+
+Pure standard Metal 2.4+ (simd_max / simd_sum); runs on all M1-M5 Apple Silicon GPUs.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+
+import mlx.core as mx
+
+
+_MAX_ROWS = 16
+_MAX_EXPERTS = 512
+_MAX_TOPK = 16
+
+
+def fused_moe_epilogue_requested() -> bool:
+    return os.environ.get("VMLX_FUSED_MOE_EPILOGUE", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
+
+
+_ROUTER_SRC = r"""
+    // One SIMD group (32 threads) per token row.
+    uint lane = thread_index_in_simdgroup;
+    uint row = threadgroup_position_in_grid.x;
+    if (row >= (uint)ROWS) return;
+
+    constexpr uint STRIDE = HAS_SHARED ? ((uint)E + 1u) : (uint)E;
+    const device T* row_in = logits + (size_t)row * STRIDE;
+
+    // Pass 1: exact fp32 max over E experts.
+    float local_max = -3.402823466e+38f;
+    for (uint e = lane; e < (uint)E; e += 32u) {
+        local_max = metal::max(local_max, float(row_in[e]));
+    }
+    float row_max = simd_max(local_max);
+
+    // Pass 2: exp(x - max) and sum_exp, stored in threadgroup memory.
+    threadgroup float probs[512];
+    float local_sum = 0.0f;
+    for (uint e = lane; e < (uint)E; e += 32u) {
+        float ex = metal::precise::exp(float(row_in[e]) - row_max);
+        probs[e] = ex;
+        local_sum += ex;
+    }
+    float inv_sum = 1.0f / simd_sum(local_sum);
+    for (uint e = lane; e < (uint)E; e += 32u) {
+        probs[e] *= inv_sum;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 3: exact top-K selection (K <= 16).
+    float top_vals[16];
+    uint top_ids[16];
+    float sum_top = 0.0f;
+    for (uint k = 0u; k < (uint)K; ++k) {
+        float best_v = -1.0f;
+        uint best_e = 0u;
+        for (uint e = lane; e < (uint)E; e += 32u) {
+            float v = probs[e];
+            if (v > best_v) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        float gmax = simd_max(best_v);
+        uint cand = (best_v == gmax) ? best_e : 0xFFFFFFFFu;
+        uint win_e = simd_min(cand);
+        if (lane == 0u) {
+            top_vals[k] = gmax;
+            top_ids[k] = win_e;
+            sum_top += gmax;
+            probs[win_e] = -2.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane < (uint)K) {
+        // Broadcast lane 0's arrays via threadgroup scratch (probs[0..31]).
+        // Reuse probs[0..15] for vals and probs[16..31] for ids.
+    }
+    if (lane == 0u) {
+        float inv_top = NORM ? (sum_top > 0.0f ? (1.0f / sum_top) : 1.0f) : 1.0f;
+        for (uint k = 0u; k < (uint)K; ++k) {
+            out_inds[(size_t)row * (uint)K + k] = top_ids[k];
+            out_scores[(size_t)row * (uint)K + k] = T(top_vals[k] * inv_top);
+        }
+        if (HAS_SHARED) {
+            float sg = float(row_in[(uint)E]);
+            float mag = metal::precise::exp(-metal::abs(sg));
+            float sig = sg < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+            out_shared_gate[row] = T(sig);
+        }
+    }
+"""
+
+
+_SWIGLU_SPLIT_SRC = r"""
+    uint i = thread_position_in_grid.x;
+    uint r = thread_position_in_grid.y;
+    if (i >= (uint)I) return;
+    size_t base = (size_t)r * (2u * (uint)I);
+    float g = float(gate_up[base + i]);
+    float u = float(gate_up[base + (uint)I + i]);
+    float mag = metal::precise::exp(-metal::abs(g));
+    float sig = g < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+    out[(size_t)r * (uint)I + i] = T((g * sig) * u);
+"""
+
+
+_SHARED_ADD_SRC = r"""
+    uint i = thread_position_in_grid.x;
+    uint r = thread_position_in_grid.y;
+    if (i >= (uint)H) return;
+    size_t idx = (size_t)r * (uint)H + i;
+    float g = float(gate[r]);
+    if (APPLY_SIGMOID) {
+        float mag = metal::precise::exp(-metal::abs(g));
+        g = g < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+    }
+    out[idx] = T(float(routed[idx]) + g * float(shared[idx]));
+"""
+
+
+# Wave 6 W6.3: Fuses shared_expert_gate(x) dot product + sigmoid + routed + sig * shared
+# into ONE dispatch (1 threadgroup = 256 threads = 8 simdgroups per row, <= 64 rows).
+_SHARED_DOT_ADD_SRC = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sgi = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint r = threadgroup_position_in_grid.y;
+    size_t row_off = (size_t)r * (uint)H;
+
+    float partial = 0.0f;
+    for (uint j = tid; j < (uint)H; j += 256u) {
+        partial = fma(float(x[row_off + j]), float(gate_w[j]), partial);
+    }
+    partial = simd_sum(partial);
+    threadgroup float sg_sums[8];
+    if (lane == 0u) sg_sums[sgi] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float shared_sig[1];
+    if (sgi == 0u) {
+        float v = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        float tot = simd_sum(v);
+        if (lane == 0u) {
+            float g = float(T(tot));
+            float mag = metal::precise::exp(-metal::abs(g));
+            shared_sig[0] = g < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sig = shared_sig[0];
+    for (uint j = tid; j < (uint)H; j += 256u) {
+        size_t idx = row_off + j;
+        out[idx] = T(float(routed[idx]) + float(T(sig * float(shared[idx]))));
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _router_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_moe_router_topk_v1",
+        input_names=["logits"],
+        output_names=["out_inds", "out_scores", "out_shared_gate"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_ROUTER_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _swiglu_split_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_swiglu_split_v1",
+        input_names=["gate_up"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SWIGLU_SPLIT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _shared_add_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_shared_gate_add_v1",
+        input_names=["routed", "shared", "gate"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SHARED_ADD_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _shared_dot_add_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_shared_gate_dot_add_v1",
+        input_names=["x", "gate_w", "routed", "shared"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SHARED_DOT_ADD_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def moe_router_topk(
+    logits: mx.array,
+    top_k: int,
+    *,
+    norm_topk_prob: bool = True,
+    has_shared_gate: bool = False,
+) -> tuple[mx.array, mx.array, mx.array | None] | None:
+    """Return ``(inds, scores, shared_gate_or_none)`` in one Metal dispatch, or None."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if logits.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    if logits.ndim < 2:
+        return None
+    lead = logits.shape[:-1]
+    rows = 1
+    for d in lead:
+        rows *= int(d)
+    width = int(logits.shape[-1])
+    num_experts = width - 1 if has_shared_gate else width
+    if not (1 <= rows <= _MAX_ROWS and 1 <= num_experts <= _MAX_EXPERTS and 1 <= top_k <= min(_MAX_TOPK, num_experts)):
+        return None
+    inds, scores, sg = _router_kernel()(
+        inputs=[logits.reshape(rows, width)],
+        template=[
+            ("T", logits.dtype),
+            ("E", num_experts),
+            ("K", top_k),
+            ("ROWS", rows),
+            ("NORM", 1 if norm_topk_prob else 0),
+            ("HAS_SHARED", 1 if has_shared_gate else 0),
+        ],
+        grid=(32 * rows, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(rows, top_k), (rows, top_k), (rows, 1)],
+        output_dtypes=[mx.uint32, logits.dtype, logits.dtype],
+    )
+    return (
+        inds.reshape(*lead, top_k),
+        scores.reshape(*lead, top_k),
+        sg.reshape(*lead, 1) if has_shared_gate else None,
+    )
+
+
+def swiglu_split_fused(gate_up: mx.array) -> mx.array | None:
+    """Fused split + SiLU(gate) * up for ``[..., 2*I]`` -> ``[..., I]`` (1..16 rows)."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if gate_up.dtype not in (mx.float16, mx.bfloat16, mx.float32) or gate_up.ndim < 2:
+        return None
+    lead = gate_up.shape[:-1]
+    rows = 1
+    for d in lead:
+        rows *= int(d)
+    width = int(gate_up.shape[-1])
+    if not (1 <= rows <= _MAX_ROWS) or width <= 0 or (width % 2) != 0:
+        return None
+    inter = width // 2
+    out = _swiglu_split_kernel()(
+        inputs=[gate_up.reshape(rows, width)],
+        template=[("T", gate_up.dtype), ("I", inter)],
+        grid=(inter, rows, 1),
+        threadgroup=(min(256, inter), 1, 1),
+        output_shapes=[(rows, inter)],
+        output_dtypes=[gate_up.dtype],
+    )[0]
+    return out.reshape(*lead, inter)
+
+
+def shared_gate_add_fused(
+    routed: mx.array,
+    shared: mx.array,
+    gate: mx.array,
+    *,
+    apply_sigmoid: bool = True,
+) -> mx.array | None:
+    """Fused ``routed + (sigmoid(gate) if apply_sigmoid else gate) * shared`` (1..16 rows)."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if routed.shape != shared.shape or routed.ndim < 2:
+        return None
+    if routed.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    if shared.dtype != routed.dtype or gate.dtype != routed.dtype:
+        return None
+    lead = routed.shape[:-1]
+    rows = 1
+    for d in lead:
+        rows *= int(d)
+    hidden = int(routed.shape[-1])
+    if not (1 <= rows <= _MAX_ROWS) or int(gate.size) != rows:
+        return None
+    out = _shared_add_kernel()(
+        inputs=[routed.reshape(rows, hidden), shared.reshape(rows, hidden), gate.reshape(rows)],
+        template=[
+            ("T", routed.dtype),
+            ("H", hidden),
+            ("APPLY_SIGMOID", 1 if apply_sigmoid else 0),
+        ],
+        grid=(hidden, rows, 1),
+        threadgroup=(min(256, hidden), 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[routed.dtype],
+    )[0]
+    return out.reshape(*lead, hidden)
+
+
+def shared_gate_dot_add_fused(
+    x: mx.array,
+    gate_w: mx.array,
+    routed: mx.array,
+    shared: mx.array,
+) -> mx.array | None:
+    """Wave 6 W6.3: Fused ``routed + sigmoid(x @ gate_w.T) * shared`` in ONE Metal dispatch (1..64 rows)."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if routed.shape != shared.shape or x.shape != routed.shape or routed.ndim < 2:
+        return None
+    if routed.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    if shared.dtype != routed.dtype or x.dtype != routed.dtype or gate_w.dtype != routed.dtype:
+        return None
+    lead = routed.shape[:-1]
+    rows = 1
+    for d in lead:
+        rows *= int(d)
+    hidden = int(routed.shape[-1])
+    if not (1 <= rows <= 64) or hidden <= 0 or int(gate_w.size) != hidden:
+        return None
+    out = _shared_dot_add_kernel()(
+        inputs=[
+            x.reshape(rows, hidden),
+            gate_w.reshape(hidden),
+            routed.reshape(rows, hidden),
+            shared.reshape(rows, hidden),
+        ],
+        template=[("T", routed.dtype), ("H", hidden)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[routed.dtype],
+    )[0]
+    return out.reshape(*lead, hidden)
+
+
+__all__ = [
+    "fused_moe_epilogue_requested",
+    "moe_router_topk",
+    "shared_gate_add_fused",
+    "shared_gate_dot_add_fused",
+    "swiglu_split_fused",
+]

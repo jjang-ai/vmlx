@@ -259,11 +259,11 @@ PROMPT_POOL_SCHEMA = "prompt_disk_record_v1"
 
 
 def _load_materialized(path: Path):
-    """mx.load + eval inside the pool's eviction lock (OmniSessionDiskStore.load): a lazy load would read the file
-    after the lock is released, when pool eviction may already have removed it."""
-    arrays, metadata = mx.load(str(path), return_metadata=True)
-    mx.eval(*[v for v in arrays.values() if isinstance(v, mx.array)])
-    return arrays, metadata
+    """Single-pass contiguous safetensors load inside the pool's eviction lock (OmniSessionDiskStore.load):
+    a lazy load would read the file after the lock is released, when pool eviction may already have removed it."""
+    from .utils.fast_safetensors_reader import fast_load_safetensors
+
+    return fast_load_safetensors(path)
 
 
 class _ConnectionPool:
@@ -420,6 +420,8 @@ class DiskCacheManager:
         # retained-RAM contract (no RAM tier on SSD-only lanes) is unchanged.
         self._inflight: Dict[str, Dict[str, Any]] = {}
         self._inflight_lock = threading.Lock()
+        self._protected_hashes: set[str] = set()
+        self._protected_lock = threading.Lock()
 
         # Background writer thread
         self._write_queue: queue.Queue = queue.Queue(maxsize=1000)
@@ -747,9 +749,9 @@ class DiskCacheManager:
                         return None
                     raw_arrays, file_metadata = loaded
                 else:
-                    raw_arrays, file_metadata = mx.load(
-                        str(file_path), return_metadata=True
-                    )
+                    from .utils.fast_safetensors_reader import fast_load_safetensors
+
+                    raw_arrays, file_metadata = fast_load_safetensors(file_path)
                 cache_classes = _metadata_cache_classes(file_metadata)
                 required_classes = set(
                     getattr(self, "_required_cache_classes", ()) or ()
@@ -2023,8 +2025,22 @@ class DiskCacheManager:
                 except Exception:
                     pass
 
+    def protect_hash(self, token_hash: str) -> None:
+        """Mark an active conversation hash so LRU eviction avoids removing it first."""
+        if not token_hash:
+            return
+        with self._protected_lock:
+            self._protected_hashes.add(token_hash)
+
+    def unprotect_hash(self, token_hash: str) -> None:
+        """Release active-chain eviction protection for a conversation hash."""
+        if not token_hash:
+            return
+        with self._protected_lock:
+            self._protected_hashes.discard(token_hash)
+
     def _evict_if_needed(self) -> None:
-        """Evict oldest entries if total size exceeds the limit."""
+        """Evict oldest entries in bounded SQLite batches if total size exceeds the limit."""
         if not self.max_size_bytes:
             return
 
@@ -2032,20 +2048,30 @@ class DiskCacheManager:
         if total <= self.max_size_bytes:
             return
 
+        with self._protected_lock:
+            protected = set(self._protected_hashes)
+
         conn = self._pool.get()
         try:
             # Whole-prompt records contain the entire conversation, not an
-            # independently reusable system segment. Role-first eviction can
-            # pin an old large conversation and immediately discard every new
-            # assistant/tool snapshot. Use access recency across all roles;
-            # retain cache_type metadata for consumers that cache segments.
+            # independently reusable system segment. Use access recency across
+            # all roles, deferring protected active-chain hashes until last.
             rows = conn.execute(
                 "SELECT token_hash, file_name, file_size FROM cache_entries "
                 "ORDER BY last_accessed ASC, created_at ASC, token_hash ASC"
             ).fetchall()
 
+            if protected:
+                unprotected_rows = [r for r in rows if r[0] not in protected]
+                protected_rows = [r for r in rows if r[0] in protected]
+                ordered_rows = unprotected_rows + protected_rows
+            else:
+                ordered_rows = rows
+
             evicted = 0
-            for token_hash, file_name, file_size in rows:
+            pending_deletes: list[tuple[str]] = []
+            _BATCH_SIZE = 32
+            for token_hash, file_name, file_size in ordered_rows:
                 if total <= self.max_size_bytes:
                     break
                 file_path = self.cache_dir / file_name
@@ -2056,12 +2082,24 @@ class DiskCacheManager:
                         # File deletion failed — skip this entry to avoid
                         # orphaning the file (DB row gone but file remains)
                         continue
-                conn.execute("DELETE FROM cache_entries WHERE token_hash = ?", (token_hash,))
+                pending_deletes.append((token_hash,))
                 total -= file_size
                 evicted += 1
+                if len(pending_deletes) >= _BATCH_SIZE:
+                    conn.executemany(
+                        "DELETE FROM cache_entries WHERE token_hash = ?",
+                        pending_deletes,
+                    )
+                    conn.commit()
+                    pending_deletes.clear()
 
-            if evicted:
+            if pending_deletes:
+                conn.executemany(
+                    "DELETE FROM cache_entries WHERE token_hash = ?",
+                    pending_deletes,
+                )
                 conn.commit()
+            if evicted:
                 logger.info(f"Disk cache evicted {evicted} entries to stay within size limit")
         finally:
             self._pool.put(conn)

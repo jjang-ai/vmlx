@@ -84,6 +84,7 @@
     "installFailed": "Installation failed",
     "installCancelled": "Installation cancelled.",
     "installEngine": "Install Engine",
+    "useRemoteServer": "Use Remote Server",
     "checkAgain": "Check Again",
     "cancel": "Cancel",
     "noInstallers": "No compatible package manager found (uv or pip with Python 3.10+). Install manually:",

@@ -244,3 +244,99 @@ def test_ergo_parsers_and_registries():
         assert mc.cache_subtype == "mixed_swa_kv"
     assert "ergo" in dspark_runtime.TARGETS
     assert "ergo" in dspark_runtime.TEXT_LANE_MODEL_TYPES
+
+
+def test_ergo_wrapped_rotating_kv_rollback_preserves_temporal_order():
+    """Wrapped RotatingKVCache rollback with kept=0/1/2 must keep exact temporal keys & _idx."""
+    from mlx_lm.models.cache import RotatingKVCache
+
+    max_size = 6
+    for kept in (0, 1, 2):
+        c = RotatingKVCache(max_size=max_size)
+        # Fill past max_size via single-token updates so the ring buffer wraps (_idx=3 != max_size).
+        for tok in range(9):
+            k = mx.full((1, 2, 1, 4), float(tok), dtype=mx.float32)
+            v = mx.full((1, 2, 1, 4), float(tok + 100), dtype=mx.float32)
+            c.update_and_fetch(k, v)
+        mx.eval(c.keys, c.values)
+        assert c.offset == 9
+        assert c._idx == 3
+
+        # Verify 4 tokens (9, 10, 11, 12) then roll back to keep `kept` of 4.
+        snap = snapshot_ergo_caches([c], block_len=4)
+        k_ver = mx.stack([mx.full((1, 2, 4), float(t), dtype=mx.float32) for t in range(9, 13)], axis=2)
+        v_ver = mx.stack([mx.full((1, 2, 4), float(t + 100), dtype=mx.float32) for t in range(9, 13)], axis=2)
+        c.update_and_fetch(k_ver, v_ver)
+        rollback_ergo_caches([c], snap, kept=kept, total=4)
+        mx.eval(c.keys, c.values)
+
+        assert c.offset == 9 + kept
+        assert c._idx == max_size
+        got = [int(x) for x in c._temporal_order(c.keys)[0, 0, :, 0].tolist()]
+        expected = list(range(9 + kept - max_size, 9 + kept))
+        assert got == expected
+
+        # Next single-token decode must overwrite oldest slot cleanly, NOT middle of cache!
+        next_tok = 9 + kept
+        c.update_and_fetch(
+            mx.full((1, 2, 1, 4), float(next_tok), dtype=mx.float32),
+            mx.full((1, 2, 1, 4), float(next_tok + 100), dtype=mx.float32),
+        )
+        mx.eval(c.keys, c.values)
+        got_after = [int(x) for x in c._temporal_order(c.keys)[0, 0, :, 0].tolist()]
+        assert got_after == list(range(next_tok + 1 - max_size, next_tok + 1))
+
+
+def test_ergo_streaming_tool_parser_and_thinking_off_guard():
+    tp = ToolParserManager.get_tool_parser("ergo")(tokenizer=None)
+    chunks = [
+        "Checking ",
+        "<ct",
+        'rl3>{"name": "a", "arguments": {"x": 1}}<ctrl4>',
+        '<ctrl3>{"name": "b", "arguments": {"y": 2}}<ctrl4>',
+        "<ctrl100>",
+    ]
+    prev = ""
+    emitted_content = []
+    emitted_calls = []
+    for ch in chunks:
+        curr = prev + ch
+        delta = tp.extract_tool_calls_streaming(prev, curr, ch)
+        if delta:
+            if delta.get("content"):
+                emitted_content.append(delta["content"])
+            if delta.get("tool_calls"):
+                emitted_calls.extend(delta["tool_calls"])
+        prev = curr
+
+    assert "".join(emitted_content) == "Checking "
+    assert [c["function"]["name"] for c in emitted_calls] == ["a", "b"]
+    assert [c["index"] for c in emitted_calls] == [0, 1]
+
+    # Reasoning parser: thinking-off mode must NOT pull prose into reasoning on stray <ctrl2>.
+    rp = get_reasoning_parser("ergo")()
+    rp.reset_state(think_in_prompt=False)
+    r, c = rp.extract_reasoning("Plain prose mentioning <ctrl2> marker.")
+    assert r is None
+    assert c is not None and "Plain prose" in c
+
+
+def test_ergo_q6_fast_non_multiple_n_and_dspark_rule0():
+    # Non-multiple-of-4/8 N must not OOB in q6_linear_fast.
+    lin = nn.Linear(512, 13, bias=False)
+    qlin = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=6, mode="affine")
+    x = mx.random.normal((1, 512)).astype(mx.bfloat16)
+    mx.eval(qlin.parameters(), x)
+    ref = qlin(x)
+    got = EFD.q6_linear_fast(qlin, x)
+    mx.eval(ref, got)
+    assert got is not None
+    assert got.shape == ref.shape
+    assert float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()) < 5e-2
+
+    # Rule 0: Ergo DSpark ladder_top must exceed trained block (never hard-capped at block - 1).
+    from types import SimpleNamespace
+
+    target = ErgoDSparkTarget(Model(_small_ergo_args()), tap_one_based=False)
+    fake_drafter = SimpleNamespace(block=8)
+    assert dspark_runtime.ladder_top(target, fake_drafter) == 16

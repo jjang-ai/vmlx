@@ -1111,3 +1111,146 @@ def get_metal_ws_guard_threshold(default: float = 98.0) -> float:
 def is_metal_ws_guard_enabled() -> bool:
     """Whether the metal working-set guard is enabled."""
     return _parse_bool_env("VMLX_METAL_WS_GUARD", "1")
+
+
+_MACH_LIBSYSTEM = None
+_MACH_TASK_VM_INFO_STRUCT = None
+
+
+def get_process_phys_footprint_bytes() -> Optional[int]:
+    """Return this process's real macOS ``TASK_VM_INFO.phys_footprint`` in bytes.
+
+    Unlike ``mx.get_active_memory()`` (which tracks Metal allocator bookkeeping
+    against Safe Auto's 70% limit and can false-trigger resident cache wipes on
+    16-32 GB M1-M4 Macs running mmap/JANG weights), ``phys_footprint`` measures
+    the kernel's actual dirty/wired footprint counted against jetsam / swap.
+    Returns ``None`` on non-macOS platforms or if the Mach call fails.
+    """
+    import sys
+
+    if sys.platform != "darwin":
+        return None
+    global _MACH_LIBSYSTEM, _MACH_TASK_VM_INFO_STRUCT
+    try:
+        import ctypes
+        import ctypes.util
+
+        if _MACH_TASK_VM_INFO_STRUCT is None:
+            class _TaskVMInfo(ctypes.Structure):
+                _fields_ = [
+                    ("virtual_size", ctypes.c_uint64),
+                    ("region_count", ctypes.c_int32),
+                    ("page_size", ctypes.c_int32),
+                    ("resident_size", ctypes.c_uint64),
+                    ("resident_size_peak", ctypes.c_uint64),
+                    ("device", ctypes.c_uint64),
+                    ("device_peak", ctypes.c_uint64),
+                    ("internal", ctypes.c_uint64),
+                    ("internal_peak", ctypes.c_uint64),
+                    ("external", ctypes.c_uint64),
+                    ("external_peak", ctypes.c_uint64),
+                    ("reusable", ctypes.c_uint64),
+                    ("reusable_peak", ctypes.c_uint64),
+                    ("purgeable_volatile_pmap", ctypes.c_uint64),
+                    ("purgeable_volatile_resident", ctypes.c_uint64),
+                    ("purgeable_volatile_virtual", ctypes.c_uint64),
+                    ("compressed", ctypes.c_uint64),
+                    ("compressed_peak", ctypes.c_uint64),
+                    ("compressed_lifetime", ctypes.c_uint64),
+                    ("phys_footprint", ctypes.c_uint64),
+                    ("min_address", ctypes.c_uint64),
+                    ("max_address", ctypes.c_uint64),
+                    ("ledger_phys_footprint_peak", ctypes.c_int64),
+                    ("ledger_purgeable_nonvolatile", ctypes.c_int64),
+                    ("ledger_purgeable_novolatile_compressed", ctypes.c_int64),
+                    ("ledger_purgeable_volatile", ctypes.c_int64),
+                    ("ledger_purgeable_volatile_compressed", ctypes.c_int64),
+                    ("ledger_tag_network_nonvolatile", ctypes.c_int64),
+                    ("ledger_tag_network_nonvolatile_compressed", ctypes.c_int64),
+                    ("ledger_tag_network_volatile", ctypes.c_int64),
+                    ("ledger_tag_network_volatile_compressed", ctypes.c_int64),
+                    ("ledger_tag_media_footprint", ctypes.c_int64),
+                    ("ledger_tag_media_footprint_compressed", ctypes.c_int64),
+                    ("ledger_tag_media_nofootprint", ctypes.c_int64),
+                    ("ledger_tag_media_nofootprint_compressed", ctypes.c_int64),
+                    ("ledger_tag_graphics_footprint", ctypes.c_int64),
+                    ("ledger_tag_graphics_footprint_compressed", ctypes.c_int64),
+                    ("ledger_tag_graphics_nofootprint", ctypes.c_int64),
+                    ("ledger_tag_graphics_nofootprint_compressed", ctypes.c_int64),
+                    ("ledger_tag_neural_footprint", ctypes.c_int64),
+                    ("ledger_tag_neural_footprint_compressed", ctypes.c_int64),
+                    ("ledger_tag_neural_nofootprint", ctypes.c_int64),
+                    ("ledger_tag_neural_nofootprint_compressed", ctypes.c_int64),
+                    ("limit_bytes_remaining", ctypes.c_uint64),
+                    ("decompressions", ctypes.c_int32),
+                    ("ledger_swapins", ctypes.c_int64),
+                    ("ledger_tag_neural_nofootprint_total", ctypes.c_int64),
+                    ("ledger_tag_neural_nofootprint_peak", ctypes.c_int64),
+                ]
+
+            _MACH_TASK_VM_INFO_STRUCT = _TaskVMInfo
+        if _MACH_LIBSYSTEM is None:
+            lib = ctypes.CDLL(ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib")
+            lib.mach_task_self.restype = ctypes.c_uint32
+            lib.task_info.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.task_info.restype = ctypes.c_int32
+            _MACH_LIBSYSTEM = lib
+
+        info = _MACH_TASK_VM_INFO_STRUCT()
+        count = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+        kr = _MACH_LIBSYSTEM.task_info(
+            _MACH_LIBSYSTEM.mach_task_self(),
+            22,  # TASK_VM_INFO
+            ctypes.byref(info),
+            ctypes.byref(count),
+        )
+        if kr != 0:
+            return None
+        val = int(info.phys_footprint)
+        return val if val > 0 else None
+    except Exception:
+        return None
+
+
+def get_physical_memory_bytes() -> Optional[int]:
+    """Return total host physical RAM in bytes, or ``None`` if unavailable."""
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return page_size * phys_pages
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        total = int(psutil.virtual_memory().total or 0)
+        return total if total > 0 else None
+    except Exception:
+        return None
+
+
+def get_phys_footprint_limit_fraction(default: float = 0.90) -> float:
+    """Fraction of physical RAM where resident cache LRU trimming engages (default 0.90)."""
+    pct = _parse_float_env("VMLX_PHYS_FOOTPRINT_LIMIT_PCT", default * 100.0)
+    return max(0.50, min(0.98, pct / 100.0))
+
+
+def compute_phys_footprint_pressure_overage_bytes(
+    phys_footprint_bytes: Optional[int],
+    physical_memory_bytes: Optional[int],
+    limit_fraction: float = 0.90,
+    margin_bytes: int = 0,
+) -> int:
+    """Bytes above ``limit_fraction * physical_memory_bytes`` for LRU cache trimming."""
+    if not phys_footprint_bytes or not physical_memory_bytes:
+        return 0
+    if phys_footprint_bytes <= 0 or physical_memory_bytes <= 0:
+        return 0
+    ceiling = int(physical_memory_bytes * max(0.10, min(0.99, float(limit_fraction))))
+    return max(0, int(phys_footprint_bytes) + max(0, int(margin_bytes)) - ceiling)

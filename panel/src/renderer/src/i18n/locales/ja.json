@@ -84,6 +84,7 @@
     "installFailed": "インストールに失敗しました",
     "installCancelled": "インストールをキャンセルしました。",
     "installEngine": "エンジンをインストール",
+    "useRemoteServer": "リモートサーバーを使用",
     "checkAgain": "再確認",
     "cancel": "キャンセル",
     "noInstallers": "互換性のあるパッケージマネージャー（Python 3.10+ の uv または pip）が見つかりません。手動でインストール:",

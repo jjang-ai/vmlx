@@ -2005,6 +2005,12 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
       'Auto-detected for inkling2 / inkling2_loop bundles.',
     ]
   },
+  {
+    value: 'ergo', label: 'Amazon Ergo — Ergo control-tag JSON tool calls', format: '<ctrl3>{"name": "fn", "arguments": {...}}<ctrl4>', models: [
+      'Amazon Ergo (1.1T / 55B active JANGHT / MXFP4 + DSpark)',
+      'Auto-detected for ergo bundles.',
+    ]
+  },
 ]
 
 const REASONING_PARSER_OPTIONS: ParserOption[] = [
@@ -2097,6 +2103,12 @@ const REASONING_PARSER_OPTIONS: ParserOption[] = [
     value: 'inkling', label: 'Inkling 2 — Inkling thinking channel', format: '<|content_thinking|>...reasoning...<|content_text|>content', models: [
       'Inkling-2-Mini (JANGH2 / JANGHT4.2 / NVFP4)',
       'Auto-detected for inkling2 / inkling2_loop bundles.',
+    ]
+  },
+  {
+    value: 'ergo', label: 'Amazon Ergo — Ergo control-tag reasoning', format: '<ctrl1>...reasoning...<ctrl2>content', models: [
+      'Amazon Ergo (1.1T / 55B active JANGHT / MXFP4 + DSpark)',
+      'Auto-detected for ergo bundles.',
     ]
   },
 ]

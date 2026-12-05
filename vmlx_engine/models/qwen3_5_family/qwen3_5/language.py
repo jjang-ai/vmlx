@@ -17,6 +17,11 @@ from vmlx_engine.metal.gdn_conv_decode import (
     fused_qwen35_gdn_conv_requested,
     qwen35_gdn_conv_decode,
 )
+from vmlx_engine.metal.qwen4_gdn_verify_window import (
+    gdn_fused_step,
+    gdn_fused_step_eligible,
+    gdn_fused_step_requested,
+)
 from vmlx_engine.metal.qwen35_gdn_gate_terms import (
     fused_qwen35_gdn_gates_requested,
     qwen35_gated_delta_decode,
@@ -365,11 +370,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
         self.input_group = None
+        self.qkv_z_group = None
+        self.ba_linear = None
         self._fused_gdn_conv = fused_qwen35_gdn_conv_requested()
         self._fused_gdn_gates = fused_qwen35_gdn_gates_requested()
+        self._unified_gdn = gdn_fused_step_requested("qwen35")
 
     def prepare_runtime(self) -> bool:
-        """Group QKV/Z/B/A packed rows after checkpoint hydration."""
+        """Group QKV/Z/B/A (or QKV+Z quantized and B+A dense) after checkpoint hydration."""
 
         linears = (
             self.in_proj_qkv,
@@ -377,16 +385,39 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.in_proj_b,
             self.in_proj_a,
         )
-        if quantized_projection_group_reason(linears) is not None:
-            return False
-        group = QuantizedProjectionGroup(linears)
-        mx.eval(group.weight, group.scales, group.biases)
-        self.input_group = group
-        self.in_proj_qkv = None
-        self.in_proj_z = None
-        self.in_proj_b = None
-        self.in_proj_a = None
-        return True
+        if quantized_projection_group_reason(linears) is None:
+            group = QuantizedProjectionGroup(linears)
+            mx.eval(group.weight, group.scales, group.biases)
+            self.input_group = group
+            self.in_proj_qkv = None
+            self.in_proj_z = None
+            self.in_proj_b = None
+            self.in_proj_a = None
+            return True
+        fused_any = False
+        if quantized_projection_group_reason((self.in_proj_qkv, self.in_proj_z)) is None:
+            group = QuantizedProjectionGroup((self.in_proj_qkv, self.in_proj_z))
+            mx.eval(group.weight, group.scales, group.biases)
+            self.qkv_z_group = group
+            self.in_proj_qkv = None
+            self.in_proj_z = None
+            fused_any = True
+        if (
+            type(self.in_proj_b) is nn.Linear
+            and type(self.in_proj_a) is nn.Linear
+            and "bias" not in self.in_proj_b
+            and "bias" not in self.in_proj_a
+            and self.in_proj_b.weight.dtype == self.in_proj_a.weight.dtype
+        ):
+            combined_w = mx.concatenate([self.in_proj_b.weight, self.in_proj_a.weight], axis=0)
+            mx.eval(combined_w)
+            ba = nn.Linear(self.hidden_size, combined_w.shape[0], bias=False)
+            ba.weight = combined_w
+            self.ba_linear = ba
+            self.in_proj_b = None
+            self.in_proj_a = None
+            fused_any = True
+        return fused_any
 
     def _project_inputs(
         self, inputs: mx.array
@@ -395,12 +426,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if inputs.ndim == 3 and inputs.shape[1] == 1:
                 return self.input_group(inputs)
             return self.input_group.separate(inputs)
-        return (
-            self.in_proj_qkv(inputs),
-            self.in_proj_z(inputs),
-            self.in_proj_b(inputs),
-            self.in_proj_a(inputs),
-        )
+        if self.qkv_z_group is not None:
+            qkv, z = self.qkv_z_group(inputs)
+        else:
+            qkv, z = self.in_proj_qkv(inputs), self.in_proj_z(inputs)
+        if self.ba_linear is not None:
+            ba = self.ba_linear(inputs)
+            b, a = mx.split(ba, [self.num_v_heads], axis=-1)
+        else:
+            b, a = self.in_proj_b(inputs), self.in_proj_a(inputs)
+        return qkv, z, b, a
 
     def __call__(
         self,
@@ -431,6 +466,63 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 mask = None
             else:
                 mixed_qkv = mx.where(mask[..., None], mixed_qkv, 0)
+
+        rollback_sink = getattr(self, "_rollback_sink", None)
+        qk_eps = getattr(self, "qk_l2norm_eps", None)
+        state = cache[1] if cache else None
+        if state is not None and state.shape[0] != B:
+            state = None
+        if (
+            self._unified_gdn
+            and not self.training
+            and mask is None
+            and rollback_sink is None
+            and qk_eps is None
+            and 1 <= B <= 64
+            and 1 <= S <= 16
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+            and gdn_fused_step_eligible(
+                mixed_qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                state,
+                self.norm.weight,
+                self.norm.eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                emit_snapshots=False,
+            )
+        ):
+            out_flat, next_conv, next_state = gdn_fused_step(
+                mixed_qkv,
+                z.reshape(B, S, -1),
+                b,
+                a,
+                conv_state,
+                self.conv1d.weight,
+                self.A_log,
+                self.dt_bias,
+                state,
+                self.norm.weight,
+                self.norm.eps,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                output_gate="silu",
+            )
+            if cache is not None:
+                cache[0] = next_conv
+                cache[1] = next_state
+            return self.out_proj(out_flat)
+
         fused_conv = None
         if self._fused_gdn_conv and not self.training:
             fused_conv = qwen35_gdn_conv_decode(

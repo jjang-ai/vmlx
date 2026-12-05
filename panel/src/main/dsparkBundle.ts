@@ -31,7 +31,7 @@ export function bundledDsparkDefault(modelPath: string | undefined | null): bool
 // --max-num-seqs 1 with continuous batching and its own cache stack: like the text lane, the choice only selects
 // --dspark.
 const DSPARK_SINGLE_REQUEST_MODEL_TYPES = new Set(['minicpmv4_7'])
-const DSPARK_TEXT_LANE_MODEL_TYPES = new Set(['minimax_m3', 'minimax_m3_vl', 'ernie5_5_moe', 'hy_v4_flash'])
+const DSPARK_TEXT_LANE_MODEL_TYPES = new Set(['minimax_m3', 'minimax_m3_vl', 'ernie5_5_moe', 'hy_v4_flash', 'ergo'])
 const DSPARK_INKLING_MODEL_TYPES = new Set(['inkling2', 'inkling2_loop'])
 const DSPARK_DSV41_MODEL_TYPES = new Set(['deepseek_v41'])
 

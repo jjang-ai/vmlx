@@ -67,11 +67,11 @@ _MLX_DTYPES = {
     "I64": mx.int64,
 }
 
-_PARALLEL_READ_MAX_ROWS = 128
+_PARALLEL_READ_MAX_ROWS = 65536
 _PARALLEL_READ_MAX_WORKERS = 16
 _PREFETCH_MAX_ROWS = 8192
 _PREFETCH_MAX_PACKED_BYTES = 8 * 1024 * 1024
-_READ_ADVICE_MAX_ROWS = 128
+_READ_ADVICE_MAX_ROWS = 512
 logger = logging.getLogger(__name__)
 
 
@@ -96,25 +96,32 @@ def _host_ple_gather_requested() -> bool:
 
 
 def _read_parallel_shards(pool, shards, local_rows, selections, **read_kwargs):
-    """Own every accepted read, including when a later submission fails."""
-    futures = {}
-    try:
-        for shard_index, selected in selections:
-            futures[shard_index] = pool.submit(
-                shards[shard_index].read_rows,
+    """Read shards in <= 8 batched worker chunks via pread (zero vm_map lock contention,
+    <= 8 Python futures, 8 concurrent NVMe I/O queues on cold SSD reads)."""
+    n_sel = len(selections)
+    n_workers = min(8, n_sel)
+    chunk_size = (n_sel + n_workers - 1) // n_workers
+
+    def _run_chunk(chunk):
+        local_out = {}
+        for shard_index, selected in chunk:
+            local_out[shard_index] = shards[shard_index].read_rows(
                 local_rows[selected],
                 use_pread=True,
                 **read_kwargs,
             )
-        return {
-            shard_index: future.result()
-            for shard_index, future in futures.items()
-        }
+        return local_out
+
+    futures = []
+    try:
+        for start in range(0, n_sel, chunk_size):
+            futures.append(pool.submit(_run_chunk, selections[start : start + chunk_size]))
+        out = {}
+        for future in futures:
+            out.update(future.result())
+        return out
     finally:
-        # Keep workers inside the caller's I/O lifetime on submission AND
-        # read errors. Waiting only after a comprehension loses the accepted
-        # futures when the executor rejects a later submission.
-        wait(futures.values())
+        wait(futures)
 
 
 class _PLEReadTicket:
@@ -1009,10 +1016,27 @@ class FileBackedQuantizedNGramTable:
             groups.setdefault(signature, []).append((shard_id, selected))
 
         pool = getattr(self, "_read_pool", None)
+        # Adaptive warm-mmap vs cold-parallel-pread:
+        # On warm OS page cache, single-thread mmap is ~0.2 ms (zero syscalls, zero thread-pool
+        # or vm_map lock overhead). Whenever a serial mmap read exceeds 4.0 ms (cold external/NVMe
+        # page faults) or for large prefill batches (> 512 unique rows), switch to 8-chunk parallel
+        # pread for the next 8 reads, then re-probe fast mmap.
+        force_parallel = os.environ.get("VMLX_QWEN4_PLE_PARALLEL_FORCE", "0").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        cold_budget = int(getattr(self, "_ple_cold_pread_budget", 0))
+        want_parallel = (
+            force_parallel
+            or unique_rows.size > 512
+            or cold_budget > 0
+        )
         parallel = (
             pool is not None and len(selections) > 1
             and unique_rows.size <= _PARALLEL_READ_MAX_ROWS
+            and want_parallel
         )
+        if parallel and cold_budget > 0:
+            self._ple_cold_pread_budget = cold_budget - 1
         advisor = getattr(self, "_read_advisor", None)
         if (advisor is not None and not parallel and not use_pread
                 and unique_rows.size <= _READ_ADVICE_MAX_ROWS):
@@ -1041,6 +1065,7 @@ class FileBackedQuantizedNGramTable:
                     _READ_ADVICE_MAX_ROWS,
                 )
         host_batches = {}
+        t_io0 = time.perf_counter()
         if parallel:
             host_batches = _read_parallel_shards(
                 pool, self.shards, local_rows, selections, preserve_bits=True
@@ -1052,6 +1077,8 @@ class FileBackedQuantizedNGramTable:
                 )
                 for shard_id, selected in selections
             }
+            if pool is not None and len(selections) > 1 and (time.perf_counter() - t_io0) >= 0.015:
+                self._ple_cold_pread_budget = 4
         if profile is not None:
             profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
                 time.perf_counter() - started

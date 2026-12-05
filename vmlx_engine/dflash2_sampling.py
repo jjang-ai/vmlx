@@ -19,6 +19,11 @@ class DFlash2SamplingControls:
             raise ValueError("min_p must be between 0 and 1")
         if not math.isfinite(repetition_penalty) or repetition_penalty <= 0:
             raise ValueError("repetition_penalty must be finite and positive")
+        self.repetition_penalty = float(repetition_penalty)
+        self.frequency_penalty = float(frequency_penalty)
+        self.presence_penalty = float(presence_penalty)
+        self.logit_bias = logit_bias
+        self._gpu_tracker = None
         self.repetition = None
         if repetition_penalty != 1.0:
             from mlx_lm.sample_utils import make_repetition_penalty
@@ -27,12 +32,45 @@ class DFlash2SamplingControls:
             logit_bias=logit_bias, frequency_penalty=frequency_penalty,
             presence_penalty=presence_penalty,
         )
+        self.bias_only = (
+            make_openai_token_penalty_processor(logit_bias=logit_bias)
+            if logit_bias
+            else None
+        )
         self.history_dependent = bool(self.repetition or frequency_penalty or presence_penalty)
 
-    def process(self, logits, history, draft_tokens=None):
+    def process(self, logits, history, draft_tokens=None, *, ancestors_matrix=None):
         if not self.history_dependent:
             return self.penalty([], logits) if self.penalty is not None else logits
-        proposed = draft_tokens[0].tolist() if draft_tokens is not None else []
+        proposed = (
+            draft_tokens[0].tolist()
+            if draft_tokens is not None and hasattr(draft_tokens, "tolist")
+            else (list(draft_tokens) if draft_tokens is not None else [])
+        )
+        # Fast single-dispatch Metal penalty path (bit-exact to AR, works on chains & trees)
+        if logits.ndim == 3 and int(logits.shape[0]) == 1 and int(logits.shape[1]) <= 16:
+            from .metal.dflash2_penalties import (
+                GPUHistoryTracker,
+                apply_metal_dflash2_penalties,
+            )
+
+            vocab = int(logits.shape[-1])
+            if self._gpu_tracker is None or self._gpu_tracker.vocab_size != vocab:
+                self._gpu_tracker = GPUHistoryTracker(vocab, repetition_window=20)
+            penalized = apply_metal_dflash2_penalties(
+                logits,
+                self._gpu_tracker,
+                history,
+                draft_tokens=proposed,
+                ancestors_matrix=ancestors_matrix,
+                presence_penalty=self.presence_penalty,
+                frequency_penalty=self.frequency_penalty,
+                repetition_penalty=self.repetition_penalty,
+            )
+            if penalized is not None:
+                if self.bias_only is not None:
+                    penalized = self.bias_only([], penalized)
+                return penalized
         rows = []
         for i in range(logits.shape[1]):
             context = history + proposed[:i]

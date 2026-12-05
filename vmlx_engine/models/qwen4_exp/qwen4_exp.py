@@ -18,7 +18,11 @@ class Model(Qwen3VLModel):
         nn.Module.__init__(self)
         self.config = config
         self.model_type = config.model_type
-        self.vision_tower = VisionModel(config.vision_config)
+        self.vision_tower = (
+            VisionModel(config.vision_config)
+            if getattr(config, "vision_config", None) is not None
+            else None
+        )
         self.language_model = LanguageModel(config.text_config, config)
 
     def get_input_embeddings(
@@ -38,6 +42,10 @@ class Model(Qwen3VLModel):
             self.language_model._rope_deltas = None
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
+        if self.vision_tower is None:
+            raise ValueError(
+                "This text-only qwen4_exp/qwen4_moe bundle has no vision_tower weights."
+            )
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
         if pixel_values is not None:
             image_features = (

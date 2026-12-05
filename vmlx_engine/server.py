@@ -3286,13 +3286,13 @@ def _preserves_native_developer_role(model: str = "") -> bool:
 
 
 def _is_loaded_qwen4_exp_model(model: str = "") -> bool:
-    """Return whether the loaded bundle is Qwen3.8 Flash-Next/qwen4_exp."""
+    """Return whether the loaded bundle is Qwen3.8 Flash-Next/qwen4_exp or Qwen4-MoE/qwen4_moe."""
     try:
         from .model_config_registry import get_model_config_registry
 
         key = _model_path or _model_name or model or ""
         cfg = get_model_config_registry().lookup(key)
-        return getattr(cfg, "family_name", "") == "qwen4_exp"
+        return getattr(cfg, "family_name", "") in {"qwen4_exp", "qwen4_moe"}
     except Exception:
         return False
 
@@ -3503,6 +3503,23 @@ def _apply_stamped_effort_policy(
             )
         return
     raw = requested.strip().lower()
+    if raw in {"off", "none", "disabled", "no_think"}:
+        # An explicit disable-effort must NEVER be coerced up to a thinking
+        # effort tier (e.g. Qwen4-35B-A3B's default_reasoning_effort="high").
+        # Align enable_thinking=False so downstream sampling-mode resolution
+        # picks the bundle's instruct profile and the template sees no conflict.
+        chat_kwargs["enable_thinking"] = False
+        ct_kwargs["enable_thinking"] = False
+        ct_kwargs["reasoning_effort"] = "off" if raw == "off" else raw
+        if "reasoning_effort" in chat_kwargs:
+            chat_kwargs["reasoning_effort"] = ct_kwargs["reasoning_effort"]
+        return
+    if ct_kwargs.get("enable_thinking") is False or chat_kwargs.get("enable_thinking") is False:
+        # Caller explicitly disabled thinking; drop any non-off effort so
+        # strict templates (e.g. Qwen4-35B-A3B) never raise on a conflict.
+        ct_kwargs.pop("reasoning_effort", None)
+        chat_kwargs.pop("reasoning_effort", None)
+        return
     if raw in levels:
         # Templates compare literal tier names. Preserve this policy's nested
         # kwarg precedence and prevent the engine's top-level forwarding from
@@ -3948,6 +3965,17 @@ def _answer_pass_messages(
     ]
 
 
+def _is_ergo_model(model_key: str) -> bool:
+    """Config-registry check for Amazon Ergo (`model_type: ergo`), never name regex."""
+    try:
+        from .model_config_registry import get_model_config_registry
+
+        mc = get_model_config_registry().lookup(_registry_model_key(model_key))
+        return getattr(mc, "family_name", None) == "ergo" or getattr(mc, "model_type", None) == "ergo"
+    except Exception:
+        return False
+
+
 def _hy3_prompt_starts_in_reasoning(
     *,
     model_key: str,
@@ -3957,7 +3985,7 @@ def _hy3_prompt_starts_in_reasoning(
     """Hy3 opens ``<think>`` for low/high; Hy4-flash opens ``<think:opensource>`` unless ``no_think``."""
     if enable_thinking is False:
         return False
-    if "ergo" in str(model_key or "").lower():
+    if _is_ergo_model(model_key):
         if (ct_kwargs or {}).get("thinking") is False:
             return False
         return True
@@ -4146,7 +4174,17 @@ def _apply_bundle_sampling_mode(target: dict, request: Any) -> None:
     """Apply declared on/off defaults after reasoning routing, never over user values."""
     enabled = target.get("enable_thinking")
     if enabled is not True and enabled is not False:
-        return
+        _eff = str(
+            target.get("reasoning_effort")
+            or getattr(request, "reasoning_effort", "")
+            or ""
+        ).strip().lower()
+        if _eff in {"off", "none", "disabled", "no_think"}:
+            enabled = False
+        elif _eff in {"low", "medium", "high", "xhigh", "max"}:
+            enabled = True
+        else:
+            return
     bundle_path = _model_path or getattr(request, "model", "")
     if bundle_path not in _jang_sampling_modes_cache:
         chat = _read_bundle_json(bundle_path, "jang_config.json").get("chat")
@@ -5468,14 +5506,17 @@ def _resolve_enable_thinking(
     bool.
     """
     _mc = None
-    if request_value is None and "ergo" in str(model_key or "").lower():
-        if ct_kwargs and "thinking" in ct_kwargs and "enable_thinking" not in ct_kwargs:
-            request_value = bool(ct_kwargs["thinking"])
     try:
         from .model_config_registry import get_model_config_registry
         _mc = get_model_config_registry().lookup(_registry_model_key(model_key))
     except Exception:
         _mc = None
+    if request_value is None and (
+        getattr(_mc, "family_name", None) == "ergo"
+        or getattr(_mc, "model_type", None) == "ergo"
+    ):
+        if ct_kwargs and "thinking" in ct_kwargs and "enable_thinking" not in ct_kwargs:
+            request_value = bool(ct_kwargs["thinking"])
     _family = getattr(_mc, "family_name", None) or getattr(_mc, "model_type", None)
     if not _family or str(_family).lower() == "unknown":
         _family = str(model_key or "")
@@ -6979,7 +7020,7 @@ _tool_call_parser_disabled_explicitly: bool = False
 # DSV4-Flash adds a "max" effort tier beyond OpenAI's low/medium/high
 # (research/DSV4-RUNTIME-ARCHITECTURE.md §4) — allow extended budgets so
 # the token ceiling doesn't truncate deep reasoning chains mid-thought.
-_EFFORT_THINKING_BUDGET = {"low": 1024, "medium": 8192, "high": 32768, "max": 131072}
+_EFFORT_THINKING_BUDGET = {"low": 1024, "medium": 8192, "high": 32768, "xhigh": 65536, "max": 131072}
 
 
 def _forward_reasoning_effort_kwargs(
@@ -11963,7 +12004,7 @@ def _family_acceleration_contract(bundle_path: str | None) -> dict[str, Any]:
         if isinstance(value, dict)
     }
     try:
-        if family == "qwen4_exp":
+        if family in {"qwen4_exp", "qwen4_moe"}:
             from .metal.affine_moe_pair_decode import affine_moe_pair_status
             from .metal.gated_rmsnorm_decode import gated_rmsnorm_decode_status
             from .metal.gdn_conv_decode import qwen4_gdn_conv_status
@@ -12049,7 +12090,7 @@ def _family_acceleration_contract(bundle_path: str | None) -> dict[str, Any]:
 
     runtime["features"] = runtime_features
     contract = build_acceleration_contract(family, runtime)
-    if family == "qwen4_exp":
+    if family in {"qwen4_exp", "qwen4_moe"}:
         from .qwen4_rope_policy import exact_rope_attn_status
 
         # Numerical identity is not an acceleration feature; the feature
@@ -20780,6 +20821,16 @@ async def create_image_edit(request: Request):
         raise HTTPException(status_code=400, detail="prompt is required")
     if not image_b64:
         raise HTTPException(status_code=400, detail="image (base64) is required")
+    if isinstance(image_b64, str) and image_b64.strip().lower().startswith(("file://", "http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="image must be base64-encoded image data (file:// and remote URLs are not permitted)",
+        )
+    if isinstance(mask_b64, str) and mask_b64.strip().lower().startswith(("file://", "http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="mask must be base64-encoded image data (file:// and remote URLs are not permitted)",
+        )
 
     # Parse size
     try:

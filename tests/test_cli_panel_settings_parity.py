@@ -201,6 +201,7 @@ _ENGINE_TO_PANEL_FAMILY = {
     "gemma4_text": "gemma4-text",
     "hy_v3": "hy3",
     "laguna": "laguna",
+    "ling3_vl": "ling3-vl",
     "minimax": "minimax",
     # Engine-only alias: "minimax_m2" is the M2.x REASONING PARSER name, and the
     # engine deliberately keeps it in the set so a future bundle that does report

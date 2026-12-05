@@ -120,10 +120,19 @@ class Model(nn.Module):
         self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config)
         if self._jangt:
-            from ...jangt.switch import install_jangt
+            from ...jangt.switch import (
+                enable_fast_decode_default,
+                enable_fused_combine,
+                install_jangt,
+            )
 
             self.jangt_modules = install_jangt(self, {"jangt": jangt, "quantization": config.quantization,
                                                       "swiglu_limit": config.text_config.swiglu_limit})
+            import os as _os
+
+            if _os.environ.get("VMLX_GLM_FUSED_COMBINE", "1") != "0":
+                enable_fused_combine(self)
+            enable_fast_decode_default(self)
             logger.info("glm5_next: %d routed stacks installed as JANGT/JANGH mixed modules", self.jangt_modules)
         if self._jangtq2:
             from ...jangh.install import install_jangh

@@ -1429,46 +1429,72 @@ class Scheduler:
         # switch a RAM tier back on. Where an architecture genuinely cannot be
         # served from L2, the answer is NO REUSE -- never a silent RAM tier and
         # never an unsafe restore.
+        self._use_exact_boundary_ram_store = False
+        _pure_ram_only_requested = bool(
+            self.config.enable_prefix_cache
+            and not self.config.enable_disk_cache
+            and not self.config.enable_block_disk_cache
+            and (
+                self.config.use_memory_aware_cache
+                or self.config.use_paged_cache
+                or (getattr(self.config, "cache_memory_mb", None) or 0) > 0
+            )
+        )
         if (
             self.config.enable_prefix_cache
             and not self.config.use_paged_cache
             and self._uses_zaya_cache
         ):
-            # zaya_cca_v1 records need KV + conv_state + prev_hs together. The
-            # memory-aware and legacy lanes cannot hold that, and block-disk-only
-            # is not wired for the CCA contract either. Disabling ONLY the
-            # memory-aware lane is not enough: the init chain then falls through
-            # to the LEGACY PrefixCacheManager, which is just as unable to carry
-            # CCA state. Take no prefix lane at all rather than an unsafe one —
-            # ZAYA re-prefills cleanly. Costs speed, never correctness.
-            logger.warning(
-                "ZAYA/CCA typed cache has no safe prefix lane without paged "
-                "RAM, and paged RAM is OFF for every family (SSD block-disk L2 "
-                "is the only tier). Disabling prefix reuse for ZAYA entirely: "
-                "every turn re-prefills cleanly rather than restore incomplete "
-                "conv_state/prev_hs. Wire the CCA contract into the block-disk "
-                "lane to get reuse back."
-            )
-            self.config.use_memory_aware_cache = False
-            self.config.enable_prefix_cache = False
-            self.config.enable_block_disk_cache = False
+            if _pure_ram_only_requested:
+                # Pure RAM-only mode (SSD caches explicitly OFF, RAM cache explicitly ON):
+                # use ExactBoundaryMemoryStore so ZAYA/CCA still gets sub-ms per-tool-call
+                # exact-boundary reuse with zero SSD wear. Default loads keep RAM cache OFF.
+                logger.info(
+                    "Pure RAM-only mode enabled for ZAYA/CCA: routing through "
+                    "ExactBoundaryMemoryStore (zero SSD wear, exact boundary isolation)"
+                )
+                self._use_exact_boundary_ram_store = True
+                self.config.use_memory_aware_cache = True
+            else:
+                logger.warning(
+                    "ZAYA/CCA typed cache has no safe prefix lane without paged "
+                    "RAM, and paged RAM is OFF for every family (SSD block-disk L2 "
+                    "is the only tier). Disabling prefix reuse for ZAYA entirely: "
+                    "every turn re-prefills cleanly rather than restore incomplete "
+                    "conv_state/prev_hs. Wire the CCA contract into the block-disk "
+                    "lane to get reuse back."
+                )
+                self.config.use_memory_aware_cache = False
+                self.config.enable_prefix_cache = False
+                self.config.enable_block_disk_cache = False
         elif (
             self.config.enable_prefix_cache
             and not self.config.use_paged_cache
             and self.config.use_memory_aware_cache
-            and self._is_hybrid
+            and (self._is_hybrid or getattr(self, "_mixed_attention_cache_model", False))
             and not self.config.enable_block_disk_cache
         ):
-            # Hybrid MambaCache/GatedDelta state is path-dependent; the
-            # memory-aware lane would reuse it incorrectly. With Block Disk L2
-            # switched off there is no correct backend, so take the reuse loss.
-            logger.info(
-                "Non-standard cache model detected (MambaCache/hybrid layers) "
-                "with Block Disk L2 disabled. Paged RAM stays OFF (SSD L2 is "
-                "the only tier); disabling the memory-aware lane. Enable "
-                "--enable-block-disk-cache to get hybrid prefix reuse back."
-            )
-            self.config.use_memory_aware_cache = False
+            if _pure_ram_only_requested:
+                # Pure RAM-only mode (enable_disk_cache=False & enable_block_disk_cache=False,
+                # RAM cache explicitly ON): give hybrid/rotating models (Qwen4, Qwen3.5,
+                # Gemma4, DSV4, ERNIE) sub-ms in-RAM exact-boundary per-tool-call reuse with
+                # zero SSD wear. Default model loads keep RAM cache OFF.
+                logger.info(
+                    "Pure RAM-only mode enabled for hybrid/rotating model: routing through "
+                    "ExactBoundaryMemoryStore (zero SSD wear, exact boundary isolation)"
+                )
+                self._use_exact_boundary_ram_store = True
+            else:
+                # Hybrid MambaCache/GatedDelta state is path-dependent; the
+                # memory-aware lane would reuse it incorrectly. With Block Disk L2
+                # switched off there is no correct backend, so take the reuse loss.
+                logger.info(
+                    "Non-standard cache model detected (MambaCache/hybrid layers) "
+                    "with Block Disk L2 disabled. Paged RAM stays OFF (SSD L2 is "
+                    "the only tier); disabling the memory-aware lane. Enable "
+                    "--enable-block-disk-cache to get hybrid prefix reuse back."
+                )
+                self.config.use_memory_aware_cache = False
 
         # Active generation KV cache has no explicit memory cap — relies on
         # MLX/Metal's own memory management and macOS memory pressure signals.
@@ -1905,29 +1931,54 @@ class Scheduler:
                         f"max_blocks={self.config.max_cache_blocks}"
                     )
             elif self.config.use_memory_aware_cache:
-                # Use memory-aware cache (recommended for large models)
-                cache_config = MemoryCacheConfig(
-                    max_memory_mb=self.config.cache_memory_mb,
-                    max_memory_percent=self.config.cache_memory_percent,
-                    ttl_minutes=self.config.cache_ttl_minutes,
-                )
-                self.memory_aware_cache = MemoryAwarePrefixCache(
-                    model=model,
-                    config=cache_config,
-                    model_path=self.config.model_path,
-                )
-                # The isolate-clone handed back by fetch() slices MLX arrays, and
-                # MLX pins each one to the creating thread's stream. fetch() is
-                # reached from add_request() on the API thread, so the clone must
-                # be built on the llm-worker that owns the generation stream —
-                # otherwise decode dies with "no Stream(gpu, 0) in current thread"
-                # and the request collapses into an empty 200 (F11, Laguna).
-                if self.config.step_executor is not None:
-                    self.memory_aware_cache.set_clone_executor(self.config.step_executor)
-                logger.info(
-                    f"Memory-aware cache enabled: "
-                    f"limit={self.memory_aware_cache.memory_limit_mb:.1f}MB"
-                )
+                if getattr(self, "_use_exact_boundary_ram_store", False):
+                    from .exact_boundary_memory_store import ExactBoundaryMemoryStore
+
+                    _ram_mb = getattr(self.config, "cache_memory_mb", None)
+                    if _ram_mb and _ram_mb > 0:
+                        _max_bytes = int(_ram_mb * 1024 * 1024)
+                    else:
+                        _max_bytes = _resolve_prefix_cache_byte_budget(self.config)
+                        if not _max_bytes or _max_bytes <= 0:
+                            from .utils.memory_limits import get_physical_memory_bytes
+
+                            _phys = get_physical_memory_bytes() or (16 * 1024**3)
+                            _pct = float(getattr(self.config, "cache_memory_percent", 0.20) or 0.20)
+                            _max_bytes = max(256 * 1024 * 1024, int(_phys * _pct))
+                    self.memory_aware_cache = ExactBoundaryMemoryStore(
+                        max_memory_bytes=_max_bytes,
+                    )
+                    if self.config.step_executor is not None:
+                        self.memory_aware_cache.set_clone_executor(self.config.step_executor)
+                    logger.info(
+                        "ExactBoundaryMemoryStore (pure RAM-only mode) enabled: "
+                        "limit=%.1fMB (zero SSD wear)",
+                        self.memory_aware_cache.memory_limit_mb,
+                    )
+                else:
+                    # Use memory-aware cache (recommended for large models)
+                    cache_config = MemoryCacheConfig(
+                        max_memory_mb=self.config.cache_memory_mb,
+                        max_memory_percent=self.config.cache_memory_percent,
+                        ttl_minutes=self.config.cache_ttl_minutes,
+                    )
+                    self.memory_aware_cache = MemoryAwarePrefixCache(
+                        model=model,
+                        config=cache_config,
+                        model_path=self.config.model_path,
+                    )
+                    # The isolate-clone handed back by fetch() slices MLX arrays, and
+                    # MLX pins each one to the creating thread's stream. fetch() is
+                    # reached from add_request() on the API thread, so the clone must
+                    # be built on the llm-worker that owns the generation stream —
+                    # otherwise decode dies with "no Stream(gpu, 0) in current thread"
+                    # and the request collapses into an empty 200 (F11, Laguna).
+                    if self.config.step_executor is not None:
+                        self.memory_aware_cache.set_clone_executor(self.config.step_executor)
+                    logger.info(
+                        f"Memory-aware cache enabled: "
+                        f"limit={self.memory_aware_cache.memory_limit_mb:.1f}MB"
+                    )
             else:
                 # Use legacy entry-count based prefix cache (now with optional
                 # global byte budget + cache-type LRU priority — system entries
@@ -3992,6 +4043,30 @@ class Scheduler:
         end = len(prompt) - 1
         return sorted({c for c in (heads[0], heads[-1]) if cached < c < end and end - c <= max_tail})
 
+    @property
+    def uses_paged_tier(self) -> bool:
+        """True only when this model actually stores KV blocks in the paged RAM tier.
+
+        Hybrid and exact-boundary-only models skip the paged KV tier even when
+        the user enables Keep Cache in RAM; gating early hybrid spill and
+        zero-copy deferral on ``uses_paged_tier`` prevents silently turning them
+        off when Keep Cache in RAM is ON.
+        """
+        if self.block_aware_cache is None:
+            return False
+        if bool(getattr(self.block_aware_cache.paged_cache, "disk_only", False)):
+            return False
+        if (
+            getattr(self, "_uses_glm5_next_cache", False)
+            or getattr(self, "_uses_ernie55_cache", False)
+            or getattr(self, "_uses_hy4_cache", False)
+            or getattr(self, "_uses_openpangu_cache", False)
+            or getattr(self, "_uses_dsv41_cache", False)
+            or getattr(self, "_uses_zaya_cache", False)
+        ):
+            return False
+        return True
+
     def _terminal_wait_ssd_generation_end_enabled(self) -> bool:
         """Default per-tool-call terminal-wait SSD generation-end cache for
         append-only KVCache/Fp8KVCache text models (VMLX_TERMINAL_WAIT_SSD_CACHE=1)."""
@@ -4046,9 +4121,9 @@ class Scheduler:
         if not (len(prompt) < pos <= len(seq)):
             return None
         if is_plain_kv_ssd:
-            # Build non-mutating slice views so prompt-boundary trim() below
-            # does not shrink the generation-end cache's offset before publish.
-            from copy import deepcopy
+            # Build zero-copy slice views so prompt-boundary trim() below does not
+            # shrink the generation-end cache's offset before publish, without ever
+            # running deepcopy() (which copied full GPU KV tensors on Fp8KVCache!).
             from mlx_lm.models.cache import KVCache
 
             views = []
@@ -4060,7 +4135,10 @@ class Scheduler:
                 if type(c) is KVCache:
                     v = KVCache()
                 else:
-                    v = deepcopy(c)
+                    v = object.__new__(type(c))
+                    for attr, val in vars(c).items():
+                        if attr not in ("keys", "values"):
+                            setattr(v, attr, val)
                 v.keys = keys[..., :pos, :]
                 v.values = values[..., :pos, :]
                 v.offset = pos

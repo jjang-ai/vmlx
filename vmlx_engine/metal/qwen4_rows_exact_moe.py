@@ -78,40 +78,48 @@ def _down_rows_kernel():
     from .qwen4_exact_down import _kernel_header, _SOURCE
     src = _SOURCE.replace("uint tile=threadgroup_position_in_grid.x;",
                           "uint tile=threadgroup_position_in_grid.x;\n    uint trow=threadgroup_position_in_grid.y;", 1)
-    src = src.replace("expert_ids[route]", "expert_ids[trow*10u+route]")
-    src = src.replace("activated+route*640u+start", "activated+trow*6400u+route*640u+start")
-    src = src.replace("route_scores[route]", "route_scores[trow*10u+route]")
-    src = src.replace("output[first+lane]", "output[trow*2560u+first+lane]")
+    src = src.replace("expert_ids[route]", "expert_ids[trow*(uint)TOP_K+route]")
+    src = src.replace(
+        "activated+(size_t)route*(uint)K_IN+start",
+        "activated+((size_t)trow*(uint)TOP_K+(size_t)route)*(uint)K_IN+start",
+    )
+    src = src.replace("route_scores[route]", "route_scores[trow*(uint)TOP_K+route]")
+    src = src.replace("output[first+lane]", "output[(size_t)trow*(uint)N_OUT+first+lane]")
     if src.count("trow") < 5:
         raise ValueError("exact-down source layout changed; refusing to build a row-indexed copy")
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_exact_down_v2_rows", header=_kernel_header(), source=src,
+        name="vmlx_qwen4_exact_down_v3_rows", header=_kernel_header(), source=src,
         input_names=["activated", "weight", "scales", "biases", "expert_ids", "route_scores"],
         output_names=["output"], ensure_row_contiguous=True)
 
 
 def rows_exact_switchglu(switch: Any, x: mx.array, indices: mx.array, scores: mx.array):
-    """Weighted routed output [1, R, 2560] for R verify rows, or None (caller keeps the per-row path)."""
+    """Weighted routed output [1, R, hidden] for R verify rows, or None."""
     if not rows_exact_moe_enabled() or _STATE["failed"]:
         return None
     from .affine_moe_pair_decode import _CONFIG_ATTR, _projection_reason
     from .qwen4_exact_down import _compatible_runtime
     config = getattr(switch, _CONFIG_ATTR, None)
-    # mixed gate/up layouts (JANG_4S/6S) use _pair_source_mixed, whose addressing the same
-    # substitution rewrites; clamp_limit is the GLM-only epilogue and is not admitted here.
     if config is None or config.clamp_limit is not None or bool(getattr(switch, "training", False)):
         return None
     rows = int(x.shape[1]) if x.ndim == 3 else 0
     down = switch.down_proj
-    if not (x.ndim == 3 and x.shape[0] == 1 and 2 <= rows <= MAX_ROWS and x.dtype == mx.float16
-            and int(x.shape[-1]) == config.hidden == 2560 and config.intermediate == 640 and config.top_k == 10
-            and tuple(indices.shape) == (1, rows, 10) and tuple(scores.shape) == (1, rows, 10)
+    hidden = int(config.hidden)
+    inter = int(config.intermediate)
+    top_k = int(config.top_k)
+    if not (x.ndim == 3 and x.shape[0] == 1 and 2 <= rows <= MAX_ROWS
+            and x.dtype in (mx.float16, mx.bfloat16)
+            and int(x.shape[-1]) == hidden
+            and hidden in (2048, 2560) and inter in (512, 640) and top_k in (8, 10)
+            and tuple(indices.shape) == (1, rows, top_k) and tuple(scores.shape) == (1, rows, top_k)
             and scores.dtype == x.dtype and indices.dtype in (mx.int32, mx.uint32)
             and _compatible_runtime() and mx.default_device() == mx.gpu):
         return None
-    if (_projection_reason(down, hidden=640, intermediate=2560) or down.bits not in (2, 3, 4, 6, 8)
+    if (_projection_reason(down, hidden=inter, intermediate=hidden) or down.bits not in (2, 3, 4, 6, 8)
             or down.group_size not in (32, 64) or down.scales.dtype != x.dtype):
         return None
+    tiles = hidden // 8
+    tpg = 32 * top_k
     try:
         ids = indices.reshape(-1).astype(mx.uint32)
         activated = _pair_rows_kernel(config)(
@@ -119,21 +127,22 @@ def rows_exact_switchglu(switch: Any, x: mx.array, indices: mx.array, scores: mx
                     switch.gate_proj.biases, switch.up_proj.weight, switch.up_proj.scales,
                     switch.up_proj.biases, ids],
             template=[("T", x.dtype)],
-            grid=(32 * config.intermediate * config.top_k, rows, 1), threadgroup=(128, 1, 1),
-            output_shapes=[(rows, config.top_k, config.intermediate)], output_dtypes=[x.dtype])[0]
+            grid=(32 * inter * top_k, rows, 1), threadgroup=(128, 1, 1),
+            output_shapes=[(rows, top_k, inter)], output_dtypes=[x.dtype])[0]
         out = _down_rows_kernel()(
             inputs=[activated, down.weight, down.scales, down.biases, ids, mx.contiguous(scores.reshape(-1))],
             template=[("T", x.dtype), ("BITS", down.bits), ("GS", down.group_size),
-                      ("EXPERTS", down.weight.shape[0]), ("ROWS", 8)],
-            grid=(320 * 320, rows, 1), threadgroup=(320, 1, 1),
-            output_shapes=[(rows, 2560)], output_dtypes=[x.dtype])[0]
+                      ("EXPERTS", down.weight.shape[0]), ("ROWS", 8),
+                      ("K_IN", inter), ("N_OUT", hidden), ("TOP_K", top_k)],
+            grid=(tiles * tpg, rows, 1), threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, hidden)], output_dtypes=[x.dtype])[0]
         _STATE["calls"] += 1
         if not _STATE["observed"]:
             mx.eval(out)
             _STATE["observed"] = True
-            logger.info("Qwen4 rows-exact MoE active: rows<=%d q%d/g%d down q%d/g%d (verify rows, 2 launches/layer)",
-                        MAX_ROWS, config.bits, config.group_size, down.bits, down.group_size)
-        return out.reshape(1, rows, 2560)
+            logger.info("Qwen4 rows-exact MoE active: rows<=%d H=%d I=%d K=%d q%d/g%d down q%d/g%d (verify rows, 2 launches/layer)",
+                        MAX_ROWS, hidden, inter, top_k, config.bits, config.group_size, down.bits, down.group_size)
+        return out.reshape(1, rows, hidden)
     except (RuntimeError, ValueError):
         _STATE["failed"] = True
         logger.exception("Qwen4 rows-exact MoE failed; keeping the per-row verify path")

@@ -77,9 +77,9 @@ def _register_local_mlx_vlm_runtime_if_needed(model_path: str | Path) -> str | N
                 raise ValueError("MiMo-V2.6 mixed-format bundles must not load through the legacy V2.5 media adapter")
             return
         _register_mimo_v2_mlx_vlm_runtime()
-    if model_type == "qwen4_exp" or str(
+    if model_type in {"qwen4_exp", "qwen4_moe"} or str(
         (cfg.get("text_config") or {}).get("model_type") or ""
-    ).lower() == "qwen4_exp_text":
+    ).lower() in {"qwen4_exp_text", "qwen4_moe_text"}:
         from .qwen4_exp.register import register_qwen4_exp_runtime
 
         register_qwen4_exp_runtime()
@@ -585,6 +585,10 @@ def _dflash_target_lane_qmm(dflash2_enabled: bool, lm_type: str, is_mimo_v2: boo
         return False, "glm5_next keeps its native kernels"
     if lm_type in {"inkling2", "inkling2_loop", "inkling2_loop_text"}:
         return False, "inkling2 keeps its native packed affine multi-GEMV kernels"
+    if lm_type in {"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"} and os.environ.get(
+        "VMLX_QWEN4_LANE_QMM", "0"
+    ).strip().lower() not in ("1", "on", "true", "yes"):
+        return False, "Qwen4 keeps its fused Metal kernels; VMLX_QWEN4_LANE_QMM=1 opts into the lane"
     if lm_type in {"qwen3_5_moe", "qwen3_5_moe_text"} and os.environ.get(
         "VMLX_QWEN_MOE_LANE_QMM", "0"
     ).strip().lower() not in ("1", "on", "true", "yes"):
@@ -3866,6 +3870,9 @@ def download_image(url: str, timeout: int = 30, max_size: int = MAX_IMAGE_SIZE) 
     Raises:
         FileSizeExceededError: If image exceeds max_size
     """
+    from ..utils.media_url_security import validate_remote_media_url
+
+    validate_remote_media_url(url, context="image download")
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
     }
@@ -3954,6 +3961,9 @@ def download_video(url: str, timeout: int = 120, max_size: int = MAX_VIDEO_SIZE)
     Raises:
         FileSizeExceededError: If video exceeds max_size
     """
+    from ..utils.media_url_security import validate_remote_media_url
+
+    validate_remote_media_url(url, context="image download")
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
     }
@@ -4301,8 +4311,11 @@ def process_image_input(image: str | dict) -> str:
             url = url.get("url", "")
         image = url
 
+    from ..utils.media_url_security import reject_file_scheme
+
     if not image:
         raise ValueError("Empty image input")
+    reject_file_scheme(image, context="image input")
 
     # Check if it's base64 FIRST (before Path.exists() which fails on long strings)
     if is_base64_image(image):
@@ -4481,6 +4494,8 @@ _VIDEO_FRAME_FALLBACK_MODEL_TYPES = {
     "step3p7",
     "qwen3_5",
     "qwen3_5_moe",
+    "qwen4_exp",
+    "qwen4_moe",
     # SimpleEngine (always used by DFlash2 sessions) passes decoded video frames as images; without the placeholder
     # expansion the GLM template rendered a video slot and the request failed with "GLM image features and
     # placeholders disagree: tokens=0, features=672" (2026-10-10). The batched engine keeps native video processing.
@@ -7945,6 +7960,11 @@ class MLXMultimodalLM:
                 _is_inkling_dflash2 = bool(_is_inkling2(self.model))
             except Exception:
                 _is_inkling_dflash2 = False
+            try:
+                from ..qwen4_dflash2 import is_qwen4_dflash2_target as _is_qwen4_dflash2
+                _is_qwen4_df2 = bool(_is_qwen4_dflash2(self.model))
+            except Exception:
+                _is_qwen4_df2 = False
             logger.info(
                 "DFlash2 %s chat active for %s",
                 "media (VLM prefill, %d image(s)/frame(s))" % len(all_images) if _df2_media else "text",
@@ -8014,7 +8034,10 @@ class MLXMultimodalLM:
                     stats_logged = True
                     _spec_stats = {
                         "kind": "dflash2",
-                        "lane": "glm" if _is_glm_dflash2 else ("inkling2" if _is_inkling_dflash2 else "qwen"),
+                        "lane": (
+                            "qwen4" if _is_qwen4_df2
+                            else ("glm" if _is_glm_dflash2 else ("inkling2" if _is_inkling_dflash2 else "qwen"))
+                        ),
                         "cycles": cycles,
                         "emitted_per_cycle": round(mean_emitted, 3),
                         "drafted": proposed_draft,

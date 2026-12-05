@@ -37,57 +37,124 @@ HEAD_DIM = 128
 VALUE_WIDTH = VALUE_HEADS * HEAD_DIM          # 6144
 CHANNELS = 2 * KEY_HEADS * HEAD_DIM + VALUE_WIDTH   # 10240
 CONV_TAPS = 4
-VERIFY_WIDTHS = (3, 4)
+VERIFY_WIDTHS = tuple(range(2, 17))
+FUSED_MAX_STEPS = 16
 ROW_GROUPS = (32, 16, 8, 4)
 _COEFFICIENT_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 
 
 def gdn_verify_window_requested() -> bool:
-    raw = os.environ.get("VMLX_QWEN4_UNIFIED_GDN_VERIFY", "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    raw = os.environ.get("VMLX_QWEN4_UNIFIED_GDN_VERIFY", "1").strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def gdn_fused_step_requested(family: str = "qwen4") -> bool:
+    env = (
+        "VMLX_QWEN35_UNIFIED_GDN"
+        if family in {"qwen35", "qwen3_5"}
+        else "VMLX_QWEN4_UNIFIED_GDN"
+    )
+    raw = os.environ.get(env, "1").strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def _coefficients_ok_dyn(A_log, dt_bias, hv: int) -> bool:  # noqa: N803
+    return all(
+        c is not None and tuple(c.shape) == (hv,) and c.dtype in _COEFFICIENT_DTYPES
+        for c in (A_log, dt_bias)
+    )
 
 
 def _coefficients_ok(A_log, dt_bias) -> bool:  # noqa: N803
-    return all(
-        c is not None and tuple(c.shape) == (VALUE_HEADS,) and c.dtype in _COEFFICIENT_DTYPES
-        for c in (A_log, dt_bias)
+    return _coefficients_ok_dyn(A_log, dt_bias, VALUE_HEADS)
+
+
+def _layout_dyn(steps: int, dtype, hk: int, hv: int, d: int = HEAD_DIM, taps: int = CONV_TAPS, batch: int = 1):
+    vw = hv * d
+    ch = 2 * hk * d + vw
+    return (
+        (1, (batch, steps, vw), dtype),                     # z
+        (2, (batch, steps, hv), dtype),                     # b
+        (3, (batch, steps, hv), dtype),                     # a
+        (4, (batch, taps - 1, ch), dtype),                  # conv window
+        (5, (ch, taps, 1), dtype),                          # conv weight
+        (8, (batch, hv, d, d), mx.float32),                 # recurrent state (optional for fused_step)
+        (9, (d,), dtype),                                   # norm weight
     )
 
 
 def _layout(steps: int, dtype):
     """(array index in the argument list, expected shape, expected dtype)."""
-    return (
-        (1, (1, steps, VALUE_WIDTH), dtype),                         # z
-        (2, (1, steps, VALUE_HEADS), dtype),                         # b
-        (3, (1, steps, VALUE_HEADS), dtype),                         # a
-        (4, (1, CONV_TAPS - 1, CHANNELS), dtype),                    # conv window
-        (5, (CHANNELS, CONV_TAPS, 1), dtype),                        # conv weight
-        (8, (1, VALUE_HEADS, HEAD_DIM, HEAD_DIM), mx.float32),       # recurrent state
-        (9, (HEAD_DIM,), dtype),                                     # norm weight
-    )
+    return _layout_dyn(steps, dtype, KEY_HEADS, VALUE_HEADS)
+
+
+def _arrays_match_dyn(
+    arrays, steps: int, dtype, hk: int, hv: int, *, allow_none_state: bool = False, batch: int = 1
+) -> bool:
+    for index, shape, want in _layout_dyn(steps, dtype, hk, hv, batch=batch):
+        value = arrays[index]
+        if value is None:
+            if allow_none_state and index == 8:
+                continue
+            return False
+        if tuple(value.shape) != shape or value.dtype != want:
+            return False
+    return True
 
 
 def _arrays_match(arrays, steps, dtype) -> bool:
-    for index, shape, want in _layout(steps, dtype):
-        value = arrays[index]
-        if value is None or tuple(value.shape) != shape or value.dtype != want:
-            return False
-    return True
+    return _arrays_match_dyn(arrays, steps, dtype, KEY_HEADS, VALUE_HEADS)
+
+
+def gdn_fused_step_eligible(
+    qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
+    recurrent_state, norm_weight, norm_eps,
+    *, num_k_heads: int, num_v_heads: int, head_dim: int = HEAD_DIM,
+    conv_taps: int = CONV_TAPS, emit_snapshots: bool = False,
+) -> bool:
+    """Structural admission for generalized single-dispatch GDN (B=1..64 when nosnap, S=1..16, f16/bf16, M1-M5)."""
+    if head_dim != HEAD_DIM or conv_taps != CONV_TAPS:
+        return False
+    if num_k_heads < 1 or num_v_heads < 1 or (num_v_heads % num_k_heads) != 0:
+        return False
+    channels = (2 * num_k_heads + num_v_heads) * head_dim
+    if qkv.ndim != 3 or qkv.shape[2] != channels:
+        return False
+    batch = int(qkv.shape[0])
+    max_batch = 1 if emit_snapshots else 64
+    if not (1 <= batch <= max_batch):
+        return False
+    steps = int(qkv.shape[1])
+    min_steps = 2 if emit_snapshots else 1
+    if not (min_steps <= steps <= FUSED_MAX_STEPS):
+        return False
+    if qkv.dtype not in (mx.float16, mx.bfloat16):
+        return False
+    if not (isinstance(norm_eps, (int, float)) and norm_eps > 0):
+        return False
+    arrays = (qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
+              recurrent_state, norm_weight)
+    return (
+        _coefficients_ok_dyn(A_log, dt_bias, num_v_heads)
+        and _arrays_match_dyn(
+            arrays, steps, qkv.dtype, num_k_heads, num_v_heads,
+            allow_none_state=not emit_snapshots, batch=batch,
+        )
+    )
 
 
 def gdn_verify_window_eligible(
     qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
     recurrent_state, norm_weight, norm_eps,
+    *, num_k_heads: int = KEY_HEADS, num_v_heads: int = VALUE_HEADS,
 ) -> bool:
-    """Structural admission (fp16 activations); no allocation, never raises."""
-    if qkv.ndim != 3 or qkv.shape[0] != 1 or qkv.shape[2] != CHANNELS:
-        return False
-    if qkv.dtype != mx.float16 or qkv.shape[1] not in VERIFY_WIDTHS:
-        return False
-    arrays = (qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
-              recurrent_state, norm_weight)
-    return (norm_eps == 1e-6 and _coefficients_ok(A_log, dt_bias)
-            and _arrays_match(arrays, qkv.shape[1], qkv.dtype))
+    """Structural admission for snapshot-emitting verify window (S=2..16, f16/bf16)."""
+    return gdn_fused_step_eligible(
+        qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
+        recurrent_state, norm_weight, norm_eps,
+        num_k_heads=num_k_heads, num_v_heads=num_v_heads,
+        emit_snapshots=True,
+    )
 
 
 HEADER = r"""
@@ -145,7 +212,70 @@ inline U gdnw_window_row(const device U* window, const device U* slab,
 }
 """
 
-SOURCE = r"""
+def _build_source(*, emit_snapshots: bool) -> str:
+    snap_conv = (
+        """
+      for (uint p = 1; p < (uint)S; ++p)
+        conv_snapshots[((size_t)(p - 1u) * WIN + tap) * WIDTH + c] =
+            gdnw_window_row(conv_state, qkv, p + tap, c, WIN, WIDTH);"""
+        if emit_snapshots
+        else ""
+    )
+    snap_state_dst = (
+        """
+      device float* dst = (t + 1u < (uint)S)
+          ? state_snapshots + ((size_t)t * (uint)HV + head) * D * D
+          : recurrent_state_out + (size_t)head * D * D;"""
+        if emit_snapshots
+        else ""
+    )
+    snap_state_write = (
+        """
+        for (uint i = 0; i < 4; ++i)
+          dst[(size_t)row * D + 4u * lane + i] = state[j][i];"""
+        if emit_snapshots
+        else ""
+    )
+    final_state_write = (
+        ""
+        if emit_snapshots
+        else """
+  {
+    device float* dst = state_out_b + (size_t)head * D * D;
+    for (uint j = 0; j < ROWS; ++j) {
+      const uint row = group + (uint)RG * j;
+      for (uint i = 0; i < 4; ++i)
+        dst[(size_t)row * D + 4u * lane + i] = state[j][i];
+    }
+  }"""
+    )
+    batch_ptrs = (
+        """
+  const uint batch_idx = 0u;
+  const uint head = threadgroup_position_in_grid.z;
+  const device T* qkv_b = qkv;
+  const device T* conv_b = conv_state;
+  device T* conv_out_b = conv_state_out;
+  const device T* z_b = z;
+  const device T* b_b = b;
+  const device T* a_b = a;
+  device float* state_out_b = recurrent_state_out;
+  device T* output_b = output;"""
+        if emit_snapshots
+        else """
+  const uint z_idx = threadgroup_position_in_grid.z;
+  const uint batch_idx = z_idx / (uint)HV;
+  const uint head = z_idx - batch_idx * (uint)HV;
+  const device T* qkv_b = qkv + (size_t)batch_idx * (uint)S * WIDTH;
+  const device T* conv_b = conv_state + (size_t)batch_idx * WIN * WIDTH;
+  device T* conv_out_b = conv_state_out + (size_t)batch_idx * WIN * WIDTH;
+  const device T* z_b = z + (size_t)batch_idx * (uint)S * (uint)HV * D;
+  const device T* b_b = b + (size_t)batch_idx * (uint)S * (uint)HV;
+  const device T* a_b = a + (size_t)batch_idx * (uint)S * (uint)HV;
+  device float* state_out_b = recurrent_state_out + (size_t)batch_idx * (uint)HV * D * D;
+  device T* output_b = output + (size_t)batch_idx * (uint)S * (uint)HV * D;"""
+    )
+    return r"""
   constexpr uint D = 128;
   constexpr uint QK_WIDTH = (uint)HK * D;
   constexpr uint WIDTH = 2u * QK_WIDTH + (uint)HV * D;
@@ -153,8 +283,7 @@ SOURCE = r"""
   constexpr uint THREADS = 32u * (uint)RG;
   constexpr uint ROWS = D / (uint)RG;
   constexpr uint OWNED = 3u * D;     // q, k and v channels this head reads
-
-  const uint head = threadgroup_position_in_grid.z;
+""" + batch_ptrs + r"""
   const uint key_head = head / ((uint)HV / (uint)HK);
   const uint lane = thread_index_in_simdgroup;
   const uint group = simdgroup_index_in_threadgroup;
@@ -178,20 +307,21 @@ SOURCE = r"""
     if (idx < 2u * D && !writes_qk) continue;
     const uint c = GDNW_CHANNEL(idx);
     for (uint tap = 0; tap < WIN; ++tap) {
-      conv_state_out[(size_t)tap * WIDTH + c] =
-          gdnw_window_row(conv_state, qkv, (uint)S + tap, c, WIN, WIDTH);
-      for (uint p = 1; p < (uint)S; ++p)
-        conv_snapshots[((size_t)(p - 1u) * WIN + tap) * WIDTH + c] =
-            gdnw_window_row(conv_state, qkv, p + tap, c, WIN, WIDTH);
+      conv_out_b[(size_t)tap * WIDTH + c] =
+          gdnw_window_row(conv_b, qkv_b, (uint)S + tap, c, WIN, WIDTH);""" + snap_conv + r"""
     }
   }
 
   float state[ROWS][4];
-  {
-    device const float* src = recurrent_state + (size_t)head * D * D;
+  if (HAS_STATE) {
+    const size_t base = ((size_t)batch_idx * (uint)HV + head) * D * D;
     for (uint j = 0; j < ROWS; ++j)
       for (uint i = 0; i < 4; ++i)
-        state[j][i] = src[(size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+  } else {
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = 0.0f;
   }
 
   for (uint t = 0; t < (uint)S; ++t) {
@@ -200,8 +330,169 @@ SOURCE = r"""
       const uint c = GDNW_CHANNEL(idx);
       float acc = 0.0f;
       for (uint tap = 0; tap < (uint)TAPS; ++tap) {
-        const T x = gdnw_window_row(conv_state, qkv, t + tap, c, WIN, WIDTH);
+        const T x = gdnw_window_row(conv_b, qkv_b, t + tap, c, WIN, WIDTH);
         acc += float(x) * float(conv_weight[(size_t)c * (uint)TAPS + tap]);
+      }
+      const T pre = static_cast<T>(acc);
+      const float act = float(pre * gdnw_sigmoid_fast(pre));
+      if (idx < D) q_vec[idx] = act;
+      else if (idx < 2u * D) k_vec[idx - D] = act;
+      else v_vec[idx - 2u * D] = act;
+    }
+    if (flat == 0u) {
+      const GT shifted = static_cast<GT>(a_b[t * (uint)HV + head]) + static_cast<GT>(dt_bias[head]);
+      const GT soft = gdnw_softplus(shifted);
+      scalars[0] = metal::precise::exp(-metal::precise::exp(float(A_log[head])) * float(soft));
+      scalars[1] = float(gdnw_sigmoid_precise(b_b[t * (uint)HV + head]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (group == 0u) {
+      float q_sq = 0.0f, k_sq = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        const float qv = q_vec[4u * lane + i], kv = k_vec[4u * lane + i];
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+      }
+      q_sq = simd_sum(q_sq);
+      k_sq = simd_sum(k_sq);
+      if (lane == 0u) {
+        scalars[2] = metal::precise::rsqrt(q_sq / float(D) + 1.0e-6f);
+        scalars[3] = metal::precise::rsqrt(k_sq / float(D) + 1.0e-6f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const T q_scale = T(0.0078125f);
+      const T k_scale = T(0.08838834764831845f);
+      for (uint d = flat; d < D; d += THREADS) {
+        const T q_unit = T(1) * T(q_vec[d] * scalars[2]);
+        const T k_unit = T(1) * T(k_vec[d] * scalars[3]);
+        q_vec[d] = float(T(q_scale * q_unit));
+        k_vec[d] = float(T(k_scale * k_unit));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+      const float decay = scalars[0];
+      const float beta_t = scalars[1];""" + snap_state_dst + r"""
+      for (uint j = 0; j < ROWS; ++j) {
+        const uint row = group + (uint)RG * j;
+        float kv = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] * decay;
+          kv += state[j][i] * k_vec[4u * lane + i];
+        }
+        kv = simd_sum(kv);
+        const float delta = (v_vec[row] - kv) * beta_t;
+        float out = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] + k_vec[4u * lane + i] * delta;
+          out += state[j][i] * q_vec[4u * lane + i];
+        }
+        out = simd_sum(out);
+        if (lane == 0u) y_vec[row] = float(static_cast<T>(out));""" + snap_state_write + r"""
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (group == 0u) {
+      float y_sq = 0.0f;
+      for (uint i = 0; i < 4; ++i) y_sq += y_vec[4u * lane + i] * y_vec[4u * lane + i];
+      y_sq = simd_sum(y_sq);
+      if (lane == 0u) scalars[4] = metal::precise::rsqrt(y_sq / float(D) + norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = flat; d < D; d += THREADS) {
+      T normed = static_cast<T>(y_vec[d] * scalars[4]);
+      normed = norm_weight[d] * normed;
+      const size_t at = (size_t)t * (uint)HV * D + head * D + d;
+      const float zf = float(z_b[at]);
+      const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
+      output_b[at] = static_cast<T>(float(normed) * gate);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }""" + final_state_write + r"""
+  #undef GDNW_CHANNEL
+"""
+
+
+SOURCE = _build_source(emit_snapshots=True)
+SOURCE_NOSNAP = _build_source(emit_snapshots=False)
+
+SOURCE_TREE = r"""
+  constexpr uint D = 128;
+  constexpr uint QK_WIDTH = (uint)HK * D;
+  constexpr uint WIDTH = 2u * QK_WIDTH + (uint)HV * D;
+  constexpr uint WIN = (uint)TAPS - 1u;
+  constexpr uint THREADS = 32u * (uint)RG;
+  constexpr uint ROWS = D / (uint)RG;
+  constexpr uint OWNED = 3u * D;
+
+  const uint head = threadgroup_position_in_grid.z;
+  const uint key_head = head / ((uint)HV / (uint)HK);
+  const uint lane = thread_index_in_simdgroup;
+  const uint group = simdgroup_index_in_threadgroup;
+  const uint flat = thread_index_in_threadgroup;
+  const bool writes_qk = (head % ((uint)HV / (uint)HK)) == 0u;
+
+  threadgroup float q_vec[D];
+  threadgroup float k_vec[D];
+  threadgroup float v_vec[D];
+  threadgroup float y_vec[D];
+  threadgroup float scalars[5];
+
+  #define GDNW_CHANNEL(idx) ((idx) < D ? key_head * D + (idx) \
+      : ((idx) < 2u * D ? QK_WIDTH + key_head * D + (idx) - D \
+                        : 2u * QK_WIDTH + head * D + (idx) - 2u * D))
+
+  float state[ROWS][4];
+  if (HAS_STATE) {
+    const size_t base = (size_t)head * D * D;
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+  } else {
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = 0.0f;
+  }
+  int cur_parent = -1;
+
+  for (uint t = 0; t < (uint)S; ++t) {
+    // Walk up tree_parents up to WIN hops for exact causal conv inputs & post-node conv snapshot.
+    int anc[TAPS];
+    anc[TAPS - 1] = (int)t;
+    int cur_a = (int)t;
+    int depth_back = 0;
+    for (int hop = (int)TAPS - 2; hop >= 0; --hop) {
+      if (cur_a >= 0) {
+        cur_a = tree_parents[cur_a];
+        if (cur_a >= 0) {
+          anc[hop] = cur_a;
+        } else {
+          depth_back = 1;
+          anc[hop] = -1;
+        }
+      } else {
+        depth_back += 1;
+        anc[hop] = -depth_back;
+      }
+    }
+
+    for (uint idx = flat; idx < OWNED; idx += THREADS) {
+      const uint c = GDNW_CHANNEL(idx);
+      float acc = 0.0f;
+      for (uint tap = 0; tap < (uint)TAPS; ++tap) {
+        const int aidx = anc[tap];
+        const T x = (aidx >= 0)
+            ? qkv[(size_t)aidx * WIDTH + c]
+            : conv_state[(size_t)((int)WIN + aidx) * WIDTH + c];
+        acc += float(x) * float(conv_weight[(size_t)c * (uint)TAPS + tap]);
+        if (tap >= 1u && (idx >= 2u * D || writes_qk)) {
+          conv_snapshots[((size_t)t * WIN + (tap - 1u)) * WIDTH + c] = x;
+        }
       }
       const T pre = static_cast<T>(acc);
       const float act = float(pre * gdnw_sigmoid_fast(pre));
@@ -244,12 +535,34 @@ SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Reload parent's recurrent state ONLY on tree branches (zero cost on straight chains!).
+    if (t > 0u) {
+      const int p = tree_parents[t];
+      if (p != cur_parent) {
+        if (p < 0) {
+          if (HAS_STATE) {
+            const size_t base = (size_t)head * D * D;
+            for (uint j = 0; j < ROWS; ++j)
+              for (uint i = 0; i < 4; ++i)
+                state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+          } else {
+            for (uint j = 0; j < ROWS; ++j)
+              for (uint i = 0; i < 4; ++i)
+                state[j][i] = 0.0f;
+          }
+        } else {
+          device const float* psrc = state_snapshots + ((size_t)p * (uint)HV + head) * D * D;
+          for (uint j = 0; j < ROWS; ++j)
+            for (uint i = 0; i < 4; ++i)
+              state[j][i] = psrc[(size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+        }
+      }
+    }
+
     {
       const float decay = scalars[0];
       const float beta_t = scalars[1];
-      device float* dst = (t + 1u < (uint)S)
-          ? state_snapshots + ((size_t)t * (uint)HV + head) * D * D
-          : recurrent_state_out + (size_t)head * D * D;
+      device float* dst = state_snapshots + ((size_t)t * (uint)HV + head) * D * D;
       for (uint j = 0; j < ROWS; ++j) {
         const uint row = group + (uint)RG * j;
         float kv = 0.0f;
@@ -270,6 +583,7 @@ SOURCE = r"""
           dst[(size_t)row * D + 4u * lane + i] = state[j][i];
       }
     }
+    cur_parent = (int)t;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (group == 0u) {
@@ -283,7 +597,9 @@ SOURCE = r"""
       T normed = static_cast<T>(y_vec[d] * scalars[4]);
       normed = norm_weight[d] * normed;
       const size_t at = (size_t)t * (uint)HV * D + head * D + d;
-      output[at] = static_cast<T>(float(normed) * gdnw_sigmoid_precise<float>(float(z[at])));
+      const float zf = float(z[at]);
+      const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
+      output[at] = static_cast<T>(float(normed) * gate);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -292,9 +608,63 @@ SOURCE = r"""
 
 
 @cache
+def _kernel_tree():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_gdn_verify_tree_v1",
+        input_names=["qkv", "z", "b", "a", "conv_state", "conv_weight", "A_log",
+                     "dt_bias", "recurrent_state", "norm_weight", "norm_eps", "tree_parents"],
+        output_names=["output", "state_snapshots", "conv_snapshots"],
+        header=HEADER,
+        source=SOURCE_TREE,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_verify_tree(
+    qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
+    recurrent_state, norm_weight, norm_eps: float, tree_parents: mx.array,
+    *, threadgroup_y: int = 16,
+    num_k_heads: int = KEY_HEADS, num_v_heads: int = VALUE_HEADS,
+    output_gate: str = "sigmoid",
+):
+    """Single-dispatch tree-structured GDN verification (S=2..16, parents[0]=-1, 0<=parents[t]<t).
+
+    Returns ``(output [1, S, HV*128], state_snapshots [1, S, HV, 128, 128], conv_snapshots [1, S, WIN, C])``.
+    Committing any winning node ``node_idx`` is O(1): ``conv = conv_snapshots[:, node_idx]``,
+    ``state = state_snapshots[:, node_idx]``.
+    """
+    steps = int(qkv.shape[1])
+    vw = num_v_heads * HEAD_DIM
+    ch = (2 * num_k_heads + num_v_heads) * HEAD_DIM
+    window = CONV_TAPS - 1
+    has_state = recurrent_state is not None
+    state_in = recurrent_state if has_state else _dummy_state()
+    gate_silu = 1 if output_gate == "silu" else 0
+    return tuple(_kernel_tree()(
+        inputs=[qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
+                state_in, norm_weight, float(norm_eps), tree_parents.astype(mx.int32)],
+        template=[
+            ("T", qkv.dtype),
+            ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
+            ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
+            ("S", steps), ("RG", threadgroup_y),
+            ("GATE_SILU", gate_silu), ("HAS_STATE", 1 if has_state else 0),
+        ],
+        grid=(32, threadgroup_y, num_v_heads),
+        threadgroup=(32, threadgroup_y, 1),
+        output_shapes=[
+            (1, steps, vw),
+            (1, steps, num_v_heads, HEAD_DIM, HEAD_DIM),
+            (1, steps, window, ch),
+        ],
+        output_dtypes=[qkv.dtype, mx.float32, qkv.dtype],
+    ))
+
+
+@cache
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_gdn_verify_window",
+        name="vmlx_qwen4_gdn_verify_window_v2",
         input_names=["qkv", "z", "b", "a", "conv_state", "conv_weight", "A_log",
                      "dt_bias", "recurrent_state", "norm_weight", "norm_eps"],
         output_names=["output", "conv_state_out", "recurrent_state_out",
@@ -305,9 +675,75 @@ def _kernel():
     )
 
 
+@cache
+def _kernel_nosnap():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_gdn_fused_step_v1",
+        input_names=["qkv", "z", "b", "a", "conv_state", "conv_weight", "A_log",
+                     "dt_bias", "recurrent_state", "norm_weight", "norm_eps"],
+        output_names=["output", "conv_state_out", "recurrent_state_out"],
+        header=HEADER,
+        source=SOURCE_NOSNAP,
+        ensure_row_contiguous=True,
+    )
+
+
+@cache
+def _dummy_state():
+    return mx.zeros((2,), dtype=mx.float32)
+
+
+def gdn_fused_step(
+    qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
+    recurrent_state, norm_weight, norm_eps: float,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    output_gate: str = "sigmoid",
+    threadgroup_y: int = 16,
+):
+    """Single-dispatch GDN step for S=1..16 (no rollback snapshots).
+
+    Returns ``(output [1, S, HV*128], conv_state_out [1, 3, C], recurrent_state_out [1, HV, 128, 128])``.
+    Supports both Qwen4 (``output_gate='sigmoid'``) and Qwen3.5/3.6/3.8 (``output_gate='silu'``)
+    across all Apple Silicon GPUs (M1-M5).
+    """
+    if threadgroup_y not in ROW_GROUPS:
+        raise ValueError(f"unsupported threadgroup_y {threadgroup_y}; expected one of {ROW_GROUPS}")
+    batch = int(qkv.shape[0])
+    steps = int(qkv.shape[1])
+    vw = num_v_heads * HEAD_DIM
+    ch = (2 * num_k_heads + num_v_heads) * HEAD_DIM
+    window = CONV_TAPS - 1
+    has_state = recurrent_state is not None
+    state_in = recurrent_state if has_state else _dummy_state()
+    gate_silu = 1 if output_gate == "silu" else 0
+    return tuple(_kernel_nosnap()(
+        inputs=[qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
+                state_in, norm_weight, float(norm_eps)],
+        template=[
+            ("T", qkv.dtype),
+            ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
+            ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
+            ("S", steps), ("RG", threadgroup_y),
+            ("GATE_SILU", gate_silu), ("HAS_STATE", 1 if has_state else 0),
+        ],
+        grid=(32, threadgroup_y, batch * num_v_heads),
+        threadgroup=(32, threadgroup_y, 1),
+        output_shapes=[
+            (batch, steps, vw),
+            (batch, window, ch),
+            (batch, num_v_heads, HEAD_DIM, HEAD_DIM),
+        ],
+        output_dtypes=[qkv.dtype, qkv.dtype, mx.float32],
+    ))
+
+
 def gdn_verify_window(
     qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
-    recurrent_state, norm_weight, norm_eps: float, *, threadgroup_y: int,
+    recurrent_state, norm_weight, norm_eps: float, *, threadgroup_y: int = 16,
+    num_k_heads: int = KEY_HEADS, num_v_heads: int = VALUE_HEADS,
+    output_gate: str = "sigmoid",
 ):
     """Build the fused verify graph; run :func:`gdn_verify_window_eligible` first.
 
@@ -317,37 +753,42 @@ def gdn_verify_window(
     """
     if threadgroup_y not in ROW_GROUPS:
         raise ValueError(f"unsupported threadgroup_y {threadgroup_y}; expected one of {ROW_GROUPS}")
-    if qkv.ndim != 3 or qkv.shape[0] != 1 or qkv.shape[2] != CHANNELS:
+    ch = (2 * num_k_heads + num_v_heads) * HEAD_DIM
+    vw = num_v_heads * HEAD_DIM
+    if qkv.ndim != 3 or qkv.shape[0] != 1 or qkv.shape[2] != ch:
         raise ValueError("unsupported GDN verify input shape")
     if qkv.dtype not in (mx.float16, mx.bfloat16):
         raise ValueError("unsupported GDN verify input dtype")
     steps = int(qkv.shape[1])
     arrays = (qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
               recurrent_state, norm_weight)
-    if not (_coefficients_ok(A_log, dt_bias) and _arrays_match(arrays, steps, qkv.dtype)):
+    if not (_coefficients_ok_dyn(A_log, dt_bias, num_v_heads)
+            and _arrays_match_dyn(arrays, steps, qkv.dtype, num_k_heads, num_v_heads)):
         raise ValueError("unsupported GDN verify parameter/state layout")
-    if norm_eps != 1e-6:
+    if not (isinstance(norm_eps, (int, float)) and norm_eps > 0):
         raise ValueError("unsupported GDN verify norm epsilon")
     if steps not in VERIFY_WIDTHS:
         raise ValueError(f"unsupported verify width {steps}; expected one of {VERIFY_WIDTHS}")
     window = CONV_TAPS - 1
+    gate_silu = 1 if output_gate == "silu" else 0
     return tuple(_kernel()(
         inputs=[qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
                 recurrent_state, norm_weight, float(norm_eps)],
         template=[
             ("T", qkv.dtype),
             ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
-            ("HK", KEY_HEADS), ("HV", VALUE_HEADS), ("TAPS", CONV_TAPS),
+            ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
             ("S", steps), ("RG", threadgroup_y),
+            ("GATE_SILU", gate_silu), ("HAS_STATE", 1),
         ],
-        grid=(32, threadgroup_y, VALUE_HEADS),
+        grid=(32, threadgroup_y, num_v_heads),
         threadgroup=(32, threadgroup_y, 1),
         output_shapes=[
-            (1, steps, VALUE_WIDTH),
-            (1, window, CHANNELS),
-            (1, VALUE_HEADS, HEAD_DIM, HEAD_DIM),
-            (1, steps - 1, VALUE_HEADS, HEAD_DIM, HEAD_DIM),
-            (1, steps - 1, window, CHANNELS),
+            (1, steps, vw),
+            (1, window, ch),
+            (1, num_v_heads, HEAD_DIM, HEAD_DIM),
+            (1, steps - 1, num_v_heads, HEAD_DIM, HEAD_DIM),
+            (1, steps - 1, window, ch),
         ],
         output_dtypes=[qkv.dtype, qkv.dtype, mx.float32, mx.float32, qkv.dtype],
     ))

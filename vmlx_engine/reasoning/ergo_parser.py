@@ -20,6 +20,3 @@ class ErgoReasoningParser(Qwen3ReasoningParser):
     @property
     def end_token(self) -> str:
         return "<ctrl2>"
-
-    def _direct_rail_without_opener(self, text: str) -> bool:
-        return False

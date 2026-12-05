@@ -70,8 +70,9 @@ def _jt_single_fast_kernel(
     body = f"""{MK._xload3(guard)}
       const float x0 = xi * {_lit(isd[0])}, x1 = xi * {_lit(isd[1])};
       for (uint r = 0; r < 4u; r++) {{
+        uint rr = metal::min(row0 + r, {N - 1}u);
         half2 aa = half2(0.0h);
-        const device uint32_t* wr = wp + r * {W}u; {MK._tdot3(K, L, "wr", "aa")}
+        const device uint32_t* wr = w + ((size_t)e * {N}u + rr) * {W}u + (lb >> 5) + b_adv; {MK._tdot3(K, L, "wr", "aa")}
         acc[r] = fma(float(aa.x), x0, acc[r]);
         acc[r] = fma(float(aa.y), x1, acc[r]);
       }}"""
@@ -87,7 +88,8 @@ def _jt_single_fast_kernel(
       if (c >= 0) {{
         float xo = float(x[(size_t){x_row_idx} * {kin}u + uint(c)]);
         for (uint r = 0; r < 4u; r++) {{
-          oo[r] += xo * float(wout[((size_t)e * {N}u + row0 + r) * {n_out}u + o]);
+          uint rr = metal::min(row0 + r, {N - 1}u);
+          oo[r] += xo * float(wout[((size_t)e * {N}u + rr) * {n_out}u + o]);
         }}
       }}
     }}
@@ -101,11 +103,11 @@ def _jt_single_fast_kernel(
     uint t = ts / kslots[0];
     uint e = idx[ts];{outl_pre}
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
-    const device uint32_t* wp = w + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
+    uint b_adv = 0u;
     const device float* xp = xr + (size_t){x_row_idx} * {kin}u + lane * 16u;
     float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     float se = 0.0f, so = 0.0f;
-    {MK._blocks(kin, body, f"wp += {adv}u; xp += 512u;")}
+    {MK._blocks(kin, body, f"b_adv += {adv}u; xp += 512u;")}
     float SE = simd_sum(se), SO = simd_sum(so);
     const float cst = {_lit(mu[0] * isd[0])} * SE + {_lit(mu[1] * isd[1])} * SO;
     for (uint r = 0; r < 4u; r++) {{
@@ -299,7 +301,7 @@ def _jt_single_packed_kernel(
     nwin = FD._nwin(K, L)
 
     def _wload_row(r: int) -> str:
-        wr = f"(wp + {r}u * {W}u)"
+        wr = f"(w + ((size_t)e * {N}u + metal::min(row0 + {r}u, {N - 1}u)) * {W}u + (lb >> 5) + b * {adv}u)"
         if nwin == 1:
             return f"uint w{r}_0 = {wr}[0];"
         if nwin == 2:
@@ -331,7 +333,8 @@ def _jt_single_packed_kernel(
       if (c >= 0) {{
         float xo = float(x[(size_t){x_row_idx} * {kin}u + uint(c)]);
         for (uint r = 0; r < 4u; r++) {{
-          oo[r] += xo * float(wout[((size_t)e * {N}u + row0 + r) * {n_out}u + o]);
+          uint rr = metal::min(row0 + r, {N - 1}u);
+          oo[r] += xo * float(wout[((size_t)e * {N}u + rr) * {n_out}u + o]);
         }}
       }}
     }}
@@ -345,7 +348,6 @@ def _jt_single_packed_kernel(
     uint t = ts / kslots[0];
     uint e = idx[ts];{outl_pre}
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
-    const device uint32_t* wp = w + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
     const device uint32_t* xqp = xq + (size_t){x_row_idx} * {kin // 2}u + lane * 8u;
     const device float* xip = xinv + (size_t){x_row_idx} * {kin // 16}u + lane;
     float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
@@ -355,7 +357,7 @@ def _jt_single_packed_kernel(
       float xi = *xip;
       const float x0 = xi * {_lit(isd[0])}, x1 = xi * {_lit(isd[1])};
       {dots}
-      wp += {adv}u; xqp += 256u; xip += 32u;
+      xqp += 256u; xip += 32u;
     }}
     const float cst = {_lit(mu[0] * isd[0])} * st[{x_row_idx} * 2u] + {_lit(mu[1] * isd[1])} * st[{x_row_idx} * 2u + 1u];
     for (uint r = 0; r < 4u; r++) {{
@@ -868,7 +870,7 @@ def _jt_grouped_unrolled_kernel(
     acc_decls = "\n    ".join(f"float acc{j}_{r} = 0.0f;" for j in range(RP) for r in range(O))
 
     def _wload(r: int) -> str:
-        wr = f"(wp + {r}u * {W}u)"
+        wr = f"(w + ((size_t)e * {N}u + metal::min(row0 + {r}u, {N - 1}u)) * {W}u + (lb >> 5) + b * {adv}u)"
         if nwin == 1:
             return f"uint w0 = {wr}[0];"
         if nwin == 2:
@@ -912,7 +914,7 @@ def _jt_grouped_unrolled_kernel(
         {xi_loads}
         {pre_xh}
         {" ".join(r_blocks)}
-        wp += {adv}u; {adv_x}
+        {adv_x}
       }}"""
 
     kloop_branches = []
@@ -931,7 +933,7 @@ def _jt_grouped_unrolled_kernel(
         else:
             oo_decls = " ".join(f"float oo{r} = 0.0f;" for r in range(O))
             oo_acc = " ".join(
-                f"oo{r} += xo * float(wout[((size_t)e * {N}u + row0 + {r}u) * {n_out}u + o]);" for r in range(O)
+                f"oo{r} += xo * float(wout[((size_t)e * {N}u + metal::min(row0 + {r}u, {N - 1}u)) * {n_out}u + o]);" for r in range(O)
             )
             oo_red = " ".join(f"oo{r} = simd_sum(oo{r});" for r in range(O))
             outl_block = f"""
@@ -970,7 +972,6 @@ def _jt_grouped_unrolled_kernel(
     uint row0 = threadgroup_position_in_grid.y * {2 * O}u + sgi * {O}u;
     {group_head}
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
-    const device uint32_t* wp = w + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
     {ptr_decls}
     {acc_decls}
     {kloop_all}
@@ -1001,9 +1002,6 @@ def _q6_qmv_kernel(K: int, N: int, nsg: int, rps: int, xdt: str, odt: str, relu2
     uint lane = thread_index_in_simdgroup;
     uint row0 = threadgroup_position_in_grid.y * {nsg * rps}u + sgi * {rps}u;
     if (row0 >= {N}u) return;
-    const device uint32_t* wp = w + (size_t)row0 * {w_stride}u + lane * 3u;
-    const device {odt}* sp = sc + (size_t)row0 * {s_stride}u + (lane >> 2);
-    const device {odt}* bp = bi + (size_t)row0 * {s_stride}u + (lane >> 2);
     const device {xdt}* xp = x + lane * 16u;
     float acc[{rps}];
     _Pragma("clang loop unroll(full)") for (uint r = 0u; r < {rps}u; r++) acc[r] = 0.0f;
@@ -1014,10 +1012,11 @@ def _q6_qmv_kernel(K: int, N: int, nsg: int, rps: int, xdt: str, odt: str, relu2
         float v = float(xp[i]); xv[i] = v; xsum += v;
       }}
       _Pragma("clang loop unroll(full)") for (uint r = 0u; r < {rps}u; r++) {{
-        packed_uint3 pw = *((const device packed_uint3*)(wp + r * {w_stride}u));
+        uint rr = metal::min(row0 + r, {N - 1}u);
+        packed_uint3 pw = *((const device packed_uint3*)(w + (size_t)rr * {w_stride}u + b * 96u + lane * 3u));
         uint w0 = pw[0], w1 = pw[1], w2 = pw[2];
-        float s = float(sp[r * {s_stride}u]);
-        float bi_v = float(bp[r * {s_stride}u]);
+        float s = float(sc[(size_t)rr * {s_stride}u + b * 8u + (lane >> 2)]);
+        float bi_v = float(bi[(size_t)rr * {s_stride}u + b * 8u + (lane >> 2)]);
         float dot = 0.0f;
         dot = fma(xv[0],  float(w0 & 63u), dot);
         dot = fma(xv[1],  float((w0 >> 6) & 63u), dot);
@@ -1037,7 +1036,7 @@ def _q6_qmv_kernel(K: int, N: int, nsg: int, rps: int, xdt: str, odt: str, relu2
         dot = fma(xv[15], float((w2 >> 26) & 63u), dot);
         acc[r] = fma(dot, s, fma(xsum, bi_v, acc[r]));
       }}
-      wp += 96u; sp += 8u; bp += 8u; xp += 512u;
+      xp += 512u;
     }}
     _Pragma("clang loop unroll(full)") for (uint r = 0u; r < {rps}u; r++) {{
       float tot = simd_sum(acc[r]);

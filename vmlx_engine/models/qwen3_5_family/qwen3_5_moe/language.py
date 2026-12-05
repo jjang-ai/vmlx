@@ -40,10 +40,21 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         scores = mx.take_along_axis(gates, inds, axis=-1)
         scores = scores / scores.sum(axis=-1, keepdims=True)
 
-        y = self.switch_mlp(x, inds)
-        y = (y * scores[..., None]).sum(axis=-2)
+        if hasattr(self.switch_mlp, "routed"):
+            y = self.switch_mlp.routed(x, inds, scores)
+        else:
+            y = self.switch_mlp(x, inds)
+            y = (y * scores[..., None]).sum(axis=-2)
 
         shared_y = self.shared_expert(x)
+        if not self.training and isinstance(self.shared_expert_gate, nn.Linear) and "bias" not in self.shared_expert_gate:
+            from vmlx_engine.metal.qwen4_moe_epilogue import shared_gate_dot_add_fused
+
+            fused_out = shared_gate_dot_add_fused(
+                x, y, shared_y, self.shared_expert_gate.weight
+            )
+            if fused_out is not None:
+                return fused_out
         shared_y = mx.sigmoid(self.shared_expert_gate(x)) * shared_y
 
         return y + shared_y

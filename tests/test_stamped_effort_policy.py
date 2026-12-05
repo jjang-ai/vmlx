@@ -235,3 +235,73 @@ def test_native_nested_effort_selection_reaches_engine(monkeypatch, family, top,
     server._apply_stamped_effort_policy(chat, ct, model_key="/tmp/bundle")
     assert ct["reasoning_effort"] == expected
     assert chat["reasoning_effort"] == expected
+
+
+def test_qwen4_moe_off_effort_is_never_coerced_to_high(monkeypatch, tmp_path):
+    """reasoning_effort='off' on a low/high/xhigh bundle must stay off, not coerce to 'high'."""
+    import json
+    from types import SimpleNamespace
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (tmp_path / "jang_config.json").write_text(
+        json.dumps(
+            {
+                "reasoning": {
+                    "supported": True,
+                    "default": "on",
+                    "supported_reasoning_efforts": ["low", "high", "xhigh"],
+                    "default_reasoning_effort": "high",
+                    "off_effort": "off",
+                },
+                "chat": {
+                    "sampling_modes": {
+                        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+                        "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+                    }
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(server, "_model_path", str(tmp_path))
+    monkeypatch.setattr(server, "_is_hy3_model", lambda _k: False)
+    monkeypatch.setattr(server, "_is_hy4_model", lambda _k: False)
+    monkeypatch.setattr(server, "_model_family_for_defaults", lambda _k="": "qwen4_moe")
+    server._jang_sampling_modes_cache.pop(str(tmp_path), None)
+
+    chat, ct = {}, {"reasoning_effort": "off"}
+    server._apply_stamped_effort_policy(chat, ct, model_key=str(tmp_path))
+    assert chat["enable_thinking"] is False
+    assert ct["enable_thinking"] is False
+    assert ct["reasoning_effort"] == "off"
+
+    req = SimpleNamespace(
+        model=str(tmp_path),
+        reasoning_effort="off",
+        temperature=None,
+        top_p=None,
+        top_k=None,
+        min_p=None,
+        repetition_penalty=None,
+        presence_penalty=None,
+        frequency_penalty=None,
+    )
+    server._apply_bundle_sampling_mode(chat, req)
+    assert chat["temperature"] == pytest.approx(0.7)
+    assert chat["top_p"] == pytest.approx(0.8)
+    assert chat["presence_penalty"] == pytest.approx(1.5)
+
+
+def test_qwen4_moe_explicit_thinking_false_drops_conflicting_effort(monkeypatch):
+    monkeypatch.setattr(
+        server, "_stamped_reasoning_effort_contract", lambda _p: (("low", "high", "xhigh"), "high")
+    )
+    monkeypatch.setattr(server, "_is_hy3_model", lambda _k: False)
+    monkeypatch.setattr(server, "_is_hy4_model", lambda _k: False)
+    monkeypatch.setattr(server, "_model_family_for_defaults", lambda _k="": "qwen4_moe")
+
+    chat = {"enable_thinking": False, "reasoning_effort": "high"}
+    ct = {"enable_thinking": False, "reasoning_effort": "high"}
+    server._apply_stamped_effort_policy(chat, ct, model_key="/tmp/bundle")
+    assert "reasoning_effort" not in chat
+    assert "reasoning_effort" not in ct
+

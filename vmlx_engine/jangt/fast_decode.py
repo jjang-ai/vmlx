@@ -1138,9 +1138,20 @@ def supported(U, D: int, I: int) -> bool:
             and D // 512 <= 32 and I // 512 <= 32 and (I // DN_CFG["NOG"]) and D % 8 == 0 and I % 8 == 0)
 
 
+def _grouped_verify_enabled() -> bool:
+    # Opt-in only (Wave 4 Section 8.4): on 2-3 bit trellis/codebook experts, the 2-launch
+    # inline-H128 fast_decode path beats 5-launch grouped verify by 1.7-4.9 ms at S=8..16.
+    return os.environ.get("VMLX_JANGT_FAST_GROUPED", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 def routed_gate_up(x2, idx2, U, limit, act, alpha):
     """(T * k, I) f32 SwiGLU activations of every (row, slot)."""
-    return gate_up4(pack_rows1(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32, limit=limit, act=act,
+    packed = pack_rows1(x2, U["su_gu"])
+    if idx2.shape[0] >= 2 and _grouped_verify_enabled() and U["gate"]["scale"].shape[1] % 8 == 0:
+        return gate_up4g(packed, x2, idx2, U, out_dtype=mx.float32, limit=limit, act=act, alpha=alpha)
+    return gate_up4(packed, x2, idx2, U, out_dtype=mx.float32, limit=limit, act=act,
                     alpha=alpha, **GU_CFG)
 
 
@@ -1149,6 +1160,8 @@ def routed_down(h, idx2, w2, U):
     packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
     if idx2.shape[0] == 1:
         return down4c(packed, h, idx2, w2, U, **DN_CFG)
+    if _grouped_verify_enabled() and U["down"]["scale"].shape[1] % 8 == 0:
+        return down4g(packed, h, idx2, w2, U)
     return down4(packed, h, idx2, w2, U, KSPLIT=1, **DN_CFG)
 
 

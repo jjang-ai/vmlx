@@ -19,7 +19,7 @@ def coalesce_qwen4_prefill_checkpoints(
     """Return last-token model output, or None before any mutation."""
     if os.environ.get('VMLX_QWEN4_COALESCE_PREFILL_CHECKPOINTS', '0') != '1':
         return None
-    if str(getattr(generator, '_model_type', '')) not in {'qwen4_exp', 'qwen4_exp_text'}:
+    if str(getattr(generator, '_model_type', '')) not in {'qwen4_exp', 'qwen4_exp_text', 'qwen4_moe', 'qwen4_moe_text'}:
         return None
     if int(getattr(request, '_cached_tokens', 0) or 0) != 0:
         return None

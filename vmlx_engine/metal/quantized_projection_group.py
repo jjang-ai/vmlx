@@ -61,7 +61,7 @@ class QuantizedProjectionGroup(nn.Module):
         self.split_indices = tuple(splits)
         self.freeze()
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, ...]:
+    def raw(self, x: mx.array) -> mx.array:
         from vmlx_engine.metal.row_exact_qmv import row_exact_qmv, row_exact_scope_active
 
         if row_exact_scope_active():
@@ -70,8 +70,8 @@ class QuantizedProjectionGroup(nn.Module):
                 group_size=self.group_size, bits=self.bits, mode=self.mode,
             )
             if output is not None:
-                return tuple(mx.split(output, self.split_indices, axis=-1))
-        output = mx.quantized_matmul(
+                return output
+        return mx.quantized_matmul(
             x,
             self.weight,
             scales=self.scales,
@@ -81,7 +81,9 @@ class QuantizedProjectionGroup(nn.Module):
             bits=self.bits,
             mode=self.mode,
         )
-        return tuple(mx.split(output, self.split_indices, axis=-1))
+
+    def __call__(self, x: mx.array) -> tuple[mx.array, ...]:
+        return tuple(mx.split(self.raw(x), self.split_indices, axis=-1))
 
     def separate(self, x: mx.array) -> tuple[mx.array, ...]:
         """Run original-size QMMs from non-owning row slices of grouped storage.

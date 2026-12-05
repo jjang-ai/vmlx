@@ -94,6 +94,7 @@ export const TOOL_PARSERS_FOR_CLI = new Set([
   'dots',
   'ernie',
   'inkling',
+  'ergo',
 ])
 
 export function canonicalizeToolParserId(

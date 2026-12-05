@@ -112,22 +112,22 @@ class TQSwitchGLU(nn.Module):
         g, u, d = self.gate_proj, self.up_proj, self.down_proj
         if not (EXPERT_TILES == "1" or getattr(self, "use_expert_tiles", False)):
             return False
-        D, I = g.input_dims, g.output_dims
-        if (D, I) == (4096, 2048):                 # GLM-5.3 (E=288) / MiMo-V2.6 (E=256)
-            down_bits = (2, 3, 4) if g.num_experts == 256 else (2, 3)
-            experts = (256, 288)
-        elif (D, I) == (3072, 1024):               # Ornith-1.5-122B (qwen3_5_moe, E=256)
-            down_bits = (2, 3)
-            experts = (256,)
+        D, I, E = g.input_dims, g.output_dims, g.num_experts
+        if (D, I, E) == (4096, 2048, 288):
+            ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3)
+        elif (D, I, E) == (4096, 2048, 256):
+            ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3, 4)
+        elif (D, I, E) == (3072, 1024, 256):
+            ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3)
+        elif (D, I, E) in ((2560, 640, 512), (3072, 1024, 512)):
+            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk == 10 and g.bits in (2, 3, 4) and d.bits in (2, 3, 4)
         else:
-            return False
+            ok_geo = False
         return (
-            x.dtype == mx.bfloat16 and x.shape[-1] == D and kk == 8
-            and g.num_experts in experts
-            and (u.input_dims, u.output_dims, u.num_experts) == (D, I, g.num_experts)
-            and (d.input_dims, d.output_dims, d.num_experts) == (I, D, g.num_experts)
-            and g.bits == u.bits and g.bits in (2, 3)
-            and d.bits in down_bits
+            ok_geo and x.shape[-1] == D
+            and (u.input_dims, u.output_dims, u.num_experts) == (D, I, E)
+            and (d.input_dims, d.output_dims, d.num_experts) == (I, D, E)
+            and g.bits == u.bits
             and g.rotated and u.rotated and d.rotated and K.nax_available()
         )
 
@@ -142,11 +142,11 @@ class TQSwitchGLU(nn.Module):
                 _PREFILL_PATH_WITNESSED["tiles"] = True
                 logger.info("JANGH prefill path witness: expert tiles E=%d bits=%d/%d h32_epilogue=%s (rows=%d)",
                             g.num_experts, g.bits, d.bits,
-                            (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.num_experts == 288, int(x.shape[0]))
+                            (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0, int(x.shape[0]))
             plan = K.expert_tile_plan(idx_s, g.num_experts)
             # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
             # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
-            rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.num_experts == 288
+            rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
             h = K.gather_qmm_expert_sorted(
                 xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
                 packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,

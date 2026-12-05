@@ -12,8 +12,15 @@ import mlx.core as mx
 
 @lru_cache(maxsize=1)
 def _hardware_allowed():
-    return (mx.__version__ in ("0.32.2", "0.32.3")
-            and mx.device_info().get("architecture") == "applegpu_g17s")
+    parts = []
+    for seg in str(getattr(mx, "__version__", "")).split(".")[:3]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3]) >= (0, 32, 2) and mx.metal.is_available()
 
 
 @lru_cache(maxsize=1)

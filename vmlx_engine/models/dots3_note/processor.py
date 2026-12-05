@@ -74,13 +74,17 @@ def _as_pil(image):
     if isinstance(image, Image.Image):
         return image
     if isinstance(image, (str, Path)):
+        from ...utils.media_url_security import reject_file_scheme, validate_remote_media_url
+
         text = str(image)
         if text.startswith("data:"):
             payload = text.split(",", 1)[1] if "," in text else ""
             return Image.open(io.BytesIO(base64.b64decode(payload)))
+        reject_file_scheme(text, context="vision image input")
         if text.startswith(("http://", "https://")):
             import urllib.request
 
+            validate_remote_media_url(text, context="vision image URL")
             with urllib.request.urlopen(text, timeout=60) as response:
                 return Image.open(io.BytesIO(response.read()))
         return Image.open(text)

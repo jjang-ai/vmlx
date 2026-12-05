@@ -18,6 +18,7 @@ class TestPagedDefaultFamilyParity:
             "minimax_m3",
             "minimax_m3_vl",
             "openpangu_v2",
+            "ernie5_5",
         }
 
     def test_mllm_paged_exempt_set_matches_the_panel(self):

@@ -131,6 +131,7 @@ class _PairConfig:
 
 _FAMILY_CONTRACTS = {
     "qwen4_exp": {
+        "hidden_to_topk": {2560: 10, 2048: 8},
         "hidden": 2560,
         "top_k": 10,
         "layouts": {(2, 64), (4, 64)},
@@ -140,6 +141,7 @@ _FAMILY_CONTRACTS = {
         "clamp_limit": None,
     },
     "glm5_next": {
+        "hidden_to_topk": {4096: 8},
         "hidden": 4096,
         "top_k": 8,
         "layouts": {(2, 128)},
@@ -261,7 +263,14 @@ def _projection_reason(projection: Any, *, hidden: int, intermediate: int) -> st
 
 def _switch_config(switch: Any, family: str) -> _PairConfig:
     contract = _FAMILY_CONTRACTS[family]
-    hidden = int(contract["hidden"])
+    hidden_map = contract.get("hidden_to_topk") or {int(contract["hidden"]): int(contract["top_k"])}
+    actual_hidden = int(getattr(switch.gate_proj, "input_dims", 0))
+    if actual_hidden in hidden_map:
+        hidden = actual_hidden
+        top_k = int(hidden_map[actual_hidden])
+    else:
+        hidden = int(contract["hidden"])
+        top_k = int(contract["top_k"])
     # The routed intermediate width is read from the live module rather than a
     # per-family constant: OUT-sharded (tensor-parallel) exports legally narrow
     # gate/up output_dims, and both kernels are generated from the validated
@@ -305,9 +314,9 @@ def _switch_config(switch: Any, family: str) -> _PairConfig:
     up_experts = int(switch.up_proj.weight.shape[0])
     if gate_experts != up_experts:
         raise ValueError(f"gate/up expert counts differ: {gate_experts} != {up_experts}")
-    if gate_experts < int(contract["top_k"]):
+    if gate_experts < top_k:
         raise ValueError(
-            f"expert count {gate_experts} is smaller than top_k={contract['top_k']}"
+            f"expert count {gate_experts} is smaller than top_k={top_k}"
         )
     clamp_limit = contract["clamp_limit"]
     if clamp_limit is None:
@@ -330,7 +339,7 @@ def _switch_config(switch: Any, family: str) -> _PairConfig:
         family=family,
         hidden=hidden,
         intermediate=intermediate,
-        top_k=int(contract["top_k"]),
+        top_k=top_k,
         bits=gate_layout[0],
         group_size=gate_layout[1],
         up_bits=up_layout[0] if up_layout != gate_layout else None,

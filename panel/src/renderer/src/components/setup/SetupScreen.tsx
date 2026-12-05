@@ -183,7 +183,7 @@ export function SetupScreen({ onReady }: SetupScreenProps) {
                     onClick={onReady}
                     className="px-4 py-2.5 text-sm border border-border rounded hover:bg-accent"
                   >
-                    Use Remote Server
+                    {t('setup.useRemoteServer')}
                   </button>
                   {installError && (
                     <button
@@ -228,7 +228,7 @@ export function SetupScreen({ onReady }: SetupScreenProps) {
                 onClick={onReady}
                 className="px-4 py-2.5 text-sm border border-border rounded hover:bg-accent"
               >
-                Use Remote Server
+                {t('setup.useRemoteServer')}
               </button>
             </div>
           </div>

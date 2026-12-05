@@ -18,7 +18,9 @@ _OBSERVED: set[tuple[int, int]] = set()
 
 
 def qsa_mask_requested() -> bool:
-    return os.environ.get("VMLX_QWEN4_QSA_MASK", "0") == "1"
+    return os.environ.get("VMLX_QWEN4_QSA_MASK", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
 
 
 @lru_cache(maxsize=1)
@@ -60,12 +62,12 @@ Only a fresh mask is written, so compilation fallback cannot append cache twice.
     batch, rows, blocks = hits.shape
     if (
         not 1 <= batch <= 2
-        or not 1 <= rows <= 4
+        or not 1 <= rows <= 16
         or hits.dtype != mx.bool_
         or counts.dtype != mx.int32
         or counts.shape != (rows,)
         or ratio != 4
-        or not 2048 < key_length <= 131072
+        or not 2048 < key_length <= 262144
         or blocks != key_length // ratio
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()

@@ -40,6 +40,7 @@ export const THINKING_BUDGET_FAMILIES: readonly string[] = Object.freeze([
   'gemma4-text',
   'hy3',
   'laguna',
+  'ling3-vl',
   'minimax',
   'minimax_m3',
   'nanbeige',

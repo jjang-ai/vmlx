@@ -61,14 +61,15 @@ def _compact_top_k_acceptance_logprobs(
     temp: float,
     top_p: float,
     top_k: int,
+    min_p: float = 0.0,
 ) -> mx.array:
     """Rebuild the exact full-vocabulary distribution of compact top-k.
 
-    The sampler selects top-k first, applies its nucleus cutoff against the
-    original full-distribution mass, temperature-scales the surviving compact
-    rows, and only then normalizes through categorical sampling.  Speculative
-    acceptance and residual correction need that same distribution, expanded
-    back to the original vocabulary indices.
+    The sampler selects top-k first, applies its min_p and nucleus cutoffs
+    against the original full-distribution mass, temperature-scales the
+    surviving compact rows, and only then normalizes through categorical
+    sampling.  Speculative acceptance and residual correction need that same
+    distribution, expanded back to the original vocabulary indices.
     """
 
     vocab_size = int(logprobs.shape[-1])
@@ -78,6 +79,9 @@ def _compact_top_k_acceptance_logprobs(
     order = mx.argsort(-top_values, axis=-1)
     top_values = mx.take_along_axis(top_values, order, axis=-1)
     top_indices = mx.take_along_axis(top_indices, order, axis=-1)
+    if 0.0 < float(min_p) < 1.0:
+        floor = top_values[..., :1] + math.log(float(min_p))
+        top_values = mx.where(top_values >= floor, top_values, -float("inf"))
     if 0.0 < float(top_p) < 1.0:
         probabilities = mx.exp(top_values)
         cumulative = mx.cumsum(probabilities, axis=-1)
@@ -95,12 +99,14 @@ def _stamp_compact_top_k_contract(
     temp: float,
     top_p: float,
     top_k: int,
+    min_p: float = 0.0,
 ) -> Callable[[mx.array], mx.array]:
     sampler._vmlx_acceptance_logprobs = partial(
         _compact_top_k_acceptance_logprobs,
         temp=float(temp),
         top_p=float(top_p or 0.0),
         top_k=int(top_k),
+        min_p=float(min_p or 0.0),
     )
     # Only this pure filter contract permits evaluating unused proposal rows.
     # Identity also invalidates admission if a caller replaces the hook.
@@ -140,7 +146,7 @@ def make_sampler(
         )
 
     if seed is not None:
-        if int(top_k or 0) > 0 and float(min_p or 0.0) == 0.0:
+        if int(top_k or 0) > 0:
             return _stamp_sampling_contract(
                 _stamp_compact_top_k_contract(
                     _SamplerWrapper(
@@ -148,6 +154,7 @@ def make_sampler(
                             temp=float(temp),
                             top_p=float(top_p or 0.0),
                             top_k=int(top_k),
+                            min_p=float(min_p or 0.0),
                             seed=int(seed),
                         ),
                         accepts_logits=True,
@@ -155,6 +162,7 @@ def make_sampler(
                     temp=temp,
                     top_p=top_p,
                     top_k=top_k,
+                    min_p=min_p,
                 ),
                 temp=temp,
                 top_p=top_p,
@@ -175,7 +183,7 @@ def make_sampler(
             top_k=top_k,
         )
 
-    if int(top_k or 0) > 0 and float(min_p or 0.0) == 0.0:
+    if int(top_k or 0) > 0:
         return _stamp_sampling_contract(
             _stamp_compact_top_k_contract(
                 _SamplerWrapper(
@@ -183,12 +191,14 @@ def make_sampler(
                         temp=float(temp),
                         top_p=float(top_p or 0.0),
                         top_k=int(top_k),
+                        min_p=float(min_p or 0.0),
                     ),
                     accepts_logits=True,
                 ),
                 temp=temp,
                 top_p=top_p,
                 top_k=top_k,
+                min_p=min_p,
             ),
             temp=temp,
             top_p=top_p,
@@ -322,9 +332,11 @@ def _make_seeded_logprob_sampler(
 
 
 def _make_seeded_compact_top_k_sampler(
-    *, temp: float, top_p: float, top_k: int, seed: int
+    *, temp: float, top_p: float, top_k: int, min_p: float = 0.0, seed: int
 ) -> Callable[[mx.array], mx.array]:
     """Seeded variant of the compact logit-space top-k fast path."""
+    from .metal.fast_gpu_sampler import fast_gpu_sample_top_k, supports_fast_gpu_sampler
+
     key = mx.random.key(seed)
 
     def _next_key():
@@ -340,14 +352,25 @@ def _make_seeded_compact_top_k_sampler(
         return float(mx.random.uniform(key=_next_key()).item())
 
     def _sample(logits: mx.array) -> mx.array:
-        nonlocal key
-        vocab_size = logits.shape[-1]
+        vocab_size = int(logits.shape[-1])
         k = min(top_k, vocab_size)
+        if supports_fast_gpu_sampler(vocab_size, k, logits.dtype):
+            return fast_gpu_sample_top_k(
+                logits,
+                temp=temp,
+                top_k=k,
+                top_p=top_p,
+                min_p=min_p,
+                seed_u32=_next_key(),
+            )
         top_indices = mx.argpartition(-logits, kth=k - 1, axis=-1)[..., :k]
         top_logits = mx.take_along_axis(logits, top_indices, axis=-1)
         order = mx.argsort(-top_logits, axis=-1)
         top_logits = mx.take_along_axis(top_logits, order, axis=-1)
         top_indices = mx.take_along_axis(top_indices, order, axis=-1)
+        if 0.0 < min_p < 1.0:
+            floor = top_logits[..., :1] + math.log(min_p)
+            top_logits = mx.where(top_logits >= floor, top_logits, -float("inf"))
         if 0.0 < top_p < 1.0:
             probs = mx.exp(top_logits - mx.logsumexp(logits, axis=-1, keepdims=True))
             cumulative = mx.cumsum(probs, axis=-1)
@@ -368,9 +391,12 @@ def _make_compact_top_k_sampler(
     temp: float,
     top_p: float,
     top_k: int,
+    min_p: float = 0.0,
 ) -> Callable[[mx.array], mx.array]:
+    from .metal.fast_gpu_sampler import fast_gpu_sample_top_k, supports_fast_gpu_sampler
+
     @partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
-    def _sample(logits: mx.array) -> mx.array:
+    def _fallback_sample(logits: mx.array) -> mx.array:
         vocab_size = logits.shape[-1]
         k = min(top_k, vocab_size)
         top_indices = mx.argpartition(-logits, kth=k - 1, axis=-1)[..., :k]
@@ -379,6 +405,10 @@ def _make_compact_top_k_sampler(
         order = mx.argsort(-top_logits, axis=-1)
         top_logits = mx.take_along_axis(top_logits, order, axis=-1)
         top_indices = mx.take_along_axis(top_indices, order, axis=-1)
+
+        if 0.0 < min_p < 1.0:
+            floor = top_logits[..., :1] + math.log(min_p)
+            top_logits = mx.where(top_logits >= floor, top_logits, -float("inf"))
 
         if top_p > 0.0 and top_p < 1.0:
             probs = mx.exp(top_logits - mx.logsumexp(logits, axis=-1, keepdims=True))
@@ -391,5 +421,18 @@ def _make_compact_top_k_sampler(
 
         sampled_local = mx.random.categorical(top_logits * (1.0 / temp))
         return mx.take_along_axis(top_indices, sampled_local[..., None], axis=-1).squeeze(-1)
+
+    def _sample(logits: mx.array) -> mx.array:
+        vocab_size = int(logits.shape[-1])
+        k = min(top_k, vocab_size)
+        if supports_fast_gpu_sampler(vocab_size, k, logits.dtype):
+            return fast_gpu_sample_top_k(
+                logits,
+                temp=temp,
+                top_k=k,
+                top_p=top_p,
+                min_p=min_p,
+            )
+        return _fallback_sample(logits)
 
     return _sample

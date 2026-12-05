@@ -166,3 +166,46 @@ class NGramHasher:
             )
         history = np.concatenate([prev_context.astype(np.int64), input_ids], axis=-1)
         return self.hash_history(history)[:, -input_ids.shape[1] :]
+
+    def hash_tree_tokens(
+        self,
+        input_ids: np.ndarray,
+        prev_context: np.ndarray | None,
+        tree_parents: list[int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Hash a B=1 speculative verify tree (parents[0]=-1, 0<=parents[t]<t).
+
+        Returns ``(rows [1, S, ngram_heads], post_ctxs [S, context_len])`` where
+        ``rows[0, t]`` and ``post_ctxs[t]`` are bit-identical to stepping AR along
+        the unique root-to-``t`` path.
+        """
+        ids = np.asarray(input_ids, dtype=np.int64).reshape(-1)
+        S = int(ids.shape[0])
+        C = self.context_len
+        if prev_context is None:
+            prev = np.full((C,), self.eos_token_id, dtype=np.int64)
+        else:
+            prev = np.asarray(prev_context, dtype=np.int64).reshape(-1)[-C:]
+            if prev.shape[0] < C:
+                pad = np.full((C - prev.shape[0],), self.eos_token_id, dtype=np.int64)
+                prev = np.concatenate([pad, prev], axis=0)
+        # Build exact [S, ngram_size] path windows: win[t] = [anc_C, ..., anc_1, ids[t]]
+        win = np.empty((S, self.ngram_size), dtype=np.int64)
+        for t in range(S):
+            win[t, C] = ids[t]
+            cur = t
+            past_root = 0
+            for hop in range(C - 1, -1, -1):
+                if cur >= 0:
+                    cur = int(tree_parents[cur])
+                    if cur >= 0:
+                        win[t, hop] = ids[cur]
+                    else:
+                        past_root = 1
+                        win[t, hop] = prev[C - past_root]
+                else:
+                    past_root += 1
+                    win[t, hop] = prev[C - past_root] if past_root <= C else self.eos_token_id
+        rows = self.hash_history(win)[:, -1, :][None, :, :]
+        post_ctxs = win[:, -C:].astype(np.int32)
+        return rows, post_ctxs

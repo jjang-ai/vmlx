@@ -356,7 +356,10 @@ class PrefixStore:
         return released, pending
 
     def _delta_mode(self) -> bool:
-        return self.disk is not None and ssd_only_ram_release_enabled()
+        # Early hybrid delta-spill stays active whenever an SSD tier is configured,
+        # even when Keep Cache in RAM is ON (VMLX_SSD_ONLY_RAM_RELEASE=0), avoiding
+        # duplicate full-KV GPU copies on every turn while still keeping the hot tip in RAM.
+        return self.disk is not None
 
     def _note_chain(self, key, snap) -> None:
         self._chain = {"name": PrefixDiskTier.digest(key), "n": len(key), "depth": int(getattr(snap, "depth", 0) or 0),
@@ -433,14 +436,16 @@ class PrefixStore:
         snap.depth = int(chain["depth"]) + 1
         return snap
 
-    def put(self, ids, cache, hidden, logits):
+    def put(self, ids, cache, hidden, logits, *, owns_cache: bool = False):
         key = tuple(int(t) for t in ids)
         if self._delta_mode():
-            # SSD-only + SSD tier: no RAM copy at all; the snapshot goes to SSD (a delta when it extends the chain).
+            # Delta snapshot to SSD whenever extending an active chain; when Keep Cache in RAM is ON
+            # (ssd_only_ram_release_enabled() == False), also keep the hot tip in RAM (zero-copy if owns_cache).
             snap = self._delta_snapshot(key, cache, hidden, logits)
             parent_receipt = (self._chain or {}).get("receipt") if snap is not None else None
             if snap is None:
-                snap = _PrefixSnapshot(_clone_caches(cache, detach_mla=True), hidden, logits)
+                stored_cache = cache if owns_cache else _clone_caches(cache, detach_mla=True)
+                snap = _PrefixSnapshot(stored_cache, hidden, logits)
             else:
                 self.delta_writes += 1
             mx.eval([v for c in snap.cache for v in list(c.state) if v is not None])
@@ -449,8 +454,17 @@ class PrefixStore:
             lens = [_layer_seq_lens(c) for c in cache]
             self._chain = {"name": PrefixDiskTier.digest(key), "n": len(key), "depth": snap.depth, "lens": lens,
                            "receipt": self.last_persistence}
+            if not ssd_only_ram_release_enabled():
+                ram_cache = cache if owns_cache else _clone_caches(cache, detach_mla=False)
+                ram_snap = _PrefixSnapshot(ram_cache, hidden, logits)
+                ram_snap.receipt = self.last_persistence
+                self.entries[key] = ram_snap
+                self.entries.move_to_end(key)
+                self._evict()
+                self.last_persistence.vmlx_lookup_served_from_ram = bool(key in self.entries)
             return
-        snap = _PrefixSnapshot(_clone_caches(cache, detach_mla=True), hidden, logits)
+        stored_cache = cache if owns_cache else _clone_caches(cache, detach_mla=True)
+        snap = _PrefixSnapshot(stored_cache, hidden, logits)
         mx.eval([c.state for c in snap.cache])
         self.entries[key] = snap
         self.entries.move_to_end(key)

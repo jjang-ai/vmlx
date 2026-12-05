@@ -116,8 +116,9 @@ def _jt_single_v3_kernel(
     PL, adv, _ = MK._lane_geom(K, L)
     body = f"""{MK._xload3(guard)}
       for (uint r = 0; r < 4u; r++) {{
+        uint rr = metal::min(row0 + r, {N - 1}u);
         half2 aa = half2(0.0h);
-        const device uint32_t* wr = wp + r * {W}u; {MK._tdot3(K, L, "wr", "aa")}
+        const device uint32_t* wr = w + ((size_t)e * {N}u + rr) * {W}u + (lb >> 5) + b_adv; {MK._tdot3(K, L, "wr", "aa")}
         a0[r] += float(aa.x) * xi; a1[r] += float(aa.y) * xi;
       }}"""
     x_row_idx = "ts" if x_per_dispatch else "t"
@@ -131,7 +132,8 @@ def _jt_single_v3_kernel(
       if (c >= 0) {{
         float xo = float(x[(size_t){x_row_idx} * {kin}u + uint(c)]);
         for (uint r = 0; r < 4u; r++) {{
-          oo[r] = xo * float(wout[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]);
+          uint rr = metal::min(row0 + r, {N - 1}u);
+          oo[r] = xo * float(wout[((size_t)e * {N}u + rr) * {n_out}u + lane]);
         }}
       }}
     }}
@@ -146,12 +148,12 @@ def _jt_single_v3_kernel(
     uint t = ts / kslots[0];
     uint e = idx[ts];{outl_pre}
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
-    const device uint32_t* wp = w + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
+    uint b_adv = 0u;
     const device float* xp = xr + (size_t){x_row_idx} * {kin}u + lane * 16u;
     float a0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     float a1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     float se = 0.0f, so = 0.0f;
-    {MK._blocks(kin, body, f"wp += {adv}u; xp += 512u;")}
+    {MK._blocks(kin, body, f"b_adv += {adv}u; xp += 512u;")}
     float SE = simd_sum(se), SO = simd_sum(so);
     for (uint r = 0; r < 4u; r++) {{
       float A0 = simd_sum(a0[r]), A1 = simd_sum(a1[r]);
@@ -366,9 +368,6 @@ class ErgoRMSNorm(nn.Module):
         return out.astype(x.dtype)
 
 
-_RESGATE_CACHE: dict[int, tuple[int, mx.array, mx.array]] = {}
-
-
 class ErgoResidualGate(nn.Module):
     def __init__(self, dims: int):
         super().__init__()
@@ -376,14 +375,14 @@ class ErgoResidualGate(nn.Module):
 
     def _get_gates(self) -> tuple[mx.array, mx.array]:
         wid = id(self.weight)
-        cached = _RESGATE_CACHE.get(id(self))
+        cached = self.__dict__.get("_resgate_cache")
         if cached is not None and cached[0] == wid:
             return cached[1], cached[2]
         w = self.weight.astype(mx.float32)
         bg = mx.sigmoid(w)
         rg = mx.sqrt(1.0 + bg) * mx.exp(-0.5 * mx.logaddexp(0.0, w))
         mx.eval(bg, rg)
-        _RESGATE_CACHE[id(self)] = (wid, bg, rg)
+        self.__dict__["_resgate_cache"] = (wid, bg, rg)
         return bg, rg
 
     def __call__(self, hidden_states: mx.array, residual: mx.array) -> mx.array:
@@ -1052,12 +1051,17 @@ class ErgoModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        full_mask = create_attention_mask(h, cache[self.args.global_attention_every_n_layers - 1] if len(self.layers) >= self.args.global_attention_every_n_layers else cache[0])
-        swa_idx = 0
-        swa_mask = create_attention_mask(
-            h,
-            cache[swa_idx],
-            window_size=self.args.sliding_window,
+        full_idx = next((i for i, ly in enumerate(self.layers) if ly.self_attn.is_full), None)
+        swa_idx = next((i for i, ly in enumerate(self.layers) if not ly.self_attn.is_full), None)
+        full_mask = create_attention_mask(h, cache[full_idx]) if full_idx is not None else None
+        swa_mask = (
+            create_attention_mask(
+                h,
+                cache[swa_idx],
+                window_size=self.args.sliding_window,
+            )
+            if swa_idx is not None
+            else None
         )
 
         tap_ids = [int(t) for t in capture_taps] if capture_taps else None
@@ -1297,9 +1301,11 @@ def load_ergo_bundle(model_path: str | Path, lazy: bool = False) -> tuple[Model,
         sanitized_scale_prefixes = set()
         for k in all_raw_keys:
             if k.endswith(".scales"):
-                sanitized_scale_prefixes.add(k[:-7])
+                sanitized_scale_prefixes.add(_raw_key_to_module_prefix(k))
             elif k.endswith(".up_proj_scale"):
-                sanitized_scale_prefixes.add("model." + k[:-14] + ".up_proj")
+                sanitized_scale_prefixes.add(_raw_key_to_module_prefix(k[:-6]))
+            elif k.endswith(".down_proj_scale"):
+                sanitized_scale_prefixes.add(_raw_key_to_module_prefix(k[:-6]))
 
         def class_predicate(p, m):
             if p in quantization:
@@ -1381,21 +1387,21 @@ def load_ergo_bundle(model_path: str | Path, lazy: bool = False) -> tuple[Model,
                         parts = p.split(".")
                         try:
                             li = int(parts[2])
-                            is_local_attn = (li > 0) and ((li + 1) % 4 != 0)
+                            is_local_attn = (li > 0) and (not model.model.layers[li].self_attn.is_full)
                         except Exception:
                             is_local_attn = False
                     if is_local_attn:
                         return (5, 64) if kdim % 64 == 0 else None
                     return (6, 64) if kdim % 64 == 0 else None
                 if dense_mode == "q5_fp8_q6_bf16" and (is_attn or is_shared or is_l0 or is_lm):
-                    # Preserve Q6 g128 on lossless BF16 backbone (L0, 16 global NoPE attn layers L3,7,..,63, lm_head)
-                    # Use Q5 g64 on FP8-source layers (47 local SWA attn + 63 shared experts)
+                    # Preserve Q6 g128 on lossless BF16 backbone (L0, global NoPE attn layers, lm_head)
+                    # Use Q5 g64 on FP8-source layers (local SWA attn + shared experts)
                     is_global_attn = False
                     if is_attn:
                         parts = p.split(".")
                         try:
                             li = int(parts[2])
-                            is_global_attn = (li == 0) or ((li + 1) % 4 == 0)
+                            is_global_attn = (li == 0) or model.model.layers[li].self_attn.is_full
                         except Exception:
                             is_global_attn = True
                     if is_l0 or is_lm or is_global_attn:

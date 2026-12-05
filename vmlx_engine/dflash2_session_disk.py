@@ -133,7 +133,7 @@ def _delta_allowed(kind, depth_next: int, chain_bytes, whole_bytes: int) -> bool
         # 65K and 128K). It stays a delta; the following boundary entry, which nothing waits on, sees the spent budget.
         return True
     return int(chain_bytes) < int(whole_bytes)
-_DELTA_CLASSES = ("KVCache", "Fp8KVCache")   # append-only caches whose state has the token axis at dim 2
+_DELTA_CLASSES = ("KVCache", "Fp8KVCache", "MiniMaxM3SparseCache")   # append-only caches whose state has the token axis at dim 2
 
 
 def _token_digest(tokens: list[int]) -> str:
@@ -204,7 +204,7 @@ def _detached(a):
 
 
 def _delta_layer(c, state, base: int) -> bool:
-    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) in (2, 4)
+    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) in (2, 3, 4)
             and all(a is not None and a.ndim in (3, 4) for a in state) and int(state[0].shape[2]) > base
             and int(getattr(c, "offset", -1)) == int(state[0].shape[2]))
 
@@ -226,29 +226,49 @@ def _pack(prefix: str, caches: list, arrays: dict, layers: list, base: int = 0) 
 
     Temporal sliding windows (Ripple's rotating layers) record their absolute span and, when the parent's end lies
     inside the window, keep only rows [base, offset): a turn entry then writes the reply's rows instead of every
-    layer's whole 1024-row window (64 layers x 4 KB per row = 268 MB per entry on Ripple)."""
+    layer's whole 1024-row window (64 layers x 4 KB per row = 268 MB per entry on Ripple).
+    When ``VMLX_DISK_CACHE_INT8_SSM=1``, FP32 4D GDN/SSM recurrent states are block-32 INT8 compacted (3.56x smaller).
+    """
+    from .utils.fast_safetensors_reader import (
+        can_compact_ssm_int8,
+        int8_ssm_compaction_enabled,
+        quantize_ssm_state_block32,
+    )
+
+    compact_ssm = int8_ssm_compaction_enabled()
     for i, c in enumerate(caches):
         state = list(c.state) if isinstance(c.state, (list, tuple)) else [c.state]
         nones = []
+        int8_slots = []
         delta = _delta_layer(c, state, base)
         span = _rot_span(c, state)
         cut = 0
         if span is not None and base > 0 and span[0] < base < span[1]:
             cut = base - span[0]
             span = (base, span[1])
+        is_ssm_cache = type(c).__name__ == "ArraysCache"
         for j, a in enumerate(state):
             if a is None:
                 nones.append(j)
             elif cut:
                 arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, cut:] if a.ndim == 3 else a[:, :, cut:, :])
+            elif delta:
+                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, base:] if a.ndim == 3 else a[:, :, base:, :])
+            elif compact_ssm and is_ssm_cache and can_compact_ssm_int8(a):
+                q8, s8 = quantize_ssm_state_block32(a)
+                arrays[f"{prefix}{i}.{j}.q8"] = q8
+                arrays[f"{prefix}{i}.{j}.s8"] = s8
+                int8_slots.append(j)
             else:
-                arrays[f"{prefix}{i}.{j}"] = _detached(a[:, :, base:] if a.ndim == 3 else a[:, :, base:, :]) if delta else a
+                arrays[f"{prefix}{i}.{j}"] = a
         meta = None
         if _has_meta_setter(c):
             m = c.meta_state
             meta = list(m) if isinstance(m, (list, tuple)) else m
         info = {"cls": type(c).__name__, "n": len(state), "none": nones,
                 "tuple": isinstance(c.state, (list, tuple)), "meta": meta}
+        if int8_slots:
+            info["int8_ssm"] = int8_slots
         if delta:
             info["delta"] = int(base)
         if span is not None:
@@ -258,6 +278,13 @@ def _pack(prefix: str, caches: list, arrays: dict, layers: list, base: int = 0) 
         layers.append(info)
 
 
+def _restore_slot(arrays: dict, prefix: str, i: int, j: int, int8_set: set[int]):
+    if j in int8_set:
+        from .utils.fast_safetensors_reader import dequantize_ssm_state_block32
+        return dequantize_ssm_state_block32(arrays[f"{prefix}{i}.{j}.q8"], arrays[f"{prefix}{i}.{j}.s8"])
+    return arrays[f"{prefix}{i}.{j}"]
+
+
 def _unpack(prefix: str, factory: Callable[[], list], arrays: dict, layers: list) -> Optional[list]:
     fresh = factory()
     if len(fresh) != len(layers):
@@ -265,7 +292,8 @@ def _unpack(prefix: str, factory: Callable[[], list], arrays: dict, layers: list
     for i, (dst, info) in enumerate(zip(fresh, layers)):
         if type(dst).__name__ != info["cls"]:
             return None
-        state = [None if j in info["none"] else arrays[f"{prefix}{i}.{j}"] for j in range(info["n"])]
+        int8_set = set(info.get("int8_ssm") or ())
+        state = [None if j in info["none"] else _restore_slot(arrays, prefix, i, j, int8_set) for j in range(info["n"])]
         dst.state = state if info["tuple"] else state[0]
         if info["meta"] is not None:
             dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
@@ -315,7 +343,7 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
         if type(dst).__name__ != info["cls"]:
             return None
         cls_name = type(dst).__name__
-        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 4) and not info["none"]
+        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 3, 4) and not info["none"]
         if kv_layer:
             n_comp = int(info["n"])
             comp_pieces: list[list] = [[] for _ in range(n_comp)]
@@ -338,6 +366,12 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
             if cls_name == "Fp8KVCache" and n_comp == 4:
                 dst.k_u8, dst.k_scales, dst.v_u8, dst.v_scales = (a[0] for a in assembled)
                 dst.offset = n
+            elif cls_name == "MiniMaxM3SparseCache" and n_comp == 3:
+                dst.keys, dst.values, dst.idx_keys = assembled[0][0], assembled[1][0], assembled[2][0]
+                dst.offset = n
+                dst._idx_offset = n
+                if hasattr(dst, "derived"):
+                    dst.derived.clear()
             else:
                 dst.keys, dst.values, dst.offset = assembled[0][0], assembled[1][0], n
             continue
@@ -372,7 +406,8 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
             if info["meta"] is not None:
                 dst.meta_state = tuple(info["meta"])
             continue
-        state = [None if j in info["none"] else leaf_arrays[f"{prefix}{i}.{j}"] for j in range(info["n"])]
+        int8_set = set(info.get("int8_ssm") or ())
+        state = [None if j in info["none"] else _restore_slot(leaf_arrays, prefix, i, j, int8_set) for j in range(info["n"])]
         dst.state = state if info["tuple"] else state[0]
         if info["meta"] is not None:
             dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
@@ -716,12 +751,14 @@ class DFlash2SessionSSD:
                       extra_cuts: Iterable[int] = ()) -> Optional[dict]:
         import mlx.core as mx
 
+        from .utils.fast_safetensors_reader import fast_load_safetensors
+
         t0 = time.perf_counter()
         cuts = set(candidate_cuts(prompt, im_start_id, eos_ids, every))
         cuts.update(c for c in extra_cuts if 0 < c < len(prompt))
         for cut in sorted(cuts, reverse=True):
             prefix = prompt[:cut]
-            loaded = self.store.load(signature_for(prefix), lambda p: mx.load(str(p), return_metadata=True))
+            loaded = self.store.load(signature_for(prefix), fast_load_safetensors)
             if loaded is None:
                 continue
             arrays, metadata = loaded
@@ -828,10 +865,12 @@ class DFlash2SessionSSD:
                 with ThreadPoolExecutor(max_workers=min(6, len(paths_to_warm))) as pool:
                     list(pool.map(_warm_file, paths_to_warm))
 
-        # Phase 3: Open lazy safetensors handles on main thread & verify exact token prefix per link
+        # Phase 3: Single-pass contiguous safetensors read per link & verify exact token prefix
+        from .utils.fast_safetensors_reader import fast_load_safetensors
+
         links = [(arrays, meta)]
         for sig, n, key_len, gen in parent_specs:
-            loaded = self.store.load(sig, lambda p: mx.load(str(p), return_metadata=True))
+            loaded = self.store.load(sig, fast_load_safetensors)
             if loaded is None:
                 return None
             p_arrays, p_metadata = loaded

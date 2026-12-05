@@ -16,50 +16,67 @@ _OBSERVED = False
 _QWEN35_OBSERVED = False
 
 
+_MAX_ROWS = 16
+
+
 def fused_gdn_conv_requested() -> bool:
-    value = os.environ.get("VMLX_QWEN4_FUSED_GDN_CONV", "0").strip().lower()
+    value = os.environ.get("VMLX_QWEN4_FUSED_GDN_CONV", "1").strip().lower()
     return value not in {"", "0", "false", "off", "no"}
 
 
 def fused_qwen35_gdn_conv_requested() -> bool:
-    value = os.environ.get("VMLX_QWEN35_FUSED_GDN_CONV", "0").strip().lower()
+    value = os.environ.get("VMLX_QWEN35_FUSED_GDN_CONV", "1").strip().lower()
     return value not in {"", "0", "false", "off", "no"}
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=64)
 def _kernel(channels: int, kernel_size: int, fuse_silu: bool):
     activation = (
         "(T)(acc / (1.0f + metal::exp(-acc)))" if fuse_silu else "(T)acc"
     )
+    win = kernel_size - 1
     source = f"""
         uint channel = thread_position_in_grid.x;
         if (channel >= {channels}u) return;
 
-        float acc = 0.0f;
-        for (uint tap = 0; tap < {kernel_size - 1}u; ++tap) {{
-            float value = (float)state[(size_t)tap * {channels}u + channel];
-            float coeff = (float)weight[(size_t)channel * {kernel_size}u + tap];
-            acc += value * coeff;
+        const uint S = (uint)STEPS;
+        constexpr uint WIN = {win}u;
+        constexpr uint K = {kernel_size}u;
+        float w[K];
+        for (uint tap = 0u; tap < K; ++tap) {{
+            w[tap] = (float)weight[(size_t)channel * K + tap];
         }}
-        float current = (float)token[channel];
-        acc += current * (float)weight[(size_t)channel * {kernel_size}u + {kernel_size - 1}u];
-
-        for (uint tap = 0; tap < {kernel_size - 2}u; ++tap) {{
-            next_state[(size_t)tap * {channels}u + channel] =
-                state[(size_t)(tap + 1u) * {channels}u + channel];
+        float hist[WIN];
+        for (uint tap = 0u; tap < WIN; ++tap) {{
+            hist[tap] = (float)state[(size_t)tap * {channels}u + channel];
         }}
-        next_state[(size_t){kernel_size - 2}u * {channels}u + channel] = (T)current;
-        convolved[channel] = {activation};
+        for (uint s = 0u; s < S; ++s) {{
+            float cur = (float)token[(size_t)s * {channels}u + channel];
+            float acc = 0.0f;
+            for (uint tap = 0u; tap < WIN; ++tap) {{
+                acc += hist[tap] * w[tap];
+            }}
+            acc += cur * w[WIN];
+            convolved[(size_t)s * {channels}u + channel] = {activation};
+            for (uint tap = 0u; tap + 1u < WIN; ++tap) {{
+                hist[tap] = hist[tap + 1u];
+            }}
+            if (WIN > 0u) hist[WIN - 1u] = cur;
+        }}
+        for (uint tap = 0u; tap < WIN; ++tap) {{
+            next_state[(size_t)tap * {channels}u + channel] = (T)hist[tap];
+        }}
 """
     return mx.fast.metal_kernel(
         name=(
-            f"vmlx_qwen_gdn_conv_k{kernel_size}_c{channels}_"
+            f"vmlx_qwen_gdn_conv_v2_k{kernel_size}_c{channels}_"
             f"{'silu' if fuse_silu else 'linear'}"
         ),
         input_names=["state", "token", "weight"],
         output_names=["next_state", "convolved"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=source,
+        ensure_row_contiguous=True,
     )
 
 
@@ -71,12 +88,13 @@ def _gdn_conv_decode(
     enabled: bool,
     fuse_silu: bool,
 ) -> tuple[mx.array, mx.array] | None:
-    """Return ``(silu(conv), next_state)`` for the exact AR decode shape."""
+    """Return ``(silu(conv), next_state)`` for B=1, S=1..16 decode/verify."""
 
     if not enabled:
         return None
-    if qkv.ndim != 3 or tuple(qkv.shape[:2]) != (1, 1):
+    if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or not (1 <= int(qkv.shape[1]) <= _MAX_ROWS):
         return None
+    steps = int(qkv.shape[1])
     channels = int(qkv.shape[-1])
     if state.ndim != 3 or tuple(state.shape[:1]) != (1,):
         return None
@@ -92,16 +110,12 @@ def _gdn_conv_decode(
 
     next_state, convolved = _kernel(channels, kernel_size, fuse_silu)(
         inputs=[state, qkv, weight],
-        template=[("T", qkv.dtype)],
+        template=[("T", qkv.dtype), ("STEPS", steps)],
         grid=(channels, 1, 1),
         threadgroup=(min(256, channels), 1, 1),
         output_shapes=[tuple(state.shape), tuple(qkv.shape)],
         output_dtypes=[qkv.dtype, qkv.dtype],
     )
-    # Qwen3.5 keeps activation on MLX's compiled primitive. Its depthwise
-    # convolution and state shift are bit-exact in BF16/F16, while spelling
-    # SiLU as a raw Metal exp changes enough timing/math to fork its adaptive
-    # MTP trajectory. Qwen4 retains its previously proved fused-SiLU path.
     activated = convolved if fuse_silu else convolved * mx.sigmoid(convolved)
     return activated, next_state
 

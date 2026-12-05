@@ -687,6 +687,35 @@ class _DFlash2SessionStore:
             while len(self._entries) > self.max_entries:
                 dropped = self._entries.pop(0)
                 self._receipts.pop(id(dropped), None)
+        # Real macOS TASK_VM_INFO.phys_footprint vs 0.90 * physicalMemory LRU trim:
+        # evict oldest entries first while ALWAYS protecting the newly stored tip.
+        try:
+            from .utils.memory_limits import (
+                compute_phys_footprint_pressure_overage_bytes,
+                get_phys_footprint_limit_fraction,
+                get_physical_memory_bytes,
+                get_process_phys_footprint_bytes,
+            )
+
+            overage = compute_phys_footprint_pressure_overage_bytes(
+                get_process_phys_footprint_bytes(),
+                get_physical_memory_bytes(),
+                limit_fraction=get_phys_footprint_limit_fraction(0.90),
+            )
+            if overage > 0:
+                with self._lock:
+                    while len(self._entries) > 1 and self._entries[0] is not entry:
+                        dropped = self._entries.pop(0)
+                        self._receipts.pop(id(dropped), None)
+                        # Re-check footprint after releasing the oldest entry
+                        if compute_phys_footprint_pressure_overage_bytes(
+                            get_process_phys_footprint_bytes(),
+                            get_physical_memory_bytes(),
+                            limit_fraction=get_phys_footprint_limit_fraction(0.90),
+                        ) <= 0:
+                            break
+        except Exception:
+            pass
 
     def describe_misses(self, model_key: Any, prompt_tokens: list[int]) -> list[str]:
         """Diagnostics for a failed match: how far each stored entry agrees
@@ -823,12 +852,17 @@ def _store_session(entry: dict, ram_only: bool = False, parent: Optional[dict] =
     from .glm_dflash2 import ssd_only_ram_release_enabled
 
     ssd_only = _SESSION_SSD is not None and not ram_only and ssd_only_ram_release_enabled()
+    # Early hybrid spill: mid-prefill `chunk` snapshots hold views of the live KV buffer and must
+    # always spill directly to SSD when an SSD tier is configured — even when Keep Cache in RAM
+    # is ON (`VMLX_SSD_ONLY_RAM_RELEASE=0`) — so we never hold duplicate intermediate KV snapshots
+    # across long tool calls.
+    early_chunk_spill = _SESSION_SSD is not None and not ram_only and entry.get("kind") == "chunk"
     # The finished turn's cache is the live cache itself (no further appends by its owner, so holding it costs no copy):
     # under SSD-only it stays in RAM until durable AND idle (release_durable runs on the idle timer and after each
     # lookup), so an immediate tool continuation skips the SSD read. Its receipt still fences the next admission, so
     # the writer never shares buffers with that request's appends. Snapshot views taken mid-prefill stay SSD-only.
     hot = ssd_only and entry.get("kind") == "turn"
-    if not ssd_only or hot:
+    if not early_chunk_spill and (not ssd_only or hot):
         _SESSION_STORE.put(entry)
     if _SESSION_SSD is not None and not ram_only:
         if parent:
@@ -836,13 +870,13 @@ def _store_session(entry: dict, ram_only: bool = False, parent: Optional[dict] =
         try:
             receipt = _SESSION_SSD.put(entry)
             entry.pop("ssd_parent", None)
-            if ssd_only:
+            if ssd_only or early_chunk_spill:
                 refused = receipt.done() and not (receipt.result() or {}).get("durable")
-                if refused and not hot:
+                if refused and not hot and not early_chunk_spill:
                     _SESSION_STORE.put(entry)
                 if refused or hot:
                     _SESSION_STORE.attach_receipt(entry, receipt)
-                receipt.vmlx_lookup_served_from_ram = bool(refused)
+                receipt.vmlx_lookup_served_from_ram = bool(refused and not early_chunk_spill)
                 return receipt
             # The RAM store above already serves the next lookup of this
             # entry, so the next request need not wait for the SSD copy
@@ -2346,8 +2380,34 @@ def stream_dflash2_generate(
 
     from .glm_dflash2 import is_glm5_next, stream_glm_dflash2
     from .inkling_dflash2 import is_inkling2, stream_inkling_dflash2
+    from .qwen4_dflash2 import is_qwen4_dflash2_target, stream_qwen4_dflash2
     from .utils.prefill_step import prefill_step_size
     from .mimo_dflash import is_mimo_v2, stream_mimo_dflash
+
+    if is_qwen4_dflash2_target(model):
+        controls = None
+        if min_p or logit_bias or repetition_penalty != 1.0 or frequency_penalty or presence_penalty:
+            from .dflash2_sampling import DFlash2SamplingControls
+            controls = DFlash2SamplingControls(
+                min_p=min_p, logit_bias=logit_bias, repetition_penalty=repetition_penalty,
+                frequency_penalty=frequency_penalty, presence_penalty=presence_penalty,
+            )
+        lm = getattr(model, "language_model", model)
+        with runtime.wired_limit(lm, [runtime.generation_stream]):
+            yield from stream_qwen4_dflash2(
+                model, tokenizer, draft, prompt,
+                max_tokens=int(max_tokens),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                top_k=int(top_k),
+                stop=stop,
+                prompt_tokens=prompt_tokens,
+                media=media,
+                sampling_controls=controls,
+                use_cache=use_cache,
+                prefill_step_size=prefill_step_size(),
+            )
+        return
 
     if is_inkling2(model):
         controls = None

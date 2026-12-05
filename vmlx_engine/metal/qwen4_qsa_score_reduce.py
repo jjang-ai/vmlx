@@ -50,14 +50,25 @@ def _denominator(head_dim):
     return value
 
 
+def _mlx_version_ge(min_ver=(0, 32, 2)) -> bool:
+    parts = []
+    for seg in str(getattr(mx, "__version__", "")).split(".")[:3]:
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3]) >= min_ver
+
+
 def qsa_score_reduce(dots, *, head_dim, enabled):
     """Return [B,S,N] or None for the unchanged stock path."""
     if (not enabled or dots.ndim != 4 or dots.shape[0] != 1
             or dots.shape[2] != 4 or dots.dtype != mx.float32
             or head_dim <= 0 or dots.shape[1] < 1 or dots.shape[3] < 1):
         return None
-    if (_failed or mx.default_device() != mx.gpu
-            or mx.__version__ not in ("0.32.2", "0.32.3")):
+    if (_failed or mx.default_device() != mx.gpu or not _mlx_version_ge()):
         return None
     rows, pools = int(dots.shape[1]), int(dots.shape[3])
     return _launch(dots, head_dim, rows, pools)

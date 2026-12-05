@@ -76,7 +76,7 @@ export function launchResidentProfileForModelType(modelType: string): LaunchResi
   }
   // Qwen's file-backed PLE bytes vary by bundle. Header accounting below owns
   // the discount; an unreadable layout falls back to full file bytes honestly.
-  if (type.startsWith('qwen4_exp')) {
+  if (type.startsWith('qwen4_exp') || type.startsWith('qwen4_moe')) {
     return { ratio: 1.0, admissionRatio: 1.0, streamsWeights: true }
   }
   // Ordinary loads COPY weights into dirty Metal buffers, so file size IS the
@@ -123,8 +123,9 @@ export function estimateModelLaunchMemory(
   const profile = launchResidentProfileForModel(modelPath)
   let isQwen = false
   try {
-    isQwen = String(JSON.parse(readFileSync(join(modelPath, 'config.json'), 'utf8'))?.model_type || '')
-      .toLowerCase().startsWith('qwen4_exp')
+    const rawType = String(JSON.parse(readFileSync(join(modelPath, 'config.json'), 'utf8'))?.model_type || '')
+      .toLowerCase()
+    isQwen = rawType.startsWith('qwen4_exp') || rawType.startsWith('qwen4_moe')
   } catch (_) { /* Ordinary full-file fallback already owns unreadable config. */ }
   let expectedResidentBytes = Math.round(Math.max(0, modelFileBytes) * profile.ratio)
   let admissionWeightBytes = Math.round(Math.max(0, modelFileBytes) * profile.admissionRatio)

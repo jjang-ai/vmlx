@@ -19,9 +19,11 @@ class Qwen4Processor(BaseProcessor):
         video_processor = self.video_processor or self.image_processor
         # Keep native pixel packing and temporal pairs. Only the language-side
         # layout differs from the older MLX processor's single contiguous block.
-        video_inputs = video_processor(
-            videos=clips, **kwargs.pop("videos_kwargs", {})
-        )
+        videos_kwargs = kwargs.pop("videos_kwargs", {})
+        try:
+            video_inputs = video_processor(videos=clips, **videos_kwargs)
+        except TypeError:
+            video_inputs = video_processor(images=None, videos=clips, **videos_kwargs)
         grids = video_inputs["video_grid_thw"].tolist()
         if len(grids) != len(clips):
             raise ValueError("Qwen4 video grids must match supplied clips")

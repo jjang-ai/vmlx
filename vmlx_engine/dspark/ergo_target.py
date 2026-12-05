@@ -47,15 +47,23 @@ def rollback_ergo_caches(cache: list[Any], snap: Optional[list[Any]], kept: int,
         if entry is None:
             c.offset -= drop
             c._idx -= drop
-            c.keys = c.keys[..., : c._idx, :]
-            c.values = c.values[..., : c._idx, :]
+            if c.keys is not None:
+                c.keys = c.keys[..., : c._idx, :]
+                c.values = c.values[..., : c._idx, :]
         else:
-            k_pre, v_pre, pre_offset, pre_idx = entry
+            k_pre, v_pre, pre_offset, _pre_idx = entry
             if kept > 0:
-                start = -total
-                end = -total + kept
-                k_kept = c.keys[..., start:end, :] if end != 0 else c.keys[..., start:, :]
-                v_kept = c.values[..., start:end, :] if end != 0 else c.values[..., start:, :]
+                if total == 1:
+                    # Single-token in-place write placed the token at c._idx - 1.
+                    pos = max(0, int(c._idx) - 1)
+                    k_kept = c.keys[..., pos : pos + 1, :]
+                    v_kept = c.values[..., pos : pos + 1, :]
+                else:
+                    # Multi-token _update_concat appended `total` temporal rows at the tail.
+                    start = -total
+                    end = -total + kept
+                    k_kept = c.keys[..., start:end, :] if end != 0 else c.keys[..., start:, :]
+                    v_kept = c.values[..., start:end, :] if end != 0 else c.values[..., start:, :]
                 k_new = mx.concatenate([k_pre, k_kept], axis=2)
                 v_new = mx.concatenate([v_pre, v_kept], axis=2)
             else:
@@ -66,7 +74,9 @@ def rollback_ergo_caches(cache: list[Any], snap: Optional[list[Any]], kept: int,
             c.keys = k_new
             c.values = v_new
             c.offset = pre_offset + kept
-            c._idx = int(k_new.shape[2]) if kept > 0 else pre_idx
+            # `k_new` is strictly in temporal order; never restore a wrapped ring-buffer `_pre_idx`
+            # or the next in-place write would clobber the middle of the temporal window.
+            c._idx = int(k_new.shape[2])
 
 
 class ErgoDSparkTarget:
@@ -278,23 +288,26 @@ def attach_ergo_dspark(model: Any, model_path: str | Path, *, tap_one_based: boo
     if not (dspark_dir / "config.json").is_file():
         return None
 
-    os.environ.setdefault("VMLX_DSPARK_DRAFTER_BITS", "8")
-    os.environ.setdefault("VMLX_DSPARK_MEASURED_WIDTH", "0")
-    os.environ.setdefault("VMLX_DSPARK_PIPELINE", "0")
-    os.environ.setdefault("VMLX_DSPARK_MARKOV_CANDIDATES", "32")
+    from .runtime import _env_int, ladder_top
 
     inner = model.model if hasattr(model, "model") and hasattr(model.model, "model") else model
-    drafter = load_ergo_drafter(dspark_dir)
+    drafter_bits = _env_int("VMLX_DSPARK_DRAFTER_BITS") or 8
+    drafter = load_ergo_drafter(dspark_dir, bits=drafter_bits)
     target = ErgoDSparkTarget(inner, tap_one_based=tap_one_based)
+    pinned_max = _env_int("VMLX_DSPARK_MAX_DRAFT")
+    fixed_width = _env_int("VMLX_DSPARK_WIDTH")
+    max_draft = ladder_top(target, drafter)
+    if fixed_width is not None and pinned_max is None:
+        max_draft = max(max_draft, fixed_width)
     runtime = {
         "kind": "dspark",
         "model_type": "ergo",
         "target": target,
         "drafter": drafter,
-        "max_draft": max(1, int(drafter.block) - 1),
+        "max_draft": max_draft,
         "cost_per_row": float(os.environ.get("VMLX_DSPARK_COST_PER_ROW", "0.18")),
-        "fixed_width": None,
-        "grow_draft_ladder": False,
+        "fixed_width": fixed_width,
+        "grow_draft_ladder": pinned_max is None,
     }
     object.__setattr__(model, "_vmlx_dspark_runtime", runtime)
     if inner is not model:

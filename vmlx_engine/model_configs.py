@@ -241,6 +241,47 @@ def register_all(registry=None):
 
     _register(
         ModelConfig(
+            family_name="qwen4_moe",
+            model_types=["qwen4_moe", "qwen4_moe_text"],
+            cache_type="hybrid",
+            cache_subtype="qsa_gdn_ple_v1",
+            eos_tokens=["<|im_end|>", "<|endoftext|>"],
+            tool_parser="qwen",
+            reasoning_parser="qwen3",
+            think_in_template=True,
+            supports_thinking=True,
+            supports_instruct_mode=True,
+            supported_reasoning_efforts=["low", "high", "xhigh"],
+            supports_native_tools=True,
+            preserve_native_tool_format=True,
+            is_mllm=True,
+            architecture_hints={
+                "native_cache_state": [
+                    "gdn_conv",
+                    "gdn_delta",
+                    "ple_token_context",
+                    "ple_dilated_conv",
+                    "qsa_kv",
+                    "qsa_indexer_raw_keys_mrope_positions",
+                ],
+                "cache_precision": "full",
+                "paged_ram_default": False,
+                "ple_storage": "ssd_row_addressed",
+                "modalities": ["text", "image", "video"],
+                "audio_input": False,
+                "native_mtp": True,
+                "dflash2_priority": True,
+                "default_enable_thinking": True,
+                "default_reasoning_effort": "high",
+                "off_effort": "off",
+                "preserve_thinking_default": True,
+            },
+            priority=3,
+        )
+    )
+
+    _register(
+        ModelConfig(
             family_name="qwen4_exp",
             model_types=["qwen4_exp", "qwen4_exp_text"],
             cache_type="hybrid",

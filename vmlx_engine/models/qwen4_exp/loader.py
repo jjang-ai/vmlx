@@ -45,6 +45,10 @@ _LOW_PRECISION_FLOAT_DTYPES = {mx.float16, mx.bfloat16}
 _MLX_AFFINE_BITS = {2, 3, 4, 5, 6, 8}
 
 
+_QWEN4_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"})
+_JANG_EXPERT_META_SUFFIXES = (".tq2_scales", ".jt_scale", ".jt_su", ".jt_wout", ".jt_cs")
+
+
 def is_qwen4_exp_bundle(model_path: str | Path) -> bool:
     try:
         cfg = json.loads((Path(model_path) / "config.json").read_text())
@@ -54,7 +58,7 @@ def is_qwen4_exp_bundle(model_path: str | Path) -> bool:
         str(cfg.get("model_type") or "").lower(),
         str((cfg.get("text_config") or {}).get("model_type") or "").lower(),
     }
-    return bool(model_types.intersection({"qwen4_exp", "qwen4_exp_text"}))
+    return bool(model_types.intersection(_QWEN4_MODEL_TYPES))
 
 
 def _load_runtime_config(
@@ -71,10 +75,28 @@ def _load_runtime_config(
     if sidecar is not None and not isinstance(sidecar, dict):
         raise ValueError("qwen4_exp jang_config.json must contain an object")
     if sidecar is not None and embedded is not None and sidecar != embedded:
-        raise ValueError(
-            "qwen4_exp sidecar and embedded JANG metadata disagree"
-        )
-    jang_config = sidecar if sidecar is not None else embedded
+        # Qwen4-35B-A3B bundles keep the 128-shard PLE `bit_map` in embedded
+        # `config.json["jang_config"]` and `evaluation` / display metadata in
+        # sidecar `jang_config.json`. Merge both views, failing closed only when
+        # authoritative runtime contract fields conflict.
+        for critical_key in ("norm_convention", "format"):
+            ev = embedded.get(critical_key)
+            sv = sidecar.get(critical_key)
+            if ev is not None and sv is not None and ev != sv:
+                raise ValueError(
+                    f"qwen4_exp sidecar and embedded JANG metadata disagree on {critical_key}: "
+                    f"{sv!r} != {ev!r}"
+                )
+        jang_config = copy.deepcopy(embedded)
+        for k, v in sidecar.items():
+            if k == "bit_map" and isinstance(v, Mapping) and isinstance(jang_config.get("bit_map"), Mapping):
+                merged_bm = dict(jang_config["bit_map"])
+                merged_bm.update(v)
+                jang_config["bit_map"] = merged_bm
+            else:
+                jang_config[k] = copy.deepcopy(v)
+    else:
+        jang_config = sidecar if sidecar is not None else embedded
     if jang_config is None:
         return config, frozenset(), None, False
 
@@ -114,7 +136,6 @@ def _load_runtime_config(
     if not isinstance(raw_bit_map, Mapping):
         raise ValueError("qwen4_exp JANG bit_map must be an object")
     bit_map = copy.deepcopy(dict(raw_bit_map))
-    default_spec = resolve_jang_bit_map_spec("__vmlx_default__", bit_map)
     quantization = runtime_config.get("quantization")
     if quantization is None:
         quantization = {}
@@ -122,6 +143,13 @@ def _load_runtime_config(
         raise ValueError("qwen4_exp config quantization must be an object")
     else:
         quantization = copy.deepcopy(quantization)
+    if "default" not in bit_map:
+        bit_map["default"] = {
+            "bits": int(quantization.get("bits", 8)),
+            "group_size": int(quantization.get("group_size", 64)),
+            "mode": str(quantization.get("mode", "affine")),
+        }
+    default_spec = resolve_jang_bit_map_spec("__vmlx_default__", bit_map)
     for key in ("bits", "group_size", "mode"):
         quantization.setdefault(key, default_spec[key])
     runtime_config["quantization"] = quantization
@@ -239,7 +267,7 @@ def _normalize_jang_runtime_compute_dtypes(
         if source_key is None:
             continue
         summary[source_key] += 1
-        if not cast_predicate(name) or name.endswith(".tq2_scales"):
+        if not cast_predicate(name) or name.endswith(_JANG_EXPERT_META_SUFFIXES):
             summary["preserved"] += 1
             continue
         if value.dtype != target_dtype:
@@ -260,6 +288,7 @@ def _warn_runtime_dtype_mismatches(model: nn.Module, target_dtype) -> int:
             for name, value in tree_flatten(model.parameters())
             if value.dtype in {mx.float16, mx.bfloat16, mx.float32}
             and cast_predicate(name)
+            and not name.endswith(_JANG_EXPERT_META_SUFFIXES)
             and value.dtype != target_dtype
         ]
     except Exception as exc:  # noqa: BLE001
@@ -509,15 +538,42 @@ def _validate_ple_hash_buffers(model, ple_buffers: dict[str, mx.array]) -> None:
             raise ValueError(f"qwen4_exp PLE hash buffer mismatch: {suffix}")
 
 
-def _install_jangh_routed_experts(model, config: dict) -> int:
-    """Replace the 48 backbone SwitchGLU modules with JANGH TQSwitchGLU when the bundle declares
-    config["jangtq"] (format v2, mode jangtq2 per routed projection). MTP experts stay affine
-    (install_jangh skips paths containing "mtp"). Fail closed: a declared JANGH bundle whose
-    contract does not match the model raises instead of loading affine garbage."""
+def _install_jangh_routed_experts(model, config: dict) -> tuple[str, int]:
+    """Install JANGHT (mixed trellis + Hadamard) or JANGH (pure jangtq2) routed experts.
+
+    MTP experts stay affine (both installers skip paths containing "mtp").
+    Returns ``(kind, count)`` where ``kind`` is ``"jangt"``, ``"jangh"``, or ``"none"``.
+    """
+    jt = config.get("jangt")
+    if isinstance(jt, dict) and jt:
+        from vmlx_engine.jangt.switch import (
+            enable_fast_decode_default,
+            enable_fused_combine,
+            install_jangt,
+        )
+
+        installed = install_jangt(model, config)
+        if installed <= 0:
+            raise ValueError("qwen4_exp declares JANGHT routed experts but none were installed")
+        enable_fused_combine(model)
+        enable_fast_decode_default(model)
+        from vmlx_engine.jangt.switch import JTMixedSwitchGLU
+        rot_in_down_count = 0
+        for _p, _m in model.named_modules():
+            if isinstance(_m, JTMixedSwitchGLU) and _m.dn_fmt == "jangtq2":
+                object.__setattr__(_m, "_jangh_rot_in_down", True)
+                rot_in_down_count += 1
+        logger.info(
+            "qwen4_exp: %d JANGHT (trellis+hadamard) routed expert banks installed (rot_in_down=%d)",
+            installed,
+            rot_in_down_count,
+        )
+        return "jangt", installed
+
     from vmlx_engine.jangh.contract import validate_format
 
     if not validate_format(config):
-        return 0
+        return "none", 0
     from vmlx_engine.jangh.install import install_jangh
 
     installed = install_jangh(model, config)
@@ -528,21 +584,18 @@ def _install_jangh_routed_experts(model, config: dict) -> int:
     # so GLM/Naive keep their qualified numerics. Env JANGH_QWEN4_PREFILL_FUSED=0 restores the generic path.
     from vmlx_engine.jangh.runtime_identity import QWEN4_PREFILL_FUSED, qwen4_decode_max_tokens
 
-    # Decode-vs-sorted routed path by TOKENS, not routed rows (switch._use_sorted). Measured
-    # crossover for this geometry (D=2560, I=640, E=512, k=10, JANGH 4/6-bit, M5 Max, MLX
-    # 0.32.3): gather wins through 96 tokens, sorted from 128. The legacy 64-row rule sent a
-    # continuous-batching decode step of >= 7 sequences to the prefill kernels (8 concurrent
-    # measured 35 tok/s aggregate, below single-stream). JANGH_DECODE_MAX_TOKENS pins it for A/B.
     decode_max_tokens = qwen4_decode_max_tokens()
     for _path, mod in model.named_modules():
         if getattr(mod, "is_jangtq2", False):
             mod.decode_max_tokens = decode_max_tokens
             if QWEN4_PREFILL_FUSED == "1":
                 mod.use_weighted_unsort = True
+                mod.use_expert_tiles = True
+                mod.use_gateup_h32 = True
                 for lin in (mod.gate_proj, mod.up_proj, mod.down_proj):
                     lin.use_h32_rows = True
     logger.info("qwen4_exp: %d JANGH routed expert banks installed", installed)
-    return installed
+    return "jangh", installed
 
 
 def _normalize_runtime_weight_names(
@@ -765,15 +818,20 @@ def _quantize_model(
         return {"bits": bits, "group_size": group_size, "mode": mode}
 
     def predicate(path, module):
+        if not hasattr(module, "to_quantized"):
+            return False
         aliases = (
             path,
             path.replace("language_model.model", "language_model", 1),
             path.replace("language_model.mtp", "mtp", 1),
             path.replace("language_model.lm_head", "lm_head", 1),
+            path.replace("vision_tower", "visual", 1),
         )
         checkpoint_quantized = any(
             f"{alias}.scales" in weights for alias in aliases
         )
+        if not checkpoint_quantized:
+            return False
         blocked_by_model = callable(model_predicate) and not model_predicate(
             path, module
         )
@@ -789,19 +847,15 @@ def _quantize_model(
             ):
                 return False
         override = (
-            resolve_jang_bit_map_spec(path, bit_map)
-            if bit_map is not None
-            else quantization.get(path)
+            quantization.get(path)
+            or next((quantization.get(a) for a in aliases if isinstance(quantization.get(a), dict)), None)
+            or (resolve_jang_bit_map_spec(path, bit_map) if bit_map is not None else None)
         )
         derived = checkpoint_spec(path, module, aliases, override)
         if derived is not None:
             return derived
         if isinstance(override, dict):
-            if checkpoint_quantized:
-                return override
-            return False
-        if not hasattr(module, "to_quantized"):
-            return False
+            return override
         if hasattr(module, "weight") and module.weight.size % 64 != 0:
             return False
         return f"{path}.scales" in weights
@@ -813,6 +867,129 @@ def _quantize_model(
         mode=str(quantization.get("mode", "affine")),
         class_predicate=predicate,
     )
+
+
+def _load_qwen4_processor(model_path: Path, *, eos_token_ids=None):
+    """Load Qwen4Processor + fast tokenizer + image/video processor without interactive prompts.
+
+    Qwen4-35B-A3B bundles declare ``auto_map: Qwen4VLProcessor`` in
+    ``processor_config.json`` while shipping standard ``tokenizer.json``,
+    ``chat_template.jinja``, and Qwen2VL-compatible image/video configs.
+    Constructing ``Qwen4Processor`` directly avoids hanging on ``transformers``'
+    stdin ``trust_remote_code`` prompt while keeping native video timestamps
+    and detokenizer parity.
+    """
+    from mlx_vlm.utils import StoppingCriteria, load_image_processor, load_processor
+    from mlx_vlm.tokenizer_utils import load_tokenizer as _mlx_load_tokenizer
+
+    proc_cfg_path = model_path / "processor_config.json"
+    pre_cfg_path = model_path / "preprocessor_config.json"
+    has_auto_map = False
+    for cfg_p in (proc_cfg_path, pre_cfg_path):
+        if cfg_p.is_file():
+            try:
+                data = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if data.get("auto_map") or data.get("processor_class") == "Qwen4VLProcessor":
+                    has_auto_map = True
+            except Exception:
+                pass
+
+    if not has_auto_map:
+        image_processor = load_image_processor(model_path)
+        processor = load_processor(
+            model_path,
+            True,
+            eos_token_ids=eos_token_ids,
+        )
+        if image_processor is not None:
+            processor.image_processor = image_processor
+        return processor
+
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast, Qwen2VLImageProcessor
+    try:
+        from transformers import Qwen2VLVideoProcessor
+    except ImportError:
+        Qwen2VLVideoProcessor = None
+    from .processing import Qwen4Processor
+
+    tokenizer = None
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(model_path), use_fast=True, trust_remote_code=False
+        )
+    except Exception:
+        tok_json = model_path / "tokenizer.json"
+        if not tok_json.is_file():
+            raise
+        tcfg_path = model_path / "tokenizer_config.json"
+        tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.is_file() else {}
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_file=str(tok_json),
+            bos_token=tcfg.get("bos_token"),
+            eos_token=tcfg.get("eos_token", "<|im_end|>"),
+            pad_token=tcfg.get("pad_token", "<|endoftext|>"),
+            unk_token=tcfg.get("unk_token"),
+            model_max_length=int(tcfg.get("model_max_length", 1048576)),
+            clean_up_tokenization_spaces=bool(tcfg.get("clean_up_tokenization_spaces", False)),
+        )
+        if tcfg.get("chat_template"):
+            tokenizer.chat_template = tcfg["chat_template"]
+
+    jinja_path = model_path / "chat_template.jinja"
+    if jinja_path.is_file() and not getattr(tokenizer, "chat_template", None):
+        tokenizer.chat_template = jinja_path.read_text(encoding="utf-8")
+
+    # Ensure vision token strings are exposed for Qwen4Processor video/image expansion.
+    for attr, default_tok in (
+        ("image_token", "<|image_pad|>"),
+        ("video_token", "<|video_pad|>"),
+        ("vision_start_token", "<|vision_start|>"),
+        ("vision_end_token", "<|vision_end|>"),
+    ):
+        if not getattr(tokenizer, attr, None):
+            setattr(tokenizer, attr, default_tok)
+
+    image_processor = Qwen2VLImageProcessor.from_pretrained(str(model_path))
+    video_processor = None
+    if Qwen2VLVideoProcessor is not None:
+        try:
+            video_processor = Qwen2VLVideoProcessor.from_pretrained(str(model_path))
+        except Exception:
+            video_processor = None
+    if video_processor is None:
+        vpre_path = model_path / "video_preprocessor_config.json"
+        if vpre_path.is_file():
+            try:
+                vcfg = json.loads(vpre_path.read_text(encoding="utf-8"))
+                vcfg.pop("auto_map", None)
+                vcfg.pop("video_processor_type", None)
+                vcfg.pop("processor_class", None)
+                video_processor = Qwen2VLImageProcessor(**{
+                    k: v for k, v in vcfg.items()
+                    if k in Qwen2VLImageProcessor.__init__.__code__.co_varnames or k in ("size", "min_pixels", "max_pixels", "patch_size", "temporal_patch_size", "merge_size", "image_mean", "image_std", "do_resize", "do_rescale", "do_normalize", "do_convert_rgb", "rescale_factor")
+                })
+            except Exception:
+                video_processor = None
+
+    processor = Qwen4Processor(
+        image_processor=image_processor,
+        tokenizer=tokenizer,
+        video_processor=video_processor or image_processor,
+        chat_template=getattr(tokenizer, "chat_template", None),
+    )
+
+    # Mirror mlx_vlm.utils.load_processor(..., add_detokenizer=True)
+    detokenizer_class = _mlx_load_tokenizer(model_path, return_tokenizer=False)
+    processor.detokenizer = detokenizer_class(tokenizer)
+    final_eos = eos_token_ids if eos_token_ids is not None else getattr(tokenizer, "eos_token_ids", None)
+    if final_eos is None:
+        final_eos = [tokenizer.eos_token_id] if getattr(tokenizer, "eos_token_id", None) is not None else [248046, 248044]
+    if isinstance(final_eos, int):
+        final_eos = [final_eos]
+    else:
+        final_eos = [int(x) for x in final_eos]
+    tokenizer.stopping_criteria = StoppingCriteria(final_eos, tokenizer)
+    return processor
 
 
 def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
@@ -832,17 +1009,37 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
     )
     model_class, _ = get_model_and_args(config)
     config.setdefault("text_config", config.pop("llm_config", {}))
-    config.setdefault("vision_config", {})
+    has_vision_cfg = isinstance(config.get("vision_config"), dict) and bool(config.get("vision_config"))
+    if not has_vision_cfg:
+        config["vision_config"] = {}
     model_config = model_class.ModelConfig.from_dict(config)
+    sub_configs = ["text", "vision"] if has_vision_cfg else ["text"]
     model_config = update_module_configs(
-        model_config, model_class, config, ["text", "vision"]
+        model_config, model_class, config, sub_configs
     )
+    if not has_vision_cfg:
+        model_config.vision_config = None
     model = model_class.Model(model_config)
-    jangh_modules = _install_jangh_routed_experts(model, config)
+    jang_expert_kind, jangh_modules = _install_jangh_routed_experts(model, config)
 
     weights, is_mlx_format, ple_buffers = _load_non_table_weights(
         model_path, affine1_modules
     )
+    # Handle raw block-scaled FP8 weights (`weight_scale_inv`) cleanly on load.
+    fp8_scales = [k for k in tuple(weights) if k.endswith(".weight_scale_inv")]
+    for sc_key in fp8_scales:
+        w_key = sc_key[:-10]
+        if w_key in weights:
+            s_inv = weights.pop(sc_key)
+            w_f = mx.from_fp8(weights[w_key], dtype=mx.float32)
+            M, N = w_f.shape[-2], w_f.shape[-1]
+            bm, bn = M // int(s_inv.shape[-2]), N // int(s_inv.shape[-1])
+            lead = w_f.shape[:-2]
+            weights[w_key] = (
+                w_f.reshape(*lead, int(s_inv.shape[-2]), bm, int(s_inv.shape[-1]), bn)
+                * s_inv.astype(mx.float32)[..., :, None, :, None]
+            ).reshape(*lead, M, N).astype(mx.bfloat16)
+
     if not (is_mlx_format or jang_runtime_sanitized):
         weights = model.sanitize(weights)
     weights = _normalize_runtime_weight_names(weights)
@@ -861,11 +1058,17 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
             runtime_dtype,
         )
     _quantize_model(model, config, weights, bit_map)
-    if jangh_modules:
+    if jang_expert_kind == "jangh" and jangh_modules:
         from vmlx_engine.jangh.payload import validate_complete_payload, validate_payload
 
         # strict load checks shapes, not dtypes: tq2_packed must stay U32 and tq2_scales F16
         validate_complete_payload(model, validate_payload(model, weights.items()))
+    elif jang_expert_kind == "jangt" and jangh_modules:
+        for k, v in weights.items():
+            if k.endswith(".tq2_packed") and v.dtype != mx.uint32:
+                raise ValueError(f"qwen4_exp JANGHT {k} must be uint32, got {v.dtype}")
+            if k.endswith(".tq2_scales") and v.dtype != mx.float16:
+                raise ValueError(f"qwen4_exp JANGHT {k} must be float16, got {v.dtype}")
     # The PLE table and its three hash buffers were intentionally removed from
     # the ordinary parameter tree above.  Everything else, including MTP and
     # vision, must match exactly; a permissive load previously allowed an
@@ -966,14 +1169,10 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
     # n-gram tables so cold prompts do not page-fault every new row from the
     # model drive (table_reader.FileBackedQuantizedNGramTable.start_page_cache_warm).
     table.start_page_cache_warm()
-    image_processor = load_image_processor(model_path)
-    processor = load_processor(
+    processor = _load_qwen4_processor(
         model_path,
-        True,
         eos_token_ids=getattr(model.config, "eos_token_id", None),
     )
-    if image_processor is not None:
-        processor.image_processor = image_processor
     logger.info(
         "Loaded qwen4_exp with SSD-backed PLE (%s shards, MTP=%s, "
         "hyper_fused=%s, hyper_compiled=%s, hyper_dtype_normalized=%s/%s, "

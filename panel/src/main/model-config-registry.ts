@@ -314,6 +314,30 @@ registerFamily('glm5-next', {
   priority: 3,
 })
 
+registerFamily('qwen4-moe', {
+  cacheType: 'hybrid',
+  cacheSubtype: 'qsa_gdn_ple_v1',
+  toolParser: 'qwen',
+  reasoningParser: 'qwen3',
+  supportsThinking: true,
+  supportsInstructMode: true,
+  supportedReasoningEfforts: ['low', 'high', 'xhigh'],
+  defaultReasoningEffort: 'high',
+  thinkInTemplate: true,
+  defaultEnableThinking: true,
+  usePagedCache: false,
+  enableAutoToolChoice: true,
+  isMultimodal: true,
+  architectureHints: {
+    attentionArch: 'qsa_gdn_ple',
+    cacheSchema: 'qsa_gdn_ple_v1',
+    cachePrecision: 'full',
+    pleStorage: 'ssd_row_addressed',
+  },
+  description: 'Qwen4-35B-A3B MoE (QSA + Gated DeltaNet + SSD PLE VL)',
+  priority: 3,
+})
+
 registerFamily('qwen4-exp', {
   cacheType: 'hybrid',
   cacheSubtype: 'qsa_gdn_ple_v1',
@@ -529,6 +553,11 @@ registerFamily('ling', { cacheType: 'hybrid', toolParser: 'deepseek', supportsTh
 // GLM-4.7 XML `<tool_call>` tags.
 registerFamily('ling3-vl', { cacheType: 'hybrid', toolParser: 'glm47', reasoningParser: 'qwen3', supportsThinking: true, supportsInstructMode: true, honorsEnableThinking: true, thinkInTemplate: true, defaultEnableThinking: true, usePagedCache: false, enableAutoToolChoice: true, isMultimodal: true, description: 'Ling-3.2-Air Vision-Language (KDA + MLA + Layer-42 MTP)', priority: 3 })
 
+// Amazon Ergo (`ergo`): 64-layer hybrid SWA (window=512, RoPE) + every-4th
+// Global NoPE attention, 256-expert top-8 ReLU^2 MoE + shared expert,
+// `<ctrl1>..<ctrl2>` reasoning, `<ctrl3>..<ctrl4>` JSON tool calls, optional DSpark.
+registerFamily('ergo', { cacheType: 'kv', cacheSubtype: 'mixed_swa_kv', toolParser: 'ergo', reasoningParser: 'ergo', supportsThinking: true, honorsEnableThinking: true, supportsInstructMode: true, thinkInTemplate: true, defaultEnableThinking: true, enableAutoToolChoice: true, description: 'Amazon Ergo (Hybrid SWA + Global NoPE MoE + DSpark)', priority: 4 })
+
 // Tencent Hy3-preview: text-only dense GQA KV + MoE. The chat template uses
 // reasoning_effort=no_think|low|high, so Python normalizes the UI thinking
 // toggle into Hy3's effort field before render.
@@ -613,6 +642,8 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'qwen3_5': 'qwen3.5',
   'qwen3_5_moe': 'qwen3.5-moe',
   'qwen3_5_moe_text': 'qwen3.5-moe', // Qwen3.6-35B-A3B inner text_config model_type
+  'qwen4_moe': 'qwen4-moe',
+  'qwen4_moe_text': 'qwen4-moe',
   'qwen4_exp': 'qwen4-exp',
   'glm5_next': 'glm5-next',
   'glm5_next_text': 'glm5-next',
@@ -678,6 +709,8 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'hy_v4_flash': 'hy4-flash',
   'lyber_hy4': 'lyber-hy4',
   'lyber_hy4_text': 'lyber-hy4',
+  // ── Amazon Ergo ──
+  'ergo': 'ergo',
   // ── GLM family ──
   'chatglm': 'glm4',
   'glm_moe_dsa': 'glm5',
@@ -1457,6 +1490,8 @@ function detectNativeMtpCapability(
     'qwen3_8_vl',
     'qwen4_exp',
     'qwen4_exp_text',
+    'qwen4_moe',
+    'qwen4_moe_text',
     'hy_v3',
     'dots3_note',
     'glm5_next',
@@ -1931,7 +1966,7 @@ function applyJangCapabilities(
     // of the engine-side model_config_registry exception.
     next.toolParser = 'openpangu'
     next.enableAutoToolChoice = caps.supports_tools !== false
-  } else if (next.family === 'qwen4-exp' && caps.tool_parser === 'hermes') {
+  } else if ((next.family === 'qwen4-exp' || next.family === 'qwen4-moe') && caps.tool_parser === 'hermes') {
     // Qwen4Exp ships the Qwen function/parameter template
     // (<function=name><parameter=arg>), but older converter stamps wrote
     // tool_parser="hermes", which only parses JSON bodies. Live

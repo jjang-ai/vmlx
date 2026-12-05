@@ -65,11 +65,38 @@ def build_chat_template_kwargs(
             eff_s = str(raw_effort).strip().lower()
             kwargs["reasoning_effort"] = "no_think" if eff_s in {"none", "off", "false", "0", "no_think"} else "high"
 
+    if model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"}:
+        # Qwen4-35B-A3B's Jinja template strictly enforces non-conflicting
+        # `enable_thinking` + `reasoning_effort in ('xhigh', 'high', 'low', 'off')`:
+        # `enable_thinking=True` with `reasoning_effort='off'` or
+        # `enable_thinking=False` with a non-'off' effort raises TemplateError.
+        raw_effort = (extra or {}).get("reasoning_effort") if extra else None
+        eff_norm = str(raw_effort).strip().lower() if raw_effort is not None else None
+        if eff_norm == "medium":
+            eff_norm = "high"
+        elif eff_norm in {"none", "disabled", "false", "0", "no_think"}:
+            eff_norm = "off"
+        if enable_thinking is False:
+            kwargs["enable_thinking"] = False
+            kwargs["reasoning_effort"] = "off"
+        elif enable_thinking is True:
+            kwargs["enable_thinking"] = True
+            if eff_norm in {"low", "high", "xhigh"}:
+                kwargs["reasoning_effort"] = eff_norm
+            else:
+                kwargs["reasoning_effort"] = "high"
+        elif eff_norm == "off":
+            kwargs["reasoning_effort"] = "off"
+        elif eff_norm in {"low", "high", "xhigh"}:
+            kwargs["reasoning_effort"] = eff_norm
+        include_thinking_alias = False
+
     if enable_thinking is not None:
-        thinking_value = bool(enable_thinking)
-        kwargs["enable_thinking"] = thinking_value
-        if include_thinking_alias:
-            kwargs["thinking"] = thinking_value
+        if not (model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"}):
+            thinking_value = bool(enable_thinking)
+            kwargs["enable_thinking"] = thinking_value
+            if include_thinking_alias:
+                kwargs["thinking"] = thinking_value
 
     if extra:
         for key, value in extra.items():
@@ -77,7 +104,9 @@ def build_chat_template_kwargs(
                 continue
             if enable_thinking is not None and key in ("enable_thinking", "thinking"):
                 continue
-            if model_type and model_type.lower() in {"hy_v4_flash", "lyber_hy4_text"} and key == "reasoning_effort":
+            if model_type and model_type.lower() in {"hy_v4_flash", "lyber_hy4_text", "qwen4_moe", "qwen4_moe_text"} and key == "reasoning_effort":
+                continue
+            if model_type and model_type.lower() in {"qwen4_moe", "qwen4_moe_text"} and key in ("enable_thinking", "thinking"):
                 continue
             kwargs[key] = value
 

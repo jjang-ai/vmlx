@@ -321,15 +321,17 @@ def _load_pil_image(source: Any) -> Image.Image:
         source = source.get("url") or source.get("image") or source.get("path") or source
     if isinstance(source, (bytes, bytearray)):
         return Image.open(io.BytesIO(source)).convert("RGB")
+    from ...utils.media_url_security import reject_file_scheme, validate_remote_media_url
+
     s = str(source or "").strip()
     if s.startswith("data:"):
         _, b64 = s.split(",", 1)
         return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
-    if s.startswith("file://"):
-        s = s[7:]
+    reject_file_scheme(s, context="vision image input")
     if s.startswith("http://") or s.startswith("https://"):
         import urllib.request
 
+        validate_remote_media_url(s, context="vision image URL")
         with urllib.request.urlopen(s, timeout=30) as resp:
             return Image.open(io.BytesIO(resp.read())).convert("RGB")
     return Image.open(s).convert("RGB")

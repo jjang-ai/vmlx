@@ -54,7 +54,8 @@ export function detectBenchmarkFamily(identity: string): BenchmarkFamilyId {
   const normalized = identity.toLowerCase().replace(/[^a-z0-9]+/g, '-')
   if (
     /qwen3-?8.*flash-?next/.test(normalized) ||
-    normalized.includes('qwen4-exp')
+    normalized.includes('qwen4-exp') ||
+    normalized.includes('qwen4-moe')
   ) {
     return 'qwen38-flash-next'
   }

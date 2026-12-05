@@ -84,6 +84,7 @@
     "installFailed": "La instalación falló",
     "installCancelled": "Instalación cancelada.",
     "installEngine": "Instalar motor",
+    "useRemoteServer": "Usar servidor remoto",
     "checkAgain": "Volver a comprobar",
     "cancel": "Cancelar",
     "noInstallers": "No se encontró un gestor de paquetes compatible (uv o pip con Python 3.10+). Instálelo manualmente:",

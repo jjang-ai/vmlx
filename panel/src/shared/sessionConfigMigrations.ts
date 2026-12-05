@@ -52,7 +52,7 @@ export function migrateModelParserDefaults(
   // sampled required-mode tool_calls_required 400s on Flash-Next JANG_1L.
   // Migrate exactly this one auto-derived value, once; every other family
   // and every non-hermes choice (qwen/auto/''/None/other) is untouched.
-  if (detectedFamily === 'qwen4-exp' && config.toolCallParser === 'hermes') {
+  if ((detectedFamily === 'qwen4-exp' || detectedFamily === 'qwen4-moe') && config.toolCallParser === 'hermes') {
     config.toolCallParser = 'qwen'
   }
   config.modelParserDefaultsVersion = MODEL_PARSER_DEFAULTS_VERSION

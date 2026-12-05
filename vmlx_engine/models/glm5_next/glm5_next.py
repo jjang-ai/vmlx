@@ -2404,17 +2404,19 @@ class Model(nn.Module):
             # JANGHT: every routed stack becomes a JTMixedSwitchGLU before quantization, as the VLM wrapper does
             # (vlm.py). Without it the text-only load handed {"mode": "jangt", "kbits": ...} entries to
             # SwitchLinear.to_quantized and the engine refused to start.
-            from vmlx_engine.jangt.switch import install_jangt
+            from vmlx_engine.jangt.switch import (
+                enable_fast_decode_default,
+                enable_fused_combine,
+                install_jangt,
+            )
 
             self.jangt_modules = install_jangt(self, {"jangt": args.jangt, "quantization": args.quantization,
                                                       "swiglu_limit": args.swiglu_limit})
             import os as _os
 
-            if _os.environ.get("VMLX_GLM_FUSED_COMBINE", "0") == "1":
-                # A/B only until GLM has its own same-state proof (MiMo: 2.9 -> 0.68 ms per 2048-token layer)
-                from vmlx_engine.jangt.switch import enable_fused_combine
-
+            if _os.environ.get("VMLX_GLM_FUSED_COMBINE", "1") != "0":
                 enable_fused_combine(self)
+            enable_fast_decode_default(self)
         from vmlx_engine.text_mtp import draft_head_loading_enabled
 
         if args.num_nextn_predict_layers > 0 and draft_head_loading_enabled():

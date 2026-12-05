@@ -538,6 +538,7 @@ class MemoryAwarePrefixCache:
 
         # Periodic memory pressure tracking (Issue #53)
         self._last_pressure_check: float = time.monotonic()
+        self._protected_key: tuple[Any, ...] | None = None
 
         # TTL configuration (seconds, 0 = disabled)
         self._ttl_seconds = self._config.ttl_minutes * 60.0 if self._config.ttl_minutes > 0 else 0.0
@@ -1196,19 +1197,62 @@ class MemoryAwarePrefixCache:
 
     def _check_memory_pressure(self) -> None:
         """
-        Periodically re-check system memory and reduce the effective budget
-        if available RAM has dropped below the pressure threshold.
+        Periodically check real macOS ``TASK_VM_INFO.phys_footprint`` vs
+        ``0.90 * physicalMemory`` (falling back to ``psutil`` on non-macOS) and
+        trim oldest LRU entries while protecting the brand-new post-tool-call tip.
 
-        Called from store() at most once every _PRESSURE_CHECK_INTERVAL seconds.
-        When available memory is less than _PRESSURE_THRESHOLD (20%) of total RAM,
-        the effective budget is temporarily reduced to half of available memory,
-        preventing the cache from causing swap pressure. The budget is restored
-        to the original limit once memory pressure subsides.
+        Using real ``phys_footprint`` avoids false resident cache wipes on
+        constrained 16-32 GB M1-M4 Macs where mmap/JANG weights make
+        ``psutil.virtual_memory().available`` dip while real footprint is safe.
         """
         now = time.monotonic()
         if now - self._last_pressure_check < _PRESSURE_CHECK_INTERVAL:
             return
         self._last_pressure_check = now
+
+        try:
+            from .utils.memory_limits import (
+                compute_phys_footprint_pressure_overage_bytes,
+                get_phys_footprint_limit_fraction,
+                get_physical_memory_bytes,
+                get_process_phys_footprint_bytes,
+            )
+
+            phys_fp = get_process_phys_footprint_bytes()
+            phys_mem = get_physical_memory_bytes()
+        except Exception:
+            phys_fp, phys_mem = None, None
+
+        if phys_fp is not None and phys_mem is not None and phys_mem > 0:
+            limit_frac = get_phys_footprint_limit_fraction(0.90)
+            overage = compute_phys_footprint_pressure_overage_bytes(
+                phys_fp, phys_mem, limit_fraction=limit_frac
+            )
+            if overage > 0:
+                freed = 0
+                evicted = 0
+                while freed < overage and len(self._entries) > 1:
+                    prev_mem = self._current_memory
+                    if not self._evict_lru(protect_key=self._protected_key):
+                        break
+                    freed += max(0, prev_mem - self._current_memory)
+                    evicted += 1
+                if evicted:
+                    gc.collect()
+                    logger.warning(
+                        "Memory pressure (phys_footprint %.2fGB / %.2fGB > %.0f%%): "
+                        "trimmed %d oldest LRU cache entry(ies) (%.1fMB freed), "
+                        "protecting newest post-tool-call tip",
+                        phys_fp / (1024**3),
+                        phys_mem / (1024**3),
+                        limit_frac * 100.0,
+                        evicted,
+                        freed / _BYTES_PER_MB,
+                    )
+            elif self._max_memory < self._base_memory_limit:
+                self._max_memory = self._base_memory_limit
+                self._stats.max_memory_bytes = self._max_memory
+            return
 
         try:
             import psutil
@@ -1569,8 +1613,9 @@ class MemoryAwarePrefixCache:
             if evicted_any:
                 gc.collect()
 
-            # Store entry
+            # Store entry & protect newest post-tool-call tip from pressure trim
             self._entries[tokens_key] = entry
+            self._protected_key = tokens_key
             self._current_memory += entry.memory_bytes
             self._bytes_by_type[entry.cache_type] += entry.memory_bytes
             self._lru_by_type[entry.cache_type][tokens_key] = True
@@ -1585,10 +1630,12 @@ class MemoryAwarePrefixCache:
 
             return True
 
-    def _evict_lru(self) -> bool:
+    def _evict_lru(self, *, protect_key: tuple[Any, ...] | None = None) -> bool:
         """Evict one entry, preferring the lowest-priority non-empty bucket
         (assistant → user → system). System entries are pinned and only
         evicted when no lower-priority entries remain (F1 backport).
+        When ``protect_key`` is set and other entries exist, that newest tip is
+        protected from eviction.
 
         Caller MUST hold self._lock. Returns True if an entry was evicted,
         False if all buckets were empty.
@@ -1600,14 +1647,25 @@ class MemoryAwarePrefixCache:
         target_type: str | None = None
         for t in _CACHE_TYPE_PRIORITY:
             d = self._lru_by_type[t]
-            if d:
-                target_key, _ = d.popitem(last=False)
+            for k in d:
+                if protect_key is not None and k == protect_key and len(self._entries) > 1:
+                    continue
+                target_key = k
                 target_type = t
+                break
+            if target_key is not None:
+                del d[target_key]
                 break
 
         if target_key is None:
             # Buckets out of sync with _entries — fall back to flat order
-            target_key, _ = next(iter(self._entries.items()))
+            for k in self._entries:
+                if protect_key is not None and k == protect_key and len(self._entries) > 1:
+                    continue
+                target_key = k
+                break
+            if target_key is None:
+                return False
             for t in _CACHE_TYPE_PRIORITY:
                 if target_key in self._lru_by_type[t]:
                     del self._lru_by_type[t][target_key]
