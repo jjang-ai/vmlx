@@ -7,9 +7,12 @@ for the OpenAI-compatible /v1/embeddings endpoint.
 """
 
 import logging
+import math
 import time
 
 import mlx.core as mx
+
+from .encoder_compat import apply_modernbert_attention_compat, encoder_sequence_limit
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,9 @@ class EmbeddingEngine:
             self.model_name,
             allow_download=True,
         )
-        self._model, self._tokenizer = load(resolved)
+        model, tokenizer = load(resolved)
+        apply_modernbert_attention_compat(model)
+        self._model, self._tokenizer = model, tokenizer
         elapsed = time.perf_counter() - start
         logger.info(f"Embedding model loaded in {elapsed:.2f}s: {self.model_name}")
 
@@ -55,49 +60,19 @@ class EmbeddingEngine:
     # embedding model can read (vmlx#255: this was hardcoded, so a
     # 32k-context embedding model silently indexed the first 512 tokens of
     # every chunk and returned vectors that ignored the rest).
-    _FALLBACK_MAX_SEQUENCE_LENGTH = 512
-    # transformers uses a huge sentinel for "no stated limit".
-    _IMPLAUSIBLE_MAX_SEQUENCE_LENGTH = 1_000_000
-
     def _max_sequence_length(self) -> int:
         cached = getattr(self, "_cached_max_sequence_length", None)
         if cached:
             return cached
 
-        candidates: list[int] = []
-
-        def _consider(raw: object) -> None:
-            try:
-                value = int(raw)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
-                return
-            if 0 < value < self._IMPLAUSIBLE_MAX_SEQUENCE_LENGTH:
-                candidates.append(value)
-
-        tok = getattr(self._tokenizer, "_tokenizer", self._tokenizer)
-        _consider(getattr(tok, "model_max_length", None))
-
-        config = getattr(self._model, "config", None)
-        for attr in (
-            "max_position_embeddings",
-            "max_seq_length",
-            "n_positions",
-            "seq_length",
-        ):
-            if config is not None:
-                _consider(getattr(config, attr, None))
-                if isinstance(config, dict):
-                    _consider(config.get(attr))
-
-        # The smallest stated limit is the one that actually holds: exceeding
-        # either the tokenizer's or the model's ceiling is what breaks.
-        resolved = min(candidates) if candidates else self._FALLBACK_MAX_SEQUENCE_LENGTH
+        resolved = encoder_sequence_limit(
+            self._tokenizer, getattr(self._model, "config", None)
+        )
         self._cached_max_sequence_length = resolved
         logger.info(
-            "Embedding model %s max sequence length resolved to %d tokens%s",
+            "Embedding model %s max sequence length resolved to %d tokens",
             self.model_name,
             resolved,
-            "" if candidates else " (no stated limit found; using fallback)",
         )
         return resolved
 
@@ -238,7 +213,10 @@ class EmbeddingEngine:
             attention_mask = mx.array(encoded["attention_mask"])
             output = self._model(input_ids, attention_mask=attention_mask)
             embeds: mx.array = output.text_embeds
-            results.extend(embeds.tolist())
+            values = embeds.tolist()
+            if any(not math.isfinite(value) for row in values for value in row):
+                raise RuntimeError("Embedding model returned non-finite values")
+            results.extend(values)
             del output, embeds, input_ids, attention_mask
             mx.clear_cache()
         return results
