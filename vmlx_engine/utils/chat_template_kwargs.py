@@ -8,11 +8,12 @@ the standard API flag.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 
 RESERVED_CHAT_TEMPLATE_KWARGS = frozenset(("tokenize", "add_generation_prompt"))
+_SYSTEM_ROLES = frozenset(("system", "developer"))
 
 
 def model_type_of(model: Any) -> str:
@@ -116,6 +117,231 @@ def template_kwarg_strip_order(kwargs: Mapping[str, Any]) -> list[str]:
     keys = [k for k in kwargs if k not in RESERVED_CHAT_TEMPLATE_KWARGS]
     extras = [k for k in reversed(keys) if k not in _STRIP_LAST_CHAT_TEMPLATE_KWARGS]
     return extras + [k for k in _STRIP_LAST_CHAT_TEMPLATE_KWARGS if k in kwargs]
+
+
+def has_system_role_messages(messages: Sequence[Any]) -> bool:
+    """Return True if ``messages`` contains any ``system`` or ``developer`` message."""
+    return any(
+        isinstance(msg, Mapping)
+        and str(msg.get("role") or "").lower() in _SYSTEM_ROLES
+        for msg in messages
+    )
+
+
+def _extract_system_message_text(content: Any) -> str:
+    """Extract plain text from a system/developer message content payload."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    parts.append(text)
+            elif isinstance(item, Mapping):
+                item_type = str(item.get("type") or "").lower()
+                if item_type in ("text", "input_text", "") and isinstance(
+                    item.get("text"), str
+                ):
+                    text = item["text"].strip()
+                    if text:
+                        parts.append(text)
+        return "\n".join(parts)
+    return str(content).strip()
+
+
+def _merge_text_into_user_message(
+    message: Mapping[str, Any],
+    block: str,
+    *,
+    prepend: bool,
+) -> dict[str, Any]:
+    """Return a copy of a ``user`` message with ``block`` prepended or appended."""
+    combined = dict(message)
+    existing = combined.get("content")
+    if isinstance(existing, list):
+        parts = list(existing)
+        indices = range(len(parts)) if prepend else range(len(parts) - 1, -1, -1)
+        merged = False
+        for idx in indices:
+            item = parts[idx]
+            if isinstance(item, Mapping):
+                item_type = str(item.get("type") or "").lower()
+                if item_type in ("text", "input_text") and isinstance(
+                    item.get("text"), str
+                ):
+                    updated = dict(item)
+                    existing_text = updated["text"].strip()
+                    ordered = (
+                        (block, existing_text) if prepend else (existing_text, block)
+                    )
+                    updated["text"] = "\n\n".join(p for p in ordered if p)
+                    parts[idx] = updated
+                    merged = True
+                    break
+        if not merged:
+            text_part = {"type": "text", "text": block}
+            if prepend:
+                parts.insert(0, text_part)
+            else:
+                parts.append(text_part)
+        combined["content"] = parts
+        return combined
+
+    user_text = "" if existing is None else str(existing).strip()
+    ordered = (block, user_text) if prepend else (user_text, block)
+    combined["content"] = "\n\n".join(p for p in ordered if p)
+    return combined
+
+
+def fold_system_messages_for_template(messages: Sequence[Any]) -> list[Any]:
+    """Fold ``system``/``developer`` messages into ``user`` messages without mutating input.
+
+    Templates such as ``Mistral-7B-Instruct-v0.3`` and ``Gemma-2-it`` enforce
+    strict alternating ``user``/``assistant`` roles and raise ``TemplateError``
+    when a ``system`` or ``developer`` message is present. Folding preserves the
+    instructions while keeping multimodal content lists intact.
+    """
+    pending_system: list[str] = []
+    folded: list[Any] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            folded.append(message)
+            continue
+        role = str(message.get("role") or "").lower()
+        if role in _SYSTEM_ROLES:
+            text = _extract_system_message_text(message.get("content"))
+            if text:
+                pending_system.append(text)
+            continue
+        if pending_system and role == "user":
+            block = "\n\n".join(pending_system)
+            pending_system.clear()
+            folded.append(_merge_text_into_user_message(message, block, prepend=True))
+            continue
+        if pending_system and not folded:
+            folded.append({"role": "user", "content": "\n\n".join(pending_system)})
+            pending_system.clear()
+        folded.append(dict(message))
+
+    if pending_system:
+        block = "\n\n".join(pending_system)
+        if (
+            folded
+            and isinstance(folded[-1], Mapping)
+            and str(folded[-1].get("role") or "").lower() == "user"
+        ):
+            folded[-1] = _merge_text_into_user_message(
+                folded[-1], block, prepend=False
+            )
+        else:
+            folded.append({"role": "user", "content": block})
+    return folded
+
+
+def retry_chat_template_with_fallback(
+    renderer: Any,
+    messages: list[Any],
+    template_kwargs: Mapping[str, Any],
+    *,
+    initial_err: Exception,
+    log: Any = None,
+) -> tuple[str, list[Any], dict[str, Any]]:
+    """Retry a failed ``apply_chat_template`` call via kwarg stripping and system folding.
+
+    1. Progressively strip non-essential kwargs on the original ``messages`` so
+       templates that natively support ``system`` keep their native role when
+       only an unsupported kwarg caused the failure.
+    2. If all retries on original ``messages`` fail and ``messages`` contains
+       ``system``/``developer`` roles, fold those instructions into ``user``
+       messages and retry starting from the original kwargs (preserving
+       ``tools`` and ``enable_thinking`` when supported), then progressively
+       strip kwargs on the folded messages if needed.
+    3. If every fallback still fails, re-raise the error from the original
+       messages retry so unrelated template failures are never masked.
+    """
+    original_kwargs = dict(template_kwargs)
+    working_kwargs = dict(original_kwargs)
+    strip_order = template_kwarg_strip_order(working_kwargs)
+    last_err: Exception = initial_err
+
+    for key in strip_order:
+        del working_kwargs[key]
+        try:
+            prompt = renderer.apply_chat_template(messages, **working_kwargs)
+            if log is not None:
+                stripped = [k for k in strip_order if k not in working_kwargs]
+                log.warning(
+                    "Chat template succeeded after stripping: %s (original error: %s)",
+                    stripped,
+                    initial_err,
+                )
+            return prompt, messages, working_kwargs
+        except Exception as retry_err:
+            last_err = retry_err
+            continue
+
+    if has_system_role_messages(messages):
+        folded_messages = fold_system_messages_for_template(messages)
+        folded_kwargs = dict(original_kwargs)
+        try:
+            prompt = renderer.apply_chat_template(folded_messages, **folded_kwargs)
+            if log is not None:
+                log.warning(
+                    "Chat template rejected system/developer role; succeeded after "
+                    "folding into user message (original error: %s)",
+                    initial_err,
+                )
+            return prompt, folded_messages, folded_kwargs
+        except Exception:
+            folded_strip_order = template_kwarg_strip_order(folded_kwargs)
+            for key in folded_strip_order:
+                del folded_kwargs[key]
+                try:
+                    prompt = renderer.apply_chat_template(
+                        folded_messages, **folded_kwargs
+                    )
+                    if log is not None:
+                        stripped = [
+                            k for k in folded_strip_order if k not in folded_kwargs
+                        ]
+                        log.warning(
+                            "Chat template succeeded after folding system/developer "
+                            "role into user message and stripping: %s "
+                            "(original error: %s)",
+                            stripped,
+                            initial_err,
+                        )
+                    return prompt, folded_messages, folded_kwargs
+                except Exception:
+                    continue
+
+    raise last_err
+
+
+def render_chat_template_with_fallback(
+    renderer: Any,
+    messages: list[Any],
+    template_kwargs: Mapping[str, Any],
+    *,
+    log: Any = None,
+) -> tuple[str, list[Any], dict[str, Any]]:
+    """Render ``apply_chat_template`` with kwarg-strip and system-folding fallback."""
+    working_kwargs = dict(template_kwargs)
+    try:
+        prompt = renderer.apply_chat_template(messages, **working_kwargs)
+        return prompt, messages, working_kwargs
+    except Exception as template_err:
+        return retry_chat_template_with_fallback(
+            renderer,
+            messages,
+            working_kwargs,
+            initial_err=template_err,
+            log=log,
+        )
 
 
 def trailing_open_think_index(prompt: str) -> int:
