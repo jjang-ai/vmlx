@@ -194,6 +194,21 @@ class Attention(nn.Module):
         return lerp(value_residual.astype(x.dtype), x, blend)
 
     def attend(self, q, k, v, mask, chunk: Optional[int]) -> mx.array:
+        if mask == "swa_nax":
+            if chunk is None or q.shape[2] <= chunk:
+                from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+                nax_out = nax_attention_bdv(
+                    q, k, v, scale=self.scale, mask="causal", window=self.window
+                )
+                if nax_out is not None:
+                    return nax_out
+            # Fallback if NAX declines or chunked path is requested.
+            L_q, T_k = int(q.shape[2]), int(k.shape[2])
+            offset = T_k - L_q
+            qi = mx.arange(offset, T_k)[:, None]
+            ki = mx.arange(0, T_k)[None, :]
+            mask = (ki <= qi) & (ki >= qi - (self.window - 1))
         if chunk is None or q.shape[2] <= chunk:
             return mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         # Long rows, no cache: one query chunk at a time. A full 30k row would otherwise need an L x L map per head.
@@ -328,10 +343,37 @@ class DecoderLayer(nn.Module):
         for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
             setattr(self, n, RMSNorm(args.hidden_size, args.rms_norm_eps))
 
-    def __call__(self, x, value_residual=None, mask=None, cache=None, chunk=None):
-        a = self.self_attn(self.input_layernorm(x), value_residual, mask, cache, chunk)
-        h = x + self.post_attention_layernorm(a)
-        return h + self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(h)))
+    def __call__(self, x, value_residual=None, mask=None, cache=None, chunk=None, *, x_normed=None, next_norm=None):
+        from vmlx_engine.metal.ricursive_megakernels import ricursive_sandwich_norm
+
+        attn_in = x_normed if x_normed is not None else self.input_layernorm(x)
+        a = self.self_attn(attn_in, value_residual, mask, cache, chunk)
+        mid = ricursive_sandwich_norm(
+            x,
+            a,
+            self.post_attention_layernorm.weight,
+            self.pre_feedforward_layernorm.weight,
+            self.post_attention_layernorm.eps,
+        )
+        if mid is not None:
+            h, mlp_in = mid
+        else:
+            h = x + self.post_attention_layernorm(a)
+            mlp_in = self.pre_feedforward_layernorm(h)
+        m = self.mlp(mlp_in)
+        if next_norm is not None:
+            tail = ricursive_sandwich_norm(
+                h,
+                m,
+                self.post_feedforward_layernorm.weight,
+                next_norm.weight,
+                self.post_feedforward_layernorm.eps,
+            )
+            if tail is not None:
+                return tail
+            h_next = h + self.post_feedforward_layernorm(m)
+            return h_next, next_norm(h_next)
+        return h + self.post_feedforward_layernorm(m)
 
 
 class RicursiveModel(nn.Module):
@@ -349,9 +391,33 @@ class RicursiveModel(nn.Module):
         return scale_embedding(self.embed_tokens(inputs), self.args.embed_scale)
 
     def masks(self, h, cache):
+        import os
+
         full = create_attention_mask(h, cache[self.ga_idx]) if self.ga_idx is not None else None
-        swa = (create_attention_mask(h, cache[self.swa_idx], window_size=self.args.sliding_window)
-               if self.swa_idx is not None else None)
+        swa = None
+        if self.swa_idx is not None:
+            c_swa = cache[self.swa_idx]
+            L = int(h.shape[1])
+            W = int(self.args.sliding_window)
+            prev_len = min(int(c_swa.offset), W - 1) if c_swa is not None else 0
+            use_nax_swa = (
+                h.shape[0] == 1
+                and L > 8
+                and (prev_len + L) > W
+                and self.args.head_dim == 128
+                and h.dtype in (mx.bfloat16, mx.float16)
+                and os.environ.get("VMLX_RICURSIVE_NAX_SWA", "1").strip().lower() not in ("0", "false", "off", "no")
+            )
+            if use_nax_swa:
+                from vmlx_engine.metal.nax_attention_bdv import (
+                    available as _nax_attn_available,
+                    self_check_passed as _nax_attn_self_check,
+                )
+
+                if _nax_attn_available() and _nax_attn_self_check(128, 128):
+                    swa = "swa_nax"
+            if swa is None:
+                swa = create_attention_mask(h, c_swa, window_size=W)
         return full, swa
 
     def __call__(self, inputs, cache=None, input_embeddings=None, return_unnormed=False, gdn_sink=None):
@@ -359,11 +425,24 @@ class RicursiveModel(nn.Module):
         h = input_embeddings if input_embeddings is not None else self.embed(inputs)
         if cache is None:
             cache = [None] * len(self.layers)
+        if not self.layers:
+            return h if return_unnormed else self.norm(h)
         full, swa = self.masks(h, cache)
         residual = h if self.args.use_valres else None
-        for layer, c, kind in zip(self.layers, cache, self.args.layer_types):
-            h = layer(h, residual, full if kind == "full_attention" else swa, c)
-        return h if return_unnormed else self.norm(h)
+        h_normed = self.layers[0].input_layernorm(h)
+        n_layers = len(self.layers)
+        for i, (layer, c, kind) in enumerate(zip(self.layers, cache, self.args.layer_types)):
+            mask = full if kind == "full_attention" else swa
+            next_norm = (
+                self.layers[i + 1].input_layernorm
+                if i + 1 < n_layers
+                else (None if return_unnormed else self.norm)
+            )
+            if next_norm is not None:
+                h, h_normed = layer(h, residual, mask, c, x_normed=h_normed, next_norm=next_norm)
+            else:
+                h = layer(h, residual, mask, c, x_normed=h_normed)
+        return h if return_unnormed else h_normed
 
 
 class Model(nn.Module):

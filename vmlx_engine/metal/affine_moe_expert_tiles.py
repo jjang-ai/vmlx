@@ -205,6 +205,21 @@ METAL_FUNC float affine_gated_act(float g, float u, float lim) {
   return (g / (1.0f + metal::fast::exp(-g))) * u;
 }
 
+template <int ACT_MODE>
+METAL_FUNC float affine_unary_act(float g) {
+  if constexpr (ACT_MODE == 2) {
+    float r = metal::max(g, 0.0f);
+    return r * r;
+  } else if constexpr (ACT_MODE == 3) {
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    float inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);
+    return 0.5f * g * (1.0f + metal::precise::tanh(inner));
+  } else if constexpr (ACT_MODE == 4) {
+    return g / (1.0f + metal::fast::exp(-g));
+  }
+  return g;
+}
+
 template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int BM_, int BN_, int WM_, int WN_, int ACT_MODE = 0>
 METAL_FUNC void affine_expert_qmm_nax(
     const device T* x,
@@ -313,6 +328,10 @@ METAL_FUNC void affine_expert_qmm_nax(
       for (short f = 0; f < decltype(Gt)::kNumFrags; ++f)
         for (short e = 0; e < decltype(Gt)::kElemsPerFrag; ++e)
           Gt.val_frags[f][e] = affine_gated_act<ACT_MODE>(Gt.val_frags[f][e], Ut.val_frags[f][e], lim);
+    } else if constexpr (ACT_MODE >= 2) {
+      for (short f = 0; f < decltype(Gt)::kNumFrags; ++f)
+        for (short e = 0; e < decltype(Gt)::kElemsPerFrag; ++e)
+          Gt.val_frags[f][e] = affine_unary_act<ACT_MODE>(Gt.val_frags[f][e]);
     }
     if (sgp_sm == SM && sgp_sn == SN) Gt.store(yn + tm * N + tn, N);
     else Gt.store_slice(yn + tm * N + tn, N, short2(0, 0), short2(sgp_sn, sgp_sm));
@@ -335,6 +354,21 @@ METAL_FUNC float affine_gated_act_steel(float g, float u, float lim) {
     u = metal::clamp(u, -lim, lim);
   }
   return (g / (1.0f + metal::fast::exp(-g))) * u;
+}
+
+template <int ACT_MODE>
+METAL_FUNC float affine_unary_act_steel(float g) {
+  if constexpr (ACT_MODE == 2) {
+    float r = metal::max(g, 0.0f);
+    return r * r;
+  } else if constexpr (ACT_MODE == 3) {
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    float inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);
+    return 0.5f * g * (1.0f + metal::precise::tanh(inner));
+  } else if constexpr (ACT_MODE == 4) {
+    return g / (1.0f + metal::fast::exp(-g));
+  }
+  return g;
 }
 
 template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int ACT_MODE = 0>
@@ -422,6 +456,13 @@ METAL_FUNC void affine_expert_qmm_steel_16x32(
             lim);
       }
     }
+  } else if constexpr (ACT_MODE >= 2) {
+    for (short f = 0; f < decltype(mma_g.Ctile)::kNumFrags; ++f) {
+      for (short e = 0; e < decltype(mma_g.Ctile)::kElemsPerFrag; ++e) {
+        mma_g.Ctile.val_frags[f][e] = affine_unary_act_steel<ACT_MODE>(
+            float(mma_g.Ctile.val_frags[f][e]));
+      }
+    }
   }
   device T* yn = y + size_t(y_row) * size_t(N) + y_col;
   if (full_m && full_n) mma_g.store_result(yn, N);
@@ -472,8 +513,8 @@ def _expert_nax_kernel(
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
-    act_tag = f"a{act_mode}_" if (fused and act_mode != 0) else ""
-    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"s{bits_g}x{gs_g}"
+    act_tag = f"a{act_mode}_" if act_mode != 0 else ""
+    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}s{bits_g}x{gs_g}"
     return mx.fast.metal_kernel(
         name=f"vmlx_affine_expert_nax_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
         input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
@@ -496,8 +537,8 @@ def _expert_steel_kernel(bits_g: int, gs_g: int, bits_u: int, gs_u: int, fused: 
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
-    act_tag = f"a{act_mode}_" if (fused and act_mode != 0) else ""
-    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"s{bits_g}x{gs_g}"
+    act_tag = f"a{act_mode}_" if act_mode != 0 else ""
+    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}s{bits_g}x{gs_g}"
     return mx.fast.metal_kernel(
         name=f"vmlx_affine_expert_steel16_{tag}_{tname}",
         input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
@@ -783,31 +824,184 @@ def affine_switchglu_prefill(
     return down_out[inv].reshape(*indices.shape, hidden)
 
 
+def _detect_unary_act_mode(activation: Any) -> int | None:
+    if activation is None:
+        return None
+    name = (
+        f"{type(activation).__name__} {getattr(activation, '__name__', '')} "
+        f"{repr(activation)}"
+    ).lower()
+    if "relu2" in name:
+        return 2
+    if "gelu" in name:
+        return 3
+    if "silu" in name:
+        return 4
+    return None
+
+
+def affine_switchmlp_prefill(
+    switch_mlp: Any,
+    x: mx.array,
+    indices: mx.array,
+    scores: mx.array | None = None,
+) -> mx.array | None:
+    """Expert-aligned NAX / Metal 3 Steel prefill for affine ``SwitchMLP`` (fc1 -> act -> fc2)."""
+    if not enabled() or x.dtype not in _TNAME:
+        return None
+    rows = int(x.size) // max(1, int(x.shape[-1]))
+    if rows < _MIN_PREFILL_ROWS:
+        return None
+    fc1 = getattr(switch_mlp, "fc1", None)
+    fc2 = getattr(switch_mlp, "fc2", None)
+    if fc1 is None or fc2 is None:
+        return None
+    act_mode = _detect_unary_act_mode(getattr(switch_mlp, "activation", None))
+    if act_mode is None:
+        return None
+
+    hidden = int(x.shape[-1])
+    if not hasattr(fc1, "output_dims") or not hasattr(fc1, "weight"):
+        return None
+    inter = int(fc1.output_dims)
+    num_experts = int(fc1.weight.shape[0])
+    top_k = int(indices.shape[-1])
+    if not (
+        _check_proj(fc1, hidden, inter, x.dtype, num_experts)
+        and _check_proj(fc2, inter, hidden, x.dtype, num_experts)
+    ):
+        return None
+
+    use_nax = JK.nax_available()
+    bm = 64 if use_nax else 16
+    flat_x = mx.contiguous(x.reshape(rows, hidden))
+    flat_ids = indices.reshape(-1).astype(mx.uint32)
+    M = int(flat_ids.size)
+    order = mx.argsort(flat_ids)
+    idx_s = flat_ids[order]
+    inv = JK.invert_permutation(order)
+    xs = flat_x[order // top_k]
+
+    starts, tiles = JK.expert_tile_plan(idx_s, num_experts, bm=bm)
+    starts = _pad_offsets(starts)
+    tiles = _pad_offsets(tiles)
+    n_row_tiles = (M + bm - 1) // bm + num_experts
+    tname = _TNAME[x.dtype]
+
+    if use_nax:
+        bn_fc1 = 128 if (inter >= 128 and int(fc1.bits) >= 4) else 64
+        bn_fc2 = 128 if (hidden >= 128 and int(fc2.bits) >= 4) else 64
+        wm_1, wn_1, tg_1 = 4, 1, 128
+        wm_2, wn_2, tg_2 = 4, 1, 128
+        k1 = _expert_nax_kernel(
+            int(fc1.bits), int(fc1.group_size), int(fc1.bits), int(fc1.group_size),
+            False, tname, bn_fc1, bm, wm_1, wn_1, act_mode,
+        )
+        k2 = _expert_nax_kernel(
+            int(fc2.bits), int(fc2.group_size), int(fc2.bits), int(fc2.group_size),
+            False, tname, bn_fc2, bm, wm_2, wn_2, 0,
+        )
+    else:
+        bn_fc1 = bn_fc2 = 32
+        tg_1 = tg_2 = 64
+        k1 = _expert_steel_kernel(
+            int(fc1.bits), int(fc1.group_size), int(fc1.bits), int(fc1.group_size),
+            False, tname, act_mode,
+        )
+        k2 = _expert_steel_kernel(
+            int(fc2.bits), int(fc2.group_size), int(fc2.bits), int(fc2.group_size),
+            False, tname, 0,
+        )
+
+    meta_1 = mx.array([M, inter, hidden, num_experts], dtype=mx.int32)
+    meta_2 = mx.array([M, hidden, inter, num_experts], dtype=mx.int32)
+    lim_arr = _lim_const(0.0)
+
+    activated = k1(
+        inputs=[
+            xs,
+            fc1.weight, fc1.scales, fc1.biases,
+            fc1.weight, fc1.scales, fc1.biases,
+            starts, tiles, meta_1, lim_arr,
+        ],
+        grid=(n_row_tiles * tg_1, (inter + bn_fc1 - 1) // bn_fc1, 1),
+        threadgroup=(tg_1, 1, 1),
+        output_shapes=[(M, inter)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+    down_out = k2(
+        inputs=[
+            activated,
+            fc2.weight, fc2.scales, fc2.biases,
+            fc2.weight, fc2.scales, fc2.biases,
+            starts, tiles, meta_2, lim_arr,
+        ],
+        grid=(n_row_tiles * tg_2, (hidden + bn_fc2 - 1) // bn_fc2, 1),
+        threadgroup=(tg_2, 1, 1),
+        output_shapes=[(M, hidden)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+    mode_key = f"switchmlp_{'nax' if use_nax else 'steel'}"
+    if not _WITNESSED.get(mode_key):
+        _WITNESSED[mode_key] = True
+        logger.info(
+            "Affine expert-aligned SwitchMLP prefill active (%s): E=%d H=%d I=%d K=%d fc1=q%d/g%d fc2=q%d/g%d act=%d rows=%d",
+            mode_key, num_experts, hidden, inter, top_k,
+            fc1.bits, fc1.group_size, fc2.bits, fc2.group_size, act_mode, rows,
+        )
+
+    if scores is not None:
+        return weighted_unsort_fast(down_out, inv, scores, hidden=hidden, top_k=top_k)
+    return down_out[inv].reshape(*indices.shape, hidden)
+
+
 def install_affine_moe_prefill_fast_path() -> bool:
-    """Install NAX expert-aligned prefill acceleration on mlx_lm SwitchGLU.__call__."""
+    """Install NAX + Metal 3 Steel expert-aligned prefill acceleration on mlx_lm SwitchGLU & SwitchMLP."""
     try:
-        from mlx_lm.models.switch_layers import SwitchGLU
+        from mlx_lm.models.switch_layers import SwitchGLU, SwitchMLP
     except Exception:
         return False
-    if getattr(SwitchGLU, "_vmlx_affine_expert_prefill_installed", False):
-        return False
+    installed_any = False
 
-    prev_call = SwitchGLU.__call__
+    if not getattr(SwitchGLU, "_vmlx_affine_expert_prefill_installed", False):
+        prev_call = SwitchGLU.__call__
 
-    def _prefill_aware_call(self, x, indices):
-        if (
-            enabled()
-            and JK.nax_available()
-            and not getattr(self, "training", False)
-            and getattr(x, "ndim", 0) in (2, 3)
-            and int(x.size) // max(1, int(x.shape[-1])) >= _MIN_PREFILL_ROWS
-        ):
-            out = affine_switchglu_prefill(self, x, indices, None)
-            if out is not None:
-                return out
-        return prev_call(self, x, indices)
+        def _prefill_aware_call(self, x, indices):
+            if (
+                enabled()
+                and not getattr(self, "training", False)
+                and getattr(x, "ndim", 0) in (2, 3)
+                and int(x.size) // max(1, int(x.shape[-1])) >= _MIN_PREFILL_ROWS
+            ):
+                out = affine_switchglu_prefill(self, x, indices, None)
+                if out is not None:
+                    return out
+            return prev_call(self, x, indices)
 
-    SwitchGLU.__call__ = _prefill_aware_call
-    SwitchGLU._vmlx_affine_expert_prefill_installed = True
-    return True
+        SwitchGLU.__call__ = _prefill_aware_call
+        SwitchGLU._vmlx_affine_expert_prefill_installed = True
+        installed_any = True
+
+    if not getattr(SwitchMLP, "_vmlx_affine_expert_prefill_installed", False):
+        prev_mlp_call = SwitchMLP.__call__
+
+        def _prefill_aware_mlp_call(self, x, indices):
+            if (
+                enabled()
+                and not getattr(self, "training", False)
+                and getattr(x, "ndim", 0) in (2, 3)
+                and int(x.size) // max(1, int(x.shape[-1])) >= _MIN_PREFILL_ROWS
+            ):
+                out = affine_switchmlp_prefill(self, x, indices, None)
+                if out is not None:
+                    return out
+            return prev_mlp_call(self, x, indices)
+
+        SwitchMLP.__call__ = _prefill_aware_mlp_call
+        SwitchMLP._vmlx_affine_expert_prefill_installed = True
+        installed_any = True
+
+    return installed_any
 

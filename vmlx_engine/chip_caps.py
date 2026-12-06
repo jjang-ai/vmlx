@@ -288,10 +288,11 @@ def recommended_prefill_step_size(
         if free_ws_bytes >= (48 << 30) and n_experts >= 32:
             return 4096
         return step
-    # High-memory Max GPUs (e.g. 96-128 GB M3/M4/M5 Max) running large-expert MoEs (E >= 256,
-    # such as 512-expert Qwen4/Flash-Next): 4K chunks halve full-expert-bank DRAM streaming
+    # High-memory Max GPUs (e.g. 96-128 GB M3/M4/M5 Max) running 512-expert MoEs
+    # (such as 512-expert Qwen4/Flash-Next): 4K chunks halve full-expert-bank DRAM streaming
     # and double per-expert NAX tile utilization while needing only ~1.2 GiB transient RAM.
-    if free_ws_bytes >= (24 << 30) and n_experts >= 256:
+    # 256-expert MoEs (e.g. Qwen4-35B-A3B) peak at 2048 on Max GPUs (5,171 vs 4,117 pp/s).
+    if free_ws_bytes >= (24 << 30) and n_experts >= 512:
         return 4096
     return step
 

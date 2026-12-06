@@ -3052,7 +3052,7 @@ class BatchedEngine(BaseEngine):
                     # the warnings array from this context after our last yield
                     _drain_request_diagnostics(request_id)
                 yield GenerationOutput(
-                    text=clean_output_text(output.output_text),
+                    text=clean_output_text(output.output_text) if output.finished else output.output_text,
                     # Terminal reconciliation must parse channel markers before
                     # display cleaning, just like non-streaming generation.
                     raw_text=output.output_text,
@@ -3142,7 +3142,7 @@ class BatchedEngine(BaseEngine):
 
         async for output in self._engine.stream_outputs(request_id):
             _raise_prompt_too_long_from_output(output)
-            text = clean_output_text(output.output_text)
+            text = clean_output_text(output.output_text) if output.finished else output.output_text
 
             yield GenerationOutput(
                 text=text,

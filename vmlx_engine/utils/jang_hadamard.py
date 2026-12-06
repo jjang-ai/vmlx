@@ -364,7 +364,7 @@ class HadamardQuantizedLinear(nn.QuantizedLinear):
         from vmlx_engine.metal.nax_int8_2bit_prefill import available
 
         return (
-            3 <= rows <= 16
+            2 <= rows <= 16
             and self.bits == 2
             and self.group_size == 128
             and self.mode == "affine"
@@ -378,11 +378,9 @@ class HadamardQuantizedLinear(nn.QuantizedLinear):
         )
 
     def forward_from_swiglu(self, gate: mx.array, up: mx.array) -> mx.array | None:
-        """Fused SwiGLU(gate, up) + signs + FWHT(1024) + NAX uint2b GEMM (M>=128 INT8 prefill, M=3..16 FP16 verify)."""
+        """Fused SwiGLU(gate, up) + signs + FWHT(1024) + NAX uint2b GEMM (M>=128 INT8 prefill, M=1..16 bit-exact row-invariant verify)."""
         from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
 
-        if row_exact_scope_active():
-            return None
         activation_dtype = getattr(self, "hadamard_activation_dtype", None)
         out_dtype = activation_dtype if activation_dtype is not None else gate.dtype
         lead = gate.shape[:-1]
@@ -390,7 +388,7 @@ class HadamardQuantizedLinear(nn.QuantizedLinear):
         rows = 1
         for d in lead:
             rows *= int(d)
-        if self._nax_u2b_eligible(rows, gate.dtype):
+        if not row_exact_scope_active() and self._nax_u2b_eligible(rows, gate.dtype):
             from vmlx_engine.metal.nax_int8_2bit_prefill import (
                 fused_swiglu_fwht1024_quant_u8,
                 nax_u8_u2b_matmul,
@@ -429,31 +427,30 @@ class HadamardQuantizedLinear(nn.QuantizedLinear):
         rows = 1
         for d in lead:
             rows *= int(d)
-        if not row_exact_scope_active():
-            if self._nax_u2b_eligible(rows, x.dtype):
-                from vmlx_engine.metal.nax_int8_2bit_prefill import (
-                    fused_fwht1024_quant_u8,
-                    nax_u8_u2b_matmul,
-                )
+        if not row_exact_scope_active() and self._nax_u2b_eligible(rows, x.dtype):
+            from vmlx_engine.metal.nax_int8_2bit_prefill import (
+                fused_fwht1024_quant_u8,
+                nax_u8_u2b_matmul,
+            )
 
-                qa, sa_t, sqa_t = fused_fwht1024_quant_u8(x.reshape(rows, K), self.signs)
-                meta = self._get_nax_u2b_meta()
-                out_dtype = activation_dtype if activation_dtype is not None else x.dtype
-                out = nax_u8_u2b_matmul(qa, sa_t, sqa_t, self.weight, meta, out_dtype=out_dtype)
-                return out.reshape(*lead, meta["N"])
-            if self._nax_u2b_verify_eligible(rows, x.dtype):
-                from vmlx_engine.metal.nax_int8_2bit_prefill import (
-                    fused_fwht1024_rs16,
-                    nax_verify_u2b_matmul,
-                )
+            qa, sa_t, sqa_t = fused_fwht1024_quant_u8(x.reshape(rows, K), self.signs)
+            meta = self._get_nax_u2b_meta()
+            out_dtype = activation_dtype if activation_dtype is not None else x.dtype
+            out = nax_u8_u2b_matmul(qa, sa_t, sqa_t, self.weight, meta, out_dtype=out_dtype)
+            return out.reshape(*lead, meta["N"])
+        if self._nax_u2b_verify_eligible(rows, x.dtype):
+            from vmlx_engine.metal.nax_int8_2bit_prefill import (
+                fused_fwht1024_rs16,
+                nax_verify_u2b_matmul,
+            )
 
-                x_rot, rs = fused_fwht1024_rs16(x.reshape(rows, K), self.signs)
-                meta = self._get_nax_u2b_meta()
-                out = nax_verify_u2b_matmul(x_rot, rs, self.weight, meta)
-                out_dtype = activation_dtype if activation_dtype is not None else x.dtype
-                if out.dtype != out_dtype:
-                    out = out.astype(out_dtype)
-                return out.reshape(*lead, meta["N"])
+            x_rot, rs = fused_fwht1024_rs16(x.reshape(rows, K), self.signs)
+            meta = self._get_nax_u2b_meta()
+            out = nax_verify_u2b_matmul(x_rot, rs, self.weight, meta)
+            out_dtype = activation_dtype if activation_dtype is not None else x.dtype
+            if out.dtype != out_dtype:
+                out = out.astype(out_dtype)
+            return out.reshape(*lead, meta["N"])
         x = hadamard_activation(x, self.hadamard_block, self.signs, compute_dtype=self.hadamard_compute_dtype)
         if row_exact_scope_active():
             exact = row_exact_qmv(
@@ -540,7 +537,7 @@ class HadamardProjectionGroup(nn.Module):
         from vmlx_engine.metal.nax_int8_2bit_prefill import available
 
         return (
-            3 <= rows <= 16
+            2 <= rows <= 16
             and self.bits == 2
             and self.group_size == 128
             and self.mode == "affine"
@@ -569,31 +566,30 @@ class HadamardProjectionGroup(nn.Module):
         rows = 1
         for d in lead:
             rows *= int(d)
-        if not row_exact_scope_active():
-            if self._nax_u2b_eligible(rows, x.dtype):
-                from vmlx_engine.metal.nax_int8_2bit_prefill import (
-                    fused_fwht1024_quant_u8,
-                    nax_u8_u2b_matmul,
-                )
+        if not row_exact_scope_active() and self._nax_u2b_eligible(rows, x.dtype):
+            from vmlx_engine.metal.nax_int8_2bit_prefill import (
+                fused_fwht1024_quant_u8,
+                nax_u8_u2b_matmul,
+            )
 
-                qa, sa_t, sqa_t = fused_fwht1024_quant_u8(x.reshape(rows, K), self.signs)
-                meta = self._get_nax_u2b_meta()
-                out_dtype = self.hadamard_activation_dtype if self.hadamard_activation_dtype is not None else x.dtype
-                out = nax_u8_u2b_matmul(qa, sa_t, sqa_t, self.weight, meta, out_dtype=out_dtype)
-                return tuple(mx.split(out.reshape(*lead, self.output_dims), self.split_indices, axis=-1))
-            if self._nax_u2b_verify_eligible(rows, x.dtype):
-                from vmlx_engine.metal.nax_int8_2bit_prefill import (
-                    fused_fwht1024_rs16,
-                    nax_verify_u2b_matmul,
-                )
+            qa, sa_t, sqa_t = fused_fwht1024_quant_u8(x.reshape(rows, K), self.signs)
+            meta = self._get_nax_u2b_meta()
+            out_dtype = self.hadamard_activation_dtype if self.hadamard_activation_dtype is not None else x.dtype
+            out = nax_u8_u2b_matmul(qa, sa_t, sqa_t, self.weight, meta, out_dtype=out_dtype)
+            return tuple(mx.split(out.reshape(*lead, self.output_dims), self.split_indices, axis=-1))
+        if self._nax_u2b_verify_eligible(rows, x.dtype):
+            from vmlx_engine.metal.nax_int8_2bit_prefill import (
+                fused_fwht1024_rs16,
+                nax_verify_u2b_matmul,
+            )
 
-                x_rot, rs = fused_fwht1024_rs16(x.reshape(rows, K), self.signs)
-                meta = self._get_nax_u2b_meta()
-                out = nax_verify_u2b_matmul(x_rot, rs, self.weight, meta)
-                out_dtype = self.hadamard_activation_dtype if self.hadamard_activation_dtype is not None else x.dtype
-                if out.dtype != out_dtype:
-                    out = out.astype(out_dtype)
-                return tuple(mx.split(out.reshape(*lead, self.output_dims), self.split_indices, axis=-1))
+            x_rot, rs = fused_fwht1024_rs16(x.reshape(rows, K), self.signs)
+            meta = self._get_nax_u2b_meta()
+            out = nax_verify_u2b_matmul(x_rot, rs, self.weight, meta)
+            out_dtype = self.hadamard_activation_dtype if self.hadamard_activation_dtype is not None else x.dtype
+            if out.dtype != out_dtype:
+                out = out.astype(out_dtype)
+            return tuple(mx.split(out.reshape(*lead, self.output_dims), self.split_indices, axis=-1))
         x_rot = hadamard_activation(
             x, self.hadamard_block, self.signs, compute_dtype=self.hadamard_compute_dtype
         )

@@ -48,9 +48,12 @@ def _kernel(H: int, K: int, W: int, lower_bound: float | None, rms_eps: float):
     lb_tag = "none" if lower_bound is None else str(float(lower_bound)).replace("-", "m").replace(".", "p")
     src = f"""
     const uint h = threadgroup_position_in_grid.x;
+    const uint b = threadgroup_position_in_grid.y;
     const uint tid = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
+    const size_t c_batch = (size_t)b * {C}u;
+    const size_t st_batch = (size_t)b * {(W - 1) * C}u;
     threadgroup float qv[{K}], kv[{K}], vv[{K}], eg[{K}];
     threadgroup float red[16][3];
     threadgroup float scal[4];
@@ -62,10 +65,10 @@ def _kernel(H: int, K: int, W: int, lower_bound: float | None, rms_eps: float):
         const uint which = tid / {K}u;           // 0 q, 1 k, 2 v
         const uint i = tid % {K}u;
         const uint c = h * {K}u + i;
-        device const T* tok = which == 0u ? q_tok : (which == 1u ? k_tok : v_tok);
-        device const T* st = which == 0u ? q_state : (which == 1u ? k_state : v_state);
+        device const T* tok = (which == 0u ? q_tok : (which == 1u ? k_tok : v_tok)) + c_batch;
+        device const T* st = (which == 0u ? q_state : (which == 1u ? k_state : v_state)) + st_batch;
         device const T* wt = which == 0u ? q_w : (which == 1u ? k_w : v_w);
-        device T* nx = which == 0u ? q_next : (which == 1u ? k_next : v_next);
+        device T* nx = (which == 0u ? q_next : (which == 1u ? k_next : v_next)) + st_batch;
         float acc = 0.0f;
         for (uint tap = 0; tap < {W - 1}u; ++tap)
             acc += (float)st[(size_t)tap * {C}u + c] * (float)wt[(size_t)c * {W}u + tap];
@@ -79,19 +82,19 @@ def _kernel(H: int, K: int, W: int, lower_bound: float | None, rms_eps: float):
     }} else {{
         const uint i = tid - {3 * K}u;          // 0..127: Ling clamped-softplus decay gate
         const uint c = h * {K}u + i;
-        float f = (float)f_raw[c] + (float)dt_bias[c];
+        float f = (float)f_raw[c_batch + c] + (float)dt_bias[c];
         float sp = metal::log(1.0f + metal::exp(-metal::abs(f))) + metal::max(f, 0.0f);
         float g = -metal::exp((float)A_log[h]) * sp;
         {clamp_stmt}
         eg[i] = metal::exp(g);
-        if (i == 0u) scal[0] = 1.0f / (1.0f + metal::exp(-(float)b_raw[h]));
+        if (i == 0u) scal[0] = 1.0f / (1.0f + metal::exp(-(float)b_raw[(size_t)b * {H}u + h]));
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // sums q.q, k.k, q.k (threads 0..127, 4 simdgroups)
     if (tid < {K}u) {{
-        float a = qv[tid], b = kv[tid];
-        float s0 = simd_sum(a * a), s1 = simd_sum(b * b), s2 = simd_sum(a * b);
+        float a = qv[tid], b_k = kv[tid];
+        float s0 = simd_sum(a * a), s1 = simd_sum(b_k * b_k), s2 = simd_sum(a * b_k);
         if (lane == 0u) {{ red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; }}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -111,7 +114,7 @@ def _kernel(H: int, K: int, W: int, lower_bound: float | None, rms_eps: float):
     const float qs = scal[1], kn = scal[2], beta = scal[0];
     float Sd[32];
     float a_part = 0.0f, b_part = 0.0f;
-    const size_t sbase = (size_t)h * {K * K}u;
+    const size_t sbase = ((size_t)b * {H}u + h) * {K * K}u;
     for (uint j = 0; j < 32u; ++j) {{
         const uint kk = ks * 32u + j;
         float s = state[sbase + (size_t)kk * {K}u + vi] * eg[kk];
@@ -142,9 +145,9 @@ def _kernel(H: int, K: int, W: int, lower_bound: float | None, rms_eps: float):
         for (uint j = 0; j < {K // 32}u; ++j) s += red[j][0];
         float inv = metal::rsqrt(s / {float(K)}f + {float(rms_eps)!r}f);
         const uint c = h * {K}u + tid;
-        float gte = (float)gate_raw[c];
+        float gte = (float)gate_raw[c_batch + c];
         float y = (float)o_norm[tid] * (ov[tid] * inv) * (1.0f / (1.0f + metal::exp(-gte)));
-        gated[c] = (T)y;
+        gated[c_batch + c] = (T)y;
     }}
 """
     return mx.fast.metal_kernel(
@@ -198,15 +201,17 @@ def ling3_kda_fused_decode(
     rms_eps: float,
     enabled: bool = True,
 ):
-    """Return (gated [1,1,H*K], next_state, cq', ck', cv') or None to use stock path."""
+    """Return (gated [B,1,H*K], next_state, cq', ck', cv') or None to use stock path."""
     if not enabled or key_dim != 128 or state is None or cq is None or ck is None or cv is None:
         return None
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return None
     C = heads * key_dim
+    if q.ndim != 3 or q.shape[0] < 1 or q.shape[1] != 1 or q.shape[2] != C:
+        return None
+    B = int(q.shape[0])
     if (
-        q.shape != (1, 1, C)
-        or k.shape != q.shape
+        k.shape != q.shape
         or v.shape != q.shape
         or q.dtype != k.dtype
         or q.dtype != v.dtype
@@ -215,7 +220,7 @@ def ling3_kda_fused_decode(
     if (
         q.dtype not in (mx.bfloat16, mx.float16)
         or state.dtype != mx.float32
-        or tuple(state.shape) != (1, heads, key_dim, key_dim)
+        or tuple(state.shape) != (B, heads, key_dim, key_dim)
     ):
         return None
     if wq.ndim == 3:
@@ -224,13 +229,15 @@ def ling3_kda_fused_decode(
     if (
         tuple(wq.shape) != (C, W)
         or W < 2
-        or tuple(cq.shape) != (1, W - 1, C)
+        or tuple(cq.shape) != (B, W - 1, C)
+        or tuple(ck.shape) != (B, W - 1, C)
+        or tuple(cv.shape) != (B, W - 1, C)
         or cq.dtype != q.dtype
     ):
         return None
     if wq.dtype != q.dtype:
         wq, wk, wv = wq.astype(q.dtype), wk.astype(q.dtype), wv.astype(q.dtype)
-    if f_raw.shape != (1, 1, C) or gate_raw.shape != (1, 1, C) or b_raw.shape != (1, 1, heads):
+    if f_raw.shape != (B, 1, C) or gate_raw.shape != (B, 1, C) or b_raw.shape != (B, 1, heads):
         return None
     if (
         dt_bias.size != C
@@ -259,9 +266,9 @@ def ling3_kda_fused_decode(
             state,
         ],
         template=[("T", q.dtype)],
-        grid=(512 * heads, 1, 1),
+        grid=(512 * heads, B, 1),
         threadgroup=(512, 1, 1),
-        output_shapes=[(1, 1, C), tuple(state.shape), tuple(cq.shape), tuple(ck.shape), tuple(cv.shape)],
+        output_shapes=[(B, 1, C), tuple(state.shape), tuple(cq.shape), tuple(ck.shape), tuple(cv.shape)],
         output_dtypes=[q.dtype, mx.float32, q.dtype, q.dtype, q.dtype],
     )
     global _OBSERVED

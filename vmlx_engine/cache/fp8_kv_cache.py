@@ -141,10 +141,10 @@ class Fp8KVCache:
 
     def clone_full(self) -> "Fp8KVCache":
         cloned = Fp8KVCache(
-            step=self.step,
             k_scale=self.fixed_k_scale,
             v_scale=self.fixed_v_scale,
         )
+        cloned.step = self.step
         cloned._dtype = self._dtype
         cloned.offset = self.offset
         if self.k_u8 is not None and self.offset > 0:

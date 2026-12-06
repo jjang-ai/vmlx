@@ -675,16 +675,18 @@ class BailingMultiLatentAttention(nn.Module):
             attn_lat = None
             if B == 1 and L <= 16 and mask is None and x.dtype in (mx.bfloat16, mx.float16):
                 from vmlx_engine.metal.glm5_mla_decode_attn import (
-                    glm5_mla_decode_attn,
+                    glm5_mla_decode_attn_split,
                     mla_decode_attn_requested,
                 )
 
-                if mla_decode_attn_requested():
-                    q_cat = mx.concatenate([q_abs, q_pe.astype(q_abs.dtype)], axis=-1).astype(x.dtype)
-                    k_cat = mx.concatenate([kv_latent.astype(x.dtype), k_pe.astype(x.dtype)], axis=-1)
-                    v_cat = kv_latent.astype(x.dtype)
-                    attn_lat = glm5_mla_decode_attn(
-                        q_cat, k_cat, float(self.scaling), v_latent=v_cat, past_len=S - L
+                if mla_decode_attn_requested() and isinstance(kv_latent, mx.array) and isinstance(k_pe, mx.array):
+                    attn_lat = glm5_mla_decode_attn_split(
+                        q_abs.astype(x.dtype),
+                        q_pe.astype(x.dtype),
+                        kv_latent,
+                        k_pe,
+                        float(self.scaling),
+                        past_len=S - L,
                     )
             if attn_lat is None:
                 q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
@@ -819,8 +821,8 @@ class BailingKimiDeltaAttention(nn.Module):
         if cache is not None and hasattr(cache, "commit_speculative"):
             cache.commit_speculative()
 
-        # Fast single-dispatch Metal decode path (`B == 1, T == 1`)
-        if B == 1 and T == 1 and rec_in is not None:
+        # Fast single-dispatch Metal decode path (`B >= 1, T == 1`)
+        if B >= 1 and T == 1 and rec_in is not None:
             fused = ling3_kda_fused_decode(
                 q_raw,
                 k_raw,
@@ -970,6 +972,23 @@ class BailingKimiDeltaAttention(nn.Module):
 
             if cache is not None:
                 cache.cache = [cq_next, ck_next, cv_next, rec_next]
+
+        if 1 <= B * T <= 8192 and x.dtype in (mx.bfloat16, mx.float16):
+            from vmlx_engine.metal.gated_rmsnorm_decode import (
+                fused_gated_rmsnorm_requested,
+                sigmoid_gated_rmsnorm_small_rows,
+            )
+
+            if fused_gated_rmsnorm_requested():
+                fused_out = sigmoid_gated_rmsnorm_small_rows(
+                    o.astype(x.dtype),
+                    gate_raw.reshape(B, T, H, D).astype(x.dtype),
+                    self.o_norm.weight,
+                    eps=float(self.o_norm.eps),
+                    enabled=True,
+                )
+                if fused_out is not None:
+                    return self.o_proj(fused_out.reshape(B, T, H * D))
 
         o_normed = self.o_norm(o.astype(x.dtype))
         gate = mx.sigmoid(gate_raw.astype(mx.float32)).reshape(B, T, H, D).astype(o_normed.dtype)

@@ -796,6 +796,21 @@ def _patch_gated_delta_net(qlang: Any) -> None:
             )
         if fused_update is not None:
             out, new_ssm_state = fused_update
+        elif ssm_mask is None and seq_len > 16 and _qwen_vlm_gated_delta_kernel_enabled(self):
+            from vmlx_engine.metal.qwen4_gdn_tiled_prefill import qwen4_gated_delta_prefill
+
+            out, new_ssm_state = qwen4_gated_delta_prefill(
+                q,
+                k,
+                v,
+                a_chunk,
+                b_chunk,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                ssm_mask,
+                use_kernel=True,
+            )
         else:
             out, new_ssm_state = qlang.gated_delta_update(
                 q,

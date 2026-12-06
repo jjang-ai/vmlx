@@ -2812,7 +2812,7 @@ class SharedExpertMLP(nn.Module):
             if ane_out is not None:
                 return ane_out
         if self.gate_up_group is not None:
-            if fused_moe_epilogue_requested() and x.ndim >= 2 and 1 <= int(x.shape[-2]) <= 16:
+            if fused_moe_epilogue_requested() and x.ndim >= 2 and 1 <= int(x.shape[-2]) <= 4096:
                 activated = swiglu_split_fused(self.gate_up_group.raw(x))
                 if activated is not None:
                     return self.down_proj(activated)

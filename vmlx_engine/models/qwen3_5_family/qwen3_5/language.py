@@ -672,6 +672,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         if fused_update is not None:
             out, state = fused_update
+        elif mask is None and S > 16 and not self.training:
+            from vmlx_engine.metal.qwen4_gdn_tiled_prefill import qwen4_gated_delta_prefill
+
+            out, state = qwen4_gated_delta_prefill(
+                q,
+                k,
+                v,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                state,
+                mask,
+                use_kernel=True,
+            )
         else:
             out, state = gated_delta_update(
                 q,

@@ -408,7 +408,37 @@ class SingleBatchGenerator:
             and os.environ.get("VMLX_M3_DECODE_OVERLAP", "1").strip().lower() not in {"0", "false", "off", "no"}
             and self._m3_overlap_layout(req.cache)
         )
-        return (plain_kv or native_naive or native_glm or native_m3) and not self._needs_affine2_sync(req.cache)
+        # Extended native overlap: graph-ordered caches (Fp8KVCache, RotatingKVCache,
+        # RotatingFp8KVCache, TurboQuantKVCache, ArraysCache, MambaCache) have no host
+        # read per step and execute cleanly under 1-token async overlap (~6 ms/tok win).
+        extended_overlap = False
+        if (
+            not plain_kv
+            and not native_naive
+            and not native_glm
+            and not native_m3
+            and os.environ.get("VMLX_EXTENDED_DECODE_OVERLAP", "1").strip().lower()
+            not in {"0", "false", "off", "no"}
+        ):
+            _SAFE_OVERLAP_NAMES = frozenset(
+                {
+                    "KVCache",
+                    "RotatingKVCache",
+                    "Fp8KVCache",
+                    "RotatingFp8KVCache",
+                    "TurboQuantKVCache",
+                    "ArraysCache",
+                    "MambaCache",
+                }
+            )
+            extended_overlap = all(
+                type(layer).__name__ in _SAFE_OVERLAP_NAMES
+                and not getattr(layer, "_speculative_states", None)
+                for layer in req.cache
+            )
+        return (
+            plain_kv or native_naive or native_glm or native_m3 or extended_overlap
+        ) and not self._needs_affine2_sync(req.cache)
 
     @staticmethod
     def _m3_overlap_layout(cache) -> bool:
@@ -1265,9 +1295,18 @@ class SingleBatchGenerator:
     ) -> tuple[mx.array, Any]:
         token_context = None
         if req.logits_processors:
-            token_context = req.token_context.update_and_fetch(input_tokens)
+            from .token_logits_processors import TailTokenView
+
+            tail_view = None
             for processor in req.logits_processors:
-                logits = processor(token_context, logits)
+                if getattr(processor, "_vmlx_accepts_token_view", False):
+                    if tail_view is None:
+                        tail_view = TailTokenView(req.context_tokens, ())
+                    logits = processor(tail_view, logits)
+                else:
+                    if token_context is None:
+                        token_context = req.token_context.update_and_fetch(input_tokens)
+                    logits = processor(token_context, logits)
 
         sampler = req.sampler or self.sampler
         wants_logprobs = self._logprobs_required(req)
@@ -1481,7 +1520,11 @@ class SingleBatchGenerator:
             current_state=req.current_state,
             match_sequence=req.match_sequence,
             prompt_cache=req.cache,
-            all_tokens=list(req.context_tokens),
+            all_tokens=(
+                list(req.context_tokens)
+                if (req.finish_reason is not None or len(req.output_tokens) == 1)
+                else None
+            ),
             prompt_cache_snapshot=prompt_cache_snapshot or req.prompt_cache_snapshot,
             prefill_usage=req.prefill_usage,
             mixed_swa_boundary=req.mixed_swa_boundary,

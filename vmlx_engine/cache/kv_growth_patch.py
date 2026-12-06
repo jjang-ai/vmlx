@@ -595,7 +595,14 @@ def install_kv_runtime_speedups() -> bool:
         ok_tqflash = install_turboquant_flash_attn_hook()
     except Exception as exc:
         logger.debug("turboquant_flash_attn hook skipped: %s", exc)
-    return ok_growth or ok_qflash or ok_tqflash
+    ok_lfm = False
+    try:
+        from ..metal.lfm_short_conv_fused import install_lfm_short_conv_patch
+
+        ok_lfm = install_lfm_short_conv_patch()
+    except Exception as exc:
+        logger.debug("lfm_short_conv_fused hook skipped: %s", exc)
+    return ok_growth or ok_qflash or ok_tqflash or ok_lfm
 
 
 __all__ = [

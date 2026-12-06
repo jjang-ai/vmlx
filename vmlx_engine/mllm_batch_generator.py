@@ -5925,11 +5925,6 @@ def _lm_supports_return_logits(lm: Any) -> bool:
         sig = inspect.signature(lm.__call__)
     except (TypeError, ValueError):
         return False
-    if any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in sig.parameters.values()
-    ):
-        return True
     return "return_logits" in sig.parameters
 
 
@@ -5974,6 +5969,14 @@ def _call_lm_prefix_without_logits(
     """Run a prefix-only language-model step without projecting full logits when supported."""
     if _lm_supports_return_logits(lm):
         return lm(input_ids, **kwargs, return_logits=False)
+    if (
+        len(kwargs) == 1
+        and "cache" in kwargs
+        and os.environ.get("VMLX_DISABLE_PREFILL_SKIP_LM_HEAD") != "1"
+    ):
+        from .utils.prefill_fastpath import forward_prefill_discard_logits
+
+        return forward_prefill_discard_logits(lm, input_ids, kwargs["cache"])
     return lm(input_ids, **kwargs)
 
 
@@ -6017,6 +6020,42 @@ def _append_prefill_cache_materialization_items(
             )
             if arr is not None
         )
+        return
+    cls_name = type(cache_obj).__name__
+    if cls_name == "TurboQuantKVCache":
+        d = getattr(cache_obj, "__dict__", {})
+        for attr in (
+            "keys",
+            "values",
+            "_active_k",
+            "_active_v",
+            "_compressed_k",
+            "_compressed_v",
+            "_k_q",
+            "_v_q",
+            "_k_indices",
+            "_v_indices",
+            "_k_norms",
+            "_v_norms",
+            "_k_scales",
+            "_v_scales",
+        ):
+            val = d.get(attr)
+            if isinstance(val, mx.array):
+                items.append(val)
+            elif isinstance(val, (list, tuple)):
+                items.extend(v for v in val if isinstance(v, mx.array))
+        return
+    # Avoid invoking property getters like `.keys` on MiniMaxM3SparseCache which
+    # can clear `_lane_excl` or materialize copies; read raw backing dict first.
+    raw_d = getattr(cache_obj, "__dict__", None)
+    if isinstance(raw_d, dict) and any(k in raw_d for k in ("_keys", "_values", "_idx_keys")):
+        for attr in ("_keys", "_values", "_idx_keys"):
+            val = raw_d.get(attr)
+            if isinstance(val, mx.array):
+                items.append(val)
+            elif isinstance(val, (list, tuple)):
+                items.extend(v for v in val if isinstance(v, mx.array))
         return
     keys = getattr(cache_obj, "keys", None)
     values = getattr(cache_obj, "values", None)

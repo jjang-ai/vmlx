@@ -9522,6 +9522,19 @@ def _clean_suppressed_tool_markup_for_display(
     return visible_prefix
 
 
+_ALL_SUPPRESSED_DISPLAY_MARKERS = tuple(_TOOL_CALL_MARKERS) + tuple(_VISUAL_GROUNDING_MARKERS)
+_SUPPRESSED_QUICK_TRIGGER_RE = re.compile(r"[<\[\]`{]|call:")
+_SUPPRESSED_ANY_MARKER_RE = re.compile(
+    "|".join(re.escape(m) for m in _ALL_SUPPRESSED_DISPLAY_MARKERS)
+)
+_SUPPRESSED_JSON_TOOL_HINT_RE = re.compile(
+    r'"(?:name|function|tool_calls|arguments)"\s*:|call:[A-Za-z_]'
+)
+_SUPPRESSED_PARTIAL_LAST_CHARS = frozenset(
+    m[i] for m in _ALL_SUPPRESSED_DISPLAY_MARKERS for i in range(len(m) - 1)
+)
+
+
 def _suppressed_tool_display_delta(
     accumulated_text: str,
     streamed_display_text: str,
@@ -9538,6 +9551,43 @@ def _suppressed_tool_display_delta(
     Applying it first also keeps the tool-marker scan below from seeing
     grounding spans it has no business interpreting.
     """
+    if not accumulated_text:
+        return None
+    # Tier-1 O(1) fast path: plain prose with no markup/JSON trigger characters
+    # cannot contain any tool call, visual grounding span, or partial marker.
+    if not _SUPPRESSED_QUICK_TRIGGER_RE.search(accumulated_text):
+        if streamed_display_text:
+            if accumulated_text.startswith(streamed_display_text):
+                delta = accumulated_text[len(streamed_display_text) :]
+                return delta if delta else None
+            return None
+        return accumulated_text
+
+    # Tier-2 fast path: code/markdown containing '<', '[', '`', or '{' but no
+    # complete tool/grounding marker or JSON tool hint skips instantiating a
+    # fresh tool parser and running full-text regexes on every token.
+    if (
+        not _SUPPRESSED_ANY_MARKER_RE.search(accumulated_text)
+        and not _SUPPRESSED_JSON_TOOL_HINT_RE.search(accumulated_text)
+    ):
+        partial_len = 0
+        if accumulated_text[-1] in _SUPPRESSED_PARTIAL_LAST_CHARS:
+            for marker in _ALL_SUPPRESSED_DISPLAY_MARKERS:
+                max_prefix = min(len(marker) - 1, len(accumulated_text))
+                for n in range(max_prefix, partial_len, -1):
+                    if accumulated_text.endswith(marker[:n]):
+                        partial_len = n
+                        break
+        cleaned = accumulated_text[:-partial_len] if partial_len else accumulated_text
+        if not cleaned:
+            return None
+        if streamed_display_text and cleaned.startswith(streamed_display_text):
+            delta = cleaned[len(streamed_display_text) :]
+            return delta if delta else None
+        if streamed_display_text == cleaned or streamed_display_text:
+            return None
+        return cleaned
+
     accumulated_text = _strip_visual_grounding_markup_for_display(
         accumulated_text
     )
@@ -9555,12 +9605,13 @@ def _suppressed_tool_display_delta(
         else:
             # Avoid streaming a partial marker split across token boundaries.
             partial_len = 0
-            for marker in _TOOL_CALL_MARKERS:
-                max_prefix = min(len(marker) - 1, len(accumulated_text))
-                for n in range(max_prefix, 0, -1):
-                    if accumulated_text.endswith(marker[:n]):
-                        partial_len = max(partial_len, n)
-                        break
+            if accumulated_text and accumulated_text[-1] in _SUPPRESSED_PARTIAL_LAST_CHARS:
+                for marker in _TOOL_CALL_MARKERS:
+                    max_prefix = min(len(marker) - 1, len(accumulated_text))
+                    for n in range(max_prefix, partial_len, -1):
+                        if accumulated_text.endswith(marker[:n]):
+                            partial_len = n
+                            break
             cleaned = accumulated_text[:-partial_len] if partial_len else accumulated_text
     if markup_identified:
         # Tidy only the hole left by removed tool markup. Plain no-tools prose

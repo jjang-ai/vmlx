@@ -218,9 +218,9 @@ def mlx_active_memory_bytes() -> int | None:
 # needs more scratch for a bigger model) but capped, so residency stays close
 # to the model's own size. It ADVISES the allocator to release; it never
 # refuses work and never fails a request.
-_CACHE_LIMIT_FRACTION = 0.05
+_CACHE_LIMIT_FRACTION = 0.12
 _CACHE_LIMIT_FLOOR_BYTES = 512 * 1024 * 1024
-_CACHE_LIMIT_CEIL_BYTES = 4 * 1024 * 1024 * 1024
+_CACHE_LIMIT_CEIL_BYTES = 16 * 1024 * 1024 * 1024
 
 # Some families need more allocator scratch than the generic bound to prefill at
 # speed. DeepSeek-V4.1-Flash: a 2048-token prefill chunk's transient buffers
@@ -603,6 +603,8 @@ def apply_serving_cache_limit(
     )
     if limit is not None and floor_bytes and os.environ.get("VMLX_MLX_CACHE_LIMIT_MB") is None:
         limit = max(int(limit), int(floor_bytes))
+        if max_default is not None:
+            limit = min(int(limit), int(max_default))
     if limit is None:
         active_log.info(
             "MLX allocator cache left at the MLX default "

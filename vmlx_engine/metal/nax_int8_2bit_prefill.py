@@ -396,19 +396,21 @@ for (uint sub = 0; sub < 2; ++sub) {
 
 
 def _build_verify_u2b_src(*, ternary: bool, in_msl: str, sk: int) -> str:
+    # BM=8, BN=32 per simdgroup, tiled over grid.y = (M + 7) // 8 so M=1..16 are
+    # 100% bit-for-bit row-invariant with M=1 while halving NAX compute, registers,
+    # and spill memory vs BM=16 (measured 571-580 GB/s on M5 Max with sk=4..8).
     if ternary:
         fold = """
   const device half4* sw_g = (const device half4*)(SW_T + (size_t)g * N);
   #pragma clang loop unroll(full)
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < 2; ++r) {
     const int col = col0 + run_col[r];
-    const int row = run_row[r];
+    const int row = row0 + run_row[r];
     const half4 sw4 = (col < N) ? sw_g[col >> 2] : half4(0);
     const float rs = (row < M) ? RS[(size_t)g * 16u + row] : 0.0f;
     #pragma clang loop unroll(full)
     for (int j = 0; j < 4; ++j) {
-      const int i = r * 4 + j;
-      acc[i] = fma(float(sw4[j]), prod[i] - rs, acc[i]);
+      acc[r * 4 + j] = fma(float(sw4[j]), prod[r * 8 + j] - rs, acc[r * 4 + j]);
     }
   }
 """
@@ -417,16 +419,15 @@ def _build_verify_u2b_src(*, ternary: bool, in_msl: str, sk: int) -> str:
   const device half4* sw_g = (const device half4*)(SW_T + (size_t)g * N);
   const device half4* bw_g = (const device half4*)(BW_T + (size_t)g * N);
   #pragma clang loop unroll(full)
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < 2; ++r) {
     const int col = col0 + run_col[r];
-    const int row = run_row[r];
+    const int row = row0 + run_row[r];
     const half4 sw4 = (col < N) ? sw_g[col >> 2] : half4(0);
     const half4 bw4 = (col < N) ? bw_g[col >> 2] : half4(0);
     const float rs = (row < M) ? RS[(size_t)g * 16u + row] : 0.0f;
     #pragma clang loop unroll(full)
     for (int j = 0; j < 4; ++j) {
-      const int i = r * 4 + j;
-      acc[i] = fma(float(sw4[j]), prod[i], fma(float(bw4[j]), rs, acc[i]));
+      acc[r * 4 + j] = fma(float(sw4[j]), prod[r * 8 + j], fma(float(bw4[j]), rs, acc[r * 4 + j]));
     }
   }
 """
@@ -436,6 +437,8 @@ const int NG = K >> 7;
 const uint lane = thread_index_in_simdgroup;
 const uint slice = simdgroup_index_in_threadgroup;
 const int col0 = (int)threadgroup_position_in_grid.x * 32;
+const int row0 = (int)threadgroup_position_in_grid.y * 8;
+if (col0 >= N || row0 >= M) return;
 const int g0 = (int(slice) * NG) / {sk};
 const int g1 = ((int(slice) + 1) * NG) / {sk};
 
@@ -445,49 +448,51 @@ auto B_t = tensor<device metal::uint2b_format, dextents<int32_t, 2>, tensor_inli
     const_cast<device uchar*>(W), dextents<int32_t, 2>(K, N));
 
 constexpr auto desc = matmul2d_descriptor(
-    16, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    8, 32, 128, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 auto prod = op.get_destination_cooperative_tensor<decltype(A_t), decltype(B_t), float>();
 
-float acc[16];
+float acc[8];
 #pragma clang loop unroll(full)
-for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
 
-short run_col[4], run_row[4];
+// For BM=8, BN=32, Apple MPP cooperative_tensor has capacity 16 with valid 4-col runs
+// at indices [0..3] (cols 0..15) and [8..11] (cols 16..31); [4..7] and [12..15] are invalid.
+short run_col[2], run_row[2];
 #pragma clang loop unroll(full)
-for (int r = 0; r < 4; ++r) {{
-  auto at = prod.get_multidimensional_index(r * 4);
+for (int r = 0; r < 2; ++r) {{
+  auto at = prod.get_multidimensional_index(r * 8);
   run_col[r] = at[0];
   run_row[r] = at[1];
 }}
 
 for (int g = g0; g < g1; ++g) {{
-  auto sA = A_t.slice(g << 7, 0);
+  auto sA = A_t.slice(g << 7, row0);
   auto sB = B_t.slice(g << 7, col0);
   op.run(sA, sB, prod);
   {fold}
 }}
 
 if constexpr ({sk} > 1) {{
-  threadgroup float spill[(({sk} > 1 ? ({sk} - 1) : 1) * 16 * 32)];
+  threadgroup float spill[(({sk} > 1 ? ({sk} - 1) : 1) * 8 * 32)];
   if (slice > 0u) {{
     #pragma clang loop unroll(full)
-    for (int i = 0; i < 16; ++i) spill[((slice - 1u) * 16u + i) * 32u + lane] = acc[i];
+    for (int i = 0; i < 8; ++i) spill[((slice - 1u) * 8u + i) * 32u + lane] = acc[i];
   }}
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (slice == 0u) {{
     #pragma clang loop unroll(full)
     for (int s = 0; s < {sk} - 1; ++s) {{
       #pragma clang loop unroll(full)
-      for (int i = 0; i < 16; ++i) acc[i] += spill[(s * 16 + i) * 32 + lane];
+      for (int i = 0; i < 8; ++i) acc[i] += spill[(s * 8 + i) * 32 + lane];
     }}
   }}
 }}
 if (slice == 0u) {{
   #pragma clang loop unroll(full)
-  for (int r = 0; r < 4; ++r) {{
+  for (int r = 0; r < 2; ++r) {{
     const int col = col0 + run_col[r];
-    const int row = run_row[r];
+    const int row = row0 + run_row[r];
     if (row < M && col < N) {{
       device {in_msl}* dst = Out + (size_t)row * N + col;
       #pragma clang loop unroll(full)
@@ -506,27 +511,49 @@ threadgroup int32_t tg_off[2][{bn}];
 threadgroup float tg_sa[2][{bm}];
 threadgroup int32_t tg_sqa[2][{bm}];
 """
-        load_fold = f"""
-  const int buf = g & 1;
-  if (tid < {bn}) {{
-    int col = bn + tid;
-    tg_sw[buf][tid] = (col < N) ? float(SW_T[(size_t)g * N + col]) : 0.0f;
-    tg_off[buf][tid] = (col < N) ? int32_t(OFF_T[(size_t)g * N + col]) : 0;
+        preload0 = f"""
+if (tid < {bn}) {{
+  int col = bn + tid;
+  tg_sw[0][tid] = (col < N) ? float(SW_T[col]) : 0.0f;
+  tg_off[0][tid] = (col < N) ? int32_t(OFF_T[col]) : 0;
+}}
+if (tid < {bm}) {{
+  int row = bm + tid;
+  tg_sa[0][tid] = (row < M) ? float(SA_T[row]) : 0.0f;
+  tg_sqa[0][tid] = (row < M) ? int32_t(SQA_T[row]) : 0;
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+        loop_body = f"""
+for (int g = 0; g < NG; ++g) {{
+  const int cur = g & 1;
+  const int nxt = cur ^ 1;
+  auto sA = A_t.slice(g << 7, bm);
+  auto sB = B_t.slice(g << 7, bn);
+  op.run(sA, sB, i_acc);
+  if (g + 1 < NG) {{
+    const int g1 = g + 1;
+    if (tid < {bn}) {{
+      int col = bn + tid;
+      tg_sw[nxt][tid] = (col < N) ? float(SW_T[(size_t)g1 * N + col]) : 0.0f;
+      tg_off[nxt][tid] = (col < N) ? int32_t(OFF_T[(size_t)g1 * N + col]) : 0;
+    }}
+    if (tid < {bm}) {{
+      int row = bm + tid;
+      tg_sa[nxt][tid] = (row < M) ? float(SA_T[(size_t)g1 * M + row]) : 0.0f;
+      tg_sqa[nxt][tid] = (row < M) ? int32_t(SQA_T[(size_t)g1 * M + row]) : 0;
+    }}
   }}
-  if (tid < {bm}) {{
-    int row = bm + tid;
-    tg_sa[buf][tid] = (row < M) ? float(SA_T[(size_t)g * M + row]) : 0.0f;
-    tg_sqa[buf][tid] = (row < M) ? int32_t(SQA_T[(size_t)g * M + row]) : 0;
-  }}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < i_acc.get_capacity(); ++i) {{
     if (i_acc.is_valid_element(i)) {{
       auto coord = i_acc.get_multidimensional_index(i);
-      int32_t centered = i_acc[i] - tg_off[buf][coord[0]] - tg_sqa[buf][coord[1]];
-      f_acc[i] = fma(float(centered), tg_sa[buf][coord[1]] * tg_sw[buf][coord[0]], f_acc[i]);
+      int32_t centered = i_acc[i] - tg_off[cur][coord[0]] - tg_sqa[cur][coord[1]];
+      f_acc[i] = fma(float(centered), tg_sa[cur][coord[1]] * tg_sw[cur][coord[0]], f_acc[i]);
     }}
   }}
+  if (g + 1 < NG) threadgroup_barrier(mem_flags::mem_threadgroup);
+}}
 """
     else:
         decls = f"""
@@ -536,30 +563,54 @@ threadgroup int32_t tg_off[2][{bn}];
 threadgroup float tg_sa[2][{bm}];
 threadgroup float tg_sx[2][{bm}];
 """
-        load_fold = f"""
-  const int buf = g & 1;
-  if (tid < {bn}) {{
-    int col = bn + tid;
-    tg_sw[buf][tid] = (col < N) ? float(SW_T[(size_t)g * N + col]) : 0.0f;
-    tg_bw[buf][tid] = (col < N) ? float(BW_T[(size_t)g * N + col]) : 0.0f;
-    tg_off[buf][tid] = (col < N) ? int32_t(OFF_T[(size_t)g * N + col]) : 0;
+        preload0 = f"""
+if (tid < {bn}) {{
+  int col = bn + tid;
+  tg_sw[0][tid] = (col < N) ? float(SW_T[col]) : 0.0f;
+  tg_bw[0][tid] = (col < N) ? float(BW_T[col]) : 0.0f;
+  tg_off[0][tid] = (col < N) ? int32_t(OFF_T[col]) : 0;
+}}
+if (tid < {bm}) {{
+  int row = bm + tid;
+  float sa_v = (row < M) ? float(SA_T[row]) : 0.0f;
+  tg_sa[0][tid] = sa_v;
+  tg_sx[0][tid] = (row < M) ? (sa_v * float(SQA_T[row])) : 0.0f;
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+        loop_body = f"""
+for (int g = 0; g < NG; ++g) {{
+  const int cur = g & 1;
+  const int nxt = cur ^ 1;
+  auto sA = A_t.slice(g << 7, bm);
+  auto sB = B_t.slice(g << 7, bn);
+  op.run(sA, sB, i_acc);
+  if (g + 1 < NG) {{
+    const int g1 = g + 1;
+    if (tid < {bn}) {{
+      int col = bn + tid;
+      tg_sw[nxt][tid] = (col < N) ? float(SW_T[(size_t)g1 * N + col]) : 0.0f;
+      tg_bw[nxt][tid] = (col < N) ? float(BW_T[(size_t)g1 * N + col]) : 0.0f;
+      tg_off[nxt][tid] = (col < N) ? int32_t(OFF_T[(size_t)g1 * N + col]) : 0;
+    }}
+    if (tid < {bm}) {{
+      int row = bm + tid;
+      float sa_v = (row < M) ? float(SA_T[(size_t)g1 * M + row]) : 0.0f;
+      tg_sa[nxt][tid] = sa_v;
+      tg_sx[nxt][tid] = (row < M) ? (sa_v * float(SQA_T[(size_t)g1 * M + row])) : 0.0f;
+    }}
   }}
-  if (tid < {bm}) {{
-    int row = bm + tid;
-    float sa_v = (row < M) ? float(SA_T[(size_t)g * M + row]) : 0.0f;
-    tg_sa[buf][tid] = sa_v;
-    tg_sx[buf][tid] = (row < M) ? (sa_v * float(SQA_T[(size_t)g * M + row])) : 0.0f;
-  }}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   #pragma clang loop unroll(full)
   for (uint16_t i = 0; i < i_acc.get_capacity(); ++i) {{
     if (i_acc.is_valid_element(i)) {{
       auto coord = i_acc.get_multidimensional_index(i);
-      int32_t centered = i_acc[i] - tg_off[buf][coord[0]];
-      f_acc[i] = fma(float(centered), tg_sa[buf][coord[1]] * tg_sw[buf][coord[0]],
-                     fma(tg_bw[buf][coord[0]], tg_sx[buf][coord[1]], f_acc[i]));
+      int32_t centered = i_acc[i] - tg_off[cur][coord[0]];
+      f_acc[i] = fma(float(centered), tg_sa[cur][coord[1]] * tg_sw[cur][coord[0]],
+                     fma(tg_bw[cur][coord[0]], tg_sx[cur][coord[1]], f_acc[i]));
     }}
   }}
+  if (g + 1 < NG) threadgroup_barrier(mem_flags::mem_threadgroup);
+}}
 """
 
     return f"""
@@ -600,13 +651,8 @@ for (uint16_t i = 0; i < f_acc.get_capacity(); ++i) {{
   if (f_acc.is_valid_element(i)) f_acc[i] = 0.0f;
 }}
 
-for (int g = 0; g < NG; ++g) {{
-  const int k = g << 7;
-  auto sA = A_t.slice(k, bm);
-  auto sB = B_t.slice(k, bn);
-  op.run(sA, sB, i_acc);
-  {load_fold}
-}}
+{preload0}
+{loop_body}
 
 auto o_acc = op.get_destination_cooperative_tensor<decltype(A_t), decltype(B_t), {out_msl}>();
 #pragma clang loop unroll(full)
@@ -773,17 +819,23 @@ def nax_verify_u2b_matmul(
     w_q: mx.array,
     meta: dict,
 ) -> mx.array:
-    """Flat-cost M=2..16 NAX half/bfloat x uint2b_format -> out GEMM (row-invariant)."""
+    """Flat-cost M=1..16 BM=8 NAX half/bfloat x uint2b_format -> out GEMM (bit-exact row-invariant)."""
     M = int(x_rot.shape[0])
     N = meta["N"]
     K = meta["K"]
     ng = K // 128
     in_msl = "half" if x_rot.dtype == mx.float16 else "bfloat"
-    # Choose split-K so total simdgroups saturate all 40-80 GPU cores while keeping >= 8 groups/slice
+    # Silicon-tuned split-K: 4..8 simdgroups/TG saturates 500-580 GB/s across all shapes!
     tiles = (N + 31) // 32
-    sk = 1
-    while sk < 8 and tiles * sk < 1024 and ng // (sk * 2) >= 5:
-        sk *= 2
+    if ng >= 32 and tiles <= 512:
+        sk = 8
+    elif ng >= 16:
+        sk = 4
+    elif ng >= 8:
+        sk = 2
+    else:
+        sk = 1
+    m_tiles = (M + 7) // 8
     p = mx.array([M, N, K], dtype=mx.int32)
     tern = meta["ternary"]
     ins = (
@@ -793,7 +845,7 @@ def nax_verify_u2b_matmul(
     )
     (out,) = _verify_u2b_kernel(tern, in_msl, sk)(
         inputs=ins,
-        grid=(tiles * 32 * sk, 1, 1),
+        grid=(tiles * 32 * sk, m_tiles, 1),
         threadgroup=(32 * sk, 1, 1),
         output_shapes=[(M, N)],
         output_dtypes=[x_rot.dtype],

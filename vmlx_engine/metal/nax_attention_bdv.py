@@ -26,7 +26,7 @@ import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_HEAD_DIMS = frozenset({(192, 128), (256, 256)})
+SUPPORTED_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
 
 KEY_BLOCK = 32                 # keys per block (the kernel's BK)
 ROW_GROUPS = 4                 # simdgroups per threadgroup

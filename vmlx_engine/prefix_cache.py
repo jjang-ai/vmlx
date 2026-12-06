@@ -8774,6 +8774,74 @@ class BlockAwarePrefixCache:
             # ~90ms each on an 8k restore (vmlx#91), a single combined eval
             # lets Metal overlap the layers.
             deferred_tq_eval: list = []
+            # Batch non-TQ KV reconstruction evals in bounded waves (up to 8
+            # layers or 256 MB per flush) so Metal overlaps consecutive layers
+            # without growing peak staging memory on huge chains.
+            deferred_kv_eval: list = []
+            deferred_kv_bytes = 0
+            deferred_kv_layers = 0
+            _DEFERRED_KV_MAX_LAYERS = 8
+            _DEFERRED_KV_MAX_BYTES = 256 * 1024 * 1024
+
+            def _flush_reconstruct_eval() -> None:
+                nonlocal deferred_kv_bytes, deferred_kv_layers
+                if deferred_kv_eval:
+                    mx.eval(*deferred_kv_eval)
+                    deferred_kv_eval.clear()
+                    deferred_kv_bytes = 0
+                    deferred_kv_layers = 0
+
+            def _queue_reconstruct_eval(*arrs: Any) -> None:
+                nonlocal deferred_kv_bytes, deferred_kv_layers
+                added = False
+                for a in arrs:
+                    if a is None:
+                        continue
+                    deferred_kv_eval.append(a)
+                    deferred_kv_bytes += int(getattr(a, "nbytes", 0) or 0)
+                    added = True
+                if added:
+                    deferred_kv_layers += 1
+                    if (
+                        deferred_kv_layers >= _DEFERRED_KV_MAX_LAYERS
+                        or deferred_kv_bytes >= _DEFERRED_KV_MAX_BYTES
+                    ):
+                        _flush_reconstruct_eval()
+
+            def _concat_padded_kv(
+                slices_k: list,
+                slices_v: list,
+                seq_axis: int,
+                step: int,
+            ) -> tuple:
+                offset = sum(int(s.shape[seq_axis]) for s in slices_k)
+                pad = (
+                    (((offset + step - 1) // step) * step - offset)
+                    if (step > 0 and offset > 0 and offset % step)
+                    else 0
+                )
+                if pad > 0:
+                    pad_shape_k = list(slices_k[0].shape)
+                    pad_shape_k[seq_axis] = pad
+                    pad_shape_v = list(slices_v[0].shape)
+                    pad_shape_v[seq_axis] = pad
+                    ck_out = mx.concatenate(
+                        [*slices_k, mx.zeros(tuple(pad_shape_k), slices_k[0].dtype)],
+                        axis=seq_axis,
+                    )
+                    cv_out = mx.concatenate(
+                        [*slices_v, mx.zeros(tuple(pad_shape_v), slices_v[0].dtype)],
+                        axis=seq_axis,
+                    )
+                elif len(slices_k) == 1:
+                    # Single-block non-padded chain: force an independent buffer
+                    # so live mutations never alias block.cache_data.
+                    ck_out = slices_k[0] * 1
+                    cv_out = slices_v[0] * 1
+                else:
+                    ck_out = mx.concatenate(slices_k, axis=seq_axis)
+                    cv_out = mx.concatenate(slices_v, axis=seq_axis)
+                return ck_out, cv_out, offset
 
             # vmlx#91: pre-scan native TQ layers (and CacheList TQ sub-caches)
             # so compatible layers decode as ONE stacked cross-layer graph
@@ -8967,22 +9035,19 @@ class BlockAwarePrefixCache:
 
                     if sub_qkv_keys:
                         n_comp = len(sub_qkv_keys[0])
-                        ck = tuple(
-                            mx.concatenate([s[c] for s in sub_qkv_keys], axis=-2)
-                            for c in range(n_comp)
-                        )
-                        cv = tuple(
-                            mx.concatenate([s[c] for s in sub_qkv_vals], axis=-2)
-                            for c in range(n_comp)
-                        )
-                        # Single-block chains: mx.concatenate([x]) can return
-                        # the same object, aliasing block.cache_data with the
-                        # live cache (see the standard-KV guard below); force
-                        # fresh buffers.
                         if len(sub_qkv_keys) == 1:
-                            ck = tuple(c * 1 for c in ck)
-                            cv = tuple(c * 1 for c in cv)
-                        mx.eval(*ck, *cv)
+                            ck = tuple(sub_qkv_keys[0][c] * 1 for c in range(n_comp))
+                            cv = tuple(sub_qkv_vals[0][c] * 1 for c in range(n_comp))
+                        else:
+                            ck = tuple(
+                                mx.concatenate([s[c] for s in sub_qkv_keys], axis=-2)
+                                for c in range(n_comp)
+                            )
+                            cv = tuple(
+                                mx.concatenate([s[c] for s in sub_qkv_vals], axis=-2)
+                                for c in range(n_comp)
+                            )
+                        _queue_reconstruct_eval(*ck, *cv)
                         try:
                             from mlx_lm.models.cache import QuantizedKVCache as QKVCache
                             _, g_size, q_bits = parse_quantized_kv_meta(sub_qkv_meta)
@@ -8996,42 +9061,21 @@ class BlockAwarePrefixCache:
                     elif sub_kv_keys:
                         ndim = len(sub_kv_keys[0].shape)
                         seq_axis = 1 if ndim == 3 else 2
-                        ck = mx.concatenate(sub_kv_keys, axis=seq_axis)
-                        cv = mx.concatenate(sub_kv_vals, axis=seq_axis)
-                        # Same single-block aliasing hazard; the step-padding
-                        # re-concat below only fires when offset % step != 0,
-                        # so it cannot be relied on for a fresh buffer.
-                        if len(sub_kv_keys) == 1:
-                            ck = ck * 1
-                            cv = cv * 1
-                        mx.eval(ck, cv)
                         if ndim == 4:
                             allowed_kv = self._get_allowed_n_kv_heads()
-                            if allowed_kv and ck.shape[1] not in allowed_kv:
+                            if allowed_kv and sub_kv_keys[0].shape[1] not in allowed_kv:
                                 logger.warning(
                                     f"ZAYA CCA layer {layer_idx} KV head mismatch: "
-                                    f"got {ck.shape[1]}, expected one of "
+                                    f"got {sub_kv_keys[0].shape[1]}, expected one of "
                                     f"{sorted(allowed_kv)}"
                                 )
                                 return None
                         kv_cache = KVCache()
-                        offset = ck.shape[seq_axis]
                         step = int(getattr(kv_cache, "step", 0) or 0)
-                        if step > 0 and offset > 0 and offset % step:
-                            padded_len = ((offset + step - 1) // step) * step
-                            pad = padded_len - offset
-                            if pad > 0:
-                                pad_shape = list(ck.shape)
-                                pad_shape[seq_axis] = pad
-                                ck = mx.concatenate(
-                                    [ck, mx.zeros(tuple(pad_shape), ck.dtype)],
-                                    axis=seq_axis,
-                                )
-                                cv = mx.concatenate(
-                                    [cv, mx.zeros(tuple(pad_shape), cv.dtype)],
-                                    axis=seq_axis,
-                                )
-                                mx.eval(ck, cv)
+                        ck, cv, offset = _concat_padded_kv(
+                            sub_kv_keys, sub_kv_vals, seq_axis, step
+                        )
+                        _queue_reconstruct_eval(ck, cv)
                         kv_cache.keys = ck
                         kv_cache.values = cv
                         kv_cache.offset = offset
@@ -9101,14 +9145,17 @@ class BlockAwarePrefixCache:
                     from .cache.fp8_kv_cache import Fp8KVCache, install_fp8_sdpa_hook
 
                     install_fp8_sdpa_hook()
-                    k_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_keys], axis=2)
-                    k_sc = mx.concatenate([s[1] for s in fp8_kv_slices_keys], axis=2)
-                    v_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_values], axis=2)
-                    v_sc = mx.concatenate([s[1] for s in fp8_kv_slices_values], axis=2)
                     if len(fp8_kv_slices_keys) == 1:
-                        k_u8, k_sc = k_u8 * 1, k_sc * 1
-                        v_u8, v_sc = v_u8 * 1, v_sc * 1
-                    mx.eval(k_u8, k_sc, v_u8, v_sc)
+                        k_u8 = fp8_kv_slices_keys[0][0] * 1
+                        k_sc = fp8_kv_slices_keys[0][1] * 1
+                        v_u8 = fp8_kv_slices_values[0][0] * 1
+                        v_sc = fp8_kv_slices_values[0][1] * 1
+                    else:
+                        k_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_keys], axis=2)
+                        k_sc = mx.concatenate([s[1] for s in fp8_kv_slices_keys], axis=2)
+                        v_u8 = mx.concatenate([s[0] for s in fp8_kv_slices_values], axis=2)
+                        v_sc = mx.concatenate([s[1] for s in fp8_kv_slices_values], axis=2)
+                    _queue_reconstruct_eval(k_u8, k_sc, v_u8, v_sc)
                     cache = Fp8KVCache()
                     cache.k_u8, cache.k_scales = k_u8, k_sc
                     cache.v_u8, cache.v_scales = v_u8, v_sc
@@ -9125,7 +9172,9 @@ class BlockAwarePrefixCache:
                     cache = RotatingFp8KVCache.from_state(
                         [kt[0] * 1, kt[1] * 1, vt[0] * 1, vt[1] * 1], meta_r
                     )
-                    mx.eval(cache.k_u8, cache.k_scales, cache.v_u8, cache.v_scales)
+                    _queue_reconstruct_eval(
+                        cache.k_u8, cache.k_scales, cache.v_u8, cache.v_scales
+                    )
                     reconstructed_caches.append(cache)
                     reconstructed_indices.add(layer_idx)
                     kv_count += 1
@@ -9133,35 +9182,37 @@ class BlockAwarePrefixCache:
                 elif quantized_kv_slices_keys:
                     # QuantizedKVCache: concatenate each component of the tuple
                     # Each entry is a tuple of 3 arrays (data, scales, zeros)
-                    num_components = len(quantized_kv_slices_keys[0])
-                    concat_keys = tuple(
-                        mx.concatenate([s[i] for s in quantized_kv_slices_keys], axis=-2)
-                        for i in range(num_components)
-                    )
-                    concat_values = tuple(
-                        mx.concatenate([s[i] for s in quantized_kv_slices_values], axis=-2)
-                        for i in range(num_components)
-                    )
-                    # Materialize concatenated quantized tensors
-                    mx.eval(*concat_keys, *concat_values)
-                    # Force independent copies for single-block case (same aliasing issue)
-                    if len(quantized_kv_slices_keys) == 1:
-                        concat_keys = tuple(k * 1 for k in concat_keys)
-                        concat_values = tuple(v * 1 for v in concat_values)
-                        mx.eval(*concat_keys, *concat_values)
-
-                    # Validate head count for quantized cache too.
-                    # Uses the full allowed set (Gemma 4 mixed-head support).
-                    first_k = concat_keys[0]
-                    if len(first_k.shape) == 4:
+                    first_k_slice = quantized_kv_slices_keys[0][0]
+                    if len(first_k_slice.shape) == 4:
                         allowed_kv = self._get_allowed_n_kv_heads()
-                        if allowed_kv and first_k.shape[1] not in allowed_kv:
+                        if allowed_kv and first_k_slice.shape[1] not in allowed_kv:
                             logger.warning(
                                 f"Quantized head count mismatch in layer {layer_idx}: "
-                                f"got {first_k.shape[1]}, expected one of "
+                                f"got {first_k_slice.shape[1]}, expected one of "
                                 f"{sorted(allowed_kv)} — forcing cache miss"
                             )
                             return None
+
+                    num_components = len(quantized_kv_slices_keys[0])
+                    if len(quantized_kv_slices_keys) == 1:
+                        concat_keys = tuple(
+                            quantized_kv_slices_keys[0][i] * 1
+                            for i in range(num_components)
+                        )
+                        concat_values = tuple(
+                            quantized_kv_slices_values[0][i] * 1
+                            for i in range(num_components)
+                        )
+                    else:
+                        concat_keys = tuple(
+                            mx.concatenate([s[i] for s in quantized_kv_slices_keys], axis=-2)
+                            for i in range(num_components)
+                        )
+                        concat_values = tuple(
+                            mx.concatenate([s[i] for s in quantized_kv_slices_values], axis=-2)
+                            for i in range(num_components)
+                        )
+                    _queue_reconstruct_eval(*concat_keys, *concat_values)
 
                     try:
                         from mlx_lm.models.cache import QuantizedKVCache as QKVCache
@@ -9178,42 +9229,14 @@ class BlockAwarePrefixCache:
                         return None
 
                 elif kv_slices_keys:
-                    # Standard KVCache: concatenate slices
-                    # Detect dimensionality: 3D (heads, seq, dim) vs 4D (batch, heads, seq, dim)
+                    # Standard KVCache: validate head count first, then perform
+                    # one single step-padded concatenation with bounded batch eval.
                     ndim = len(kv_slices_keys[0].shape)
                     seq_axis = 1 if ndim == 3 else 2
-                    concat_keys = mx.concatenate(kv_slices_keys, axis=seq_axis)
-                    concat_values = mx.concatenate(kv_slices_values, axis=seq_axis)
-                    # Materialize lazy concatenation to avoid accumulating a massive
-                    # Metal command buffer that can trigger GPU timeout (SIGTERM)
-                    mx.eval(concat_keys, concat_values)
-                    # CRITICAL: Force independent copies of the reconstructed arrays.
-                    # mx.concatenate([single_array]) can return the same object,
-                    # creating aliasing between block.cache_data and the live KVCache.
-                    # During generation, the model's forward pass builds a lazy graph
-                    # referencing these arrays. On subsequent reuse of the same block,
-                    # MLX may reuse/invalidate the underlying buffer, producing garbage.
-                    # mx.contiguous() on an already-contiguous, already-evaluated array
-                    # is a no-op, so we use slice-and-eval to guarantee a fresh buffer.
-                    if len(kv_slices_keys) == 1:
-                        concat_keys = concat_keys * 1  # Force new buffer allocation
-                        concat_values = concat_values * 1
-                        mx.eval(concat_keys, concat_values)
-
-                    # Validate head count against model config.
-                    # Catches stale blocks with inflated H from BatchKVCache.merge().
-                    #
-                    # Mixed-head support: Gemma 4 and similar architectures have
-                    # DIFFERENT KV head counts per layer (sliding_attention layers
-                    # use num_key_value_heads=16; full_attention layers use
-                    # num_global_key_value_heads=4). Checking against a single
-                    # primary count falsely forces cache miss on every
-                    # global-attention layer. Use the full allowed set instead.
                     allowed_kv = self._get_allowed_n_kv_heads()
                     if allowed_kv:
-                        # 4D: (batch, heads, seq, dim), 3D: (heads, seq, dim)
                         head_axis = 1 if ndim == 4 else 0
-                        actual_h = concat_keys.shape[head_axis]
+                        actual_h = kv_slices_keys[0].shape[head_axis]
                         if actual_h not in allowed_kv:
                             logger.warning(
                                 f"Head count mismatch in layer {layer_idx}: "
@@ -9223,36 +9246,11 @@ class BlockAwarePrefixCache:
                             return None
 
                     cache = KVCache()
-                    _kv_offset = concat_keys.shape[seq_axis]
-                    # Pad to the cache's step boundary like the ZAYA and
-                    # CacheList restore branches already do: an exactly-sized
-                    # restored buffer pays one whole-buffer copy per layer on
-                    # the first post-restore append before KVCache's chunked
-                    # growth re-establishes slack.
                     _kv_step = int(getattr(KVCache, "step", 256) or 256)
-                    if _kv_step > 0 and _kv_offset > 0 and _kv_offset % _kv_step:
-                        _kv_pad = (
-                            (_kv_offset + _kv_step - 1) // _kv_step
-                        ) * _kv_step - _kv_offset
-                        _pad_shape = list(concat_keys.shape)
-                        _pad_shape[seq_axis] = _kv_pad
-                        concat_keys = mx.concatenate(
-                            [
-                                concat_keys,
-                                mx.zeros(tuple(_pad_shape), concat_keys.dtype),
-                            ],
-                            axis=seq_axis,
-                        )
-                        _pad_shape_v = list(concat_values.shape)
-                        _pad_shape_v[seq_axis] = _kv_pad
-                        concat_values = mx.concatenate(
-                            [
-                                concat_values,
-                                mx.zeros(tuple(_pad_shape_v), concat_values.dtype),
-                            ],
-                            axis=seq_axis,
-                        )
-                        mx.eval(concat_keys, concat_values)
+                    concat_keys, concat_values, _kv_offset = _concat_padded_kv(
+                        kv_slices_keys, kv_slices_values, seq_axis, _kv_step
+                    )
+                    _queue_reconstruct_eval(concat_keys, concat_values)
                     cache.keys = concat_keys
                     cache.values = concat_values
                     cache.offset = _kv_offset
@@ -9265,36 +9263,32 @@ class BlockAwarePrefixCache:
                     # idx_keys across blocks (all 4D, seq axis = 2) and rebuild a
                     # MiniMaxM3SparseCache. idx_keys MUST be restored or the
                     # Lightning-indexer block selection diverges on the next step.
-                    concat_keys = mx.concatenate(m3_slices_keys, axis=2)
-                    concat_values = mx.concatenate(m3_slices_values, axis=2)
-                    concat_idx = None
-                    if m3_has_idx and all(s is not None for s in m3_slices_idx):
-                        concat_idx = mx.concatenate(m3_slices_idx, axis=2)
-                    if concat_idx is not None:
-                        mx.eval(concat_keys, concat_values, concat_idx)
-                    else:
-                        mx.eval(concat_keys, concat_values)
-                    # Force independent buffers for the single-block case to avoid
-                    # aliasing the live cache (see the KVCache note above).
-                    if len(m3_slices_keys) == 1:
-                        concat_keys = concat_keys * 1
-                        concat_values = concat_values * 1
-                        if concat_idx is not None:
-                            concat_idx = concat_idx * 1
-                        if concat_idx is not None:
-                            mx.eval(concat_keys, concat_values, concat_idx)
-                        else:
-                            mx.eval(concat_keys, concat_values)
-
-                    # Validate the real KV head count (idx_keys is not a KV head).
                     allowed_kv = self._get_allowed_n_kv_heads()
-                    if allowed_kv and concat_keys.shape[1] not in allowed_kv:
+                    if allowed_kv and m3_slices_keys[0].shape[1] not in allowed_kv:
                         logger.warning(
                             f"M3 head count mismatch in layer {layer_idx}: "
-                            f"got {concat_keys.shape[1]}, expected one of "
+                            f"got {m3_slices_keys[0].shape[1]}, expected one of "
                             f"{sorted(allowed_kv)} — forcing cache miss"
                         )
                         return None
+
+                    if len(m3_slices_keys) == 1:
+                        concat_keys = m3_slices_keys[0] * 1
+                        concat_values = m3_slices_values[0] * 1
+                        concat_idx = (
+                            m3_slices_idx[0] * 1
+                            if (m3_has_idx and m3_slices_idx[0] is not None)
+                            else None
+                        )
+                    else:
+                        concat_keys = mx.concatenate(m3_slices_keys, axis=2)
+                        concat_values = mx.concatenate(m3_slices_values, axis=2)
+                        concat_idx = (
+                            mx.concatenate(m3_slices_idx, axis=2)
+                            if (m3_has_idx and all(s is not None for s in m3_slices_idx))
+                            else None
+                        )
+                    _queue_reconstruct_eval(concat_keys, concat_values, concat_idx)
 
                     try:
                         from vmlx_engine.models.minimax_m3.cache import (
@@ -9378,7 +9372,7 @@ class BlockAwarePrefixCache:
                     # logits than the clean L2 restore that populated it.
                     terminal_keys = _copy_mlx_tree(terminal_keys)
                     terminal_values = _copy_mlx_tree(terminal_values)
-                    mx.eval(terminal_keys, terminal_values)
+                    _queue_reconstruct_eval(terminal_keys, terminal_values)
                     if has_rotating:
                         cache = RotatingKVCache(max_size=max_size_int, keep=keep_int)
                     else:
@@ -9874,21 +9868,19 @@ class BlockAwarePrefixCache:
                         elif sub_qkv_keys:
                             # Quantized sub-cache: concatenate each component
                             n_comp = len(sub_qkv_keys[0])
-                            ck = tuple(
-                                mx.concatenate([s[c] for s in sub_qkv_keys], axis=-2)
-                                for c in range(n_comp)
-                            )
-                            cv = tuple(
-                                mx.concatenate([s[c] for s in sub_qkv_vals], axis=-2)
-                                for c in range(n_comp)
-                            )
-                            # Single-block chains: mx.concatenate([x]) can
-                            # return the same object, aliasing block.cache_data
-                            # with the live cache; force fresh buffers.
                             if len(sub_qkv_keys) == 1:
-                                ck = tuple(c * 1 for c in ck)
-                                cv = tuple(c * 1 for c in cv)
-                            mx.eval(*ck, *cv)
+                                ck = tuple(sub_qkv_keys[0][c] * 1 for c in range(n_comp))
+                                cv = tuple(sub_qkv_vals[0][c] * 1 for c in range(n_comp))
+                            else:
+                                ck = tuple(
+                                    mx.concatenate([s[c] for s in sub_qkv_keys], axis=-2)
+                                    for c in range(n_comp)
+                                )
+                                cv = tuple(
+                                    mx.concatenate([s[c] for s in sub_qkv_vals], axis=-2)
+                                    for c in range(n_comp)
+                                )
+                            _queue_reconstruct_eval(*ck, *cv)
                             try:
                                 from mlx_lm.models.cache import QuantizedKVCache as QKVCache
                                 _, g_size, q_bits = parse_quantized_kv_meta(sub_qkv_meta)
@@ -9903,44 +9895,21 @@ class BlockAwarePrefixCache:
                         elif sub_kv_keys:
                             ndim = len(sub_kv_keys[0].shape)
                             seq_axis = 1 if ndim == 3 else 2
-                            ck = mx.concatenate(sub_kv_keys, axis=seq_axis)
-                            cv = mx.concatenate(sub_kv_vals, axis=seq_axis)
-                            # Same single-block aliasing hazard; the step
-                            # padding below only fires when offset % step != 0.
-                            if len(sub_kv_keys) == 1:
-                                ck = ck * 1
-                                cv = cv * 1
-                            mx.eval(ck, cv)
-
-                            # Validate head count in sub-cache (mixed-head aware)
                             if ndim == 4:
                                 allowed_kv = self._get_cache_list_n_kv_heads(layer_idx, sub_idx)
-                                if allowed_kv and ck.shape[1] not in allowed_kv:
+                                if allowed_kv and sub_kv_keys[0].shape[1] not in allowed_kv:
                                     logger.warning(
                                         f"CacheList sub {sub_idx} head mismatch: "
-                                        f"got {ck.shape[1]}, expected one of "
+                                        f"got {sub_kv_keys[0].shape[1]}, expected one of "
                                         f"{sorted(allowed_kv)}"
                                     )
                                     return None
-
                             sc = KVCache()
-                            offset = ck.shape[seq_axis]
                             step = int(getattr(sc, "step", 0) or 0)
-                            if step > 0 and offset > 0 and offset % step:
-                                padded_len = ((offset + step - 1) // step) * step
-                                pad = padded_len - offset
-                                if pad > 0:
-                                    pad_shape = list(ck.shape)
-                                    pad_shape[seq_axis] = pad
-                                    k_pad = mx.zeros(tuple(pad_shape), ck.dtype)
-                                    # Indexer caches can have zero-width values;
-                                    # attention K and V widths can also differ.
-                                    value_pad_shape = list(cv.shape)
-                                    value_pad_shape[seq_axis] = pad
-                                    v_pad = mx.zeros(tuple(value_pad_shape), cv.dtype)
-                                    ck = mx.concatenate([ck, k_pad], axis=seq_axis)
-                                    cv = mx.concatenate([cv, v_pad], axis=seq_axis)
-                                    mx.eval(ck, cv)
+                            ck, cv, offset = _concat_padded_kv(
+                                sub_kv_keys, sub_kv_vals, seq_axis, step
+                            )
+                            _queue_reconstruct_eval(ck, cv)
                             sc.keys = ck
                             sc.values = cv
                             sc.offset = offset
@@ -10017,6 +9986,7 @@ class BlockAwarePrefixCache:
                 f"{block_table.num_tokens} tokens from {len(block_table.block_ids)} blocks"
             )
 
+            _flush_reconstruct_eval()
             if deferred_tq_eval:
                 mx.eval(*deferred_tq_eval)
 

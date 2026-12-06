@@ -1049,25 +1049,27 @@ class FileBackedQuantizedNGramTable:
         unique_rows, inverse = np.unique(flat_rows, return_inverse=True)
         shard_ids = unique_rows // self.per
         local_rows = unique_rows % self.per
-        selections = [
-            (int(shard_id), np.flatnonzero(shard_ids == shard_id))
-            for shard_id in np.unique(shard_ids)
-        ]
-        groups = {}
-        for shard_id, selected in selections:
-            signature = self.shards[shard_id].layout_signature
-            groups.setdefault(signature, []).append((shard_id, selected))
+        n_uniq = int(unique_rows.size)
+        # unique_rows is strictly ascending so shard_ids is monotonically non-decreasing:
+        # locate each shard's contiguous [lo:hi) slice in one vectorized pass instead of
+        # scanning shard_ids once per shard.
+        if n_uniq == 0:
+            shard_ranges: list[tuple[int, int, int]] = []
+        elif n_uniq == 1:
+            shard_ranges = [(int(shard_ids[0]), 0, 1)]
+        else:
+            change = np.flatnonzero(shard_ids[1:] != shard_ids[:-1]) + 1
+            starts = np.empty(change.size + 1, dtype=np.intp)
+            starts[0] = 0
+            starts[1:] = change
+            ends = np.empty(change.size + 1, dtype=np.intp)
+            ends[:-1] = change
+            ends[-1] = n_uniq
+            shard_ranges = [
+                (int(shard_ids[int(lo)]), int(lo), int(hi))
+                for lo, hi in zip(starts.tolist(), ends.tolist())
+            ]
 
-        pool = getattr(self, "_read_pool", None)
-        # Parallel C NumPy mmap vs cold-decode pread:
-        # For large prefill gathers (> 128 unique rows, e.g. 32K-65K rows across 128
-        # shards), Python-loop rows_pread issues 100K+ individual os.pread syscalls
-        # under the GIL (~2,230 ms EVEN ON WARM PAGE CACHE vs 3.04 ms for parallel
-        # C NumPy mmap — a 733x slowdown!). Pure C NumPy mmap fancy-indexing releases
-        # the GIL and faults cold NVMe pages concurrently across 16 workers in C
-        # (and copies warm RAM pages in ~3 ms across 4 workers). Reserve rows_pread
-        # strictly for explicit use_pread/force_parallel or small cold decode bursts
-        # (<= 128 unique rows).
         force_parallel = os.environ.get("VMLX_QWEN4_PLE_PARALLEL_FORCE", "0").strip().lower() in {
             "1", "true", "yes", "on"
         }
@@ -1077,22 +1079,73 @@ class FileBackedQuantizedNGramTable:
             and not warm_meta.get("running", False)
             and int(warm_meta.get("bytes", 0) or 0) > 0
         )
+
+        # Ultra-fast direct RAM gather when the table is warm in OS page cache and
+        # unique_rows is small (S=1..64 decode / DFlash2 / MTP verify): skips
+        # ThreadPoolExecutor dispatch, 345 madvise syscalls, 345 per-shard numpy
+        # allocations, and np.concatenate (~2.62 ms -> ~0.08 ms at S=16).
+        if (
+            warm_done
+            and not force_parallel
+            and not use_pread
+            and 0 < n_uniq <= 1024
+        ):
+            first_shard = self.shards[shard_ranges[0][0]]
+            first_sig = first_shard.layout_signature
+            if (
+                hasattr(first_shard, "weight")
+                and hasattr(first_shard.weight, "mm")
+                and all(self.shards[sid].layout_signature == first_sig for sid, _, _ in shard_ranges)
+            ):
+                w_out = np.empty((n_uniq, *first_shard.weight.shape[1:]), dtype=first_shard.weight.mm.dtype)
+                s_out = np.empty((n_uniq, *first_shard.scales.shape[1:]), dtype=first_shard.scales.mm.dtype)
+                b_out = np.empty((n_uniq, *first_shard.biases.shape[1:]), dtype=first_shard.biases.mm.dtype)
+                shards = self.shards
+                for sid, lo, hi in shard_ranges:
+                    sh = shards[sid]
+                    if hi - lo == 1:
+                        idx = int(local_rows[lo])
+                        w_out[lo] = sh.weight.mm[idx]
+                        s_out[lo] = sh.scales.mm[idx]
+                        b_out[lo] = sh.biases.mm[idx]
+                    else:
+                        loc = local_rows[lo:hi]
+                        w_out[lo:hi] = sh.weight.mm[loc]
+                        s_out[lo:hi] = sh.scales.mm[loc]
+                        b_out[lo:hi] = sh.biases.mm[loc]
+                if profile is not None:
+                    profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
+                        time.perf_counter() - started
+                    ) * 1000.0
+                selected_all = np.arange(n_uniq, dtype=np.intp)
+                return inverse, n_uniq, len(shard_ranges), [(first_shard, selected_all, (w_out, s_out, b_out))]
+
+        selections = [
+            (sid, np.arange(lo, hi, dtype=np.intp))
+            for sid, lo, hi in shard_ranges
+        ]
+        groups = {}
+        for shard_id, selected in selections:
+            signature = self.shards[shard_id].layout_signature
+            groups.setdefault(signature, []).append((shard_id, selected))
+
+        pool = getattr(self, "_read_pool", None)
         cold_budget = int(getattr(self, "_ple_cold_pread_budget", 0))
         small_cold_pread = (
-            unique_rows.size <= 128
+            n_uniq <= 128
             and (cold_budget > 0 and not warm_done)
         )
         want_pread = bool(force_parallel or use_pread or small_cold_pread)
         use_pool = (
             pool is not None
             and len(selections) > 1
-            and unique_rows.size <= _PARALLEL_READ_MAX_ROWS
+            and n_uniq <= _PARALLEL_READ_MAX_ROWS
         )
         if small_cold_pread and cold_budget > 0:
             self._ple_cold_pread_budget = cold_budget - 1
         advisor = getattr(self, "_read_advisor", None)
-        if (advisor is not None and not want_pread
-                and unique_rows.size <= _READ_ADVICE_MAX_ROWS):
+        if (advisor is not None and not want_pread and not warm_done
+                and n_uniq <= _READ_ADVICE_MAX_ROWS):
             report = advisor.advise(
                 (reader, local_rows[selected])
                 for shard_id, selected in selections
@@ -1119,7 +1172,7 @@ class FileBackedQuantizedNGramTable:
                 )
         t_io0 = time.perf_counter()
         if use_pool:
-            if unique_rows.size > 128:
+            if n_uniq > 128:
                 # Prefill: 4 workers on warm RAM (zero contention, ~3 ms) or 16
                 # workers on cold SSD (concurrent C-level mmap page faults).
                 workers = 4 if warm_done else _PARALLEL_READ_MAX_WORKERS
@@ -1162,7 +1215,7 @@ class FileBackedQuantizedNGramTable:
                 for i in range(3)
             )
             assembled.append((shard, selected, hosts))
-        return inverse, unique_rows.size, len(selections), assembled
+        return inverse, n_uniq, len(selections), assembled
 
     def _materialize_host_assembled(self, row_count, prepared, profile):
         """Only the caller uploads, dequantizes and restores original row order."""

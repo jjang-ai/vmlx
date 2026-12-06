@@ -128,6 +128,29 @@ export class ApiGateway extends EventEmitter {
     this.emit("singleModelModeChanged", enabled);
   }
 
+  private parsedJsonBodyCache = new WeakMap<Buffer, Record<string, any> | null>();
+
+  private parseJsonBodyCached(body: Buffer): Record<string, any> | undefined {
+    if (this.parsedJsonBodyCache.has(body)) {
+      return this.parsedJsonBodyCache.get(body) ?? undefined;
+    }
+    if (body.length === 0) {
+      this.parsedJsonBodyCache.set(body, null);
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(body.toString("utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        this.parsedJsonBodyCache.set(body, parsed as Record<string, any>);
+        return parsed as Record<string, any>;
+      }
+    } catch (_) {
+      // Non-JSON payload.
+    }
+    this.parsedJsonBodyCache.set(body, null);
+    return undefined;
+  }
+
   private effectiveGatewayProxyTimeoutMs(
     session: ResolvedSession,
     body?: Buffer | Record<string, any>,
@@ -146,10 +169,9 @@ export class ApiGateway extends EventEmitter {
 
     let requestTimeout: number | undefined;
     try {
-      const parsed =
-        Buffer.isBuffer(body)
-          ? JSON.parse(body.toString("utf8") || "{}")
-          : body;
+      const parsed = Buffer.isBuffer(body)
+        ? this.parseJsonBodyCached(body)
+        : body;
       requestTimeout = parsePositiveTimeoutSeconds(
         parsed?.timeout ?? parsed?.options?.timeout,
       );
@@ -628,11 +650,7 @@ export class ApiGateway extends EventEmitter {
   }
 
   private proxyRequestStreams(body: Buffer): boolean {
-    try {
-      return JSON.parse(body.toString("utf8") || "{}").stream === true;
-    } catch (_) {
-      return false;
-    }
+    return this.parseJsonBodyCached(body)?.stream === true;
   }
 
   private emitProxyStreamFailure(
@@ -1359,13 +1377,7 @@ export class ApiGateway extends EventEmitter {
     if (!bodyOrParsed) return undefined;
     if (Buffer.isBuffer(bodyOrParsed)) {
       if (bodyOrParsed.length === 0) return undefined;
-      const text = bodyOrParsed.toString("utf8");
-      if (!text.includes("cache_intent")) return undefined;
-      try {
-        return normalize(JSON.parse(text)?.cache_intent);
-      } catch {
-        return undefined;
-      }
+      return normalize(this.parseJsonBodyCached(bodyOrParsed)?.cache_intent);
     }
     return normalize(bodyOrParsed.cache_intent);
   }

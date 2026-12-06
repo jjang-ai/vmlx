@@ -648,6 +648,204 @@ def gemma4_sdpa_decode_d512(
 
 
 # --------------------------------------------------------------------------- #
+# 4b. Dense Gemma-4 Fused Mid-Norm & Post-FFN Residual+Norm+Scalar Kernels
+#     (unlocks 31B / 12B / E4B / E2B dense Gemma-4 — saves 6 launches/layer!)
+# --------------------------------------------------------------------------- #
+_DENSE_MID_NORM_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint D = params[0];
+  const float eps = fparams[0];
+
+  const size_t base = (size_t)row * D;
+  const device T* a_row = attn_out + base;
+  const device T* r_row = residual + base;
+
+  float sum_a = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float v = float(a_row[i]);
+    sum_a += v * v;
+  }
+  sum_a = simd_sum(sum_a);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sg] = sum_a;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_a = (tid < 8u) ? sh[tid] : 0.0f;
+  total_a = simd_sum(total_a);
+  if (tid == 0u) sh[0] = metal::rsqrt(total_a / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_a = sh[0];
+
+  device T* h_dst = h_out + base;
+  float sum_h = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float normed_a = float(a_row[i]) * inv_a * float(w_post_attn[i]);
+    T hv = T(float(r_row[i]) + float(T(normed_a)));
+    h_dst[i] = hv;
+    float hf = float(hv);
+    sum_h += hf * hf;
+  }
+  sum_h = simd_sum(sum_h);
+  if (lane == 0u) sh[sg] = sum_h;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_h = (tid < 8u) ? sh[tid] : 0.0f;
+  total_h = simd_sum(total_h);
+  if (tid == 0u) sh[0] = metal::rsqrt(total_h / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_h = sh[0];
+
+  device T* ffn_dst = ffn_in + base;
+  for (uint i = tid; i < D; i += 256u) {
+    float hf = float(h_dst[i]) * inv_h;
+    ffn_dst[i] = T(hf * float(w_pre_ffn[i]));
+  }
+"""
+
+_DENSE_POST_FFN_SRC = r"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint D = params[0];
+  const float eps = fparams[0];
+
+  const size_t base = (size_t)row * D;
+  const device T* f_row = ffn_out + base;
+  const device T* r_row = residual + base;
+
+  float sum_f = 0.0f;
+  for (uint i = tid; i < D; i += 256u) {
+    float v = float(f_row[i]);
+    sum_f += v * v;
+  }
+  sum_f = simd_sum(sum_f);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sg] = sum_f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_f = (tid < 8u) ? sh[tid] : 0.0f;
+  total_f = simd_sum(total_f);
+  if (tid == 0u) sh[0] = metal::rsqrt(total_f / float(D) + eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_f = sh[0];
+  const float lscale = float(layer_scalar[0]);
+
+  device T* dst = out + base;
+  for (uint i = tid; i < D; i += 256u) {
+    float nf = float(f_row[i]) * inv_f * float(w_post_ffn[i]);
+    T added = T(float(r_row[i]) + float(T(nf)));
+    dst[i] = T(float(added) * lscale);
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _dense_mid_norm_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_dense_mid_norm_v1",
+        input_names=["attn_out", "residual", "w_post_attn", "w_pre_ffn", "params", "fparams"],
+        output_names=["h_out", "ffn_in"],
+        source=_DENSE_MID_NORM_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _dense_post_ffn_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="vmlx_gemma4_dense_post_ffn_v1",
+        input_names=["ffn_out", "residual", "w_post_ffn", "layer_scalar", "params", "fparams"],
+        output_names=["out"],
+        source=_DENSE_POST_FFN_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def gemma4_dense_mid_norm(
+    attn_out: mx.array,
+    residual: mx.array,
+    w_post_attn: mx.array,
+    w_pre_ffn: mx.array,
+    eps: float,
+) -> tuple[mx.array, mx.array] | None:
+    if (
+        not gemma4_megakernels_enabled()
+        or attn_out.dtype not in (mx.bfloat16, mx.float16)
+        or attn_out.shape != residual.shape
+        or attn_out.dtype != residual.dtype
+        or attn_out.ndim < 2
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kern = _dense_mid_norm_kernel()
+    if kern is None:
+        return None
+    D = int(attn_out.shape[-1])
+    rows = int(attn_out.size // D)
+    dtype = attn_out.dtype
+    w1 = w_post_attn if w_post_attn.dtype == dtype else w_post_attn.astype(dtype)
+    w2 = w_pre_ffn if w_pre_ffn.dtype == dtype else w_pre_ffn.astype(dtype)
+    h_out, ffn_in = kern(
+        inputs=[
+            attn_out, residual, w1, w2,
+            mx.array([D], dtype=mx.uint32),
+            mx.array([float(eps)], dtype=mx.float32),
+        ],
+        template=[("T", dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[attn_out.shape, attn_out.shape],
+        output_dtypes=[dtype, dtype],
+    )
+    return h_out, ffn_in
+
+
+def gemma4_dense_post_ffn(
+    ffn_out: mx.array,
+    residual: mx.array,
+    w_post_ffn: mx.array,
+    layer_scalar: mx.array | None,
+    eps: float,
+) -> mx.array | None:
+    if (
+        not gemma4_megakernels_enabled()
+        or ffn_out.dtype not in (mx.bfloat16, mx.float16)
+        or ffn_out.shape != residual.shape
+        or ffn_out.dtype != residual.dtype
+        or ffn_out.ndim < 2
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    kern = _dense_post_ffn_kernel()
+    if kern is None:
+        return None
+    D = int(ffn_out.shape[-1])
+    rows = int(ffn_out.size // D)
+    dtype = ffn_out.dtype
+    scalar = layer_scalar if layer_scalar is not None else mx.ones((1,), dtype=dtype)
+    scalar = (scalar if scalar.dtype == dtype else scalar.astype(dtype)).reshape(1)
+    wf = w_post_ffn if w_post_ffn.dtype == dtype else w_post_ffn.astype(dtype)
+    (out,) = kern(
+        inputs=[
+            ffn_out, residual, wf, scalar,
+            mx.array([D], dtype=mx.uint32),
+            mx.array([float(eps)], dtype=mx.float32),
+        ],
+        template=[("T", dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[ffn_out.shape],
+        output_dtypes=[dtype],
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # 5. Model-level installer: fuses DecoderLayer mid-norms, Router top-K,
 #    post-MoE epilogue, dense MLP gate/up, and Attention QKV projections!
 # --------------------------------------------------------------------------- #
@@ -658,7 +856,7 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
     ``mlx_lm.models.gemma4_text``, and vendored ``_gemma4_text_upstream``
     without any model-name regex (structural attribute inspection only).
     """
-    counts = {"layers_fused": 0, "mlp_gate_up": 0, "attn_qkv": 0, "attn_swa_nax": 0}
+    counts = {"layers_fused": 0, "mlp_gate_up": 0, "attn_qkv": 0, "attn_swa_nax": 0, "attn_d512_dec": 0}
     if not gemma4_megakernels_enabled() or not mx.metal.is_available():
         return counts
 
@@ -738,92 +936,173 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
                 except Exception:
                     pass
 
-        # 1b) Route D=256 sliding-window prefill to NAX split-head window kernel (5.05x faster)
+        # 1b) Fuse Attention QKV projections (or QK when use_k_eq_v=True) into one
+        #     QuantizedProjectionGroup AND accelerate SWA D=256 prefill (NAX) + global D=512 decode (K==V Split-K)!
         attn = layer.self_attn
         if (
-            not getattr(attn, "_vmlx_gemma4_swa_nax", False)
-            and getattr(attn, "head_dim", 0) == 256
-            and getattr(attn, "is_sliding", False)
-            and int(getattr(getattr(attn, "config", None), "sliding_window", 0) or 0) > 0
+            not getattr(attn, "_vmlx_gemma4_attn_patched", False)
             and hasattr(attn, "q_proj")
             and hasattr(attn, "k_proj")
             and hasattr(attn, "o_proj")
+            and hasattr(attn, "q_norm")
+            and hasattr(attn, "k_norm")
+            and hasattr(attn, "v_norm")
+            and hasattr(attn, "rope")
         ):
-            orig_attn_cls = type(attn)
+            use_k_eq_v = bool(getattr(attn, "use_k_eq_v", False))
+            has_v = hasattr(attn, "v_proj") and getattr(attn, "v_proj", None) is not None
+            qkv_projs = (attn.q_proj, attn.k_proj) if use_k_eq_v else (
+                (attn.q_proj, attn.k_proj, attn.v_proj) if has_v else None
+            )
+            if qkv_projs is not None and quantized_projection_group_reason(qkv_projs) is None:
+                try:
+                    qkv_grp = QuantizedProjectionGroup(qkv_projs)
+                    to_eval.extend(
+                        t for t in (qkv_grp.weight, qkv_grp.scales, qkv_grp.biases) if t is not None
+                    )
+                    attn._vmlx_qkv_group = qkv_grp
+                    attn._vmlx_qkv_is_qk_only = use_k_eq_v
+                    attn.q_proj = None
+                    attn.k_proj = None
+                    if not use_k_eq_v:
+                        attn.v_proj = None
+                    counts["attn_qkv"] += 1
+                except Exception:
+                    pass
 
-            def _swa_nax_attn_call(
-                self_a,
-                x: mx.array,
-                mask=None,
-                cache=None,
-                shared_kv=None,
-                offset=None,
-                _orig=orig_attn_cls,
-            ):
-                B, L, _ = x.shape
-                if (
-                    L < 32
-                    or self_a.training
-                    or not gemma4_megakernels_enabled()
-                    or hasattr(cache, "bits")
-                    or "quant" in type(cache).__name__.lower()
+            is_swa_256 = (
+                getattr(attn, "head_dim", 0) == 256
+                and getattr(attn, "is_sliding", False)
+                and int(getattr(getattr(attn, "config", None), "sliding_window", 0) or 0) > 0
+            )
+            is_global_512 = (
+                getattr(attn, "head_dim", 0) == 512
+                and not getattr(attn, "is_sliding", False)
+            )
+            if is_swa_256 or is_global_512 or getattr(attn, "_vmlx_qkv_group", None) is not None:
+                orig_attn_cls = type(attn)
+
+                def _fast_gemma4_attn_call(
+                    self_a,
+                    x: mx.array,
+                    mask=None,
+                    cache=None,
+                    shared_kv=None,
+                    offset=None,
+                    _orig=orig_attn_cls,
                 ):
-                    return _orig.__call__(
-                        self_a, x, mask=mask, cache=cache, shared_kv=shared_kv, offset=offset
-                    )
-                from .nax_attention_bdv import nax_attention_bdv
-
-                queries = self_a.q_proj(x).reshape(B, L, self_a.n_heads, self_a.head_dim)
-                queries = self_a.q_norm(queries)
-                if shared_kv is not None:
-                    keys, values = shared_kv
-                else:
-                    keys = self_a.k_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
-                    if self_a.use_k_eq_v:
-                        values = keys
+                    qkv_g = getattr(self_a, "_vmlx_qkv_group", None)
+                    if (
+                        self_a.training
+                        or not gemma4_megakernels_enabled()
+                    ):
+                        if qkv_g is None:
+                            return _orig.__call__(
+                                self_a, x, mask=mask, cache=cache, shared_kv=shared_kv, offset=offset
+                            )
+                    B, L, _ = x.shape
+                    if shared_kv is not None:
+                        if qkv_g is not None:
+                            qkv_outs = qkv_g(x)
+                            queries = qkv_outs[0].reshape(B, L, self_a.n_heads, self_a.head_dim)
+                        else:
+                            queries = self_a.q_proj(x).reshape(B, L, self_a.n_heads, self_a.head_dim)
+                        queries = self_a.q_norm(queries)
+                        keys, values = shared_kv
                     else:
-                        values = self_a.v_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
-                    offset = mx.array(cache.offset) if cache is not None else 0
-                    keys = self_a.k_norm(keys).transpose(0, 2, 1, 3)
-                    keys = self_a.rope(keys, offset=offset)
-                    values = self_a.v_norm(values).transpose(0, 2, 1, 3)
-                    if cache is not None:
-                        keys, values = cache.update_and_fetch(keys, values)
-                queries = self_a.rope(queries.transpose(0, 2, 1, 3), offset=offset)
-                # Standard text SWA mask from _make_masks is "causal" or 2D (L, T);
-                # preserve any higher-rank bidirectional vision mask explicitly.
-                win = int(self_a.config.sliding_window)
-                use_win = (mask is None) or isinstance(mask, str) or (
-                    isinstance(mask, mx.array) and mask.ndim <= 2
-                )
-                output = nax_attention_bdv(
-                    queries,
-                    keys,
-                    values,
-                    scale=self_a.scale,
-                    mask="causal" if use_win else mask,
-                    window=win if use_win else 0,
-                )
-                if output is None:
-                    from mlx_vlm.models.base import scaled_dot_product_attention as _vlm_sdpa
+                        if qkv_g is not None:
+                            qkv_outs = qkv_g(x)
+                            queries = qkv_outs[0].reshape(B, L, self_a.n_heads, self_a.head_dim)
+                            keys = qkv_outs[1].reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                            values = (
+                                keys
+                                if getattr(self_a, "_vmlx_qkv_is_qk_only", False)
+                                else qkv_outs[2].reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                            )
+                        else:
+                            queries = self_a.q_proj(x).reshape(B, L, self_a.n_heads, self_a.head_dim)
+                            keys = self_a.k_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                            values = (
+                                keys
+                                if getattr(self_a, "use_k_eq_v", False)
+                                else self_a.v_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                            )
+                        queries = self_a.q_norm(queries)
+                        offset = mx.array(cache.offset) if cache is not None else 0
+                        keys = self_a.k_norm(keys).transpose(0, 2, 1, 3)
+                        keys = self_a.rope(keys, offset=offset)
+                        values = self_a.v_norm(values).transpose(0, 2, 1, 3)
+                        if cache is not None:
+                            keys, values = cache.update_and_fetch(keys, values)
 
-                    output = _vlm_sdpa(
-                        queries, keys, values, cache=cache, scale=self_a.scale, mask=mask
+                    queries = self_a.rope(queries.transpose(0, 2, 1, 3), offset=offset)
+                    is_quant_cache = (
+                        cache is not None
+                        and (
+                            hasattr(cache, "bits")
+                            or getattr(cache, "is_fp8_kv", False)
+                            or "quant" in type(cache).__name__.lower()
+                        )
                     )
-                output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-                return self_a.o_proj(output), (keys, values), offset
+                    output = None
+                    if (
+                        not is_quant_cache
+                        and getattr(self_a, "is_sliding", False)
+                        and self_a.head_dim == 256
+                        and L >= 32
+                    ):
+                        from .nax_attention_bdv import nax_attention_bdv
 
-            attn_cls = getattr(orig_attn_cls, "_vmlx_gemma4_swa_nax_cls", None)
-            if attn_cls is None:
-                attn_cls = type(
-                    f"_VmlxSwaNax{orig_attn_cls.__name__}",
-                    (orig_attn_cls,),
-                    {"__call__": _swa_nax_attn_call},
-                )
-                orig_attn_cls._vmlx_gemma4_swa_nax_cls = attn_cls
-            attn.__class__ = attn_cls
-            attn._vmlx_gemma4_swa_nax = True
-            counts["attn_swa_nax"] += 1
+                        win = int(self_a.config.sliding_window)
+                        use_win = (mask is None) or isinstance(mask, str) or (
+                            isinstance(mask, mx.array) and mask.ndim <= 2
+                        )
+                        output = nax_attention_bdv(
+                            queries,
+                            keys,
+                            values,
+                            scale=self_a.scale,
+                            mask="causal" if use_win else mask,
+                            window=win if use_win else 0,
+                        )
+                    elif (
+                        not is_quant_cache
+                        and not getattr(self_a, "is_sliding", False)
+                        and self_a.head_dim == 512
+                        and L == 1
+                        and (mask is None or isinstance(mask, str))
+                    ):
+                        output = gemma4_sdpa_decode_d512(
+                            queries,
+                            keys,
+                            values,
+                            float(self_a.scale),
+                            k_eq_v=bool(getattr(self_a, "use_k_eq_v", False)),
+                        )
+
+                    if output is None:
+                        from mlx_vlm.models.base import scaled_dot_product_attention as _vlm_sdpa
+
+                        output = _vlm_sdpa(
+                            queries, keys, values, cache=cache, scale=self_a.scale, mask=mask
+                        )
+                    output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+                    return self_a.o_proj(output), (keys, values), offset
+
+                attn_cls = getattr(orig_attn_cls, "_vmlx_gemma4_fast_attn_cls", None)
+                if attn_cls is None:
+                    attn_cls = type(
+                        f"_VmlxFastAttn{orig_attn_cls.__name__}",
+                        (orig_attn_cls,),
+                        {"__call__": _fast_gemma4_attn_call},
+                    )
+                    orig_attn_cls._vmlx_gemma4_fast_attn_cls = attn_cls
+                attn.__class__ = attn_cls
+                attn._vmlx_gemma4_attn_patched = True
+                if is_swa_256:
+                    counts["attn_swa_nax"] += 1
+                if is_global_512:
+                    counts["attn_d512_dec"] += 1
 
         # 2) Fuse MoE DecoderLayer mid-norms + router top-K + post-MoE epilogue
         if (
@@ -919,6 +1198,72 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
                 )
                 orig_cls._vmlx_gemma4_fused_cls = fused_cls
             layer.__class__ = fused_cls
+            layer._vmlx_gemma4_fused = True
+            counts["layers_fused"] += 1
+        elif (
+            not getattr(layer, "enable_moe", False)
+            and getattr(layer, "per_layer_input_gate", None) is None
+        ):
+            # 2b) Fuse dense Gemma-4 DecoderLayer (31B / 12B) mid-norms & post-FFN epilogue
+            orig_dense_cls = type(layer)
+
+            def _fused_dense_layer_call(
+                self_l,
+                x: mx.array,
+                mask=None,
+                cache=None,
+                per_layer_input=None,
+                shared_kv=None,
+                offset=None,
+                _orig=orig_dense_cls,
+            ):
+                if self_l.training or not gemma4_megakernels_enabled() or per_layer_input is not None:
+                    return _orig.__call__(
+                        self_l, x, mask, cache,
+                        per_layer_input=per_layer_input,
+                        shared_kv=shared_kv,
+                        offset=offset,
+                    )
+                residual = x
+                h = self_l.input_layernorm(x)
+                attn_out, shared_kv, offset = self_l.self_attn(
+                    h, mask, cache, shared_kv=shared_kv, offset=offset
+                )
+                mid = gemma4_dense_mid_norm(
+                    attn_out,
+                    residual,
+                    self_l.post_attention_layernorm.weight,
+                    self_l.pre_feedforward_layernorm.weight,
+                    float(self_l.post_attention_layernorm.eps),
+                )
+                if mid is not None:
+                    h_mid, ffn_in = mid
+                    ffn_out = self_l.mlp(ffn_in)
+                    h_out = gemma4_dense_post_ffn(
+                        ffn_out,
+                        h_mid,
+                        self_l.post_feedforward_layernorm.weight,
+                        getattr(self_l, "layer_scalar", None),
+                        float(self_l.post_feedforward_layernorm.eps),
+                    )
+                    if h_out is not None:
+                        return h_out, shared_kv, offset
+                return _orig.__call__(
+                    self_l, x, mask, cache,
+                    per_layer_input=per_layer_input,
+                    shared_kv=shared_kv,
+                    offset=offset,
+                )
+
+            dense_cls = getattr(orig_dense_cls, "_vmlx_gemma4_dense_fused_cls", None)
+            if dense_cls is None:
+                dense_cls = type(
+                    f"_VmlxDenseFused{orig_dense_cls.__name__}",
+                    (orig_dense_cls,),
+                    {"__call__": _fused_dense_layer_call},
+                )
+                orig_dense_cls._vmlx_gemma4_dense_fused_cls = dense_cls
+            layer.__class__ = dense_cls
             layer._vmlx_gemma4_fused = True
             counts["layers_fused"] += 1
 

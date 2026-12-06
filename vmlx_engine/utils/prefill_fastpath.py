@@ -64,22 +64,33 @@ def _collect_live_cache_arrays(obj: Any, out: List[mx.array], seen: set[int]) ->
             "_active_v",
             "_compressed_k",
             "_compressed_v",
+            "_k_q",
+            "_v_q",
             "_k_indices",
             "_v_indices",
             "_k_norms",
             "_v_norms",
+            "_k_scales",
+            "_v_scales",
         ):
             val = obj.__dict__.get(attr) if hasattr(obj, "__dict__") else getattr(obj, attr, None)
             _collect_live_cache_arrays(val, out, seen)
         return
 
-    # Nested / composite caches (CacheList, LyberKVCache, MiniMaxM3SparseCache, ArraysCache, MambaCache, Glm5*Cache)
+    # Nested / composite caches (CacheList, LyberKVCache, MiniMaxM3SparseCache, Qwen4QSACache, ArraysCache, MambaCache, Glm5*Cache)
     if hasattr(obj, "__dict__"):
         d = obj.__dict__
         for attr in (
             "keys",
             "values",
             "idx_keys",
+            "_keys",
+            "_values",
+            "_idx_keys",
+            "k_u8",
+            "v_u8",
+            "k_scales",
+            "v_scales",
             "cache",
             "caches",
             "kv_cache",
@@ -146,7 +157,11 @@ def _pure_backbone_attr(cls: type) -> str | None:
     with zero extra cache/state side effects.
     """
     mod_name = getattr(cls, "__module__", "") or ""
-    if not (mod_name.startswith("mlx_lm.models.") or mod_name.startswith("mlx_vlm.models.")):
+    if not (
+        mod_name.startswith("mlx_lm.models.")
+        or mod_name.startswith("mlx_vlm.models.")
+        or mod_name.startswith("vmlx_engine.models.")
+    ):
         return None
     try:
         src = textwrap.dedent(inspect.getsource(cls.__call__))

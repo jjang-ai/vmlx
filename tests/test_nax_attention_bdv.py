@@ -102,4 +102,13 @@ def test_declines_what_it_does_not_handle():
     q, k, v = _qkv(64, 4, 100, 100, 11)
     fmask = mx.zeros((100, 100), dtype=mx.bfloat16)
     assert nab.nax_attention_bdv(q, k, v, scale=SCALE, mask=fmask) is None  # additive masks
-    assert nab.nax_attention_bdv(q[..., :128], k[..., :128], v, scale=SCALE, mask="causal") is None  # other dims
+    assert nab.nax_attention_bdv(q[..., :64], k[..., :64], v[..., :64], scale=SCALE, mask="causal") is None  # other dims
+
+
+def test_d128_sliding_window_matches_reference():
+    q, k, v = _qkv(32, 4, 256, 2048, 12)
+    q128, k128, v128 = q[..., :128], k[..., :128], v[..., :128]
+    scale = 128 ** -0.5
+    out = nab.nax_attention_bdv(q128, k128, v128, scale=scale, mask="causal", window=1024)
+    assert out is not None
+    assert _err(out, nab.reference_attention(q128, k128, v128, scale, "causal", window=1024)) < 2e-2

@@ -249,4 +249,167 @@ def glm5_mla_decode_attn(
     return out.reshape(1, H, 1, V_R)
 
 
-__all__ = ["glm5_mla_decode_attn", "mla_decode_attn_requested"]
+@lru_cache(maxsize=16)
+def _partial_split(v_rank: int, pe_rank: int, split_rows: int = SPLIT, multi_q: bool = False):
+    """Zero-copy absorbed MLA decode/verify reading split (kv_latent[N, v_rank], k_pe[N, pe_rank]).
+    Loads kv_latent ONCE per row and reuses it in registers for both K_nope dot and V accumulation!
+    """
+    assert v_rank % 32 == 0 and pe_rank % 32 == 0
+    v_per = v_rank // 32
+    pe_per = pe_rank // 32
+    v_v4 = v_per // 4
+    v_rem = v_per % 4
+    ok = "((int)r <= (past_len + (int)q_row))" if multi_q else "true"
+    q_row_decl = "const uint q_row = threadgroup_position_in_grid.z;" if multi_q else "const uint q_row = 0u;"
+    past_decl = "const int past_len = meta[3]; const uint n_q = (uint)meta[4];" if multi_q else "const uint n_q = 1u;"
+    q_idx = "((size_t)q_row * n_heads + h)" if multi_q else "(size_t)h"
+    o_idx = "(((size_t)q_row * n_splits + split) * n_heads + h)" if multi_q else "((size_t)split * n_heads + h)"
+
+    qn_v4 = (
+        f"for (uint j = 0; j < {v_v4}u; ++j) {{ float4 t4 = float4(reinterpret_cast<device const vec<T, 4>*>(qnp)[j]) * scale_log2; qn[4*j]=t4.x; qn[4*j+1]=t4.y; qn[4*j+2]=t4.z; qn[4*j+3]=t4.w; }}"
+        if v_v4 > 0 else ""
+    )
+    qn_rem = (
+        f"for (uint j = {v_v4 * 4}u; j < {v_per}u; ++j) qn[j] = (float)qnp[j] * scale_log2;"
+        if v_rem > 0 else ""
+    )
+    kn_v4 = (
+        f"for (uint j = 0; j < {v_v4}u; ++j) {{ float4 k4 = float4(reinterpret_cast<device const vec<T, 4>*>(lr)[j]); kv[4*j]=k4.x; kv[4*j+1]=k4.y; kv[4*j+2]=k4.z; kv[4*j+3]=k4.w; d += qn[4*j]*k4.x + qn[4*j+1]*k4.y + qn[4*j+2]*k4.z + qn[4*j+3]*k4.w; }}"
+        if v_v4 > 0 else ""
+    )
+    kn_rem = (
+        f"for (uint j = {v_v4 * 4}u; j < {v_per}u; ++j) {{ kv[j] = (float)lr[j]; d += qn[j] * kv[j]; }}"
+        if v_rem > 0 else ""
+    )
+    src = f"""
+    const uint split = threadgroup_position_in_grid.x;
+    const uint hg = threadgroup_position_in_grid.y;
+    {q_row_decl}
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint h = hg * 8u + sg;
+    const uint n_heads = (uint)meta[0], n_rows = (uint)meta[1], n_splits = (uint)meta[2];
+    {past_decl}
+    if (h >= n_heads || q_row >= n_q) return;
+    const float scale_log2 = sc[0] * 1.4426950408889634f;
+    float qn[{v_per}], qp_r[{pe_per}], acc[{v_per}];
+    device const T* qnp = q_nope + {q_idx} * {v_rank}u + lane * {v_per}u;
+    device const T* qpp = q_pe + {q_idx} * {pe_rank}u + lane * {pe_per}u;
+    {qn_v4}
+    {qn_rem}
+    for (uint j = 0; j < {pe_per}u; ++j) qp_r[j] = (float)qpp[j] * scale_log2;
+    for (uint j = 0; j < {v_per}u; ++j) acc[j] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+    const uint r0 = split * {split_rows}u, r1 = min(r0 + {split_rows}u, n_rows);
+    for (uint r = r0; r < r1; ++r) {{
+        if (!({ok})) continue;
+        device const T* lr = kv_latent + (size_t)r * {v_rank}u + lane * {v_per}u;
+        device const T* pr = k_pe + (size_t)r * {pe_rank}u + lane * {pe_per}u;
+        float kv[{v_per}];
+        float d = 0.0f;
+        {kn_v4}
+        {kn_rem}
+        for (uint j = 0; j < {pe_per}u; ++j) d += qp_r[j] * (float)pr[j];
+        d = simd_sum(d);
+        float mn = max(m, d);
+        float c = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn);
+        float p = metal::fast::exp2(d - mn);
+        l = l * c + p;
+        for (uint j = 0; j < {v_per}u; ++j) acc[j] = fma(p, kv[j], acc[j] * c);
+        m = mn;
+    }}
+    const size_t o = {o_idx};
+    for (uint j = 0; j < {v_per}u; ++j) pacc[o * {v_rank}u + lane * {v_per}u + j] = acc[j];
+    if (lane == 0u) {{ pm[o] = m; pl[o] = l; }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_glm5_mla_decode_split_vr{v_rank}_pe{pe_rank}_s{split_rows}{'_mq' if multi_q else ''}",
+        input_names=["q_nope", "q_pe", "kv_latent", "k_pe", "sc", "meta"],
+        output_names=["pm", "pl", "pacc"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+    )
+
+
+def glm5_mla_decode_attn_split(
+    q_nope,
+    q_pe,
+    kv_latent,
+    k_pe,
+    scale: float,
+    *,
+    past_len: int | None = None,
+):
+    """Zero-copy absorbed MLA decode/verify reading split (kv_latent, k_pe) without concatenating K."""
+    if (
+        q_nope.ndim != 4
+        or q_pe.ndim != 4
+        or kv_latent.ndim != 4
+        or k_pe.ndim != 4
+        or q_nope.shape[0] != 1
+        or kv_latent.shape[:2] != (1, 1)
+        or k_pe.shape[:2] != (1, 1)
+    ):
+        return None
+    H, T_q, V_R = int(q_nope.shape[1]), int(q_nope.shape[2]), int(q_nope.shape[3])
+    PE_R = int(q_pe.shape[3])
+    N = int(kv_latent.shape[2])
+    if (
+        not (1 <= T_q <= 32)
+        or N == 0
+        or tuple(q_pe.shape[:3]) != (1, H, T_q)
+        or int(kv_latent.shape[3]) != V_R
+        or int(k_pe.shape[2]) != N
+        or int(k_pe.shape[3]) != PE_R
+        or V_R % 32
+        or PE_R % 32
+        or V_R > 1024
+        or PE_R > 256
+    ):
+        return None
+    dtype = q_nope.dtype
+    if dtype not in (mx.bfloat16, mx.float16):
+        return None
+    if q_pe.dtype != dtype:
+        q_pe = q_pe.astype(dtype)
+    if kv_latent.dtype != dtype:
+        kv_latent = kv_latent.astype(dtype)
+    if k_pe.dtype != dtype:
+        k_pe = k_pe.astype(dtype)
+    multi_q = T_q > 1
+    if multi_q and past_len is None:
+        past_len = N - T_q
+    sr = _split(N, H, T_q)
+    splits = (N + sr - 1) // sr
+    meta = mx.array([H, N, splits, int(past_len or 0), T_q], dtype=mx.int32)
+    qn_in = q_nope.transpose(0, 2, 1, 3).reshape(T_q * H, V_R) if multi_q else q_nope.reshape(H, V_R)
+    qp_in = q_pe.transpose(0, 2, 1, 3).reshape(T_q * H, PE_R) if multi_q else q_pe.reshape(H, PE_R)
+    p_shapes = (
+        [(T_q, splits, H), (T_q, splits, H), (T_q, splits, H, V_R)]
+        if multi_q
+        else [(splits, H), (splits, H), (splits, H, V_R)]
+    )
+    pm, pl, pacc = _partial_split(V_R, PE_R, sr, multi_q)(
+        inputs=[qn_in, qp_in, kv_latent.reshape(N, V_R), k_pe.reshape(N, PE_R), mx.array([scale], mx.float32), meta],
+        template=[("T", dtype)],
+        grid=(splits * 256, (H + 7) // 8, T_q),
+        threadgroup=(256, 1, 1),
+        output_shapes=p_shapes,
+        output_dtypes=[mx.float32] * 3,
+    )
+    out = _combine(V_R, multi_q)(
+        inputs=[pm, pl, pacc, meta],
+        template=[("T", dtype)],
+        grid=(H * V_R, T_q, 1),
+        threadgroup=(V_R, 1, 1),
+        output_shapes=[(T_q, H, V_R) if multi_q else (H, V_R)],
+        output_dtypes=[dtype],
+    )[0]
+    global _OBSERVED
+    _OBSERVED += 1
+    if multi_q:
+        return out.reshape(1, T_q, H, V_R).transpose(0, 2, 1, 3)
+    return out.reshape(1, H, 1, V_R)
+
+
+__all__ = ["glm5_mla_decode_attn", "glm5_mla_decode_attn_split", "mla_decode_attn_requested"]

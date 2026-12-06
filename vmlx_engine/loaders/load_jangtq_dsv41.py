@@ -409,6 +409,22 @@ def _install_dsv41_fast_hooks(model) -> None:
         n_ds = enable_fast_decode_default(ds_mod) if ds_mod is not None else 0
         if n_bb or n_ds:
             logger.info("DSV4.1: enabled JANGT fast_decode v4 default (backbone=%d, dspark=%d units)", n_bb, n_ds)
+        # 1b. When fast_decode v4 is active on the backbone and the user did not explicitly pin
+        # VMLX_JANGT_FUSED_MOE=1, bypass the legacy v3 jangt_fused_moe at S=1 so S=1 AR runs
+        # fast_decode v4 + MLX 0.33+ mxfp8 shared experts (-1.1 ms/token on M5 Ultra).
+        import jang_tools.dsv41.model as _dm_fm
+
+        if n_bb > 0 and not getattr(_dm_fm.jangt_fused_moe, "_vmlx_fast_bypass", False):
+            orig_fused_moe = _dm_fm.jangt_fused_moe
+
+            def _fast_jangt_fused_moe(xf, idx, w, experts, shared, limit):
+                explicit = os.environ.get("VMLX_JANGT_FUSED_MOE", "").strip().lower()
+                if explicit not in _ON_VALUES and getattr(experts, "_jangt_fast_default", False):
+                    return None
+                return orig_fused_moe(xf, idx, w, experts, shared, limit)
+
+            _fast_jangt_fused_moe._vmlx_fast_bypass = True
+            _dm_fm.jangt_fused_moe = _fast_jangt_fused_moe
     except Exception as exc:
         logger.debug("DSV4.1: fast_decode default hook skipped: %s", exc)
 
@@ -565,6 +581,40 @@ def _install_dsv41_fast_hooks(model) -> None:
             _fast_block_call._vmlx_mhc_prefill_patched = True
             dm.Block.__call__ = _fast_block_call
             logger.info("DSV4.1: enabled fused mHC prefill hook (mix_norm + post_mix_norm + post)")
+
+        # 4b. Fused prefill router (FP32 logits + 1-dispatch Metal sqrt-softplus-bias-topk-norm) for S > 8
+        from vmlx_engine.metal.dsv41_mhc_prefill import dsv41_route_topk_prefill
+
+        if not getattr(dm.Block.moe, "_vmlx_prefill_router_patched", False):
+            orig_block_moe = dm.Block.moe
+
+            def _fast_block_moe(self, x, image_mask=None):
+                B, S, D = x.shape
+                xf = x.reshape(-1, D)
+                if (
+                    xf.shape[0] > dm.GATHER_MAX_QUERIES
+                    and self.capture is None
+                    and xf.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                    and hasattr(self.ffn.gate, "weight")
+                    and self.ffn.gate.weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                ):
+                    g = self.ffn.gate
+                    gw = g.weight if g.weight.dtype == mx.float32 else g.weight.astype(mx.float32)
+                    logits = (xf if xf.dtype == mx.float32 else xf.astype(mx.float32)) @ gw.T
+                    bias = g.bias if image_mask is None else mx.where(image_mask.reshape(-1, 1), g.bias_vl, g.bias)
+                    routed = dsv41_route_topk_prefill(
+                        logits, bias, self.topk, float(self.route_scale), bool(self.norm_topk)
+                    )
+                    if routed is not None:
+                        idx, w = routed
+                        sw = self.ffn.experts
+                        if getattr(sw, "is_jangt", False):
+                            return self._shared(xf, sw.routed(xf, idx, w).astype(mx.float32)).astype(x.dtype).reshape(B, S, D)
+                return orig_block_moe(self, x, image_mask)
+
+            _fast_block_moe._vmlx_prefill_router_patched = True
+            dm.Block.moe = _fast_block_moe
+            logger.info("DSV4.1: enabled fused prefill router hook (FP32 logits + Metal top-k)")
     except Exception as exc:
         logger.debug("DSV4.1: mHC prefill hook skipped: %s", exc)
 
@@ -584,7 +634,6 @@ def _install_dsv41_fast_hooks(model) -> None:
             wp = mx.random.normal((5120, 8192), key=k2).astype(mx.bfloat16)
             wqp, scp = mx.quantize(wp, group_size=32, bits=8, mode="mxfp8")
             mx.eval(xp, wqp, scp)
-            # Warmup + 3 reps each
             for _ in range(2):
                 mx.eval(fp8_rows_qmv(xp, wqp, scp))
                 mx.eval(mx.quantized_matmul(xp, wqp, scp, None, transpose=True, group_size=32, bits=8, mode="mxfp8"))
@@ -806,8 +855,16 @@ def _install_dsv41_fast_hooks(model) -> None:
                 last = None
                 # Confidence-head calibration & online marginal verify cost model (Rule 0: adaptive width 1..bs)
                 conf_bias = 0.0
-                t_base_ms = 33.5
-                t_row_ms = 3.8
+                bw_scale = 1.0
+                try:
+                    from vmlx_engine.chip_caps import get_chip_caps
+
+                    bw_gbs = float(get_chip_caps().bandwidth_gbs or 614.0)
+                    bw_scale = max(0.35, min(2.0, 614.0 / max(bw_gbs, 200.0)))
+                except Exception:
+                    bw_scale = 1.0
+                t_base_ms = 33.5 * bw_scale
+                t_row_ms = 3.8 * bw_scale
                 cached_p0 = None  # truth[k] carried from previous verify -> skips duplicate 129K argmax + sync!
                 vocab = None
                 seen_widths = set()

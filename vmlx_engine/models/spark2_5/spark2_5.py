@@ -106,6 +106,7 @@ class Attention(nn.Module):
         self.head_dim = args.head_dim
         self.scale = self.head_dim ** -0.5
         self.layer_type = layer_type
+        self.sliding_window = int(args.sliding_window or 0) if layer_type == _SLIDING else 0
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
 
@@ -147,9 +148,33 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
-        )
+        output = None
+        if (
+            self.sliding_window > 0
+            and self.head_dim == 256
+            and L >= 32
+            and not self.training
+            and not hasattr(cache, "bits")
+            and "quant" not in type(cache).__name__.lower()
+        ):
+            use_win = (mask is None) or isinstance(mask, str) or (
+                isinstance(mask, mx.array) and mask.ndim <= 2
+            )
+            if use_win:
+                from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+                output = nax_attention_bdv(
+                    queries,
+                    keys,
+                    values,
+                    scale=float(self.scale),
+                    mask="causal",
+                    window=self.sliding_window,
+                )
+        if output is None:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
 
         if self.g_proj is not None:
             gate = self.g_proj(x).reshape(B, L, self.n_heads, 1).transpose(0, 2, 1, 3)
@@ -167,8 +192,29 @@ class MLP(nn.Module):
         self.gate_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=args.mlp_bias)
         self.up_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=args.mlp_bias)
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=args.mlp_bias)
+        self._gate_up_group = None
+        self._gate_up_checked = False
 
     def __call__(self, x: mx.array) -> mx.array:
+        if not self._gate_up_checked and not self.training:
+            self._gate_up_checked = True
+            try:
+                from vmlx_engine.metal.quantized_projection_group import (
+                    QuantizedProjectionGroup,
+                    quantized_projection_group_reason,
+                )
+
+                if quantized_projection_group_reason((self.gate_proj, self.up_proj)) is None:
+                    grp = QuantizedProjectionGroup((self.gate_proj, self.up_proj))
+                    mx.eval(*[t for t in (grp.weight, grp.scales, grp.biases) if t is not None])
+                    self._gate_up_group = grp
+                    self.gate_proj = None
+                    self.up_proj = None
+            except Exception:
+                self._gate_up_group = None
+        if self._gate_up_group is not None:
+            g_out, u_out = self._gate_up_group(x)
+            return self.down_proj(nn.gelu(g_out) * u_out)
         return self.down_proj(nn.gelu(self.gate_proj(x)) * self.up_proj(x))
 
 

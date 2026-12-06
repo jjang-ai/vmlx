@@ -650,16 +650,22 @@ def dsv41_sparse_mla_nax(
             m3_sk = 2
         return _run_metal3(q, raw, widx, cidx, pool, sink, float(scale), int(group_size), split_k=m3_sk)
 
-    # Optimal schedule measured on M5 Max:
-    # - Prefill (S >= 16) with H == 64: BH=64 NSG=16 SPLIT_K=1 (zero partials, 1 KV read for all 64 heads!)
-    # - S == 1 AR with H == 64:         BH=64 NSG=16 SPLIT_K=16 (0.27ms vs 0.41ms!)
-    # - S == 2..15 verify:              BH=16 NSG=4  SPLIT_K=4 (0.43ms vs 0.59ms!)
+    # Optimal schedule measured on M5 Max & M5 Ultra:
+    # - Prefill (S >= 16) with H == 64: BH=32 NSG=8 SPLIT_K=1 (2x TG residency vs BH=64, zero partials)
+    # - S == 1 AR with H == 64:         BH=64 NSG=16 SPLIT_K=16 (1 KV load for all 64 heads!)
+    # - S == 2..15 verify with H == 64 & NK >= 256: BH=64 NSG=16 SPLIT_K=8 (4x fewer KV loads: 3.82 -> 2.45 ms!)
     if S >= 16:
-        bh, nsg = (64, 16) if H == 64 else (16, 4)
+        bh, nsg = (32, 8) if H == 64 else (16, 4)
         sk = 1 if split_k is None else int(split_k)
+    elif H == 64 and NK >= 256:
+        bh, nsg = 64, 16
+        if split_k is None:
+            sk = 16 if S == 1 else (8 if S <= 8 else 4)
+        else:
+            sk = int(split_k)
     elif S == 1 and H == 64 and NK >= 128:
         bh, nsg = 64, 16
-        sk = (16 if NK >= 256 else 8) if split_k is None else int(split_k)
+        sk = 8 if split_k is None else int(split_k)
     else:
         bh, nsg = 16, 4
         if split_k is None:
