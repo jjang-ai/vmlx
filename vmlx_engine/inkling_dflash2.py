@@ -1339,9 +1339,9 @@ def prewarm_inkling_dflash2(model, draft, *, tokenizer=None) -> dict | None:
         bs0 = int(draft.config.block_size)
         bmax = max(bs0, 16)
         mask_id = int(draft.config.mask_token_id)
-        widths = sorted({w for w in (4, min(8, bmax), min(12, bmax), min(16, bmax)) if 2 <= w <= bmax})
+        widths = sorted({w for w in (4, 6, min(8, bmax), min(12, bmax), min(16, bmax)) if 2 <= w <= bmax})
         with runtime.wired_limit(lm, [runtime.generation_stream]):
-            bind_inkling_draft(draft, target.lm)
+            configure_inkling_dflash2(draft, target.lm)
             dcache = draft.make_cache()
             cache = target.make_cache()
             ids = mx.array([(17 * i + 3) % 1000 + 100 for i in range(140)], dtype=mx.int32)
@@ -1364,7 +1364,7 @@ def prewarm_inkling_dflash2(model, draft, *, tokenizer=None) -> dict | None:
             ar_times = []
             tok_arr = mx.array([[anchor]], dtype=mx.int32)
             for ar_i in range(3):
-                c_ar = _clone_caches(cache)
+                c_ar = _clone_inkling_caches(cache)
                 ta = time.perf_counter()
                 lg_a = target.forward(tok_arr, c_ar, verify=False, taps=True)
                 ha = target.hidden()
@@ -1383,7 +1383,7 @@ def prewarm_inkling_dflash2(model, draft, *, tokenizer=None) -> dict | None:
             h1 = hidden[:, -1:, :]
             for r_i in range(2):
                 for w in widths:
-                    c_v = _clone_caches(cache)
+                    c_v = _clone_inkling_caches(cache)
                     tv = time.perf_counter()
                     blk = mx.array([[anchor] + [mask_id] * (w - 1)], dtype=mx.int32)
                     dt_v = draft.propose(blk, h1, dcache, 0, logits_start=1)[0]

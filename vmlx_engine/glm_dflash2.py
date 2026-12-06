@@ -1529,9 +1529,12 @@ def prewarm_glm_dflash2(model, draft, *, tokenizer=None) -> dict | None:
     pair_key = (id(lm), id(draft))
     if pair_key in _WARMED_GLM_PAIRS:
         return None
+    import logging
+
+    _log = logging.getLogger(__name__)
     mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
     if not mem_ok:
-        logger.info(
+        _log.info(
             "GLM DFlash2 prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
             w_bytes / (1024 ** 3),
             phys_mem / (1024 ** 3),
@@ -1621,10 +1624,10 @@ def prewarm_glm_dflash2(model, draft, *, tokenizer=None) -> dict | None:
             del cache, dcache, logits, hidden, h1
         mx.clear_cache()
         measured = {1: round(costs["t_ar"] * 1000.0, 1), **{w: round(costs["t_round"][w] * 1000.0, 1) for w in widths}}
-        logger.info("GLM DFlash2 prewarm: %s ms per width (1 = AR) in %.2fs", measured, time.perf_counter() - t0)
+        _log.info("GLM DFlash2 prewarm: %s ms per width (1 = AR) in %.2fs", measured, time.perf_counter() - t0)
         return measured
     except Exception as exc:  # noqa: BLE001 - advisory
-        logger.warning("GLM DFlash2 prewarm skipped: %s", exc)
+        _log.warning("GLM DFlash2 prewarm skipped: %s", exc)
         return None
 
 
