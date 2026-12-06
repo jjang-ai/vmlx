@@ -392,6 +392,9 @@ class SafetensorsRowReader:
             offset=self.data_offset,
             shape=self.shape,
         )
+        # Zero-copy plain ndarray view backed by the same mmap: avoids
+        # np.memmap.__getitem__ / __array_finalize__ Python overhead on hot gathers.
+        self._view = np.ndarray(self.shape, dtype=self.mm.dtype, buffer=self.mm)
         self.row_bytes = int(np.dtype(_DTYPES[self.dtype_tag]).itemsize)
         self.row_bytes *= int(np.prod(self.shape[1:], dtype=np.int64))
         self._pread_file = pread_file
@@ -409,16 +412,17 @@ class SafetensorsRowReader:
         unique rows, this path copied every duplicate."""
         indices = np.asarray(indices)
         flat = indices.reshape(-1)
+        src = getattr(self, "_view", self.mm)
         if not already_unique and flat.size > 1:
             unique, inverse = np.unique(flat, return_inverse=True)
             if unique.size < flat.size:
-                values = np.asarray(self.mm[unique])[inverse].reshape(
+                values = np.asarray(src[unique])[inverse].reshape(
                     *indices.shape, *self.shape[1:]
                 )
             else:
-                values = self.mm[indices]
+                values = src[indices]
         else:
-            values = self.mm[indices]
+            values = src[indices]
         if self.dtype_tag == "BF16" and not preserve_bits:
             raw = np.asarray(values, dtype=np.uint16)
             return (raw.astype(np.uint32) << 16).view(np.float32)
@@ -1080,12 +1084,16 @@ class FileBackedQuantizedNGramTable:
             and int(warm_meta.get("bytes", 0) or 0) > 0
         )
 
+        warm_fast = warm_done or bool(getattr(self, "_ple_ram_fast", False))
+        cold_budget_now = int(getattr(self, "_ple_cold_pread_budget", 0))
+
         # Ultra-fast direct RAM gather when the table is warm in OS page cache and
         # unique_rows is small (S=1..64 decode / DFlash2 / MTP verify): skips
         # ThreadPoolExecutor dispatch, 345 madvise syscalls, 345 per-shard numpy
-        # allocations, and np.concatenate (~2.62 ms -> ~0.08 ms at S=16).
+        # allocations, and np.concatenate (~2.8 ms -> ~0.05 ms at S=16).
         if (
-            warm_done
+            warm_fast
+            and cold_budget_now == 0
             and not force_parallel
             and not use_pread
             and 0 < n_uniq <= 1024
@@ -1097,22 +1105,29 @@ class FileBackedQuantizedNGramTable:
                 and hasattr(first_shard.weight, "mm")
                 and all(self.shards[sid].layout_signature == first_sig for sid, _, _ in shard_ranges)
             ):
+                t_dir0 = time.perf_counter()
                 w_out = np.empty((n_uniq, *first_shard.weight.shape[1:]), dtype=first_shard.weight.mm.dtype)
                 s_out = np.empty((n_uniq, *first_shard.scales.shape[1:]), dtype=first_shard.scales.mm.dtype)
                 b_out = np.empty((n_uniq, *first_shard.biases.shape[1:]), dtype=first_shard.biases.mm.dtype)
                 shards = self.shards
                 for sid, lo, hi in shard_ranges:
                     sh = shards[sid]
+                    wv = getattr(sh.weight, "_view", sh.weight.mm)
+                    sv = getattr(sh.scales, "_view", sh.scales.mm)
+                    bv = getattr(sh.biases, "_view", sh.biases.mm)
                     if hi - lo == 1:
                         idx = int(local_rows[lo])
-                        w_out[lo] = sh.weight.mm[idx]
-                        s_out[lo] = sh.scales.mm[idx]
-                        b_out[lo] = sh.biases.mm[idx]
+                        w_out[lo] = wv[idx]
+                        s_out[lo] = sv[idx]
+                        b_out[lo] = bv[idx]
                     else:
                         loc = local_rows[lo:hi]
-                        w_out[lo:hi] = sh.weight.mm[loc]
-                        s_out[lo:hi] = sh.scales.mm[loc]
-                        b_out[lo:hi] = sh.biases.mm[loc]
+                        w_out[lo:hi] = wv[loc]
+                        s_out[lo:hi] = sv[loc]
+                        b_out[lo:hi] = bv[loc]
+                if not warm_done and (time.perf_counter() - t_dir0) >= 0.004:
+                    self._ple_ram_fast = False
+                    self._ple_cold_pread_budget = 4
                 if profile is not None:
                     profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
                         time.perf_counter() - started
@@ -1189,8 +1204,12 @@ class FileBackedQuantizedNGramTable:
                     max_workers=_PARALLEL_READ_MAX_WORKERS,
                     preserve_bits=True, already_unique=True,
                 )
-                if not want_pread and not warm_done and (time.perf_counter() - t_io0) >= 0.004:
-                    self._ple_cold_pread_budget = 4
+                _io_dt = time.perf_counter() - t_io0
+                if not want_pread and not warm_done:
+                    if _io_dt >= 0.004:
+                        self._ple_cold_pread_budget = 4
+                    elif _io_dt < 0.002:
+                        self._ple_ram_fast = True
         else:
             host_batches = {
                 shard_id: self.shards[shard_id].read_rows(

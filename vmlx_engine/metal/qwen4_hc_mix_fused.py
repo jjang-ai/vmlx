@@ -79,23 +79,50 @@ _SOURCE = r"""
     for (uint r = 0u; r < (uint)ROWS; ++r) acc[r] = 0.0f;
 
     for (uint g = 0u; g < C; ++g) {
-        const device T* wrow = w_up + ((size_t)g * H + d) * R;
-        float wv[PER_LANE];
-        for (uint j = 0u; j < PER_LANE; ++j) {
-            wv[j] = float(wrow[lane + 32u * j]);
-        }
-        for (uint r = 0u; r < (uint)ROWS; ++r) {
-            const threadgroup T* sr = s_tg + r * (uint)R;
-            float dot = 0.0f;
-            for (uint j = 0u; j < PER_LANE; ++j) {
-                dot = fma(wv[j], float(sr[lane + 32u * j]), dot);
+        if constexpr ((R % 128) == 0) {
+            constexpr uint R_V4 = (uint)R / 4u;
+            constexpr uint V4_PER_LANE = R_V4 / 32u;
+            const device vec<T, 4>* wup4 = reinterpret_cast<const device vec<T, 4>*>(w_up);
+            const device vec<T, 4>* wr = wup4 + ((size_t)g * H + d) * R_V4;
+            const threadgroup vec<T, 4>* st4 = reinterpret_cast<const threadgroup vec<T, 4>*>(s_tg);
+            float4 wv4[V4_PER_LANE];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < V4_PER_LANE; ++j) {
+                wv4[j] = float4(wr[lane * V4_PER_LANE + j]);
             }
-            dot = simd_sum(dot);
-            T up = T(dot);
-            T sg = T(1.0f / (1.0f + metal::precise::exp(-float(up))));
-            const device T* nr = normed + (size_t)r * (C * H);
-            T prod = T(sg * nr[(size_t)g * H + d]);
-            acc[r] += float(prod);
+            for (uint r = 0u; r < (uint)ROWS; ++r) {
+                const threadgroup vec<T, 4>* sr = st4 + r * R_V4;
+                float dotv = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < V4_PER_LANE; ++j) {
+                    dotv += dot(wv4[j], float4(sr[lane * V4_PER_LANE + j]));
+                }
+                dotv = simd_sum(dotv);
+                T up = T(dotv);
+                T sg = T(1.0f / (1.0f + metal::precise::exp(-float(up))));
+                const device T* nr = normed + (size_t)r * (C * H);
+                T prod = T(sg * nr[(size_t)g * H + d]);
+                acc[r] += float(prod);
+            }
+        } else {
+            const device T* wrow = w_up + ((size_t)g * H + d) * R;
+            float wv[PER_LANE];
+            for (uint j = 0u; j < PER_LANE; ++j) {
+                wv[j] = float(wrow[lane + 32u * j]);
+            }
+            for (uint r = 0u; r < (uint)ROWS; ++r) {
+                const threadgroup T* sr = s_tg + r * (uint)R;
+                float dot = 0.0f;
+                for (uint j = 0u; j < PER_LANE; ++j) {
+                    dot = fma(wv[j], float(sr[lane + 32u * j]), dot);
+                }
+                dot = simd_sum(dot);
+                T up = T(dot);
+                T sg = T(1.0f / (1.0f + metal::precise::exp(-float(up))));
+                const device T* nr = normed + (size_t)r * (C * H);
+                T prod = T(sg * nr[(size_t)g * H + d]);
+                acc[r] += float(prod);
+            }
         }
     }
     if (lane == 0u) {
@@ -384,7 +411,10 @@ def hc_mix_fused(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
-    if rows >= 10 and (hidden % 4) == 0:
+    from ..chip_caps import get_chip_caps
+
+    _nax_cut = 16 if ((lowrank % 128) == 0 and get_chip_caps().gpu_cores >= 60) else (14 if (lowrank % 128) == 0 else 10)
+    if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 
         if not row_exact_scope_active():
@@ -459,7 +489,10 @@ def hc_mix_fused_quantized(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
-    if rows >= 10 and (hidden % 4) == 0:
+    from ..chip_caps import get_chip_caps
+
+    _nax_cut = 16 if ((lowrank % 128) == 0 and get_chip_caps().gpu_cores >= 60) else (14 if (lowrank % 128) == 0 else 10)
+    if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 
         if not row_exact_scope_active():

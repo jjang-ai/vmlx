@@ -109,13 +109,39 @@ class QuantizedProjectionGroup(nn.Module):
 
     def project_tail_pair(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """Project only the trailing two grouped members (e.g. K and V of a QKV group)."""
-        if len(self.split_indices) != 2:
-            raise ValueError(f"Expected 3-member group, got split_indices={self.split_indices}")
-        start = self.split_indices[0]
-        rel_split = (self.split_indices[1] - start,)
+        if len(self.split_indices) == 2:
+            start = self.split_indices[0]
+            rel_split = (self.split_indices[1] - start,)
+            end = None
+        elif len(self.split_indices) >= 3:
+            start = self.split_indices[0]
+            end = self.split_indices[2]
+            rel_split = (self.split_indices[1] - start,)
+        else:
+            raise ValueError(f"Expected >=3-member group, got split_indices={self.split_indices}")
         from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
 
         kv = lazy_matched_quantized_matmul(
+            x,
+            self.weight[start:end],
+            self.scales[start:end],
+            self.biases[start:end] if self.biases is not None else None,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        k_out, v_out = mx.split(kv, rel_split, axis=-1)
+        return k_out, v_out
+
+    def project_tail_all(self, x: mx.array) -> tuple[mx.array, ...]:
+        """Project all members after the first (e.g. K, V, and indexer QK in one GEMM)."""
+        if len(self.split_indices) < 2:
+            raise ValueError(f"Expected >=3-member group, got split_indices={self.split_indices}")
+        start = self.split_indices[0]
+        rel_splits = tuple(s - start for s in self.split_indices[1:])
+        from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
+
+        tail = lazy_matched_quantized_matmul(
             x,
             self.weight[start:],
             self.scales[start:],
@@ -124,8 +150,7 @@ class QuantizedProjectionGroup(nn.Module):
             bits=self.bits,
             mode=self.mode,
         )
-        k_out, v_out = mx.split(kv, rel_split, axis=-1)
-        return k_out, v_out
+        return tuple(mx.split(tail, rel_splits, axis=-1))
 
     def separate(self, x: mx.array) -> tuple[mx.array, ...]:
         """Run original-size QMMs from non-owning row slices of grouped storage.

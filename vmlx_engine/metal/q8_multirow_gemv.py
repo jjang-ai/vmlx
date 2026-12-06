@@ -756,6 +756,26 @@ def _guswiglu_kernel():
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _mlx_has_wide_q8_midbatch_cliff() -> bool:
+    """True on M5 NAX with MLX < 0.33 where wide Q8 qmm switches from scalar qmv at M=12."""
+    from ..chip_caps import get_chip_caps
+
+    caps = get_chip_caps()
+    if not (caps.has_nax and caps.gpu_gen >= 17):
+        return False
+    ver = str(getattr(mx, "__version__", "") or "")
+    parts = []
+    for tok in ver.split("."):
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) >= 2:
+            break
+    return len(parts) >= 2 and (parts[0], parts[1]) < (0, 33)
+
+
 def lazy_matched_quantized_matmul(
     x: mx.array,
     weight: mx.array,
@@ -778,6 +798,40 @@ def lazy_matched_quantized_matmul(
         s = s.astype(mx.bfloat16)
         if b is not None and b.dtype == mx.float16:
             b = b.astype(mx.bfloat16)
+    # On M5 NAX with MLX < 0.33, single-shot wide affine Q8 heads (N >= 65536, e.g.
+    # lm_head) stay on scalar qmv for M in 6..11 before switching to NAX qmm at M=12.
+    # Padding to 12 rows and slicing back removes that cliff without adding per-layer
+    # serial concat dispatches inside trunk loops.
+    if (
+        bits == 8
+        and mode == "affine"
+        and x.ndim >= 2
+        and weight.ndim == 2
+        and int(weight.shape[0]) >= 65536
+        and x.dtype in (mx.float16, mx.bfloat16)
+        and int(x.shape[-1]) > 0
+        and 6 <= (int(x.size) // int(x.shape[-1])) <= 11
+        and _mlx_has_wide_q8_midbatch_cliff()
+    ):
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            k = int(x.shape[-1])
+            rows = int(x.size) // k
+            lead = x.shape[:-1]
+            x2 = x.reshape(rows, k)
+            pad = mx.zeros((12 - rows, k), dtype=x.dtype)
+            y12 = mx.quantized_matmul(
+                mx.concatenate([x2, pad], axis=0),
+                weight,
+                scales=s,
+                biases=b,
+                transpose=True,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+            )
+            return y12[:rows].reshape(*lead, int(weight.shape[0]))
     return mx.quantized_matmul(
         x,
         weight,

@@ -942,7 +942,20 @@ class Qwen4DFlashTarget:
             return None
         if last_row and mixed.shape[1] > 1:
             mixed = mixed[:, -1:]
-        return self.lm.lm_head(mixed)
+        head = self.lm.lm_head
+        if isinstance(head, nn.QuantizedLinear) and "bias" not in head:
+            from .metal.q8_multirow_gemv import lazy_matched_quantized_matmul
+
+            return lazy_matched_quantized_matmul(
+                mixed,
+                head.weight,
+                head.scales,
+                getattr(head, "biases", None),
+                group_size=int(head.group_size),
+                bits=int(head.bits),
+                mode=str(head.mode),
+            )
+        return head(mixed)
 
     def forward_tree(
         self,
@@ -996,7 +1009,20 @@ class Qwen4DFlashTarget:
         if self._tap_needs_final:
             sink.append(mixed)
         self._last_taps = sink
-        return self.lm.lm_head(mixed)
+        head = self.lm.lm_head
+        if isinstance(head, nn.QuantizedLinear) and "bias" not in head:
+            from .metal.q8_multirow_gemv import lazy_matched_quantized_matmul
+
+            return lazy_matched_quantized_matmul(
+                mixed,
+                head.weight,
+                head.scales,
+                getattr(head, "biases", None),
+                group_size=int(head.group_size),
+                bits=int(head.bits),
+                mode=str(head.mode),
+            )
+        return head(mixed)
 
     @staticmethod
     def commit_tree(cache, path: list[int], tree_size: int) -> None:
@@ -2183,12 +2209,11 @@ def stream_qwen4_dflash2(
                         yield resp
                         return
 
-                    # Commit winning tree path & gather winning hidden rows BEFORE yielding,
-                    # then kick off the next cycle's GPU draft forward asynchronously BEFORE
-                    # yield so the ~3.5ms draft overlaps with detokenization & SSE emission!
+                    # Gather winning hidden rows & launch the next cycle's GPU draft forward
+                    # BEFORE queuing 30-layer target.commit_tree so finish_tree_lattice never
+                    # blocks behind GDN state replay, while commit_tree overlaps ahead of yield!
                     keep_path = path[: len(new_tokens)]
                     with mx.stream(runtime.generation_stream):
-                        target.commit_tree(target_cache, keep_path, tree_size)
                         if keep_path == list(range(len(keep_path))):
                             hidden = hidden_v[:, : len(keep_path), :]
                         else:
@@ -2216,7 +2241,25 @@ def stream_qwen4_dflash2(
                         after_ar = False
                         next_action = chooser.next_action()
                         if next_action[0] != "ar" and use_tree:
-                            next_lw = widths[-1] if proactive_on else max(8, int(chooser.width))
+                            if proactive_on:
+                                # Adaptive drafter lattice width (Rule 0: never caps width):
+                                # draft full widths[-1] (16) on high-acceptance / wide-tree runs
+                                # or periodic widening probes, and trained_max (8) on low-accept
+                                # prose (-0.95ms/cycle drafter savings on 80-core GPUs!).
+                                _want_full_lat = (
+                                    chooser.cycles <= 2
+                                    or tree_size >= 8
+                                    or len(new_tokens) >= 3
+                                    or (chooser.cycles % 4) == 0
+                                    or (lookup is not None and lookup.match_with_len(max_len=4, min_match=4)[0] is not None)
+                                )
+                                next_lw = (
+                                    widths[-1]
+                                    if _want_full_lat
+                                    else min(int(draft.config.block_size), widths[-1])
+                                )
+                            else:
+                                next_lw = max(8, int(chooser.width))
                             pending_lat_t0 = time.perf_counter()
                             with mx.stream(runtime.generation_stream):
                                 pending_lat = proposer.launch_tree_lattice(
@@ -2225,9 +2268,14 @@ def stream_qwen4_dflash2(
                                 trim_d = int(draft_cache[0].offset) - (int(prompt_arr.size) + n - 1)
                                 if trim_d > 0:
                                     runtime._trim_recent_cache(draft_cache, trim_d)
+                                target.commit_tree(target_cache, keep_path, tree_size)
                         else:
+                            with mx.stream(runtime.generation_stream):
+                                target.commit_tree(target_cache, keep_path, tree_size)
                             mx.async_eval(hidden)
                     else:
+                        with mx.stream(runtime.generation_stream):
+                            target.commit_tree(target_cache, keep_path, tree_size)
                         mx.async_eval(hidden)
                         after_ar = False
 
@@ -2513,12 +2561,16 @@ def warmup_qwen4_dflash2(
             mx.eval(hidden_1)
             # Compile multi-token context drafter shapes (e.g. after 8-15 accepted tokens on easy code)
             # so Request #1 never hits a mid-generation Metal PSO compile spike!
-            for _ctx_n in (8, min(15, int(hidden_p.shape[1]))):
+            for _lw_c, _ctx_n in (
+                (min(int(draft.config.block_size), widths[-1]), 3),
+                (widths[-1], 8),
+                (widths[-1], min(15, int(hidden_p.shape[1]))),
+            ):
                 if _ctx_n > 1:
                     with mx.stream(runtime.generation_stream):
                         _h_c = hidden_p[:, -_ctx_n:, :]
                         _lat_c = proposer.propose_tree_lattice(
-                            anchor_id, mask_id, widths[-1], _h_c, draft_cache, 0.7
+                            anchor_id, mask_id, _lw_c, _h_c, draft_cache, 0.7
                         )
                         del _lat_c
                         _tr_c = int(draft_cache[0].offset) - draft_base

@@ -25,13 +25,13 @@ def narrow_linear_split_enabled() -> bool:
 
 
 def _should_split_narrow(rows: int, n: int, k: int, dtype: mx.Dtype) -> bool:
-    if not narrow_linear_split_enabled():
-        return False
-    if mx.default_device() != mx.gpu:
+    if not (16 <= rows <= 24 and 1 <= n <= 512 and k >= 1024):
         return False
     if dtype not in (mx.float16, mx.bfloat16):
         return False
-    return 16 <= rows <= 24 and 1 <= n <= 512 and k >= 1024
+    if not narrow_linear_split_enabled():
+        return False
+    return mx.default_device() == mx.gpu
 
 
 def narrow_matmul(x: mx.array, weight: mx.array) -> mx.array:

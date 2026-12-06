@@ -636,24 +636,25 @@ SOURCE_TREE_COMPACT = r"""
   threadgroup float k_vec[D];
   threadgroup float v_vec[D];
   threadgroup float y_vec[D];
-  threadgroup float scalars[5];
+  threadgroup float scalars[2];
 
   #define GDNW_CHANNEL(idx) ((idx) < D ? key_head * D + (idx) \
       : ((idx) < 2u * D ? QK_WIDTH + key_head * D + (idx) - D \
                         : 2u * QK_WIDTH + head * D + (idx) - 2u * D))
 
-  float state[ROWS][4];
+  float4 state[ROWS];
   if (HAS_STATE) {
-    const size_t base = (size_t)head * D * D;
+    const device float4* s4 = reinterpret_cast<const device float4*>(recurrent_state + (size_t)head * D * D);
     for (uint j = 0; j < ROWS; ++j)
-      for (uint i = 0; i < 4; ++i)
-        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+      state[j] = s4[(size_t)(group + (uint)RG * j) * 32u + lane];
   } else {
-    for (uint j = 0; j < ROWS; ++j)
-      for (uint i = 0; i < 4; ++i)
-        state[j][i] = 0.0f;
+    for (uint j = 0; j < ROWS; ++j) state[j] = float4(0.0f);
   }
   int cur_parent = -1;
+
+  const threadgroup float4* qv4_tg = reinterpret_cast<const threadgroup float4*>(q_vec);
+  const threadgroup float4* kv4_tg = reinterpret_cast<const threadgroup float4*>(k_vec);
+  const threadgroup float4* yv4_tg = reinterpret_cast<const threadgroup float4*>(y_vec);
 
   for (uint t = 0; t < (uint)S; ++t) {
     int anc[TAPS];
@@ -678,6 +679,7 @@ SOURCE_TREE_COMPACT = r"""
     for (uint idx = flat; idx < OWNED; idx += THREADS) {
       const uint c = GDNW_CHANNEL(idx);
       float acc = 0.0f;
+      #pragma clang loop unroll(full)
       for (uint tap = 0; tap < (uint)TAPS; ++tap) {
         const int aidx = anc[tap];
         const T x = (aidx >= 0)
@@ -702,32 +704,25 @@ SOURCE_TREE_COMPACT = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (group == 0u) {
-      float q_sq = 0.0f, k_sq = 0.0f;
-      for (uint i = 0; i < 4; ++i) {
-        const float qv = q_vec[4u * lane + i], kv = k_vec[4u * lane + i];
-        q_sq += qv * qv;
-        k_sq += kv * kv;
-      }
-      q_sq = simd_sum(q_sq);
-      k_sq = simd_sum(k_sq);
-      if (lane == 0u) {
-        scalars[2] = metal::precise::rsqrt(q_sq / float(D) + 1.0e-6f);
-        scalars[3] = metal::precise::rsqrt(k_sq / float(D) + 1.0e-6f);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    {
-      const T q_scale = T(0.0078125f);
-      const T k_scale = T(0.08838834764831845f);
-      for (uint d = flat; d < D; d += THREADS) {
-        const T q_unit = T(1) * T(q_vec[d] * scalars[2]);
-        const T k_unit = T(1) * T(k_vec[d] * scalars[3]);
-        q_vec[d] = float(T(q_scale * q_unit));
-        k_vec[d] = float(T(k_scale * k_unit));
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Every simdgroup independently normalizes its own qv/kv float4 in registers (eliminates 2 barriers).
+    float4 qv = qv4_tg[lane];
+    float4 kv = kv4_tg[lane];
+    const float q_inv = metal::precise::rsqrt(simd_sum(dot(qv, qv)) / float(D) + 1.0e-6f);
+    const float k_inv = metal::precise::rsqrt(simd_sum(dot(kv, kv)) / float(D) + 1.0e-6f);
+    const T q_scale = T(0.0078125f);
+    const T k_scale = T(0.08838834764831845f);
+    qv = float4(
+      float(T(q_scale * T(qv.x * q_inv))),
+      float(T(q_scale * T(qv.y * q_inv))),
+      float(T(q_scale * T(qv.z * q_inv))),
+      float(T(q_scale * T(qv.w * q_inv)))
+    );
+    kv = float4(
+      float(T(k_scale * T(kv.x * k_inv))),
+      float(T(k_scale * T(kv.y * k_inv))),
+      float(T(k_scale * T(kv.z * k_inv))),
+      float(T(k_scale * T(kv.w * k_inv)))
+    );
 
     // Reload parent state ONLY on tree branches from compact fork_states buffer!
     if (t > 0u) {
@@ -735,21 +730,17 @@ SOURCE_TREE_COMPACT = r"""
       if (p != cur_parent) {
         if (p < 0) {
           if (HAS_STATE) {
-            const size_t base = (size_t)head * D * D;
+            const device float4* s4 = reinterpret_cast<const device float4*>(recurrent_state + (size_t)head * D * D);
             for (uint j = 0; j < ROWS; ++j)
-              for (uint i = 0; i < 4; ++i)
-                state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+              state[j] = s4[(size_t)(group + (uint)RG * j) * 32u + lane];
           } else {
-            for (uint j = 0; j < ROWS; ++j)
-              for (uint i = 0; i < 4; ++i)
-                state[j][i] = 0.0f;
+            for (uint j = 0; j < ROWS; ++j) state[j] = float4(0.0f);
           }
         } else {
           const int pslot = write_slots[p];
-          device const float* psrc = fork_states + ((size_t)pslot * (uint)HV + head) * D * D;
+          const device float4* psrc4 = reinterpret_cast<const device float4*>(fork_states + ((size_t)pslot * (uint)HV + head) * D * D);
           for (uint j = 0; j < ROWS; ++j)
-            for (uint i = 0; i < 4; ++i)
-              state[j][i] = psrc[(size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+            state[j] = psrc4[(size_t)(group + (uint)RG * j) * 32u + lane];
         }
       }
     }
@@ -758,41 +749,30 @@ SOURCE_TREE_COMPACT = r"""
       const float decay = scalars[0];
       const float beta_t = scalars[1];
       const int wslot = write_slots[t];
-      device float* dst = (wslot >= 0) ? (fork_states + ((size_t)wslot * (uint)HV + head) * D * D) : nullptr;
+      device float4* dst4 = (wslot >= 0) ? reinterpret_cast<device float4*>(fork_states + ((size_t)wslot * (uint)HV + head) * D * D) : nullptr;
+      #pragma clang loop unroll(full)
       for (uint j = 0; j < ROWS; ++j) {
         const uint row = group + (uint)RG * j;
-        float kv = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-          state[j][i] = state[j][i] * decay;
-          kv += state[j][i] * k_vec[4u * lane + i];
-        }
-        kv = simd_sum(kv);
-        const float delta = (v_vec[row] - kv) * beta_t;
-        float out = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-          state[j][i] = state[j][i] + k_vec[4u * lane + i] * delta;
-          out += state[j][i] * q_vec[4u * lane + i];
-        }
-        out = simd_sum(out);
+        float4 st = state[j] * decay;
+        const float kdot = simd_sum(dot(st, kv));
+        const float delta = (v_vec[row] - kdot) * beta_t;
+        st = fma(kv, float4(delta), st);
+        state[j] = st;
+        const float out = simd_sum(dot(st, qv));
         if (lane == 0u) y_vec[row] = float(static_cast<T>(out));
-        if (dst != nullptr) {
-          for (uint i = 0; i < 4; ++i)
-            dst[(size_t)row * D + 4u * lane + i] = state[j][i];
+        if (dst4 != nullptr) {
+          dst4[(size_t)row * 32u + lane] = st;
         }
       }
     }
     cur_parent = (int)t;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (group == 0u) {
-      float y_sq = 0.0f;
-      for (uint i = 0; i < 4; ++i) y_sq += y_vec[4u * lane + i] * y_vec[4u * lane + i];
-      y_sq = simd_sum(y_sq);
-      if (lane == 0u) scalars[4] = metal::precise::rsqrt(y_sq / float(D) + norm_eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Every simdgroup independently computes y_inv in registers (eliminates 2 more barriers).
+    const float4 y4 = yv4_tg[lane];
+    const float y_inv = metal::precise::rsqrt(simd_sum(dot(y4, y4)) / float(D) + norm_eps);
     for (uint d = flat; d < D; d += THREADS) {
-      const T normed_t = static_cast<T>(y_vec[d] * scalars[4]);
+      const T normed_t = static_cast<T>(y_vec[d] * y_inv);
       const float normed_f = (sizeof(NWT) == sizeof(T))
           ? float(static_cast<T>(norm_weight[d]) * normed_t)
           : (float(norm_weight[d]) * float(normed_t));
@@ -801,7 +781,6 @@ SOURCE_TREE_COMPACT = r"""
       const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
       output[at] = static_cast<T>(normed_f * gate);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   #undef GDNW_CHANNEL
 """
@@ -824,19 +803,17 @@ SOURCE_COMMIT_PATH = r"""
 
   threadgroup float k_vec[D];
   threadgroup float v_vec[D];
-  threadgroup float scalars[3];
+  threadgroup float scalars[2];
 
-  float state[ROWS][4];
+  float4 state[ROWS];
   if (HAS_STATE) {
-    const size_t base = (size_t)head * D * D;
+    const device float4* s4 = reinterpret_cast<const device float4*>(recurrent_state + (size_t)head * D * D);
     for (uint j = 0; j < ROWS; ++j)
-      for (uint i = 0; i < 4; ++i)
-        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+      state[j] = s4[(size_t)(group + (uint)RG * j) * 32u + lane];
   } else {
-    for (uint j = 0; j < ROWS; ++j)
-      for (uint i = 0; i < 4; ++i)
-        state[j][i] = 0.0f;
+    for (uint j = 0; j < ROWS; ++j) state[j] = float4(0.0f);
   }
+  const threadgroup float4* kv4_tg = reinterpret_cast<const threadgroup float4*>(k_vec);
 
   const uint n_tail = (uint)tail_nodes_shape[0];
   for (uint step = 0u; step < n_tail; ++step) {
@@ -865,6 +842,7 @@ SOURCE_COMMIT_PATH = r"""
           ? (QK_WIDTH + key_head * D + idx)
           : (2u * QK_WIDTH + head * D + (idx - D));
       float acc = 0.0f;
+      #pragma clang loop unroll(full)
       for (uint tap = 0; tap < (uint)TAPS; ++tap) {
         const int aidx = anc[tap];
         const T x = (aidx >= 0)
@@ -885,53 +863,34 @@ SOURCE_COMMIT_PATH = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (group == 0u) {
-      float k_sq = 0.0f;
-      for (uint i = 0; i < 4; ++i) {
-        const float kv = k_vec[4u * lane + i];
-        k_sq += kv * kv;
-      }
-      k_sq = simd_sum(k_sq);
-      if (lane == 0u) {
-        scalars[2] = metal::precise::rsqrt(k_sq / float(D) + 1.0e-6f);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    {
-      const T k_scale = T(0.08838834764831845f);
-      for (uint d = flat; d < D; d += THREADS) {
-        const T k_unit = T(1) * T(k_vec[d] * scalars[2]);
-        k_vec[d] = float(T(k_scale * k_unit));
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 kv = kv4_tg[lane];
+    const float k_inv = metal::precise::rsqrt(simd_sum(dot(kv, kv)) / float(D) + 1.0e-6f);
+    const T k_scale = T(0.08838834764831845f);
+    kv = float4(
+      float(T(k_scale * T(kv.x * k_inv))),
+      float(T(k_scale * T(kv.y * k_inv))),
+      float(T(k_scale * T(kv.z * k_inv))),
+      float(T(k_scale * T(kv.w * k_inv)))
+    );
 
     {
       const float decay = scalars[0];
       const float beta_t = scalars[1];
+      #pragma clang loop unroll(full)
       for (uint j = 0; j < ROWS; ++j) {
         const uint row = group + (uint)RG * j;
-        float kv = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-          state[j][i] = state[j][i] * decay;
-          kv += state[j][i] * k_vec[4u * lane + i];
-        }
-        kv = simd_sum(kv);
-        const float delta = (v_vec[row] - kv) * beta_t;
-        for (uint i = 0; i < 4; ++i) {
-          state[j][i] = state[j][i] + k_vec[4u * lane + i] * delta;
-        }
+        float4 st = state[j] * decay;
+        const float kdot = simd_sum(dot(st, kv));
+        const float delta = (v_vec[row] - kdot) * beta_t;
+        state[j] = fma(kv, float4(delta), st);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  device float* dst = state_out + (size_t)head * D * D;
+  device float4* dst4 = reinterpret_cast<device float4*>(state_out + (size_t)head * D * D);
   for (uint j = 0; j < ROWS; ++j) {
-    const uint row = group + (uint)RG * j;
-    for (uint i = 0; i < 4; ++i) {
-      dst[(size_t)row * D + 4u * lane + i] = state[j][i];
-    }
+    dst4[(size_t)(group + (uint)RG * j) * 32u + lane] = state[j];
   }
 """
 

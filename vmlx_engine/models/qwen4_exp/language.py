@@ -2190,6 +2190,7 @@ class QSAIndexer(nn.Module):
         position_ids: Optional[mx.array] = None,
         return_blocks: bool = False,
         kv_cache_only: bool = False,
+        precomputed_qk: Optional[mx.array] = None,
     ) -> Optional[mx.array | tuple[mx.array, mx.array]]:
         """Return selected blocks, an additive [B, 1, S, T] mask, or None.
 
@@ -2223,7 +2224,9 @@ class QSAIndexer(nn.Module):
             not in {"", "0", "false", "no", "off"}
         )
         q_raw = None
-        if short_key_only:
+        if precomputed_qk is not None:
+            q_raw, raw_k = mx.split(precomputed_qk, [q_dim], axis=-1)
+        elif short_key_only:
             proj = self.index_qk_proj
             if isinstance(proj, nn.QuantizedLinear) and "bias" not in proj:
                 raw_k = mx.quantized_matmul(
@@ -2606,25 +2609,46 @@ class QSAAttention(nn.Module):
             mrope_section=args.mrope_section,
         )
         self.qkv_group = None
+        self._qkv_includes_idx = False
         self._sparse_ar_decode = os.environ.get("VMLX_QWEN4_SPARSE_AR", "0") == "1"
         self._sparse_ar_observed = False
 
     def prepare_runtime(self) -> bool:
-        """Replace compatible packed q/k/v rows with one exact projection."""
-
+        """Replace compatible packed q/k/v (and indexer qk) rows with one exact projection."""
+        idx_proj = getattr(self.indexer, "index_qk_proj", None)
+        if type(self.indexer) is QSAIndexer and idx_proj is not None:
+            linears_4 = (self.q_proj, self.k_proj, self.v_proj, idx_proj)
+            if quantized_projection_group_reason(linears_4) is None:
+                group = QuantizedProjectionGroup(linears_4)
+                mx.eval(group.weight, group.scales, group.biases)
+                self.qkv_group = group
+                self._qkv_includes_idx = True
+                self.q_proj = self.k_proj = self.v_proj = None
+                self.indexer.index_qk_proj = None
+                return True
         linears = (self.q_proj, self.k_proj, self.v_proj)
         if quantized_projection_group_reason(linears) is not None:
             return False
         group = QuantizedProjectionGroup(linears)
         mx.eval(group.weight, group.scales, group.biases)
         self.qkv_group = group
+        self._qkv_includes_idx = False
         self.q_proj = self.k_proj = self.v_proj = None
         return True
 
     def _project_qkv(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
         if self.qkv_group is not None:
-            return self.qkv_group(x)
+            parts = self.qkv_group(x)
+            return parts[0], parts[1], parts[2]
         return self.q_proj(x), self.k_proj(x), self.v_proj(x)
+
+    def _project_qkv_and_idx(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array, Optional[mx.array]]:
+        if self.qkv_group is not None:
+            parts = self.qkv_group(x)
+            if self._qkv_includes_idx:
+                return parts[0], parts[1], parts[2], parts[3]
+            return parts[0], parts[1], parts[2], None
+        return self.q_proj(x), self.k_proj(x), self.v_proj(x), None
 
     def _project_kv_only(self, x: mx.array) -> tuple[mx.array, mx.array]:
         if self.qkv_group is not None:
@@ -2644,7 +2668,11 @@ class QSAAttention(nn.Module):
         offset = cache.offset if cache is not None else 0
 
         if kv_cache_only and cache is not None:
-            key_states, value_states = self._project_kv_only(x)
+            idx_qk = None
+            if self.qkv_group is not None and self._qkv_includes_idx:
+                key_states, value_states, idx_qk = self.qkv_group.project_tail_all(x)
+            else:
+                key_states, value_states = self._project_kv_only(x)
             keys = key_states.reshape(B, S, self.num_kv_heads, self.head_dim)
             values = value_states.reshape(B, S, self.num_kv_heads, self.head_dim)
             keys = self.k_norm(keys).transpose(0, 2, 1, 3)
@@ -2663,10 +2691,11 @@ class QSAAttention(nn.Module):
                 offset=offset,
                 position_ids=position_ids,
                 kv_cache_only=True,
+                precomputed_qk=idx_qk,
             )
             return None
 
-        qg, key_states, value_states = self._project_qkv(x)
+        qg, key_states, value_states, precomputed_idx_qk = self._project_qkv_and_idx(x)
         qg = qg.reshape(B, S, self.num_heads, 2 * self.head_dim)
         queries, gate = mx.split(qg, 2, axis=-1)
         gate = gate.reshape(B, S, -1)
@@ -2783,6 +2812,7 @@ class QSAAttention(nn.Module):
             offset=sparse_offset if sparse_packed_decode else offset,
             position_ids=position_ids,
             return_blocks=direct_prefill or sparse_fused_prefill or sparse_packed_decode,
+            precomputed_qk=precomputed_idx_qk,
         )
         if sparse_packed_decode and index_mask is not None:
             selected, valid = index_mask
@@ -3759,6 +3789,11 @@ class Qwen4ExpTextModel(nn.Module):
                     _n_slots,
                     {},
                 )
+            _verify_flush_stride = (
+                max(1, int(os.environ.get("VMLX_QWEN4_VERIFY_FLUSH_STRIDE", "1")))
+                if eager_dispatch and inputs.shape[1] > 1
+                else 1
+            )
             for layer_index, (layer, c) in enumerate(zip(self.layers, cache)):
                 if _layer_fp and layer_index < 2:
                     _log_layer_fingerprint(-10 - layer_index, h, c)  # PRE: state before this layer runs
@@ -3801,12 +3836,7 @@ class Qwen4ExpTextModel(nn.Module):
                 if eager_dispatch:
                     # Dependencies remain on the caller's MLX stream; default stride=1
                     # preserves CPU/GPU graph-build overlap across layers on M5 NAX.
-                    _stride = (
-                        max(1, int(os.environ.get("VMLX_QWEN4_VERIFY_FLUSH_STRIDE", "1")))
-                        if inputs.shape[1] > 1
-                        else 1
-                    )
-                    if ((layer_index + 1) % _stride) == 0 or layer_index == n_layers - 1:
+                    if ((layer_index + 1) % _verify_flush_stride) == 0 or layer_index == n_layers - 1:
                         if SUBMISSION_PROFILE_ENABLED:
                             profile_submission(mx.async_eval, h)
                         else:
