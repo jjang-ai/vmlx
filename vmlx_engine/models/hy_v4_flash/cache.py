@@ -124,10 +124,13 @@ class HyV4RotatingMLACache:
         k_pe: mx.array,
         *,
         allow_unordered: bool = False,
+        store_rollback: bool = False,
     ) -> Tuple[mx.array, mx.array]:
         B, H, L, D_kv = c_kv.shape
         D_pe = int(k_pe.shape[-1])
-        can_stash = L <= min(32, self.max_size)
+        # Only stash overwritten ring entries during multi-row speculative verify (L >= 2)
+        # or when explicitly requested; saves 60 mx.contiguous copies per AR decode step!
+        can_stash = (L > 1 or store_rollback) and L <= min(32, self.max_size)
         self._last_in_ckv = c_kv if can_stash else None
         self._last_in_kpe = k_pe if can_stash else None
 
@@ -166,6 +169,7 @@ class HyV4RotatingMLACache:
             self.offset += 1
             if self._len < self.max_size or self._idx == 0:
                 return self._ring_kv[:, :, : self._len, :], self._ring_pe[:, :, : self._len, :]
+            # Opt-in unordered ring (default off to preserve 0.0-ULP SSD state round-trip bit-exactness).
             if allow_unordered and os.environ.get("VMLX_HY4_SWA_UNORDERED_RING", "0") == "1":
                 return self._ring_kv, self._ring_pe
             return self._chronological()

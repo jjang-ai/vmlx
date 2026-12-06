@@ -1783,9 +1783,9 @@ def _quantize_dense_modules(model: nn.Module, config: ModelArgs) -> None:
 
 
 def new_lyber_kv() -> KVCache:
-    """Grow latent/index tensors by the appended rows, including one-token decode."""
+    """Grow latent/index tensors in 256-token chunks (eliminates O(S^2) per-token copy across 78 layers)."""
     cache = KVCache()
-    cache.step = 1
+    cache.step = 256
     return cache
 
 

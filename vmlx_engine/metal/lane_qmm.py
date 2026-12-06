@@ -84,7 +84,7 @@ _MATMUL_BODY = """
   const int g_first = (int(slice) * GROUPS) / SK;
   const int g_stop = ((int(slice) + 1) * GROUPS) / SK;
 
-  constexpr auto desc = matmul2d_descriptor(ROW_BLOCK, COLS, G, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc = matmul2d_descriptor(ROW_BLOCK, COLS, G, false, true, true, matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroup> unit;
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> xs_view(
       (device bfloat*)X + int64_t(row0) * K, dextents<int32_t, 2>(K, M - row0));

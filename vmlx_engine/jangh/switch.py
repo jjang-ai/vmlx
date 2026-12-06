@@ -119,8 +119,8 @@ class TQSwitchGLU(nn.Module):
             ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3, 4)
         elif (D, I, E) == (3072, 1024, 256):
             ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3)
-        elif (D, I, E) in ((2560, 640, 512), (3072, 1024, 512)):
-            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk == 10 and g.bits in (2, 3, 4, 6) and d.bits in (2, 3, 4, 6)
+        elif (D, I, E) in ((2560, 640, 512), (3072, 1024, 512), (2048, 2048, 512), (1536, 1536, 512)):
+            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk in (8, 10, 16) and g.bits in (2, 3, 4, 6) and d.bits in (2, 3, 4, 6)
         else:
             ok_geo = False
         return (
@@ -293,7 +293,7 @@ class TQSwitchMLP(nn.Module):
             )
             return y.reshape(*lead, D)
         order = mx.argsort(idx_flat)
-        inv = mx.argsort(order)
+        inv = K.invert_permutation(order)
         idx_s = idx_flat[order]
         xs = rotate_rows(xf, f1)[order // kk]
         h = relu2(K.gather_qmm_sorted(xs, f1.tq2_packed, f1.tq2_scales, f1._cb, idx_s, f1.bits))

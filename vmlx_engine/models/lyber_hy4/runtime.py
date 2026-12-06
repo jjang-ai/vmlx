@@ -229,6 +229,15 @@ def attach_lyber_hy4_runtime(llm: "MLXLanguageModel", *, warmup: bool = True) ->
                     llm._hy4_drafter._select_draft_token = prepare_selector(llm.model.lm_head, projection)
             except (OSError, RuntimeError, ValueError) as err:
                 logger.warning("HY4 draft selector initialization: %s", err)
+            if (
+                getattr(llm._hy4_drafter, "_select_draft_token", None) is None
+                and getattr(llm._hy4_drafter, "_draft_lm_head", None) is None
+            ):
+                from ...spec_prewarm_guard import prewarm_memory_budget_ok
+
+                mem_ok, _, _ = prewarm_memory_budget_ok(llm.model, factor=1.35)
+                if mem_ok:
+                    llm._hy4_drafter.attach_draft_lm_head(llm.model)
         llm._hy4_drafter.seed_target_cycle_ms(llm.model)
         logger.info(
             "HY4 DFly2 native drafter loaded in %.2fs (block_size=%d, target_kv_layers=%s)",

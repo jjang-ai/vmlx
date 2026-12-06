@@ -470,9 +470,12 @@ def _route_prefill_kernel(E: int, topk: int, norm_topk: bool, per_row_bias: bool
         const uint cand = (best_v == gmax) ? best_e : 0xFFFFFFFFu;
         const uint win_e = simd_min(cand);
         const uint win_lane = win_e & 31u;
-        const float win_r = simd_shuffle(best_r, win_lane);
-        if (lane == win_lane && best_i >= 0) {{
-            sc_key[best_i] = -INFINITY;
+        const float win_r = simd_sum((lane == win_lane) ? best_r : 0.0f);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < {PER}u; ++i) {{
+            if (lane == win_lane && int(i) == best_i) {{
+                sc_key[i] = -INFINITY;
+            }}
         }}
         ki[k] = int(win_e);
         kw[k] = win_r;
@@ -498,6 +501,10 @@ def _route_prefill_kernel(E: int, topk: int, norm_topk: bool, per_row_bias: bool
     )
 
 
+_ROUTE_SCALE_CACHE: dict[float, mx.array] = {}
+_ROUTE_NROWS_CACHE: dict[int, mx.array] = {}
+
+
 def dsv41_route_topk_prefill(
     logits: mx.array,
     bias: mx.array,
@@ -516,13 +523,24 @@ def dsv41_route_topk_prefill(
     per_row_bias = (bias.ndim == 2 and int(bias.shape[0]) == R)
     if not per_row_bias and bias.ndim != 1:
         return None
+    s_key = float(route_scale)
+    scale_arr = _ROUTE_SCALE_CACHE.get(s_key)
+    if scale_arr is None:
+        scale_arr = mx.array([s_key], dtype=mx.float32)
+        if len(_ROUTE_SCALE_CACHE) < 32:
+            _ROUTE_SCALE_CACHE[s_key] = scale_arr
+    nrows_arr = _ROUTE_NROWS_CACHE.get(R)
+    if nrows_arr is None:
+        nrows_arr = mx.array([R], dtype=mx.int32)
+        if len(_ROUTE_NROWS_CACHE) < 64:
+            _ROUTE_NROWS_CACHE[R] = nrows_arr
     n_tg = (R + 3) // 4
     idx, w = _route_prefill_kernel(E, int(topk), bool(norm_topk), per_row_bias)(
         inputs=[
-            logits.astype(mx.float32),
-            bias.astype(mx.float32),
-            mx.array([float(route_scale)], dtype=mx.float32),
-            mx.array([R], dtype=mx.int32),
+            logits if logits.dtype == mx.float32 else logits.astype(mx.float32),
+            bias if bias.dtype == mx.float32 else bias.astype(mx.float32),
+            scale_arr,
+            nrows_arr,
         ],
         grid=(n_tg * 128, 1, 1),
         threadgroup=(128, 1, 1),

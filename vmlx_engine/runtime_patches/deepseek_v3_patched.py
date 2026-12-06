@@ -144,13 +144,44 @@ class DeepseekV3Attention(nn.Module):
         if cache is not None:
             kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
 
+        # Zero-copy absorbed MLA decode & verify (B=1, 1<=L<=16) via Split-K Metal kernel:
+        # reads BF16/FP16 (kv_latent, k_pe) directly with FP32 internal accumulation,
+        # eliminating FP32 KV copies and separate pe_scores matmul.
+        _is_causal_or_none = mask is None or (isinstance(mask, str) and mask == "causal")
+        if (
+            B == 1
+            and 1 <= L <= 16
+            and _is_causal_or_none
+            and q_nope.dtype in (mx.bfloat16, mx.float16)
+            and kv_latent.dtype in (mx.bfloat16, mx.float16)
+        ):
+            from vmlx_engine.metal.glm5_mla_decode_attn import (
+                glm5_mla_decode_attn_split,
+                mla_decode_attn_requested,
+            )
+
+            if mla_decode_attn_requested():
+                q_abs = self.embed_q(q_nope)
+                out_mla = glm5_mla_decode_attn_split(
+                    q_abs, q_pe, kv_latent, k_pe, self.scale, past_len=offset
+                )
+                if out_mla is not None:
+                    out_mla = self.unembed_out(out_mla)
+                    out_mla = out_mla.transpose(0, 2, 1, 3).reshape(B, L, -1)
+                    return self.o_proj(out_mla)
+
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
         if mask is not None:
-            pe_scores = mx.where(
-                mask,
-                pe_scores,
-                mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
-            )
+            if isinstance(mask, str) and mask == "causal":
+                mask_arr = create_attention_mask(x, cache, return_array=True)
+            else:
+                mask_arr = mask
+            if mask_arr is not None:
+                pe_scores = mx.where(
+                    mask_arr,
+                    pe_scores,
+                    mx.array(mx.finfo(pe_scores.dtype).min, pe_scores.dtype),
+                )
 
         if L == 1:
             q_nope = self.embed_q(q_nope)
@@ -356,7 +387,10 @@ class DeepseekV3Model(PipelineMixin, nn.Module):
 
         if cache is None:
             cache = [None] * len(self.pipeline_layers)
-        mask = create_attention_mask(h, cache[0], return_array=True)
+        if h.shape[0] == 1 and 1 <= h.shape[1] <= 16:
+            mask = create_attention_mask(h, cache[0], return_array=False)
+        else:
+            mask = create_attention_mask(h, cache[0], return_array=True)
 
         # Receive from the previous process in the pipeline
         if pipeline_rank < pipeline_size - 1:

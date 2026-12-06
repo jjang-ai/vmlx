@@ -743,6 +743,45 @@ def _copy_out_nchw_fp16(src_ptr: int, src_stride_c: int, out_buf: np.ndarray) ->
     out_buf.view(np.uint16).reshape(c_dim, s_dim)[:] = src_view[:, :s_dim]
 
 
+def _create_output_backing_options(
+    st: dict[str, Any],
+    shape: tuple[int, int, int, int],
+    out_key_ns: int,
+) -> tuple[int, int, int, int]:
+    """Allocate a reusable IOSurface-backed FP16 output MLMultiArray + MLPredictionOptions.
+
+    Returns ``(out_arr, out_ptr, out_stride_c, pred_opts)``; caller releases ``out_arr`` and ``pred_opts``.
+    """
+    shape_ns = _ns_array(st, [_ns_num_i64(st, d) for d in shape])
+    err = ctypes.c_void_p(0)
+    out_arr = st["msg_arr2_err"](
+        st["msg0"](st["cls"](b"MLMultiArray"), st["sel"](b"alloc")),
+        st["sel"](b"initWithShape:dataType:error:"),
+        shape_ns,
+        _ML_MULTIARRAY_FP16,
+        ctypes.byref(err),
+    )
+    if not out_arr or err.value:
+        raise RuntimeError(f"Output MLMultiArray alloc failed: {_ns_error_str(st, err)}")
+    out_ptr = int(st["msg0"](out_arr, st["sel"](b"dataPointer")))
+    out_strides = _read_ma_strides(st, out_arr)
+    out_stride_c = int(out_strides[1]) if len(out_strides) >= 2 else int(shape[3])
+
+    opts = st["msg0"](
+        st["msg0"](st["cls"](b"MLPredictionOptions"), st["sel"](b"alloc")),
+        st["sel"](b"init"),
+    )
+    backings = _ns_dict_one(st, out_key_ns, out_arr)
+    st["msg1"](opts, st["sel"](b"setOutputBackings:"), backings)
+    return int(out_arr), out_ptr, out_stride_c, int(opts)
+
+
+def _as_strided_u16_view(ptr: int, c_dim: int, stride_c: int) -> np.ndarray:
+    return np.ctypeslib.as_array(
+        (ctypes.c_uint16 * (c_dim * stride_c)).from_address(ptr)
+    ).reshape(c_dim, stride_c)
+
+
 _ANE_ASYNC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vmlx-ane-exec")
 
 
@@ -770,7 +809,12 @@ class CoreMLANESharedExpertIsland:
         self._in_arr = 0
         self._in_provider = 0
         self._out_key = 0
+        self._out_arr = 0
+        self._pred_opts = 0
         self._in_ptr = 0
+        self._out_ptr = 0
+        self._in_stride_c = self.seq_len
+        self._out_stride_c = self.seq_len
         self._in_nbytes = self.hidden_size * self.seq_len * 2
 
         pkg_dir = build_swiglu_shared_expert_mlpackage(
@@ -870,14 +914,33 @@ class CoreMLANESharedExpertIsland:
                 raise RuntimeError(f"MLDictionaryFeatureProvider failed: {_ns_error_str(st, err4)}")
             self._in_provider = int(prov)
             self._out_key = int(st["msg0"](_ns_str(st, "y"), st["sel"](b"retain")))
+            # Pre-allocate reusable IOSurface-backed output backing (eliminates per-call CoreML alloc + copy!)
+            try:
+                (
+                    self._out_arr,
+                    self._out_ptr,
+                    self._out_stride_c,
+                    self._pred_opts,
+                ) = _create_output_backing_options(
+                    st, (1, self.hidden_size, 1, self.seq_len), self._out_key
+                )
+            except Exception:
+                self._out_arr = self._out_ptr = self._pred_opts = 0
+                self._out_stride_c = self.seq_len
         except Exception:
             self.close()
             raise
         finally:
             st["objc"].objc_autoreleasePoolPop(pool)
+        self._in_view = _as_strided_u16_view(self._in_ptr, self.hidden_size, self._in_stride_c)
+        self._out_view = (
+            _as_strided_u16_view(self._out_ptr, self.hidden_size, self._out_stride_c)
+            if self._out_ptr
+            else None
+        )
         self._out_buf = np.empty((1, self.hidden_size, 1, self.seq_len), dtype=np.float16)
 
-    def run_nchw_fp16(self, x_nchw: np.ndarray) -> np.ndarray:
+    def run_nchw_fp16(self, x_nchw: np.ndarray, *, copy_out: bool = True) -> np.ndarray:
         """Execute FP16 NCHW ``[1, H, 1, S]`` on ANE and return ``[1, H, 1, S]`` FP16."""
         x_arr = np.ascontiguousarray(x_nchw, dtype=np.float16)
         if x_arr.shape != (1, self.hidden_size, 1, self.seq_len):
@@ -887,8 +950,32 @@ class CoreMLANESharedExpertIsland:
         st = self._st
         pool = st["objc"].objc_autoreleasePoolPush()
         try:
-            _copy_in_nchw_fp16(self._in_ptr, self._in_stride_c, x_arr)
+            if self._in_stride_c == self.seq_len:
+                ctypes.memmove(self._in_ptr, x_arr.ctypes.data, self._in_nbytes)
+            else:
+                self._in_view[:, : self.seq_len] = x_arr.view(np.uint16).reshape(
+                    self.hidden_size, self.seq_len
+                )
             err = ctypes.c_void_p(0)
+            if self._pred_opts and self._out_view is not None:
+                res = st["msg3"](
+                    self._model,
+                    st["sel"](b"predictionFromFeatures:options:error:"),
+                    self._in_provider,
+                    self._pred_opts,
+                    ctypes.byref(err),
+                )
+                if not res or err.value:
+                    raise RuntimeError(f"ANE prediction failed: {_ns_error_str(st, err)}")
+                if not copy_out and self._out_stride_c == self.seq_len:
+                    return self._out_view.view(np.float16).reshape(1, self.hidden_size, 1, self.seq_len)
+                if self._out_stride_c == self.seq_len:
+                    ctypes.memmove(self._out_buf.ctypes.data, self._out_ptr, self._in_nbytes)
+                else:
+                    self._out_buf.view(np.uint16).reshape(self.hidden_size, self.seq_len)[:] = (
+                        self._out_view[:, : self.seq_len]
+                    )
+                return self._out_buf.copy() if copy_out else self._out_buf
             res = st["msg2"](
                 self._model,
                 st["sel"](b"predictionFromFeatures:error:"),
@@ -903,22 +990,72 @@ class CoreMLANESharedExpertIsland:
             out_strides = _read_ma_strides(st, out_ma)
             out_stride_c = int(out_strides[1]) if len(out_strides) >= 2 else self.seq_len
             _copy_out_nchw_fp16(out_ptr, out_stride_c, self._out_buf)
-            return self._out_buf.copy()
+            return self._out_buf.copy() if copy_out else self._out_buf
         finally:
             st["objc"].objc_autoreleasePoolPop(pool)
 
+    def run_tiled_nchw_fp16(self, x_nchw: np.ndarray) -> np.ndarray:
+        """Execute arbitrary-S FP16 ``[1, H, 1, S]`` by tiling across ``self.seq_len`` chunks."""
+        x_arr = np.ascontiguousarray(x_nchw, dtype=np.float16)
+        s_total = int(x_arr.shape[3])
+        if s_total == self.seq_len:
+            return self.run_nchw_fp16(x_arr, copy_out=True)
+        out = np.empty((1, self.hidden_size, 1, s_total), dtype=np.float16)
+        tile = self.seq_len
+        for s0 in range(0, s_total, tile):
+            s1 = min(s0 + tile, s_total)
+            n = s1 - s0
+            if n == tile:
+                chunk = np.ascontiguousarray(x_arr[:, :, :, s0:s1])
+                y_c = self.run_nchw_fp16(chunk, copy_out=False)
+                out[:, :, :, s0:s1] = y_c
+            else:
+                pad = np.zeros((1, self.hidden_size, 1, tile), dtype=np.float16)
+                pad[:, :, :, :n] = x_arr[:, :, :, s0:s1]
+                y_c = self.run_nchw_fp16(pad, copy_out=False)
+                out[:, :, :, s0:s1] = y_c[:, :, :, :n]
+        return out
+
     def submit_async(self, x_nchw: np.ndarray) -> Future:
         """Launch ANE execution asynchronously on the dedicated ANE worker to overlap Metal GPU."""
-        return _ANE_ASYNC_POOL.submit(self.run_nchw_fp16, x_nchw)
+        if int(x_nchw.shape[3]) != self.seq_len:
+            return _ANE_ASYNC_POOL.submit(self.run_tiled_nchw_fp16, x_nchw)
+        return _ANE_ASYNC_POOL.submit(self.run_nchw_fp16, x_nchw, copy_out=True)
 
     def run_mlx_async(self, x_sh_mlx: Any) -> Future:
-        """GPU-transpose ``[S, H]`` -> ``[1, H, 1, S]`` FP16 on MLX, then dispatch async on ANE."""
+        """GPU-transpose ``[S, H]`` or ``[1, S, H]`` -> ``[1, H, 1, S]`` FP16 on MLX, then dispatch async on ANE."""
         import mlx.core as mx
 
-        x_nchw_mx = mx.contiguous(x_sh_mlx.astype(mx.float16).T).reshape(1, self.hidden_size, 1, self.seq_len)
+        x2 = x_sh_mlx.reshape(-1, self.hidden_size)
+        s_total = int(x2.shape[0])
+        x_nchw_mx = mx.contiguous(x2.astype(mx.float16).T).reshape(1, self.hidden_size, 1, s_total)
         mx.eval(x_nchw_mx)
         x_np = np.asarray(x_nchw_mx, dtype=np.float16)
         return self.submit_async(x_np)
+
+    def run_mlx_overlapped(self, x_sh_mlx: Any, gpu_fn: Callable[[Any], Any]) -> Any:
+        """Execute shared-expert on ANE concurrently with ``gpu_fn(x_sh_mlx)`` on Metal GPU.
+
+        Accepts ``[S, H]`` or ``[1, S, H]``. Overlaps ANE execution (zero-copy ``outputBackings``)
+        with Metal GPU routed-MoE prefill, then combines ``gpu_out + ane_out`` on GPU.
+        """
+        import mlx.core as mx
+
+        orig_shape = x_sh_mlx.shape
+        x2 = x_sh_mlx.reshape(-1, self.hidden_size)
+        s_total = int(x2.shape[0])
+        x_nchw_mx = mx.contiguous(x2.astype(mx.float16).T).reshape(1, self.hidden_size, 1, s_total)
+        mx.eval(x_nchw_mx)
+        x_np = np.asarray(x_nchw_mx, dtype=np.float16)
+        # 1. Kick off ANE immediately on the dedicated ANE worker thread
+        ane_fut = self.submit_async(x_np)
+        # 2. Run Metal GPU work (routed MoE prefill) in true hardware concurrency with ANE!
+        gpu_out = gpu_fn(x_sh_mlx)
+        mx.eval(gpu_out)
+        # 3. Collect ANE output and sum on GPU
+        ane_nchw = ane_fut.result()
+        ane_mx = mx.array(ane_nchw.reshape(self.hidden_size, s_total)).T.astype(gpu_out.dtype).reshape(orig_shape)
+        return gpu_out + ane_mx
 
     def validate_parity(
         self,
@@ -949,7 +1086,7 @@ class CoreMLANESharedExpertIsland:
         st = getattr(self, "_st", None)
         if st is not None:
             rel = st["sel"](b"release")
-            for attr in ("_in_provider", "_in_arr", "_out_key", "_model"):
+            for attr in ("_pred_opts", "_out_arr", "_in_provider", "_in_arr", "_out_key", "_model"):
                 obj = getattr(self, attr, 0)
                 if obj:
                     st["msg_void0"](obj, rel)
@@ -988,8 +1125,12 @@ class CoreMLANELinearIsland:
         self._in_arr = 0
         self._in_provider = 0
         self._out_key = 0
+        self._out_arr = 0
+        self._pred_opts = 0
         self._in_ptr = 0
+        self._out_ptr = 0
         self._in_stride_c = self.seq_len
+        self._out_stride_c = self.seq_len
 
         pkg_dir = build_linear_mlpackage(
             self._tmpdir / "linear.mlpackage",
@@ -1070,22 +1211,64 @@ class CoreMLANELinearIsland:
                 raise RuntimeError(f"MLDictionaryFeatureProvider failed: {_ns_error_str(st, err4)}")
             self._in_provider = int(prov)
             self._out_key = int(st["msg0"](_ns_str(st, "y"), st["sel"](b"retain")))
+            try:
+                (
+                    self._out_arr,
+                    self._out_ptr,
+                    self._out_stride_c,
+                    self._pred_opts,
+                ) = _create_output_backing_options(
+                    st, (1, self.out_features, 1, self.seq_len), self._out_key
+                )
+            except Exception:
+                self._out_arr = self._out_ptr = self._pred_opts = 0
+                self._out_stride_c = self.seq_len
         except Exception:
             self.close()
             raise
         finally:
             st["objc"].objc_autoreleasePoolPop(pool)
+        self._in_view = _as_strided_u16_view(self._in_ptr, self.in_features, self._in_stride_c)
+        self._out_view = (
+            _as_strided_u16_view(self._out_ptr, self.out_features, self._out_stride_c)
+            if self._out_ptr
+            else None
+        )
         self._out_buf = np.empty((1, self.out_features, 1, self.seq_len), dtype=np.float16)
 
-    def run_nchw_fp16(self, x_nchw: np.ndarray) -> np.ndarray:
+    def run_nchw_fp16(self, x_nchw: np.ndarray, *, copy_out: bool = True) -> np.ndarray:
         x_arr = np.ascontiguousarray(x_nchw, dtype=np.float16)
         if x_arr.shape != (1, self.in_features, 1, self.seq_len):
             raise ValueError(f"Expected (1, {self.in_features}, 1, {self.seq_len}), got {x_arr.shape}")
         st = self._st
         pool = st["objc"].objc_autoreleasePoolPush()
         try:
-            _copy_in_nchw_fp16(self._in_ptr, self._in_stride_c, x_arr)
+            if self._in_stride_c == self.seq_len:
+                ctypes.memmove(self._in_ptr, x_arr.ctypes.data, self.in_features * self.seq_len * 2)
+            else:
+                self._in_view[:, : self.seq_len] = x_arr.view(np.uint16).reshape(
+                    self.in_features, self.seq_len
+                )
             err = ctypes.c_void_p(0)
+            if self._pred_opts and self._out_view is not None:
+                res = st["msg3"](
+                    self._model,
+                    st["sel"](b"predictionFromFeatures:options:error:"),
+                    self._in_provider,
+                    self._pred_opts,
+                    ctypes.byref(err),
+                )
+                if not res or err.value:
+                    raise RuntimeError(f"ANE prediction failed: {_ns_error_str(st, err)}")
+                if not copy_out and self._out_stride_c == self.seq_len:
+                    return self._out_view.view(np.float16).reshape(1, self.out_features, 1, self.seq_len)
+                if self._out_stride_c == self.seq_len:
+                    ctypes.memmove(self._out_buf.ctypes.data, self._out_ptr, self.out_features * self.seq_len * 2)
+                else:
+                    self._out_buf.view(np.uint16).reshape(self.out_features, self.seq_len)[:] = (
+                        self._out_view[:, : self.seq_len]
+                    )
+                return self._out_buf.copy() if copy_out else self._out_buf
             res = st["msg2"](self._model, st["sel"](b"predictionFromFeatures:error:"), self._in_provider, ctypes.byref(err))
             if not res or err.value:
                 raise RuntimeError(f"ANE prediction failed: {_ns_error_str(st, err)}")
@@ -1095,7 +1278,7 @@ class CoreMLANELinearIsland:
             out_strides = _read_ma_strides(st, out_ma)
             out_stride_c = int(out_strides[1]) if len(out_strides) >= 2 else self.seq_len
             _copy_out_nchw_fp16(out_ptr, out_stride_c, self._out_buf)
-            return self._out_buf.copy()
+            return self._out_buf.copy() if copy_out else self._out_buf
         finally:
             st["objc"].objc_autoreleasePoolPop(pool)
 
@@ -1111,7 +1294,7 @@ class CoreMLANELinearIsland:
         st = getattr(self, "_st", None)
         if st is not None:
             rel = st["sel"](b"release")
-            for attr in ("_in_provider", "_in_arr", "_out_key", "_model"):
+            for attr in ("_pred_opts", "_out_arr", "_in_provider", "_in_arr", "_out_key", "_model"):
                 obj = getattr(self, attr, 0)
                 if obj:
                     st["msg_void0"](obj, rel)

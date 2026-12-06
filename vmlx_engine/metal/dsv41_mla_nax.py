@@ -56,7 +56,8 @@ _MPP_BODY = r"""
   const int t0 = sp * tiles_per_sp;
   const int t1 = metal::min(n_tiles, t0 + tiles_per_sp);
 
-  threadgroup bfloat kv_sh[16 * 512];
+  constexpr int BK_PAD = 520;
+  threadgroup bfloat kv_sh[16 * BK_PAD];
   threadgroup bfloat p_sh[BH * 16];
   threadgroup float sc_sh[BH * 16];
   threadgroup float m_sh[BH];
@@ -72,21 +73,21 @@ _MPP_BODY = r"""
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   constexpr auto desc_qk = matmul2d_descriptor(
-      BH, 16, 512, false, true, false, matmul2d_descriptor::mode::multiply);
+      BH, 16, 512, false, true, true, matmul2d_descriptor::mode::multiply);
   matmul2d<desc_qk, execution_simdgroups<NSG>> op_qk;
 
   constexpr auto desc_pv = matmul2d_descriptor(
-      16, 128, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+      16, 128, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc_pv, execution_simdgroups<1>> op_pv;
 
   tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(
       (device bfloat*)Q + ((size_t)s * NH + h_base) * 512u, dextents<int32_t, 2>(512, BH));
   tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK(
-      kv_sh, dextents<int32_t, 2>(512, 16));
+      kv_sh, dextents<int32_t, 2>(512, 16), array<int32_t, 2>{1, BK_PAD});
   tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tP(
       p_sh + sg_r * (16u * 16u), dextents<int32_t, 2>(16, 16));
   tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tV(
-      kv_sh + sg_c * 128u, dextents<int32_t, 2>(128, 16), array<int32_t, 2>{1, 512});
+      kv_sh + sg_c * 128u, dextents<int32_t, 2>(128, 16), array<int32_t, 2>{1, BK_PAD});
 
   auto q_sl = tQ.slice<512, BH>(0, 0);
   auto k_sl = tK.slice<512, 16>(0, 0);
@@ -133,7 +134,7 @@ _MPP_BODY = r"""
           }
         }
       }
-      ((threadgroup uint4*)kv_sh)[(size_t)kk * 64u + c8] = v;
+      *(threadgroup uint4*)(kv_sh + (size_t)kk * BK_PAD + c8 * 8u) = v;
       if (c8 == 0u) ok_sh[kk] = valid;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -322,7 +323,7 @@ _METAL3_BODY = r"""
           }
         }
       }
-      ((threadgroup uint4*)kv_sh)[(size_t)kk * 64u + c8] = v;
+      *(threadgroup uint4*)(kv_sh + (size_t)kk * BK_PAD + c8 * 8u) = v;
       if (c8 == 0u) ok_sh[kk] = valid;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

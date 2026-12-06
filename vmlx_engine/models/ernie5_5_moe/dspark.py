@@ -30,6 +30,7 @@ from .kernels import (
     bf16_linear_fp32,
     ernie_dspark_markov_argmax,
     ernie_dspark_markov_topk_chain,
+    ernie_dspark_markov_topk_chain_sampled,
     ernie_lm_head_forward,
     ernie_mxfp8_linear,
 )
@@ -486,20 +487,61 @@ class ErnieDSparkDrafter:
         hidden = mx.broadcast_to(hidden[:, :, None], (*hidden.shape[:2], self.config.hc_mult, hidden.shape[-1]))
         n_draft = len(self.layers)
         if n_draft > 0:
+            from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+            _early = early_layer_submit_enabled(int(hidden.shape[1]))
             h_attn, post_a, comb_a = self.layers[0].attn_hc.collapse_and_norm(hidden, self.layers[0].attn_norm)
             for idx in range(n_draft):
                 nxt = self.layers[idx + 1] if (idx + 1) < n_draft else None
                 hidden, h_attn, post_a, comb_a = self.layers[idx].forward_fused(
                     hidden, h_attn, post_a, comb_a, (ctx_slices[idx], offset), next_layer=nxt
                 )
+                if _early and nxt is not None:
+                    early_submit_layer(hidden, h_attn, post_a, comb_a)
         hidden = self.head(hidden)[:, :k, :]
         normed = mx.fast.rms_norm(hidden, self.norm, self.config.rms_norm_eps)
-        base = ernie_lm_head_forward(
-            normed, target.lm_head.weight,
-            target.multimax.multimax_ranges, target.multimax.multimax_ts,
-            apply_multimax=False,
-        )[0]
+        q4_head = None
+        if os.environ.get("VMLX_ERNIE_Q4_PROPOSAL_HEAD", "1").strip().lower() not in ("0", "false", "off", "no"):
+            from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
+            q4_head = get_or_create_q4_proposal_head(target.lm_head)
+        if q4_head is not None:
+            base = q4_head(normed)[0].astype(mx.float32)
+        else:
+            base = ernie_lm_head_forward(
+                normed, target.lm_head.weight,
+                target.multimax.multimax_ranges, target.multimax.multimax_ts,
+                apply_multimax=False,
+            )[0]
         return hidden, base
+
+    def draft_from_anchor_with_probs(
+        self,
+        anchor: mx.array,
+        k: int,
+        sampler: Optional[Callable] = None,
+    ) -> Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]:
+        """Propose `k` sampled draft tokens + exact sparse proposal distribution for lossless rejection sampling.
+
+        Returns ``(draft_ids [k], cand_ids [k, K_sel], cand_probs [k, K_sel], chosen_q [k])``
+        or None if sampler is greedy / unsupported.
+        """
+        if sampler is None:
+            return None
+        target = self._target
+        if target is None:
+            raise RuntimeError("ErnieDSparkDrafter has no bound LanguageModel target")
+        s_temp, s_top_p, s_min_p, s_top_k, unsupported = _extract_sampler_params(sampler)
+        if s_temp <= 0.0 or unsupported:
+            return None
+        k = max(1, int(k))
+        _, base = self._draft_block_logits(target, anchor, k)
+        token = anchor.reshape(()).astype(mx.int32)
+        ranges = target.multimax.multimax_ranges
+        ts = target.multimax.multimax_ts
+        top_k_cand = min(256, s_top_k) if s_top_k > 0 else 256
+        return ernie_dspark_markov_topk_chain_sampled(
+            base, self.markov_embedding, self.markov_head, token, ranges, ts,
+            temp=s_temp, top_p=s_top_p, min_p=s_min_p, top_k=top_k_cand, return_probs=True,
+        )
 
     def draft_from_anchor(
         self,
@@ -522,6 +564,16 @@ class ErnieDSparkDrafter:
             )
             if fast is not None:
                 return fast
+        else:
+            s_temp, s_top_p, s_min_p, s_top_k, unsupported = _extract_sampler_params(sampler)
+            if s_temp > 0.0 and not unsupported:
+                top_k_cand = min(256, s_top_k) if s_top_k > 0 else 256
+                fast_s = ernie_dspark_markov_topk_chain_sampled(
+                    base, self.markov_embedding, self.markov_head, token, ranges, ts,
+                    temp=s_temp, top_p=s_top_p, min_p=s_min_p, top_k=top_k_cand,
+                )
+                if fast_s is not None:
+                    return fast_s
         ids: List[mx.array] = []
         for i in range(k):
             transition = self.markov_embedding[token]
@@ -563,6 +615,48 @@ class ErnieDSparkDrafter:
         return ids_arr.tolist(), confs_arr.tolist()
 
 
+def _extract_sampler_params(sampler: Optional[Callable]) -> Tuple[float, float, float, int, bool]:
+    """Extract (temp, top_p, min_p, top_k, unsupported) from vMLX or mlx_lm samplers."""
+    if sampler is None or getattr(sampler, "_vmlx_is_greedy", False):
+        return 0.0, 1.0, 0.0, 0, False
+    temp = getattr(sampler, "temp", None)
+    top_p = getattr(sampler, "top_p", None)
+    min_p = getattr(sampler, "min_p", None)
+    top_k = getattr(sampler, "top_k", None)
+    unsupported = False
+
+    fn = getattr(sampler, "_sampler", sampler)
+    closure = getattr(fn, "__closure__", None)
+    code = getattr(fn, "__code__", None)
+    if closure and code:
+        freevars = dict(zip(code.co_freevars, (c.cell_contents for c in closure)))
+        if temp is None and "temp" in freevars:
+            temp = freevars["temp"]
+        methods = freevars.get("sampling_methods")
+        if isinstance(methods, (list, tuple)):
+            for m in methods:
+                mc = getattr(m, "__closure__", None)
+                mcode = getattr(m, "__code__", None)
+                if mc and mcode:
+                    mfv = dict(zip(mcode.co_freevars, (c.cell_contents for c in mc)))
+                    if "top_p" in mfv and top_p is None:
+                        top_p = mfv["top_p"]
+                    if "min_p" in mfv and min_p is None:
+                        min_p = mfv["min_p"]
+                    if "min_tokens_to_keep" in mfv and int(mfv["min_tokens_to_keep"] or 1) > 1:
+                        unsupported = True
+                    if "top_k" in mfv and top_k is None:
+                        top_k = mfv["top_k"]
+                    if "xtc_probability" in mfv and float(mfv["xtc_probability"] or 0.0) > 0.0:
+                        unsupported = True
+
+    s_temp = float(temp or 0.0)
+    s_top_p = float(top_p) if (top_p is not None and float(top_p) > 0.0) else 1.0
+    s_min_p = float(min_p or 0.0)
+    s_top_k = int(top_k or 0)
+    return s_temp, s_top_p, s_min_p, s_top_k, unsupported
+
+
 def snapshot_ernie_caches(caches: Sequence[Any]) -> List[Any]:
     """Lightweight O(1) snapshot of ERNIE HCA/MLA caches before a verify or carry AR step."""
     snaps = []
@@ -571,12 +665,17 @@ def snapshot_ernie_caches(caches: Sequence[Any]) -> List[Any]:
             snaps.append((lc[0].offset, lc[1].offset))
         else:
             local, pool = lc[0], lc[1]
+            local.ensure_speculative_headroom(32)
+            near_boundary = (pool.pending_len + 32) >= pool.compress_ratio
+            prev_pkv = mx.contiguous(pool.pending_kv) if (near_boundary and pool.pending_kv is not None) else None
+            prev_pgate = mx.contiguous(pool.pending_gate) if (near_boundary and pool.pending_gate is not None) else None
             snaps.append((
-                local.keys,
+                id(local._buf) if local._buf is not None else 0,
+                local._len,
                 local.offset,
                 pool.pooled_count,
-                pool.pending_kv,
-                pool.pending_gate,
+                prev_pkv,
+                prev_pgate,
                 pool.pending_len,
                 pool.offset,
             ))
@@ -589,13 +688,7 @@ def rollback_ernie_caches(
     kept: int,
     block_len: int,
 ) -> None:
-    """Bit-exact rollback of ERNIE HCA/MLA caches keeping `kept` (0 <= kept <= block_len) verified tokens.
-
-    - MLA layers: O(1) offset trim.
-    - HCA local rotating cache: exact chronological tail slice + prepend from snapshot.
-    - HCA pooling cache: O(1) pending slice trim, OR bit-exact restore + kept-slice append using
-      `pool._last_in_kv` / `pool._last_in_gate` when a 128-token boundary fell inside the rejected suffix!
-    """
+    """Bit-exact O(1) rollback of ERNIE HCA/MLA caches keeping `kept` (0 <= kept <= block_len) verified tokens."""
     trim = int(block_len) - int(kept)
     if trim <= 0:
         return
@@ -605,59 +698,38 @@ def rollback_ernie_caches(
             lc[1].trim(trim)
             continue
         local, pool = lc[0], lc[1]
-        prev_k, prev_off, prev_pc, prev_pkv, prev_pgate, prev_plen, prev_poff = snap
+        prev_buf_id, prev_len, prev_off, prev_pc, prev_pkv, prev_pgate, prev_plen, prev_poff = snap
 
-        # 1. Exact rollback of HCA local rotating cache (handles 128-boundary crossings bit-exact!)
-        if kept == 0:
-            local.keys = prev_k
+        # 1. O(1) in-place rollback of HCA local rotating cache (0 GPU dispatches!)
+        if local._buf is not None and id(local._buf) == prev_buf_id and (prev_len + kept) <= local._cap:
+            local._len = prev_len + kept
+            local.offset = prev_off + kept
+        elif kept == 0:
+            local._len = prev_len
             local.offset = prev_off
-        elif local._last_in_keys is not None:
-            kept_new = local._last_in_keys[:, :, :kept, :]
-            if prev_k is None or prev_off == 0:
-                merged = kept_new
-            else:
-                merged = mx.concatenate([prev_k, kept_new], axis=2)
-            if merged.shape[2] > local.max_size:
-                merged = merged[:, :, -local.max_size :, :]
-            local.keys = mx.contiguous(merged)
-            local.offset = prev_off + kept
-        elif local.keys is not None:
-            valid_from_new = local.keys[:, :, :-trim, :]
-            local.keys = mx.contiguous(valid_from_new)
-            local.offset = prev_off + kept
         else:
+            local._len = max(0, local._len - trim)
             local.offset = prev_off + kept
 
-        # 2. Exact rollback of HCA pooling cache (handles kept == 0 AND 128-boundary crossings!)
-        if kept == 0:
-            pool.pooled_count = prev_pc
-            pool.pending_kv = prev_pkv
-            pool.pending_gate = prev_pgate
-            pool.pending_len = prev_plen
-            pool.offset = prev_poff
-            continue
-
+        # 2. Exact rollback of HCA pooling cache (O(1) integer trim on ~96% non-boundary rounds!)
         r = pool.compress_ratio
         new_total_windows = (prev_poff + kept) // r
         if pool.pooled_count == new_total_windows and pool.pending_len >= trim:
-            # Fast path (~96% of rounds): no rejected token completed a new 128-token window.
-            new_plen = pool.pending_len - trim
-            if new_plen > 0:
-                pool.pending_kv = mx.contiguous(pool.pending_kv[:, :new_plen, :])
-                pool.pending_gate = mx.contiguous(pool.pending_gate[:, :new_plen, :])
-            else:
-                pool.pending_kv = None
-                pool.pending_gate = None
-            pool.pending_len = new_plen
+            pool.pending_len = pool.pending_len - trim
             pool.offset = prev_poff + kept
+        elif kept == 0:
+            pool.pooled_count = prev_pc
+            if prev_pkv is not None:
+                pool.pending_kv = prev_pkv
+                pool.pending_gate = prev_pgate
+            pool.pending_len = prev_plen
+            pool.offset = prev_poff
         else:
-            # Exact boundary-crossing rollback using the tiny stashed verify input slice!
             in_kv = pool._last_in_kv
             in_gate = pool._last_in_gate
             pool.pooled_count = new_total_windows
             pool.offset = prev_poff + kept
             if in_kv is not None and in_gate is not None:
-                # Reconstruct exact pending tail after `kept` tokens from (prev_pending + in[:kept]).
                 if prev_pkv is not None and prev_plen > 0:
                     full_kv = mx.concatenate([prev_pkv, in_kv[:, :kept, :]], axis=1)
                     full_gate = mx.concatenate([prev_pgate, in_gate[:, :kept, :]], axis=1)
@@ -669,10 +741,9 @@ def rollback_ernie_caches(
                 if rem > 0:
                     pool.pending_kv = mx.contiguous(full_kv[:, consumed:, :])
                     pool.pending_gate = mx.contiguous(full_gate[:, consumed:, :])
+                    pool.pending_len = rem
                 else:
-                    pool.pending_kv = None
-                    pool.pending_gate = None
-                pool.pending_len = rem
+                    pool.pending_len = 0
             else:
                 raise RuntimeError(
                     "ERNIE pooling cache boundary rollback missing verify input slice "

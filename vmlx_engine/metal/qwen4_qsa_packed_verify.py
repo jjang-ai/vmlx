@@ -287,6 +287,99 @@ def sparse_packed_qsa_supported(
     return True
 
 
+_TREE_META_CACHE: tuple[int, int, int, Any, mx.array] | None = None
+
+
+_QSA_NORM_ROPE_D128_SRC = r"""
+  // Zero-barrier 1-simdgroup-per-(bs, head) fused RMSNorm + partial M-RoPE (D=128, R=64).
+  // Input q_raw: [B, S, H, 128]; Output q_out: [B, S, H, 128] (ZERO transpose!).
+  const uint lane = thread_index_in_simdgroup;
+  const uint h = threadgroup_position_in_grid.x;
+  const uint bs = threadgroup_position_in_grid.y;
+  const uint H = uint(q_raw_shape[2]);
+  const float eps = eps_buf[0];
+
+  const size_t base = (size_t(bs) * H + h) * 128u;
+  float x0 = float(q_raw[base + lane]);
+  float x1 = float(q_raw[base + lane + 32u]);
+  float x2 = float(q_raw[base + lane + 64u]);
+  float x3 = float(q_raw[base + lane + 96u]);
+
+  float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+  float inv_rms = metal::rsqrt(simd_sum(sq) * (1.0f / 128.0f) + eps);
+
+  x0 = float(T(x0 * inv_rms * float(norm_w[lane])));
+  x1 = float(T(x1 * inv_rms * float(norm_w[lane + 32u])));
+  x2 = float(T(x2 * inv_rms * float(norm_w[lane + 64u])));
+  x3 = float(T(x3 * inv_rms * float(norm_w[lane + 96u])));
+
+  const size_t cs_off = size_t(bs) * 64u + lane;
+  float c0 = float(cos_arr[cs_off]);
+  float s0 = float(sin_arr[cs_off]);
+  float c1 = float(cos_arr[cs_off + 32u]);
+  float s1 = float(sin_arr[cs_off + 32u]);
+  float y0 = x0 * c0 - x1 * s0;
+  float y1 = x1 * c1 + x0 * s1;
+
+  q_out[base + lane]       = T(y0);
+  q_out[base + lane + 32u] = T(y1);
+  q_out[base + lane + 64u] = T(x2);
+  q_out[base + lane + 96u] = T(x3);
+"""
+
+
+@lru_cache(maxsize=4)
+def _qsa_norm_rope_d128_kernel(dtype_name: str):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qsa_norm_rope_d128_{dtype_name}",
+        input_names=["q_raw", "norm_w", "cos_arr", "sin_arr", "eps_buf"],
+        output_names=["q_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_QSA_NORM_ROPE_D128_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=8)
+def _eps_arr(eps: float) -> mx.array:
+    return mx.array([float(eps)], dtype=mx.float32)
+
+
+def qwen4_qsa_query_norm_rope(
+    q_raw: mx.array,
+    norm_w: mx.array,
+    cos_arr: mx.array,
+    sin_arr: mx.array,
+    eps: float = 1e-6,
+) -> mx.array | None:
+    """Single-dispatch fused QSAIndexer q_layernorm + partial M-RoPE for D=128, rotary_dim=64."""
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or q_raw.ndim != 4
+        or q_raw.shape[-1] != 128
+        or cos_arr.shape[-1] != 64
+        or sin_arr.shape[-1] != 64
+        or q_raw.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    B, S, H, D = (int(v) for v in q_raw.shape)
+    if B < 1 or S < 1 or H < 1 or int(cos_arr.size) != B * S * 64:
+        return None
+    dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[q_raw.dtype]
+    nw = norm_w if norm_w.dtype == q_raw.dtype else norm_w.astype(q_raw.dtype)
+    c = cos_arr if cos_arr.dtype == q_raw.dtype else cos_arr.astype(q_raw.dtype)
+    s = sin_arr if sin_arr.dtype == q_raw.dtype else sin_arr.astype(q_raw.dtype)
+    return _qsa_norm_rope_d128_kernel(dname)(
+        inputs=[q_raw, nw, c, s, _eps_arr(eps)],
+        template=[("T", q_raw.dtype)],
+        grid=(H * 32, B * S, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(B, S, H, D)],
+        output_dtypes=[q_raw.dtype],
+    )[0]
+
+
 def sparse_packed_qsa_attention(
     q: mx.array,
     k: mx.array,
@@ -297,6 +390,7 @@ def sparse_packed_qsa_attention(
     offset: int,
     scale: float,
     tree_mask: mx.array | None = None,
+    qsa_shared: dict | None = None,
 ) -> mx.array:
     """Compute exact sparse QSA attention reading only selected blocks + causal/tree tail.
 
@@ -308,31 +402,46 @@ def sparse_packed_qsa_attention(
         offset: absolute token position of query row 0
         scale: attention scale (``256 ** -0.5``)
         tree_mask: optional ``[1, 1, S, T]`` additive tree mask (0.0 for allowed, -inf for masked)
+        qsa_shared: optional per-forward dict caching tree metadata across all QSA layers
     """
+    global _TREE_META_CACHE
     b, h_q, s, _ = q.shape
     _, h_kv, _, _ = k.shape
     k_blk = int(selected.shape[-1])
     groups = h_q // h_kv
     has_tree = tree_mask is not None
 
-    # Build [S, 4] uint32 metadata: (tail_start, tail_end, tree_offset, tree_anc_bits)
-    if has_tree:
-        if int(tree_mask.shape[-1]) == s:
-            tail_cols = tree_mask[0, 0, :, :] == 0
+    # Build [S, 4] uint32 metadata once per forward/tree scope (cached across all 10 QSA layers!)
+    meta = None
+    if qsa_shared is not None:
+        mkey = ("tree_meta" if has_tree else "lin_meta", int(offset), s)
+        meta = qsa_shared.get(mkey)
+    if meta is None and has_tree:
+        tc = _TREE_META_CACHE
+        if tc is not None and tc[0] == id(tree_mask) and tc[1] == int(offset) and tc[2] == s and tc[3] is tree_mask:
+            meta = tc[4]
         else:
-            tail_cols = tree_mask[0, 0, :, offset : offset + s] == 0
-        bits_vec = (mx.array(1, dtype=mx.uint32) << mx.arange(s, dtype=mx.uint32))[None, :]
-        anc_bits = mx.sum(mx.where(tail_cols, bits_vec, mx.array(0, dtype=mx.uint32)), axis=-1).astype(mx.uint32)
-        tree_tail_start = (int(offset) // 4) * 4
-        tail_starts = mx.full((s,), tree_tail_start, dtype=mx.uint32)
-        tail_ends = mx.full((s,), int(offset + s), dtype=mx.uint32)
-        tree_offs = mx.full((s,), int(offset), dtype=mx.uint32)
-        meta = mx.stack([tail_starts, tail_ends, tree_offs, anc_bits], axis=-1)
-    else:
+            if int(tree_mask.shape[-1]) == s:
+                tail_cols = tree_mask[0, 0, :, :] == 0
+            else:
+                tail_cols = tree_mask[0, 0, :, offset : offset + s] == 0
+            bits_vec = (mx.array(1, dtype=mx.uint32) << mx.arange(s, dtype=mx.uint32))[None, :]
+            anc_bits = mx.sum(mx.where(tail_cols, bits_vec, mx.array(0, dtype=mx.uint32)), axis=-1).astype(mx.uint32)
+            tree_tail_start = (int(offset) // 4) * 4
+            tail_starts = mx.full((s,), tree_tail_start, dtype=mx.uint32)
+            tail_ends = mx.full((s,), int(offset + s), dtype=mx.uint32)
+            tree_offs = mx.full((s,), int(offset), dtype=mx.uint32)
+            meta = mx.stack([tail_starts, tail_ends, tree_offs, anc_bits], axis=-1)
+            _TREE_META_CACHE = (id(tree_mask), int(offset), s, tree_mask, meta)
+        if qsa_shared is not None:
+            qsa_shared[("tree_meta", int(offset), s)] = meta
+    elif meta is None:
         meta = mx.array(
             [[((offset + 1 + i) // 4) * 4, offset + 1 + i, 0, 0] for i in range(s)],
             dtype=mx.uint32,
         )
+        if qsa_shared is not None:
+            qsa_shared[("lin_meta", int(offset), s)] = meta
 
     sel_i32 = selected if selected.dtype == mx.int32 else selected.astype(mx.int32)
     if sel_i32.ndim == 2:
@@ -402,6 +511,7 @@ def sparse_packed_qsa_attention(
 
 
 __all__ = [
+    "qwen4_qsa_query_norm_rope",
     "sparse_packed_qsa_attention",
     "sparse_packed_qsa_requested",
     "sparse_packed_qsa_supported",

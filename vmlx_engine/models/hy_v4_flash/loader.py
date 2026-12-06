@@ -361,7 +361,7 @@ def load_hy_v4_flash(
             sc_name = eng_scale_key if eng_scale_key in weight_map else None
             tbl = HyV4DiskEngramTable(shard_path, eng_big_key, scale_tensor_name=sc_name)
             block.engram_layer.bind_table(tbl)
-            disk_engram_bytes += int(tbl.rows.nbytes) + (int(tbl.scales.nbytes) if tbl.scales is not None else 0)
+            disk_engram_bytes += int(tbl.num_rows) * (int(tbl._row_bytes) + int(tbl._scale_row_bytes))
 
         # Read all non-big-Engram tensors for this layer on CPU stream first
         layer_keys = [
@@ -402,9 +402,13 @@ def load_hy_v4_flash(
         # 2c. Self-Attention (DSA or SWA Gated MLA)
         sa = block.self_attn
         sp = prefix + "self_attn."
-        sa.q_a_proj.weight = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
+        q_a_w = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
+        kv_a_w = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
+        sa._qkv_a_weight = mx.concatenate([q_a_w, kv_a_w], axis=0)
+        # Keep zero-RAM-delta: release individual copies once packed into _qkv_a_weight
+        sa.q_a_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+        sa.kv_a_proj_with_mqa.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
         sa.q_a_layernorm.weight = raw[sp + "q_a_layernorm.weight"].astype(mx.bfloat16)
-        sa.kv_a_proj_with_mqa.weight = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
         sa.kv_a_layernorm.weight = raw[sp + "kv_a_layernorm.weight"].astype(mx.bfloat16)
         sa.set_kv_b_weight(raw[sp + "kv_b_proj.weight"].astype(mx.bfloat16))
         sa.learnable_sink_param = raw[sp + "learnable_sink_param"].astype(mx.float32)
@@ -431,8 +435,14 @@ def load_hy_v4_flash(
         # 2d. MLP (Dense Layer 0 vs LatentMoE Layers 1..41)
         mp = prefix + "mlp."
         if not block.is_moe:
-            block.mlp.gate_proj.weight = raw[mp + "gate_proj.weight"].astype(mx.bfloat16)
-            block.mlp.up_proj.weight = raw[mp + "up_proj.weight"].astype(mx.bfloat16)
+            gu_dense = nn.Linear(1, 1, bias=False)
+            gu_dense.weight = mx.concatenate(
+                [raw[mp + "gate_proj.weight"].astype(mx.bfloat16), raw[mp + "up_proj.weight"].astype(mx.bfloat16)],
+                axis=0,
+            )
+            block.mlp._gate_up_proj = gu_dense
+            block.mlp.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+            block.mlp.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
             block.mlp.down_proj.weight = raw[mp + "down_proj.weight"].astype(mx.bfloat16)
             block.mlp.post_fc2_norm.weight = raw[mp + "post_fc2_norm.weight"].astype(mx.bfloat16)
         else:
@@ -443,7 +453,7 @@ def load_hy_v4_flash(
             moe.routed_expert_up_proj.weight = raw[mp + "routed_expert_up_proj.weight"].astype(mx.bfloat16)
             moe.combine_output_norm.weight = raw[mp + "combine_output_norm.weight"].astype(mx.bfloat16)
 
-            # Shared experts (MXFP4 or BF16)
+            # Shared experts (MXFP4 or BF16) — pack [gate_proj; up_proj] for 0 B RAM delta!
             sh = moe.shared_experts
             for attr in ("gate_proj", "up_proj", "down_proj"):
                 pk = f"{mp}shared_experts.{attr}.weight_packed"
@@ -453,6 +463,34 @@ def load_hy_v4_flash(
                     wk = f"{mp}shared_experts.{attr}.weight"
                     sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
                     setattr(sh, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
+            if (
+                type(sh.gate_proj) is type(sh.up_proj)
+                and isinstance(sh.gate_proj, nn.QuantizedLinear)
+                and sh.gate_proj.bits == sh.up_proj.bits
+                and sh.gate_proj.group_size == sh.up_proj.group_size
+                and getattr(sh.gate_proj, "mode", "affine") == getattr(sh.up_proj, "mode", "affine")
+            ):
+                gu_q = nn.QuantizedLinear(
+                    max(64, int(sh.gate_proj.group_size)),
+                    64,
+                    bias=False,
+                    group_size=int(sh.gate_proj.group_size),
+                    bits=int(sh.gate_proj.bits),
+                    mode=str(getattr(sh.gate_proj, "mode", "affine")),
+                )
+                gu_q.weight = mx.concatenate([sh.gate_proj.weight, sh.up_proj.weight], axis=0)
+                gu_q.scales = mx.concatenate([sh.gate_proj.scales, sh.up_proj.scales], axis=0)
+                if getattr(sh.gate_proj, "biases", None) is not None and getattr(sh.up_proj, "biases", None) is not None:
+                    gu_q.biases = mx.concatenate([sh.gate_proj.biases, sh.up_proj.biases], axis=0)
+                sh._gate_up_proj = gu_q
+                sh.gate_proj = nn.Linear(1, 1, bias=False)
+                sh.up_proj = nn.Linear(1, 1, bias=False)
+            elif type(sh.gate_proj) is nn.Linear and type(sh.up_proj) is nn.Linear:
+                gu_l = nn.Linear(1, 1, bias=False)
+                gu_l.weight = mx.concatenate([sh.gate_proj.weight, sh.up_proj.weight], axis=0)
+                sh._gate_up_proj = gu_l
+                sh.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+                sh.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
 
             # Routed experts (MXFP4 or FP8/BF16)
             exp_pfx = mp + "experts."

@@ -24,6 +24,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from vmlx_engine.metal.bf16_multi_gemv import fast_bf16_linear
 from vmlx_engine.models.ernie5_5_moe.kernels import ernie_lm_head_forward, ernie_sparse_mla_prefill
 
 from .cache import HyV4GrowingMLACache, HyV4LayerCache, HyV4RotatingMLACache
@@ -33,8 +34,11 @@ from .kernels import (
     HyV4DenseSwitchGLU,
     HyV4MXFP4SwitchGLU,
     hy4_ihc_post,
+    hy4_ihc_post_and_pre,
     hy4_ihc_pre,
     hy4_router_topk,
+    hy4_sigmoid_mul,
+    hy4_swiglu_split,
 )
 
 
@@ -105,7 +109,7 @@ class HyV4IHCPre(nn.Module):
         self.hc_base = mx.zeros((2 * self.hc_mult,), dtype=mx.float32)
         self.hc_scale = mx.ones((2,), dtype=mx.float32)
 
-    def pre(self, x: mx.array) -> Tuple[mx.array, mx.array]:
+    def pre(self, x: mx.array, *, norm_weight: Optional[mx.array] = None) -> Tuple[mx.array, mx.array]:
         return hy4_ihc_pre(
             x,
             self.hc_fn,
@@ -114,6 +118,28 @@ class HyV4IHCPre(nn.Module):
             rms_eps=self.rms_eps,
             hc_eps=self.hc_eps,
             hc_magnitude=self.hc_magnitude,
+            norm_weight=norm_weight,
+        )
+
+    def post_and_pre(
+        self,
+        x: mx.array,
+        prev_y: mx.array,
+        prev_g_post: mx.array,
+        *,
+        norm_weight: Optional[mx.array] = None,
+    ) -> Tuple[mx.array, mx.array, mx.array]:
+        return hy4_ihc_post_and_pre(
+            x,
+            prev_y,
+            prev_g_post,
+            self.hc_fn,
+            self.hc_base,
+            self.hc_scale,
+            rms_eps=self.rms_eps,
+            hc_eps=self.hc_eps,
+            hc_magnitude=self.hc_magnitude,
+            norm_weight=norm_weight,
         )
 
     @staticmethod
@@ -337,6 +363,7 @@ class HyV4MLAAttention(nn.Module):
         self.q_b_proj: Any = nn.Linear(self.q_lora_rank, self.n_heads * self.qk_head_dim, bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(config.hidden_size, self.kv_lora_rank + self.qk_rope, bias=False)
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+        self._qkv_a_weight: Optional[mx.array] = None
         # Absorbed kv_b_proj split into embed_q [H, 512, 192] & unembed_out [H, 256, 512]
         self.embed_q = mx.zeros((self.n_heads, self.kv_lora_rank, self.qk_nope), dtype=mx.bfloat16)
         self.unembed_out = mx.zeros((self.n_heads, self.v_head_dim, self.kv_lora_rank), dtype=mx.bfloat16)
@@ -371,20 +398,26 @@ class HyV4MLAAttention(nn.Module):
         cache: Optional[HyV4LayerCache] = None,
         *,
         position_ids_3d: Optional[mx.array] = None,
+        shared_swa_vis: Optional[mx.array] = None,
     ) -> mx.array:
         B, L, _ = x.shape
         inner = cache.inner if cache is not None else None
         offset = int(inner.offset) if inner is not None else 0
         rope_offset = max(0, offset + int(getattr(cache, "rope_delta", 0) or 0))
 
-        q_c = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(q_c).reshape(B, L, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
+        if self._qkv_a_weight is not None:
+            qkv_a = x @ self._qkv_a_weight.T
+            q_c = self.q_a_layernorm(qkv_a[..., : self.q_lora_rank])
+            c_kv = self.kv_a_layernorm(qkv_a[..., self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank])[:, None, :, :]
+            k_pe = qkv_a[..., self.q_lora_rank + self.kv_lora_rank :][:, None, :, :]
+        else:
+            q_c = self.q_a_layernorm(self.q_a_proj(x))
+            kva = self.kv_a_proj_with_mqa(x)
+            c_kv, k_pe = mx.split(kva, [self.kv_lora_rank], axis=-1)
+            c_kv = self.kv_a_layernorm(c_kv)[:, None, :, :]  # [B, 1, L, 512]
+            k_pe = k_pe[:, None, :, :]  # [B, 1, L, 64]
+        q = fast_bf16_linear(self.q_b_proj, q_c).reshape(B, L, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope], axis=-1)
-
-        kva = self.kv_a_proj_with_mqa(x)
-        c_kv, k_pe = mx.split(kva, [self.kv_lora_rank], axis=-1)
-        c_kv = self.kv_a_layernorm(c_kv)[:, None, :, :]  # [B, 1, L, 512]
-        k_pe = k_pe[:, None, :, :]  # [B, 1, L, 64]
 
         q_pe = _apply_interleaved_rope(
             q_pe, self.qk_rope, self.rope_theta, rope_offset,
@@ -428,12 +461,15 @@ class HyV4MLAAttention(nn.Module):
                 q_abs = q_nope @ self.embed_q.swapaxes(-1, -2)
                 pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
                 if L > 1:
-                    q_pos = mx.arange(S - L, S, dtype=mx.int32)[:, None]
-                    k_pos = mx.arange(S, dtype=mx.int32)[None, :]
-                    if self.sliding_window > 0:
-                        vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
+                    if self.sliding_window > 0 and shared_swa_vis is not None and int(shared_swa_vis.shape[-1]) == S:
+                        vis = shared_swa_vis
                     else:
-                        vis = k_pos <= q_pos
+                        q_pos = mx.arange(S - L, S, dtype=mx.int32)[:, None]
+                        k_pos = mx.arange(S, dtype=mx.int32)[None, :]
+                        if self.sliding_window > 0:
+                            vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
+                        else:
+                            vis = k_pos <= q_pos
                     pe_scores = mx.where(vis[None, None], pe_scores, -mx.inf)
                 out_lat = mx.fast.scaled_dot_product_attention(
                     q_abs, c_kv, c_kv, scale=self.scale, mask=pe_scores, sinks=sinks
@@ -489,10 +525,10 @@ class HyV4MLAAttention(nn.Module):
                         )
                     out = mx.concatenate(outs, axis=2)
 
-        # Elementwise sigmoid gate + o_proj + sandwich post_proj_norm
+        # Elementwise sigmoid gate + o_proj + sandwich post_proj_norm (multi-row BF16 GEMV at L=2..10!)
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim)
-        gate = mx.sigmoid(self.linear_gate(x))
-        return self.post_proj_norm(self.o_proj(out * gate))
+        gate = mx.sigmoid(fast_bf16_linear(self.linear_gate, x))
+        return self.post_proj_norm(fast_bf16_linear(self.o_proj, out * gate))
 
 
 class HyV4DenseMLP(nn.Module):
@@ -504,8 +540,11 @@ class HyV4DenseMLP(nn.Module):
         self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
         self.post_fc2_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._gate_up_proj: Optional[Any] = None
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._gate_up_proj is not None:
+            return self.post_fc2_norm(self.down_proj(hy4_swiglu_split(self._gate_up_proj(x))))
         return self.post_fc2_norm(self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x)))
 
 
@@ -517,8 +556,11 @@ class HyV4SharedMLP(nn.Module):
         self.gate_proj: Any = nn.Linear(config.hidden_size, config.moe_intermediate_size, bias=False)
         self.up_proj: Any = nn.Linear(config.hidden_size, config.moe_intermediate_size, bias=False)
         self.down_proj: Any = nn.Linear(config.moe_intermediate_size, config.hidden_size, bias=False)
+        self._gate_up_proj: Optional[Any] = None
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._gate_up_proj is not None:
+            return self.down_proj(hy4_swiglu_split(self._gate_up_proj(x)))
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -598,16 +640,19 @@ class HyV4DecoderLayer(nn.Module):
         engram_embeds: Optional[mx.array] = None,
         engram_mask: Optional[mx.array] = None,
         position_ids_3d: Optional[mx.array] = None,
+        shared_swa_vis: Optional[mx.array] = None,
     ) -> mx.array:
         if self.engram_layer is not None and engram_embeds is not None:
             hidden_hc = self.engram_layer(hidden_hc, engram_embeds, valid_mask=engram_mask)
 
-        u_a, gp_a = self.hc_attn_layer.pre(hidden_hc)
-        y_a = self.self_attn(self.input_layernorm(u_a), cache=cache, position_ids_3d=position_ids_3d)
-        hidden_hc = self.hc_attn_layer.post(hidden_hc, y_a, gp_a)
-
-        u_m, gp_m = self.hc_mlp_layer.pre(hidden_hc)
-        y_m = self.mlp(self.post_attention_layernorm(u_m))
+        u_a, gp_a = self.hc_attn_layer.pre(hidden_hc, norm_weight=self.input_layernorm.weight)
+        y_a = self.self_attn(
+            u_a, cache=cache, position_ids_3d=position_ids_3d, shared_swa_vis=shared_swa_vis
+        )
+        hidden_hc, u_m, gp_m = self.hc_mlp_layer.post_and_pre(
+            hidden_hc, y_a, gp_a, norm_weight=self.post_attention_layernorm.weight
+        )
+        y_m = self.mlp(u_m)
         hidden_hc = self.hc_mlp_layer.post(hidden_hc, y_m, gp_m)
         return hidden_hc
 
@@ -637,25 +682,27 @@ class HyV4FlashModel(nn.Module):
         position_ids_3d: Optional[mx.array] = None,
         tail_only: bool = False,
         return_last_hidden: bool = False,
+        host_token_ids: Optional[np.ndarray] = None,
     ) -> mx.array | Tuple[mx.array, mx.array]:
         x = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
         B, L, D = x.shape
 
-        # Compute Engram hash indices on CPU and launch pipelined background NVMe prefetches
-        # (layer 1 starts immediately; layer 11 chains behind layer 1 while GPU runs layers 1..10!).
+        # Compute Engram hash indices on CPU and launch parallel background NVMe prefetches
+        # (passing host_token_ids avoids synchronous GPU->CPU np.array(inputs[0]) stall before Layer 0!).
         engram_futures: Dict[int, Any] = {}
         engram_shapes: Dict[int, Tuple[int, ...]] = {}
         engram_mask_mx: Optional[mx.array] = None
-        if self._engram_hasher is not None and inputs is not None and B == 1:
-            raw_ids_np = np.array(inputs[0], dtype=np.int64)
+        if self._engram_hasher is not None and (host_token_ids is not None or inputs is not None) and B == 1:
+            raw_ids_np = (
+                np.asarray(host_token_ids, dtype=np.int64).reshape(-1)
+                if host_token_ids is not None
+                else np.array(inputs[0], dtype=np.int64)
+            )
             prev_tail = cache[0].engram_tail if (cache is not None and len(cache) > 0) else None
             layer_hashes, new_tail, valid_np = self._engram_hasher.hash_for_layers(raw_ids_np, prev_tail)
             if cache is not None and len(cache) > 0:
                 cache[0].engram_tail = new_tail
             engram_mask_mx = mx.array(valid_np, dtype=mx.bool_).reshape(1, L)
-            # Launch ALL Engram NVMe prefetches in parallel on the SSD pool (no
-            # serial after=prev_fut chain) so layers 1..N overlap completely with
-            # GPU compute starting at layer 0!
             for zidx in self._engram_order:
                 tbl = self.layers[zidx].engram_layer._table if self.layers[zidx].engram_layer is not None else None
                 if tbl is None:
@@ -664,6 +711,18 @@ class HyV4FlashModel(nn.Module):
                 engram_shapes[zidx] = (1, L, int(h_ids.shape[1]))
                 fut = tbl.prefetch(h_ids)
                 engram_futures[zidx] = (tbl, fut)
+
+        # Hoist SWA causal visibility mask ONCE across all 30 SWA layers for L = 2..16 verify!
+        shared_swa_vis: Optional[mx.array] = None
+        if 1 < L <= 16 and cache is not None and len(cache) > 0:
+            win = int(self.config.sliding_window)
+            first_swa = next((c.inner for c in cache if not c.is_dsa), None)
+            if first_swa is not None and win > 0:
+                prev_len = int(getattr(first_swa, "_len", 0) or 0)
+                S_swa = min(prev_len, win - 1) + L if int(getattr(first_swa, "offset", 0) or 0) > 0 else L
+                q_pos = mx.arange(S_swa - L, S_swa, dtype=mx.int32)[:, None]
+                k_pos = mx.arange(S_swa, dtype=mx.int32)[None, :]
+                shared_swa_vis = (k_pos <= q_pos) & (k_pos > (q_pos - win))
 
         from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
 
@@ -683,6 +742,7 @@ class HyV4FlashModel(nn.Module):
                 engram_embeds=eng_emb,
                 engram_mask=engram_mask_mx,
                 position_ids_3d=position_ids_3d,
+                shared_swa_vis=shared_swa_vis,
             )
             if _early:
                 early_submit_layer(hidden_hc)
@@ -813,6 +873,7 @@ class HyV4FlashForCausalLM(nn.Module):
         tail_only: bool = False,
         inputs_embeds: Optional[mx.array] = None,
         position_ids_3d: Optional[mx.array] = None,
+        host_token_ids: Optional[np.ndarray] = None,
     ) -> Tuple[mx.array, mx.array]:
         """Run target forward and return `(logits, post_norm_hidden)` for DFly2 MTPFusion."""
         h_logits, h_all = self.model(
@@ -822,6 +883,7 @@ class HyV4FlashForCausalLM(nn.Module):
             position_ids_3d=position_ids_3d,
             tail_only=tail_only,
             return_last_hidden=True,
+            host_token_ids=host_token_ids,
         )
         return self.compute_logits(h_logits), h_all
 

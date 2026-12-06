@@ -1022,45 +1022,101 @@ def ernie_hc_expand(sub: mx.array, residual: mx.array, post: mx.array, comb: mx.
 # ---------------------------------------------------------------------------
 _BF16_MATVEC_FP32_SRC = r"""
   // Single-dispatch 4-simdgroup in-TG Split-K over K (1 output row/TG -> 4,096 sgs for N=1024!).
-  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
+  // Compile-time R_EXACT keeps acc[R_EXACT] purely in registers (zero local-DRAM spills!).
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint row = threadgroup_position_in_grid.x;
   if (row >= uint(N)) return;
-  const uint nrows = uint(x_shape[0]);
 
-  threadgroup float sh[MAX_R][4];
-  float acc[MAX_R];
-  for (uint t = 0u; t < nrows; t++) acc[t] = 0.0f;
+  threadgroup float sh[R_EXACT][4];
+  float acc[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) acc[t] = 0.0f;
 
   const device bfloat16_t* wr = w + size_t(row) * uint(K);
   for (uint k = sgi * 256u + lane * 8u; k < uint(K); k += 1024u) {
     float4 w_lo = float4(*(const device vec<bfloat16_t, 4>*)(wr + k));
     float4 w_hi = float4(*(const device vec<bfloat16_t, 4>*)(wr + k + 4u));
-    for (uint t = 0u; t < nrows; t++) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < uint(R_EXACT); t++) {
       const device X_T* xp = x + size_t(t) * uint(K) + k;
       float4 xv_lo = float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3]));
       float4 xv_hi = float4(float(xp[4]), float(xp[5]), float(xp[6]), float(xp[7]));
       acc[t] += dot(xv_lo, w_lo) + dot(xv_hi, w_hi);
     }
   }
-  for (uint t = 0u; t < nrows; t++) {
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) {
     float s = simd_sum(acc[t]);
     if (lane == 0u) sh[t][sgi] = s;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sgi == 0u && lane == 0u) {
-    for (uint t = 0u; t < nrows; t++) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < uint(R_EXACT); t++) {
       out[size_t(t) * uint(N) + row] = sh[t][0] + sh[t][1] + sh[t][2] + sh[t][3];
     }
   }
 """
 
 
-@lru_cache(maxsize=32)
-def _bf16_matvec_fp32_kernel(xdt_name: str, max_r: int, N: int, K: int):
+_BF16_MATVEC_1SG_FP32_SRC = r"""
+  // Zero-barrier 1-simdgroup-per-2-rows BF16-weight FP32-accum GEMV (4 SGs = 8 rows/TG).
+  // Compile-time R_EXACT keeps a0/a1 in registers and loads x as vec<X_T, 4> once per pair of rows!
+  const uint sgi = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row0 = threadgroup_position_in_grid.x * 8u + sgi * 2u;
+  if (row0 >= uint(N)) return;
+  const bool has1 = (row0 + 1u) < uint(N);
+
+  float a0[R_EXACT], a1[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+
+  const device bfloat16_t* w0 = w + size_t(row0) * uint(K);
+  const device bfloat16_t* w1 = has1 ? (w0 + uint(K)) : w0;
+
+  for (uint k = lane * 8u; k < uint(K); k += 256u) {
+    float4 w0_lo = float4(*(const device vec<bfloat16_t, 4>*)(w0 + k));
+    float4 w0_hi = float4(*(const device vec<bfloat16_t, 4>*)(w0 + k + 4u));
+    float4 w1_lo = float4(*(const device vec<bfloat16_t, 4>*)(w1 + k));
+    float4 w1_hi = float4(*(const device vec<bfloat16_t, 4>*)(w1 + k + 4u));
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < uint(R_EXACT); ++t) {
+      const device X_T* xp = x + size_t(t) * uint(K) + k;
+      float4 x_lo = float4(*(const device vec<X_T, 4>*)(xp));
+      float4 x_hi = float4(*(const device vec<X_T, 4>*)(xp + 4u));
+      a0[t] += dot(x_lo, w0_lo) + dot(x_hi, w0_hi);
+      a1[t] += dot(x_lo, w1_lo) + dot(x_hi, w1_hi);
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); ++t) {
+    float s0 = simd_sum(a0[t]);
+    float s1 = simd_sum(a1[t]);
+    if (lane == 0u) {
+      out[size_t(t) * uint(N) + row0] = s0;
+      if (has1) out[size_t(t) * uint(N) + row0 + 1u] = s1;
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=64)
+def _bf16_matvec_1sg_fp32_kernel(xdt_name: str, r_exact: int, N: int, K: int):
     return mx.fast.metal_kernel(
-        name=f"ernie_bf16_mv4sk_f32_{xdt_name}_mr{max_r}_n{N}_k{K}",
+        name=f"ernie_bf16_mv1sg_f32_{xdt_name}_r{r_exact}_n{N}_k{K}",
+        input_names=["x", "w"],
+        output_names=["out"],
+        source=_BF16_MATVEC_1SG_FP32_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=64)
+def _bf16_matvec_fp32_kernel(xdt_name: str, r_exact: int, N: int, K: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_bf16_mv4sk_f32_{xdt_name}_r{r_exact}_n{N}_k{K}",
         input_names=["x", "w"],
         output_names=["out"],
         source=_BF16_MATVEC_FP32_SRC,
@@ -1069,28 +1125,37 @@ def _bf16_matvec_fp32_kernel(xdt_name: str, max_r: int, N: int, K: int):
 
 
 def bf16_linear_fp32(x: mx.array, weight_bf16: mx.array) -> mx.array:
-    """Compute x.f32 @ weight_bf16.f32.T with 4-sg in-TG Split-K (saturates M5 Ultra)."""
+    """Compute x.f32 @ weight_bf16.f32.T with zero-barrier 1-SG GEMV (T=1..8) or 4-sg Split-K (T=9..16)."""
     lead = x.shape[:-1]
     K = x.shape[-1]
     N = weight_bf16.shape[0]
     x2 = x.reshape(-1, K)
     T = x2.shape[0]
-    if 1 <= T <= 15 and K % 1024 == 0 and weight_bf16.dtype == mx.bfloat16 and x2.dtype in (mx.bfloat16, mx.float16, mx.float32):
+    if 1 <= T <= 8 and K % 256 == 0 and N >= 256 and weight_bf16.dtype == mx.bfloat16 and x2.dtype in (mx.bfloat16, mx.float16, mx.float32):
         xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
-        if T <= 8:
-            max_r = 1 if T == 1 else 8
-            kern = _bf16_matvec_fp32_kernel(xdt_name, max_r, N, K)
-            out = kern(
-                inputs=[x2, weight_bf16],
-                template=[("X_T", x2.dtype), ("MAX_R", max_r), ("N", N), ("K", K)],
-                grid=(N * 128, 1, 1),
-                threadgroup=(128, 1, 1),
-                output_shapes=[(T, N)],
-                output_dtypes=[mx.float32],
-            )[0]
-            return out.reshape(*lead, N)
-        parts = [bf16_linear_fp32(x2[i : i + 8], weight_bf16) for i in range(0, T, 8)]
-        return mx.concatenate(parts, axis=0).reshape(*lead, N)
+        kern = _bf16_matvec_1sg_fp32_kernel(xdt_name, T, N, K)
+        n_tg = (N + 7) // 8
+        out = kern(
+            inputs=[x2, weight_bf16],
+            template=[("X_T", x2.dtype), ("R_EXACT", T), ("N", N), ("K", K)],
+            grid=(n_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(T, N)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out.reshape(*lead, N)
+    if 1 <= T <= 16 and K % 1024 == 0 and weight_bf16.dtype == mx.bfloat16 and x2.dtype in (mx.bfloat16, mx.float16, mx.float32):
+        xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
+        kern = _bf16_matvec_fp32_kernel(xdt_name, T, N, K)
+        out = kern(
+            inputs=[x2, weight_bf16],
+            template=[("X_T", x2.dtype), ("R_EXACT", T), ("N", N), ("K", K)],
+            grid=(N * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(T, N)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out.reshape(*lead, N)
     return (x2.astype(mx.bfloat16) @ weight_bf16.T).astype(mx.float32).reshape(*lead, N)
 
 
@@ -1099,18 +1164,17 @@ def bf16_linear_fp32(x: mx.array, weight_bf16: mx.array) -> mx.array:
 # ---------------------------------------------------------------------------
 _MULTI_ROUTER_SRC = r"""
   // Single-dispatch 8-simdgroup in-TG Split-K over K=4096 (1 row/TG -> 512 TGs x 8 sg = 4,096 sgs!).
-  // Each simdgroup handles 512 elements (16 elems/lane = 4x bfloat16_t4 coalesced loads!).
-  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
+  // Compile-time R_EXACT keeps a0/a1 purely in registers (zero local-DRAM spills, single pass T<=16!).
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint row = threadgroup_position_in_grid.x;
   if (row >= uint(N)) return;
-  const uint nrows = uint(x_shape[0]);
 
-  threadgroup float sh0[MAX_R][8];
-  threadgroup float sh1[MAX_R][8];
-  float a0[MAX_R], a1[MAX_R];
-  for (uint t = 0u; t < nrows; t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
+  threadgroup float sh0[R_EXACT][8];
+  threadgroup float sh1[R_EXACT][8];
+  float a0[R_EXACT], a1[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
 
   const device bfloat16_t* w0r = w0 + size_t(row) * uint(K);
   const device bfloat16_t* w1r = w1 + size_t(row) * uint(K);
@@ -1124,7 +1188,8 @@ _MULTI_ROUTER_SRC = r"""
     float4 v1_1 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 4u));
     float4 v1_2 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 8u));
     float4 v1_3 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 12u));
-    for (uint t = 0u; t < nrows; t++) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < uint(R_EXACT); t++) {
       const device X_T* xp = x + size_t(t) * uint(K) + k;
       float4 x0 = float4(float(xp[0]),  float(xp[1]),  float(xp[2]),  float(xp[3]));
       float4 x1 = float4(float(xp[4]),  float(xp[5]),  float(xp[6]),  float(xp[7]));
@@ -1134,7 +1199,8 @@ _MULTI_ROUTER_SRC = r"""
       a1[t] += dot(x0, v1_0) + dot(x1, v1_1) + dot(x2, v1_2) + dot(x3, v1_3);
     }
   }
-  for (uint t = 0u; t < nrows; t++) {
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) {
     float s0 = simd_sum(a0[t]);
     float s1 = simd_sum(a1[t]);
     if (lane == 0u) {
@@ -1144,7 +1210,8 @@ _MULTI_ROUTER_SRC = r"""
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sgi == 0u && lane == 0u) {
-    for (uint t = 0u; t < nrows; t++) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < uint(R_EXACT); t++) {
       float t0 = sh0[t][0] + sh0[t][1] + sh0[t][2] + sh0[t][3]
                + sh0[t][4] + sh0[t][5] + sh0[t][6] + sh0[t][7];
       float t1 = sh1[t][0] + sh1[t][1] + sh1[t][2] + sh1[t][3]
@@ -1155,10 +1222,10 @@ _MULTI_ROUTER_SRC = r"""
 """
 
 
-@lru_cache(maxsize=16)
-def _multi_router_kernel(xdt_name: str, max_r: int, N: int, K: int):
+@lru_cache(maxsize=64)
+def _multi_router_kernel(xdt_name: str, r_exact: int, N: int, K: int):
     return mx.fast.metal_kernel(
-        name=f"ernie_multi_router8sk_{xdt_name}_mr{max_r}_n{N}_k{K}",
+        name=f"ernie_multi_router8sk_{xdt_name}_r{r_exact}_n{N}_k{K}",
         input_names=["x", "w0", "w1"],
         output_names=["scores"],
         source=_MULTI_ROUTER_SRC,
@@ -1167,27 +1234,23 @@ def _multi_router_kernel(xdt_name: str, max_r: int, N: int, K: int):
 
 
 def ernie_multi_router_scores(x: mx.array, w0: mx.array, w1: mx.array) -> mx.array:
-    """Compute sigmoid(x @ w0.T) + sigmoid(x @ w1.T) in FP32 with 8-sg in-TG Split-K."""
+    """Compute sigmoid(x @ w0.T) + sigmoid(x @ w1.T) in FP32 with 8-sg in-TG Split-K (single pass T<=16)."""
     lead = x.shape[:-1]
     K = x.shape[-1]
     N = w0.shape[0]
     x2 = x.reshape(-1, K)
     T = x2.shape[0]
-    if 1 <= T <= 15 and K % 4096 == 0 and w0.dtype == mx.bfloat16 and w1.dtype == mx.bfloat16:
-        if T <= 8:
-            xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
-            max_r = 1 if T == 1 else 8
-            out = _multi_router_kernel(xdt_name, max_r, N, K)(
-                inputs=[x2, w0, w1],
-                template=[("X_T", x2.dtype), ("MAX_R", max_r), ("N", N), ("K", K)],
-                grid=(N * 256, 1, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(T, N)],
-                output_dtypes=[mx.float32],
-            )[0]
-            return out.reshape(*lead, N)
-        parts = [ernie_multi_router_scores(x2[i : i + 8], w0, w1) for i in range(0, T, 8)]
-        return mx.concatenate(parts, axis=0).reshape(*lead, N)
+    if 1 <= T <= 16 and K % 4096 == 0 and w0.dtype == mx.bfloat16 and w1.dtype == mx.bfloat16:
+        xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
+        out = _multi_router_kernel(xdt_name, T, N, K)(
+            inputs=[x2, w0, w1],
+            template=[("X_T", x2.dtype), ("R_EXACT", T), ("N", N), ("K", K)],
+            grid=(N * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(T, N)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out.reshape(*lead, N)
     x_bf = x2.astype(mx.bfloat16)
     s0 = mx.sigmoid((x_bf @ w0.T).astype(mx.float32))
     s1 = mx.sigmoid((x_bf @ w1.T).astype(mx.float32))
@@ -1406,32 +1469,34 @@ def ernie_shared_situ_latent_norm_concat(
 # 6. Fused BF16-weight FP32-accum lm_head + optional MultiMax epilogue (T = 1..8)
 # ---------------------------------------------------------------------------
 _LM_HEAD_MULTIMAX_SRC = r"""
+  // Compile-time R_EXACT + ROWS_PER_SG (4 for R<=4, 2 for R in 5..8) keeps <=16 acc floats/thread
+  // purely in registers with L1-resident x streaming — zero local-DRAM spills!
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
-  const uint row0 = threadgroup_position_in_grid.x * 8u + sgi * 4u;
+  const uint row0 = threadgroup_position_in_grid.x * (2u * uint(ROWS_PER_SG)) + sgi * uint(ROWS_PER_SG);
   if (row0 >= uint(N)) return;
-  const uint nrows = uint(x_shape[0]);
 
-  float acc[MAX_R][4];
-  for (uint t = 0u; t < nrows; t++) {
-    acc[t][0] = 0.0f; acc[t][1] = 0.0f; acc[t][2] = 0.0f; acc[t][3] = 0.0f;
+  float acc[R_EXACT][ROWS_PER_SG];
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) {
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < uint(ROWS_PER_SG); r++) {
+      acc[t][r] = 0.0f;
+    }
   }
 
-  const uint r_valid = metal::min(4u, uint(N) - row0);
+  const uint r_valid = metal::min(uint(ROWS_PER_SG), uint(N) - row0);
   const device bfloat16_t* wbase = w + size_t(row0) * uint(K);
 
   for (uint k = lane * 4u; k < uint(K); k += 128u) {
-    float4 xv[MAX_R];
-    for (uint t = 0u; t < nrows; t++) {
-      const device float* xp = x + size_t(t) * uint(K) + k;
-      xv[t] = *(const device float4*)xp;
-    }
-    #pragma unroll
-    for (uint r = 0; r < 4u; r++) {
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < uint(ROWS_PER_SG); r++) {
       if (r < r_valid) {
         float4 wv = float4(*(const device vec<bfloat16_t, 4>*)(wbase + size_t(r) * uint(K) + k));
-        for (uint t = 0u; t < nrows; t++) {
-          acc[t][r] += dot(xv[t], wv);
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < uint(R_EXACT); t++) {
+          float4 xv = *(const device float4*)(x + size_t(t) * uint(K) + k);
+          acc[t][r] += dot(xv, wv);
         }
       }
     }
@@ -1440,9 +1505,10 @@ _LM_HEAD_MULTIMAX_SRC = r"""
   const float r0 = ranges[0], r1 = ranges[1], r2 = ranges[2], r3 = ranges[3];
   const float t0 = ts[0], t1 = ts[1], t2 = ts[2], t3 = ts[3];
 
-  for (uint t = 0u; t < nrows; t++) {
-    #pragma unroll
-    for (uint r = 0; r < 4u; r++) {
+  #pragma clang loop unroll(full)
+  for (uint t = 0u; t < uint(R_EXACT); t++) {
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < uint(ROWS_PER_SG); r++) {
       float v = simd_sum(acc[t][r]);
       if (lane == 0u && r < r_valid) {
         if (APPLY_MULTIMAX) {
@@ -1459,10 +1525,10 @@ _LM_HEAD_MULTIMAX_SRC = r"""
 """
 
 
-@lru_cache(maxsize=24)
-def _lm_head_multimax_kernel(max_r: int, N: int, K: int, apply_multimax: bool):
+@lru_cache(maxsize=64)
+def _lm_head_multimax_kernel(r_exact: int, rps: int, N: int, K: int, apply_multimax: bool):
     return mx.fast.metal_kernel(
-        name=f"ernie_lmhead_mm_mr{max_r}_n{N}_k{K}_m{int(apply_multimax)}",
+        name=f"ernie_lmhead_mm_r{r_exact}_p{rps}_n{N}_k{K}_m{int(apply_multimax)}",
         input_names=["x", "w", "ranges", "ts"],
         output_names=["out"],
         source=_LM_HEAD_MULTIMAX_SRC,
@@ -1478,19 +1544,25 @@ def ernie_lm_head_forward(
     *,
     apply_multimax: bool = True,
 ) -> mx.array:
-    """BF16-weight FP32-accum lm_head (+ optional MultiMax) sharing weight reads across T=1..8 rows."""
+    """BF16-weight FP32-accum lm_head (+ optional MultiMax) sharing weight reads across T=1..8 rows with zero spills."""
     lead = h.shape[:-1]
     K = h.shape[-1]
     N = weight_bf16.shape[0]
     h32 = h.astype(mx.float32).reshape(-1, K)
     T = h32.shape[0]
     if 1 <= T <= 8 and K % 128 == 0 and weight_bf16.dtype == mx.bfloat16:
-        max_r = 1 if T == 1 else 8
-        kern = _lm_head_multimax_kernel(max_r, N, K, apply_multimax)
-        n_tg = (N + 7) // 8
+        rps = 4 if T <= 4 else 2
+        kern = _lm_head_multimax_kernel(T, rps, N, K, apply_multimax)
+        n_tg = (N + 2 * rps - 1) // (2 * rps)
         out = kern(
             inputs=[h32, weight_bf16, ranges, ts],
-            template=[("MAX_R", max_r), ("N", N), ("K", K), ("APPLY_MULTIMAX", bool(apply_multimax))],
+            template=[
+                ("R_EXACT", T),
+                ("ROWS_PER_SG", rps),
+                ("N", N),
+                ("K", K),
+                ("APPLY_MULTIMAX", bool(apply_multimax)),
+            ],
             grid=(n_tg * 64, 1, 1),
             threadgroup=(64, 1, 1),
             output_shapes=[(T, N)],
@@ -1730,6 +1802,263 @@ def _dspark_markov_chain_kernel():
     )
 
 
+_DSPARK_MARKOV_CHAIN_SAMPLED_SRC = r"""
+  // 1 TG of 256 threads (8 simdgroups) runs ALL K_POS sequential SAMPLED Markov steps
+  // over exact global Top-K (N_CAND <= 256) candidates in ONE dispatch!
+  // Supports exact temperature + min_p + top_p nucleus sampling in TG SRAM (1 KB).
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint K_POS = uint(cand_vals_shape[0]);
+  const uint N_CAND = uint(cand_vals_shape[1]);
+
+  const float r0 = ranges[0], r1 = ranges[1], r2 = ranges[2], r3 = ranges[3];
+  const float t0 = ts[0], t1 = ts[1], t2 = ts[2], t3 = ts[3];
+  const float inv_temp = params[0];
+  const float top_p = params[1];
+  const float min_p = params[2];
+
+  threadgroup float t_sh[256];
+  threadgroup float val_sh[256];
+  threadgroup uint  id_sh[256];
+  threadgroup float sg_max_sh[8];
+  threadgroup float sg_sum_sh[8];
+  threadgroup uint  cur_tok_sh;
+
+  if (tid == 0u) cur_tok_sh = uint(anchor[0]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint p = 0u; p < K_POS; ++p) {
+    const uint prev_tok = cur_tok_sh;
+    t_sh[tid] = float(markov_emb[size_t(prev_tok) * 256u + tid]);
+    val_sh[tid] = -1e38f;
+    id_sh[tid] = 0xFFFFFFFFu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint d0 = lane * 8u;
+    float4 tv_lo = float4(t_sh[d0 + 0u], t_sh[d0 + 1u], t_sh[d0 + 2u], t_sh[d0 + 3u]);
+    float4 tv_hi = float4(t_sh[d0 + 4u], t_sh[d0 + 5u], t_sh[d0 + 6u], t_sh[d0 + 7u]);
+
+    const device float* cv = cand_vals + size_t(p) * size_t(N_CAND);
+    const device uint*  ci = cand_idxs + size_t(p) * size_t(N_CAND);
+
+    for (uint c = sg; c < N_CAND; c += 8u) {
+      const uint vid = ci[c];
+      if (vid == 0xFFFFFFFFu) continue;
+      const device bfloat16_t* wp = w2 + size_t(vid) * 256u + d0;
+      float4 w_lo = float4(*(const device vec<bfloat16_t, 4>*)(wp));
+      float4 w_hi = float4(*(const device vec<bfloat16_t, 4>*)(wp + 4u));
+      float dot_v = simd_sum(dot(tv_lo, w_lo) + dot(tv_hi, w_hi));
+      if (lane == 0u) {
+        float val = cv[c] + float(bfloat16_t(dot_v));
+        float a = metal::max(r0 - val, 0.0f);
+        float b = metal::max(val - r1, 0.0f);
+        float g = metal::max(r2 - val, 0.0f);
+        float e = metal::max(val - r3, 0.0f);
+        val = val + t0 * a + t1 * b + t2 * (g * g) + t3 * (e * e);
+        val_sh[c] = val;
+        id_sh[c] = vid;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 256-thread descending bitonic sort of (val_sh, id_sh) in TG SRAM (~1 us)
+    for (uint size = 2u; size <= 256u; size <<= 1u) {
+      bool asc = ((tid & size) != 0u);
+      for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+        uint ixj = tid ^ stride;
+        if (ixj > tid) {
+          float vi = val_sh[tid];
+          float vj = val_sh[ixj];
+          uint  ii = id_sh[tid];
+          uint  ij = id_sh[ixj];
+          bool swap_it = asc ? (vi > vj || (vi == vj && ii < ij)) : (vi < vj || (vi == vj && ii > ij));
+          if (swap_it) {
+            val_sh[tid] = vj; id_sh[tid] = ij;
+            val_sh[ixj] = vi; id_sh[ixj] = ii;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+
+    // Parallel softmax + min_p in TG SRAM (sorted descending: val_sh[0] is max!)
+    const float max_v = val_sh[0];
+    float raw_p = (tid < N_CAND && id_sh[tid] != 0xFFFFFFFFu)
+        ? metal::exp((val_sh[tid] - max_v) * inv_temp)
+        : 0.0f;
+    if (min_p > 0.0f && tid > 0u && raw_p < min_p) {
+      raw_p = 0.0f;
+    }
+    float sg_s = simd_sum(raw_p);
+    if (lane == 0u) sg_sum_sh[sg] = sg_s;
+    val_sh[tid] = raw_p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      float tot = sg_sum_sh[0] + sg_sum_sh[1] + sg_sum_sh[2] + sg_sum_sh[3]
+                + sg_sum_sh[4] + sg_sum_sh[5] + sg_sum_sh[6] + sg_sum_sh[7];
+      float inv_tot = (tot > 0.0f) ? (1.0f / tot) : 1.0f;
+      // Compute nucleus mass (keeping at least token 0)
+      float nuc = 0.0f;
+      uint keep_n = 1u;
+      if (top_p > 0.0f && top_p < 0.9999f) {
+        for (uint c = 0u; c < N_CAND; ++c) {
+          float pc = val_sh[c] * inv_tot;
+          if (c > 0u && nuc >= top_p) break;
+          nuc += pc;
+          keep_n = c + 1u;
+        }
+      } else {
+        nuc = 1.0f;
+        keep_n = N_CAND;
+      }
+      float target_u = u_rand[p] * nuc;
+      float acc = 0.0f;
+      uint chosen = id_sh[0];
+      for (uint c = 0u; c < keep_n; ++c) {
+        if (id_sh[c] == 0xFFFFFFFFu) break;
+        acc += val_sh[c] * inv_tot;
+        chosen = id_sh[c];
+        if (acc >= target_u) break;
+      }
+      out_ids[p] = int(chosen);
+      cur_tok_sh = chosen;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+"""
+
+
+_DSPARK_MARKOV_CHAIN_SAMPLED_PROBS_SRC = _DSPARK_MARKOV_CHAIN_SAMPLED_SRC.replace(
+    "      out_ids[p] = int(chosen);\n      cur_tok_sh = chosen;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);",
+    """      out_ids[p] = int(chosen);
+      cur_tok_sh = chosen;
+      sg_max_sh[0] = inv_tot / metal::max(nuc, 1e-30f);
+      sg_max_sh[1] = float(keep_n);
+      out_chosen_q[p] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const float norm_scale = sg_max_sh[0];
+      const uint keep_n_all = uint(sg_max_sh[1]);
+      const uint chosen_tok = cur_tok_sh;
+      const size_t o_off = size_t(p) * size_t(N_CAND) + tid;
+      if (tid < N_CAND) {
+        const bool keep = (tid < keep_n_all) && (id_sh[tid] != 0xFFFFFFFFu);
+        const uint cid = keep ? id_sh[tid] : 0xFFFFFFFFu;
+        const float cp = keep ? (val_sh[tid] * norm_scale) : 0.0f;
+        out_cand_ids[o_off] = cid;
+        out_cand_probs[o_off] = cp;
+        if (keep && cid == chosen_tok) {
+          out_chosen_q[p] = cp;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);""",
+)
+
+
+@lru_cache(maxsize=2)
+def _dspark_markov_chain_sampled_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_dspark_markov_chain_topk_sampled",
+        input_names=["cand_vals", "cand_idxs", "markov_emb", "w2", "anchor", "ranges", "ts", "u_rand", "params"],
+        output_names=["out_ids"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DSPARK_MARKOV_CHAIN_SAMPLED_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=2)
+def _dspark_markov_chain_sampled_probs_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_dspark_markov_chain_topk_sampled_probs",
+        input_names=["cand_vals", "cand_idxs", "markov_emb", "w2", "anchor", "ranges", "ts", "u_rand", "params"],
+        output_names=["out_ids", "out_cand_ids", "out_cand_probs", "out_chosen_q"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DSPARK_MARKOV_CHAIN_SAMPLED_PROBS_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def ernie_dspark_markov_topk_chain_sampled(
+    base_logits: mx.array,
+    markov_emb: mx.array,
+    markov_w2: mx.array,
+    anchor: mx.array,
+    ranges: mx.array,
+    ts: mx.array,
+    *,
+    temp: float,
+    top_p: float = 1.0,
+    min_p: float = 0.0,
+    top_k: int = 256,
+    return_probs: bool = False,
+) -> Optional[Any]:
+    """Exact global Top-256 radix prefilter + single-dispatch k-step sampled Markov chain.
+
+    When ``return_probs=True``, also returns ``(out_ids [K], out_cand_ids [K, K_sel],
+    out_cand_probs [K, K_sel], out_chosen_q [K])`` for 100% lossless Leviathan/Chen
+    rejection sampling in ``iter_dspark``.
+    """
+    if os.environ.get("VMLX_ERNIE_MARKOV_TOPK", "1") == "0":
+        return None
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or base_logits.ndim != 2
+        or markov_w2.ndim != 2
+        or markov_w2.shape[1] != 256
+        or markov_w2.dtype != mx.bfloat16
+        or markov_emb.dtype != mx.bfloat16
+        or temp <= 0.0
+    ):
+        return None
+    K_pos, V = int(base_logits.shape[0]), int(base_logits.shape[1])
+    k_sel = min(int(top_k), 256, V)
+    if K_pos < 1 or k_sel < 1 or V <= k_sel:
+        return None
+    from vmlx_engine.metal.sparse_topk import metal_radix_topk
+
+    bf32 = base_logits.astype(mx.float32)
+    cidxs = metal_radix_topk(bf32, k_sel)
+    if cidxs is None:
+        return None
+    cvals = mx.take_along_axis(bf32, cidxs.astype(mx.int32), axis=-1)
+    u_rand = mx.random.uniform(shape=(K_pos,), dtype=mx.float32)
+    params = mx.array([1.0 / float(temp), float(top_p), float(min_p)], dtype=mx.float32)
+    inputs = [
+        cvals,
+        cidxs.astype(mx.uint32),
+        markov_emb,
+        markov_w2,
+        anchor.reshape(1).astype(mx.int32),
+        ranges.astype(mx.float32),
+        ts.astype(mx.float32),
+        u_rand,
+        params,
+    ]
+    if return_probs:
+        return tuple(
+            _dspark_markov_chain_sampled_probs_kernel()(
+                inputs=inputs,
+                grid=(256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(K_pos,), (K_pos, k_sel), (K_pos, k_sel), (K_pos,)],
+                output_dtypes=[mx.int32, mx.uint32, mx.float32, mx.float32],
+            )
+        )
+    return _dspark_markov_chain_sampled_kernel()(
+        inputs=inputs,
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(K_pos,)],
+        output_dtypes=[mx.int32],
+    )[0]
+
+
 def ernie_dspark_markov_topk_chain(
     base_logits: mx.array,
     markov_emb: mx.array,
@@ -1931,6 +2260,141 @@ _SPARSE_MLA_ABSORBED_SRC = r"""
 """
 
 
+_SPARSE_MLA_SPLITK_PARTIAL_SRC = r"""
+  // Split-K Pure Metal 3 Sparse Absorbed MLA Partial (D_lat=512, D_pe=64, H_PER_SG=1 -> 8 heads/TG)
+  // Grid: (256, L * N_SPLITS, H / 8), TG: (256, 1, 1) -> saturates all 80 M5 Ultra cores at L=1..4!
+  const uint tid  = thread_position_in_threadgroup.x; // 0..255
+  const uint sg   = tid >> 5;                         // 0..7
+  const uint lane = tid & 31u;                        // 0..31
+  const uint ly   = threadgroup_position_in_grid.y;
+  const uint t    = ly / uint(N_SPLITS);
+  const uint sp   = ly % uint(N_SPLITS);
+  const uint hb   = threadgroup_position_in_grid.z;
+
+  const uint L     = uint(q_nope_shape[2]);
+  const uint S     = uint(kv_shape[2]);
+  const uint K_sel = uint(indices_shape[2]);
+  const float scale = scale_buf[0];
+
+  const uint h = hb * 8u + sg;
+  const uint chunk = (K_sel + uint(N_SPLITS) - 1u) / uint(N_SPLITS);
+  const uint k_start = sp * chunk;
+  const uint k_end   = metal::min(K_sel, k_start + chunk);
+
+  float qn[16];
+  const device T* qn_p = q_nope + (size_t(h) * size_t(L) + size_t(t)) * 512u + lane * 16u;
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 16u; ++d) qn[d] = float(qn_p[d]);
+  const device T* qp_p = q_pe + (size_t(h) * size_t(L) + size_t(t)) * 64u + lane * 2u;
+  float qp0 = float(qp_p[0]);
+  float qp1 = float(qp_p[1]);
+
+  float m_val = (sp == 0u) ? float(sinks[h]) : -1e30f;
+  float l_val = (sp == 0u) ? 1.0f : 0.0f;
+  float acc[16];
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 16u; ++d) acc[d] = 0.0f;
+
+  constexpr uint BK = 8u;
+  threadgroup T kv_sh[BK * 512u];
+  threadgroup T kpe_sh[BK * 64u];
+  threadgroup uint valid_sh[BK];
+
+  const device uint* idx_row = indices + size_t(t) * size_t(K_sel);
+  for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+    if (tid < BK) {
+      uint kk = k0 + tid;
+      uint idx = (kk < k_end) ? idx_row[kk] : 0xFFFFFFFFu;
+      valid_sh[tid] = (idx < S) ? idx : 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const uint b = sg;
+      const uint idx = valid_sh[b];
+      if (idx != 0xFFFFFFFFu) {
+        const device vec<T, 4>* src_kv = (const device vec<T, 4>*)(kv + size_t(idx) * 512u + lane * 16u);
+        threadgroup vec<T, 4>* dst_kv = (threadgroup vec<T, 4>*)(kv_sh + b * 512u + lane * 16u);
+        dst_kv[0] = src_kv[0];
+        dst_kv[1] = src_kv[1];
+        dst_kv[2] = src_kv[2];
+        dst_kv[3] = src_kv[3];
+        const device T* src_kp = k_pe + size_t(idx) * 64u + lane * 2u;
+        threadgroup T* dst_kp = kpe_sh + b * 64u + lane * 2u;
+        dst_kp[0] = src_kp[0];
+        dst_kp[1] = src_kp[1];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = 0u; b < BK; ++b) {
+      if (valid_sh[b] == 0xFFFFFFFFu) continue;
+      const threadgroup vec<T, 4>* kv_b = (const threadgroup vec<T, 4>*)(kv_sh + b * 512u + lane * 16u);
+      float4 kv0 = float4(kv_b[0]);
+      float4 kv1 = float4(kv_b[1]);
+      float4 kv2 = float4(kv_b[2]);
+      float4 kv3 = float4(kv_b[3]);
+      float kp0 = float(kpe_sh[b * 64u + lane * 2u + 0u]);
+      float kp1 = float(kpe_sh[b * 64u + lane * 2u + 1u]);
+      float d = qn[0]*kv0.x + qn[1]*kv0.y + qn[2]*kv0.z + qn[3]*kv0.w
+              + qn[4]*kv1.x + qn[5]*kv1.y + qn[6]*kv1.z + qn[7]*kv1.w
+              + qn[8]*kv2.x + qn[9]*kv2.y + qn[10]*kv2.z + qn[11]*kv2.w
+              + qn[12]*kv3.x + qn[13]*kv3.y + qn[14]*kv3.z + qn[15]*kv3.w
+              + qp0*kp0 + qp1*kp1;
+      float score = simd_sum(d) * scale;
+      float m_new = metal::max(m_val, score);
+      float alpha = metal::exp(m_val - m_new);
+      float p = metal::exp(score - m_new);
+      m_val = m_new;
+      l_val = l_val * alpha + p;
+      acc[0]  = fma(acc[0],  alpha, p * kv0.x); acc[1]  = fma(acc[1],  alpha, p * kv0.y);
+      acc[2]  = fma(acc[2],  alpha, p * kv0.z); acc[3]  = fma(acc[3],  alpha, p * kv0.w);
+      acc[4]  = fma(acc[4],  alpha, p * kv1.x); acc[5]  = fma(acc[5],  alpha, p * kv1.y);
+      acc[6]  = fma(acc[6],  alpha, p * kv1.z); acc[7]  = fma(acc[7],  alpha, p * kv1.w);
+      acc[8]  = fma(acc[8],  alpha, p * kv2.x); acc[9]  = fma(acc[9],  alpha, p * kv2.y);
+      acc[10] = fma(acc[10], alpha, p * kv2.z); acc[11] = fma(acc[11], alpha, p * kv2.w);
+      acc[12] = fma(acc[12], alpha, p * kv3.x); acc[13] = fma(acc[13], alpha, p * kv3.y);
+      acc[14] = fma(acc[14], alpha, p * kv3.z); acc[15] = fma(acc[15], alpha, p * kv3.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const size_t slot = (size_t(h) * size_t(L) + size_t(t)) * uint(N_SPLITS) + sp;
+  if (lane == 0u) {
+    pm[slot] = m_val;
+    pl[slot] = l_val;
+  }
+  device float4* po = (device float4*)(pacc + slot * 512u + lane * 16u);
+  po[0] = float4(acc[0],  acc[1],  acc[2],  acc[3]);
+  po[1] = float4(acc[4],  acc[5],  acc[6],  acc[7]);
+  po[2] = float4(acc[8],  acc[9],  acc[10], acc[11]);
+  po[3] = float4(acc[12], acc[13], acc[14], acc[15]);
+"""
+
+_SPARSE_MLA_SPLITK_COMBINE_SRC = r"""
+  // Grid: (512, L, H), TG: (512, 1, 1) -> 1 TG per (h, t), 1 thread per d in 0..511
+  const uint d = thread_position_in_threadgroup.x;
+  const uint t = threadgroup_position_in_grid.y;
+  const uint h = threadgroup_position_in_grid.z;
+  const uint L = uint(pm_shape[1]);
+  const size_t base = (size_t(h) * size_t(L) + size_t(t)) * uint(N_SPLITS);
+
+  float gm = -1e30f;
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    gm = metal::max(gm, pm[base + sp]);
+  }
+  float gl = 0.0f;
+  float ga = 0.0f;
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    float w = metal::exp(pm[base + sp] - gm);
+    gl += pl[base + sp] * w;
+    ga += pacc[(base + sp) * 512u + d] * w;
+  }
+  out[(size_t(h) * size_t(L) + size_t(t)) * 512u + d] = T(ga / gl);
+"""
+
+_SPARSE_MLA_SCALE_CACHE: dict[float, mx.array] = {}
+
+
 @lru_cache(maxsize=8)
 def _sparse_mla_absorbed_kernel(dtype_name: str, h_per_sg: int):
     return mx.fast.metal_kernel(
@@ -1939,6 +2403,30 @@ def _sparse_mla_absorbed_kernel(dtype_name: str, h_per_sg: int):
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=_SPARSE_MLA_ABSORBED_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=8)
+def _sparse_mla_splitk_partial_kernel(dtype_name: str, n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_sparse_mla_sk_part_{dtype_name}_s{n_splits}",
+        input_names=["q_nope", "q_pe", "kv", "k_pe", "indices", "sinks", "scale_buf"],
+        output_names=["pm", "pl", "pacc"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SPARSE_MLA_SPLITK_PARTIAL_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=8)
+def _sparse_mla_splitk_combine_kernel(dtype_name: str, n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_sparse_mla_sk_comb_{dtype_name}_s{n_splits}",
+        input_names=["pm", "pl", "pacc"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_SPARSE_MLA_SPLITK_COMBINE_SRC,
         ensure_row_contiguous=True,
     )
 
@@ -1954,17 +2442,9 @@ def ernie_sparse_mla_prefill(
 ) -> mx.array:
     """Fused sparse absorbed MLA attention with O(K_sel) memory & FLOPs up to 1M context.
 
-    Args:
-        q_nope: (1, H, L, 512) absorbed latent query (bf16/fp16/fp32)
-        q_pe:   (1, H, L, 64)  RoPE query (same dtype)
-        kv:     (1, 1, S, 512) latent KV cache (same dtype)
-        k_pe:   (1, 1, S, 64)  RoPE key cache (same dtype)
-        indices:(1, L, K_sel)  uint32 per-query selected key indices (0xFFFFFFFF sentinel = skip)
-        sinks:  (H,)           attention sink logits
-        scale:  attention softmax scale
-
-    Returns:
-        (1, H, L, 512) absorbed attention output (same dtype as q_nope).
+    - Prefill (L >= min_l, default 17): M5 MPP gather-free sparse NAX kernel.
+    - Decode / verify (L <= 4, K_sel >= 256): Split-K pure Metal 3 SIMT (32-64 TGs, zero MPP switch cliff!).
+    - Verify (5 <= L <= 16): pure Metal 3 SIMT (zero MPP switch cliff!).
     """
     B, H, L, D_lat = q_nope.shape
     if (
@@ -1979,20 +2459,51 @@ def ernie_sparse_mla_prefill(
             f"Unsupported ernie_sparse_mla_prefill shapes/dtypes: "
             f"q_nope={q_nope.shape}({q_nope.dtype}), q_pe={q_pe.shape}, kv={kv.shape}"
         )
-    if L >= 2 and H % 32 == 0 and q_nope.dtype in (mx.bfloat16, mx.float16):
+    try:
+        nax_min_l = int(os.environ.get("VMLX_SPARSE_MLA_NAX_MIN_L", "17"))
+    except ValueError:
+        nax_min_l = 17
+    if L >= nax_min_l and H % 32 == 0 and q_nope.dtype in (mx.bfloat16, mx.float16):
         from vmlx_engine.metal.glm5_sparse_mla_prefill import ernie_sparse_mla_nax_prefill
 
         nax_out = ernie_sparse_mla_nax_prefill(
-            q_nope, q_pe, kv, k_pe, indices, sinks, float(scale), min_l=2
+            q_nope, q_pe, kv, k_pe, indices, sinks, float(scale), min_l=nax_min_l
         )
         if nax_out is not None:
             return nax_out
     dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[q_nope.dtype]
+    sinks_f = sinks if sinks.dtype == mx.float32 else sinks.astype(mx.float32)
+    idx_u32 = indices if indices.dtype == mx.uint32 else indices.astype(mx.uint32)
+    skey = float(scale)
+    sc_buf = _SPARSE_MLA_SCALE_CACHE.get(skey)
+    if sc_buf is None:
+        sc_buf = mx.array([skey], dtype=mx.float32)
+        if len(_SPARSE_MLA_SCALE_CACHE) < 16:
+            _SPARSE_MLA_SCALE_CACHE[skey] = sc_buf
+
+    K_sel = int(idx_u32.shape[2])
+    if L <= 4 and K_sel >= 256 and H % 8 == 0:
+        n_splits = 8 if L == 1 else 4
+        n_hb = H // 8
+        pm, pl, pacc = _sparse_mla_splitk_partial_kernel(dname, n_splits)(
+            inputs=[q_nope, q_pe, kv, k_pe, idx_u32, sinks_f, sc_buf],
+            template=[("T", q_nope.dtype), ("N_SPLITS", n_splits)],
+            grid=(256, int(L) * n_splits, int(n_hb)),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(int(H), int(L), n_splits), (int(H), int(L), n_splits), (int(H), int(L), n_splits, 512)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        return _sparse_mla_splitk_combine_kernel(dname, n_splits)(
+            inputs=[pm, pl, pacc],
+            template=[("T", q_nope.dtype), ("N_SPLITS", n_splits)],
+            grid=(512, int(L), int(H)),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(1, int(H), int(L), 512)],
+            output_dtypes=[q_nope.dtype],
+        )[0]
+
     h_per_sg = 1 if L <= 8 else 2
     n_hb = H // (8 * h_per_sg)
-    sinks_f = sinks.astype(mx.float32)
-    idx_u32 = indices.astype(mx.uint32)
-    sc_buf = mx.array([float(scale)], dtype=mx.float32)
     return _sparse_mla_absorbed_kernel(dname, h_per_sg)(
         inputs=[q_nope, q_pe, kv, k_pe, idx_u32, sinks_f, sc_buf],
         template=[("T", q_nope.dtype), ("H_PER_SG", h_per_sg)],
@@ -2004,55 +2515,68 @@ def ernie_sparse_mla_prefill(
 
 
 # ---------------------------------------------------------------------------
-# 9. High-Bandwidth M5 MXFP8 Multi-Vector GEMV (M = 1..8, 2D and 3D MultiLinear)
-#    Reads 8-bit E4M3 weights + UE8M0 scales ONCE across up to 8 rows at ~90% DRAM BW!
+# 9. High-Bandwidth M5/M1-M4 MXFP8 Multi-Vector GEMV (M = 1..8, 2D and 3D)
+#    Branchless constant-cache E4M3 LUT + hoisted x loads across RPS rows!
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=1)
 def _e4m3_lut_header() -> str:
-    vals = mx.from_fp8(mx.arange(256, dtype=mx.uint8), dtype=mx.float32).tolist()
-    entries = ", ".join(
-        "0.0f" if (math.isnan(v) or math.isinf(v)) else f"{float(v)!r}f"
-        for v in vals
-    )
+    vals = []
+    for b in range(256):
+        s = -1.0 if (b & 0x80) else 1.0
+        e = (b >> 3) & 0xF
+        m = b & 0x7
+        if e == 0:
+            v = s * (m * (2.0 ** -9))
+        elif e == 15 and m == 7:
+            v = 0.0
+        else:
+            v = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
+        vals.append(f"{v!r}f")
     return (
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
-        f"constant float E4M3_LUT[256] = {{ {entries} }};\n"
+        "constant float E4M3_LUT[256] = {" + ",".join(vals) + "};\n"
     )
 
 
 _MXFP8_MULTI_GEMV_SRC = r"""
   // 4 simdgroups (128 threads) per TG, RPS output rows/sg, G groups along grid.y.
-  // Each lane reads 8 E4M3 weights (uint2 = 8 bytes) + 1 UE8M0 scale byte per 256-elem step.
-  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
+  // Branchless constant-cache E4M3_LUT + hoisted x loads across RPS rows (zero local-DRAM spills!).
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint g = threadgroup_position_in_grid.y;
   const uint row0 = threadgroup_position_in_grid.x * (4u * uint(RPS)) + sgi * uint(RPS);
   if (row0 >= uint(N)) return;
-  const uint nrows = uint(x_shape[1]);
 
   const uint r_valid = metal::min(uint(RPS), uint(N) - row0);
   const uint KW = uint(K) >> 2;
   const uint NG = uint(K) >> 5;
   const uint lane_g = lane >> 2;
 
-  float acc[MAX_R][RPS];
-  for (uint v = 0u; v < nrows; ++v) {
-    #pragma unroll
+  float acc[R_EXACT][RPS];
+  #pragma clang loop unroll(full)
+  for (uint v = 0u; v < uint(R_EXACT); ++v) {
+    #pragma clang loop unroll(full)
     for (uint r = 0u; r < uint(RPS); ++r) {
       acc[v][r] = 0.0f;
     }
   }
 
-  const device XT* x_g = x + size_t(g) * size_t(nrows) * uint(K);
+  const device XT* x_g = x + size_t(g) * size_t(R_EXACT) * uint(K);
   const device uint* w0 = w + (size_t(g) * uint(N) + row0) * KW;
   const device uchar* s0 = scales + (size_t(g) * uint(N) + row0) * NG;
 
   for (uint k0 = 0u; k0 < uint(K); k0 += 256u) {
     const uint k_lane = k0 + lane * 8u;
     const uint g_idx = (k0 >> 5) + lane_g;
-    #pragma unroll
+    float4 x_lo[R_EXACT], x_hi[R_EXACT];
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      const device XT* xp = x_g + size_t(v) * uint(K) + k_lane;
+      x_lo[v] = float4(*(const device vec<XT, 4>*)(xp));
+      x_hi[v] = float4(*(const device vec<XT, 4>*)(xp + 4u));
+    }
+    #pragma clang loop unroll(full)
     for (uint r = 0u; r < uint(RPS); ++r) {
       if (r < r_valid) {
         const device uint2* wr = (const device uint2*)(w0 + size_t(r) * KW + (k_lane >> 2));
@@ -2070,32 +2594,31 @@ _MXFP8_MULTI_GEMV_SRC = r"""
             E4M3_LUT[(p1 >> 8) & 0xFFu],
             E4M3_LUT[(p1 >> 16) & 0xFFu],
             E4M3_LUT[p1 >> 24]) * sc;
-        for (uint v = 0u; v < nrows; ++v) {
-          const device XT* xp = x_g + size_t(v) * uint(K) + k_lane;
-          float4 x_lo = float4(*(const device vec<XT, 4>*)(xp));
-          float4 x_hi = float4(*(const device vec<XT, 4>*)(xp + 4u));
-          acc[v][r] += dot(x_lo, w_lo) + dot(x_hi, w_hi);
+        #pragma clang loop unroll(full)
+        for (uint v = 0u; v < uint(R_EXACT); ++v) {
+          acc[v][r] += dot(x_lo[v], w_lo) + dot(x_hi[v], w_hi);
         }
       }
     }
   }
 
-  for (uint v = 0u; v < nrows; ++v) {
-    #pragma unroll
+  #pragma clang loop unroll(full)
+  for (uint v = 0u; v < uint(R_EXACT); ++v) {
+    #pragma clang loop unroll(full)
     for (uint r = 0u; r < uint(RPS); ++r) {
       float total = simd_sum(acc[v][r]);
       if (lane == 0u && r < r_valid) {
-        out[(size_t(g) * size_t(nrows) + v) * uint(N) + row0 + r] = OT(total);
+        out[(size_t(g) * size_t(R_EXACT) + v) * uint(N) + row0 + r] = OT(total);
       }
     }
   }
 """
 
 
-@lru_cache(maxsize=64)
-def _mxfp8_multi_gemv_kernel(max_r: int, rps: int, K: int, N: int, x_dn: str, o_dn: str):
+@lru_cache(maxsize=96)
+def _mxfp8_multi_gemv_kernel(r_exact: int, rps: int, K: int, N: int, x_dn: str, o_dn: str):
     return mx.fast.metal_kernel(
-        name=f"ernie_mxfp8_mv_mr{max_r}_p{rps}_k{K}_n{N}_{x_dn}_{o_dn}",
+        name=f"ernie_mxfp8_lut_mv_r{r_exact}_p{rps}_k{K}_n{N}_{x_dn}_{o_dn}",
         input_names=["x", "w", "scales"],
         output_names=["out"],
         header=_e4m3_lut_header(),
@@ -2105,9 +2628,7 @@ def _mxfp8_multi_gemv_kernel(max_r: int, rps: int, K: int, N: int, x_dn: str, o_
 
 
 def _should_use_mxfp8_multi_gemv() -> bool:
-    """On Apple10+ (M5 NAX), MLX's native quantized_matmul(..., mode='mxfp8') is
-    1.5x-6.9x faster across T=1..16. Keep custom LUT multi-GEMV on non-NAX GPUs
-    (M1-M4, T<=8) or explicit VMLX_ERNIE_FAST_MXFP8=force."""
+    """Return True when custom LUT multi-GEMV is unconditionally preferred (non-NAX or force)."""
     env = os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower()
     if env in ("0", "false", "no", "off"):
         return False
@@ -2115,6 +2636,32 @@ def _should_use_mxfp8_multi_gemv() -> bool:
         return True
     from vmlx_engine.jangh import kernels as _jk
     return not _jk.nax_available()
+
+
+def _should_use_mxfp8_multi_gemv_shape(T: int, N: int, K: int, *, grouped: bool = False) -> bool:
+    """Per-shape M5 NAX + M1-M4 Metal 3 MXFP8 dispatch selector.
+
+    On M5 NAX, stock `quantized_matmul` switches from QMV to BM=64 NAX GEMM at T >= 5,
+    hitting a severe tile-padding cliff on tall-N narrow-K projections (qbog 40960x1024,
+    32768x1024) and 3D grouped projections (wo_a 8x1024x4096). Routing those exact shapes
+    to our branchless E4M3 LUT multi-GEMV at 5 <= T <= 8 saves ~3.8 ms per verify round
+    while keeping stock MLX QMV/NAX on every shape where it wins.
+    """
+    env = os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("force", "always"):
+        return 1 <= T <= 8
+    from vmlx_engine.jangh import kernels as _jk
+    if not _jk.nax_available():
+        return 1 <= T <= 8
+    if grouped:
+        return 5 <= T <= 8
+    if 5 <= T <= 8 and N >= 16384 and K <= 1280:
+        return True
+    if 5 <= T <= 6 and N == 4096 and K == 8192:
+        return True
+    return False
 
 
 def ernie_mxfp8_multi_gemv(
@@ -2141,7 +2688,6 @@ def ernie_mxfp8_multi_gemv(
     min_t = int(os.environ.get("VMLX_ERNIE_FAST_MXFP8_MIN_T", "1"))
     max_t = 8
     if grouped:
-        # x: (B, G, T, K); weight: (G, N, K//4); scales: (G, N, K//32)
         if x.ndim != 4 or weight.ndim != 3:
             return None
         B, G, T_seq = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
@@ -2161,17 +2707,15 @@ def ernie_mxfp8_multi_gemv(
         x3 = x.reshape(1, T, K)
         out_shape = (*lead, N)
 
-    # Keep accumulator register footprint <= 16 floats/lane (RPS=1 for T=9..16, RPS=2 for T<=8).
-    max_r = 1 if T == 1 else (8 if T <= 8 else 16)
     rps = 2 if (T <= 8 and (G * N) >= 4096) else 1
     dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
     n_tg = (N + 4 * rps - 1) // (4 * rps)
-    y = _mxfp8_multi_gemv_kernel(max_r, rps, K, N, dn, dn)(
+    y = _mxfp8_multi_gemv_kernel(T, rps, K, N, dn, dn)(
         inputs=[x3, weight, scales],
         template=[
             ("XT", x.dtype),
             ("OT", x.dtype),
-            ("MAX_R", max_r),
+            ("R_EXACT", T),
             ("RPS", rps),
             ("K", K),
             ("N", N),
@@ -2187,15 +2731,283 @@ def ernie_mxfp8_multi_gemv(
 
 
 def ernie_mxfp8_linear(module, x: mx.array) -> mx.array:
-    """Dispatch 2D MXFP8 QuantizedLinear to ernie_mxfp8_multi_gemv on non-NAX (T=1..8), else stock module(x)."""
+    """Dispatch 2D MXFP8 QuantizedLinear using per-shape NAX / Metal 3 multi-GEMV selection."""
     if (
-        _should_use_mxfp8_multi_gemv()
-        and getattr(module, "mode", None) == "mxfp8"
+        getattr(module, "mode", None) == "mxfp8"
         and getattr(module, "bits", None) == 8
         and getattr(module, "group_size", None) == 32
         and "bias" not in module
     ):
-        y = ernie_mxfp8_multi_gemv(x, module.weight, module.scales, grouped=False)
-        if y is not None:
-            return y
+        K = int(x.shape[-1])
+        T = int(x.size) // K if K > 0 else 0
+        N = int(module.weight.shape[0])
+        if _should_use_mxfp8_multi_gemv_shape(T, N, K, grouped=False):
+            y = ernie_mxfp8_multi_gemv(x, module.weight, module.scales, grouped=False)
+            if y is not None:
+                return y
     return module(x)
+
+
+# ---------------------------------------------------------------------------
+# 10. Two-Pass Shared-KV Split-S ERNIE HCA Decode/Verify Megakernel (7 ops -> 2!)
+#     Fuses: Q_RMSNorm + FwdRoPE + Cooperative 8-Head Shared-KV Split-S SDPA
+#            + Attention Sinks + InvRoPE + [1, L, H, 512] out!
+#     Reuses each KV vector across 8 Q heads in 4 KB TG SRAM + saturates 80-core M5 Ultra!
+# ---------------------------------------------------------------------------
+_HCA_FUSED_PARTIAL_SRC = r"""
+  // Grid: (256, L * N_SPLITS, H / 8), TG: (256, 1, 1) -> 8 SGs = 8 Q-heads/TG!
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint hb = threadgroup_position_in_grid.z;
+  const uint h = hb * 8u + sg;
+  const uint ls = threadgroup_position_in_grid.y;
+  const uint l = ls / uint(N_SPLITS);
+  const uint sp = ls % uint(N_SPLITS);
+  const uint H = uint(params[4]);
+  const uint L = uint(qb_og_shape[1]);
+  const uint q_stride = uint(qb_og_shape[2]);
+  const uint S_loc = uint(kv_loc_shape[2]);
+  const uint S_pool = uint(params[0]);
+  const uint offset = uint(params[1]);
+  const uint win = uint(params[2]);
+  const uint comp_ratio = uint(params[3]);
+  const float scale = fparams[0];
+  const float eps = fparams[1];
+
+  const device bfloat16_t* qr = qb_og + size_t(l) * q_stride + size_t(h) * 512u + lane * 16u;
+  float4 q0 = float4(*(const device vec<bfloat16_t, 4>*)(qr + 0u));
+  float4 q1 = float4(*(const device vec<bfloat16_t, 4>*)(qr + 4u));
+  float4 q2 = float4(*(const device vec<bfloat16_t, 4>*)(qr + 8u));
+  float4 q3 = float4(*(const device vec<bfloat16_t, 4>*)(qr + 12u));
+  float sq = dot(q0, q0) + dot(q1, q1) + dot(q2, q2) + dot(q3, q3);
+  float inv_rms = metal::rsqrt(simd_sum(sq) * (1.0f / 512.0f) + eps);
+  q0 = float4(vec<bfloat16_t, 4>(q0 * inv_rms));
+  q1 = float4(vec<bfloat16_t, 4>(q1 * inv_rms));
+  q2 = float4(vec<bfloat16_t, 4>(q2 * inv_rms));
+  q3 = float4(vec<bfloat16_t, 4>(q3 * inv_rms));
+
+  if (lane >= 28u) {
+    uint p0 = (lane - 28u) * 8u;
+    float p_f = float(offset + l);
+    float c, s, a, b;
+    s = metal::sincos(p_f * inv_freqs[p0 + 0u], c); a = q0.x; b = q0.y; q0.x = a*c - b*s; q0.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 1u], c); a = q0.z; b = q0.w; q0.z = a*c - b*s; q0.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 2u], c); a = q1.x; b = q1.y; q1.x = a*c - b*s; q1.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 3u], c); a = q1.z; b = q1.w; q1.z = a*c - b*s; q1.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 4u], c); a = q2.x; b = q2.y; q2.x = a*c - b*s; q2.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 5u], c); a = q2.z; b = q2.w; q2.z = a*c - b*s; q2.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 6u], c); a = q3.x; b = q3.y; q3.x = a*c - b*s; q3.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 7u], c); a = q3.z; b = q3.w; q3.z = a*c - b*s; q3.w = a*s + b*c;
+    q0 = float4(vec<bfloat16_t, 4>(q0));
+    q1 = float4(vec<bfloat16_t, 4>(q1));
+    q2 = float4(vec<bfloat16_t, 4>(q2));
+    q3 = float4(vec<bfloat16_t, 4>(q3));
+  }
+
+  const int q_loc_idx = int(S_loc) - int(L) + int(l);
+  const uint k_start = uint(metal::max(0, q_loc_idx - int(win) + 1));
+  const uint k_end   = uint(metal::min(int(S_loc), q_loc_idx + 1));
+  const uint n_loc   = (k_end > k_start) ? (k_end - k_start) : 0u;
+  const uint pool_end = (comp_ratio > 0u) ? metal::min(S_pool, (offset + l + 1u) / comp_ratio) : 0u;
+  const uint total_k = n_loc + pool_end;
+  const uint chunk   = (total_k + uint(N_SPLITS) - 1u) / uint(N_SPLITS);
+  const uint i0      = sp * chunk;
+  const uint i1      = metal::min(i0 + chunk, total_k);
+
+  threadgroup bfloat16_t k_sh[4][512];
+  float m_val = -1e30f;
+  float l_sum = 0.0f;
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+  for (uint base_i = i0; base_i < i1; base_i += 4u) {
+    const uint cnt = metal::min(4u, i1 - base_i);
+    const uint kslot = tid >> 6;
+    const uint koff  = (tid & 63u) * 8u;
+    if (kslot < cnt) {
+      const uint ki = base_i + kslot;
+      const device bfloat16_t* src = (ki < n_loc)
+          ? (kv_loc + size_t(k_start + ki) * 512u + koff)
+          : (kv_pool + size_t(ki - n_loc) * 512u + koff);
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff])      = *(const device vec<bfloat16_t, 4>*)(src);
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff + 4u]) = *(const device vec<bfloat16_t, 4>*)(src + 4u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j < cnt; ++j) {
+      const threadgroup bfloat16_t* kp = &k_sh[j][lane * 16u];
+      float4 k0 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 0u));
+      float4 k1 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 4u));
+      float4 k2 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 8u));
+      float4 k3 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 12u));
+      float score = simd_sum(dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3)) * scale;
+      float m_new = metal::max(m_val, score);
+      float alpha = metal::exp(m_val - m_new);
+      float p = metal::exp(score - m_new);
+      l_sum = l_sum * alpha + p;
+      a0 = a0 * alpha + p * k0;
+      a1 = a1 * alpha + p * k1;
+      a2 = a2 * alpha + p * k2;
+      a3 = a3 * alpha + p * k3;
+      m_val = m_new;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const size_t slot = (size_t(l) * H + h) * uint(N_SPLITS) + sp;
+  if (lane == 0u) {
+    pm[slot] = m_val;
+    pl[slot] = l_sum;
+  }
+  device float4* po = (device float4*)(pacc + slot * 512u + lane * 16u);
+  po[0] = a0;
+  po[1] = a1;
+  po[2] = a2;
+  po[3] = a3;
+"""
+
+_HCA_FUSED_COMBINE_SRC = r"""
+  // Grid: (256, L, H / 8), TG: (256, 1, 1) -> 1 SG per head h, zero barriers!
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint h = threadgroup_position_in_grid.z * 8u + sg;
+  const uint l = threadgroup_position_in_grid.y;
+  const uint H = uint(params[4]);
+  const uint offset = uint(params[1]);
+  const size_t base = (size_t(l) * H + h) * uint(N_SPLITS);
+
+  float gm = sinks[h];
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    gm = metal::max(gm, pm[base + sp]);
+  }
+  float gl = metal::exp(sinks[h] - gm);
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    float w = metal::exp(pm[base + sp] - gm);
+    gl += pl[base + sp] * w;
+    const device float4* pi = (const device float4*)(pacc + (base + sp) * 512u + lane * 16u);
+    a0 += pi[0] * w;
+    a1 += pi[1] * w;
+    a2 += pi[2] * w;
+    a3 += pi[3] * w;
+  }
+  float inv_l = 1.0f / gl;
+  a0 = float4(vec<bfloat16_t, 4>(a0 * inv_l));
+  a1 = float4(vec<bfloat16_t, 4>(a1 * inv_l));
+  a2 = float4(vec<bfloat16_t, 4>(a2 * inv_l));
+  a3 = float4(vec<bfloat16_t, 4>(a3 * inv_l));
+
+  if (lane >= 28u) {
+    uint p0 = (lane - 28u) * 8u;
+    float p_f = -float(offset + l);
+    float c, s, a, b;
+    s = metal::sincos(p_f * inv_freqs[p0 + 0u], c); a = a0.x; b = a0.y; a0.x = a*c - b*s; a0.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 1u], c); a = a0.z; b = a0.w; a0.z = a*c - b*s; a0.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 2u], c); a = a1.x; b = a1.y; a1.x = a*c - b*s; a1.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 3u], c); a = a1.z; b = a1.w; a1.z = a*c - b*s; a1.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 4u], c); a = a2.x; b = a2.y; a2.x = a*c - b*s; a2.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 5u], c); a = a2.z; b = a2.w; a2.z = a*c - b*s; a2.w = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 6u], c); a = a3.x; b = a3.y; a3.x = a*c - b*s; a3.y = a*s + b*c;
+    s = metal::sincos(p_f * inv_freqs[p0 + 7u], c); a = a3.z; b = a3.w; a3.z = a*c - b*s; a3.w = a*s + b*c;
+  }
+
+  device bfloat16_t* oo = out + (size_t(l) * H + h) * 512u + lane * 16u;
+  *(device vec<bfloat16_t, 4>*)(oo + 0u)  = vec<bfloat16_t, 4>(a0);
+  *(device vec<bfloat16_t, 4>*)(oo + 4u)  = vec<bfloat16_t, 4>(a1);
+  *(device vec<bfloat16_t, 4>*)(oo + 8u)  = vec<bfloat16_t, 4>(a2);
+  *(device vec<bfloat16_t, 4>*)(oo + 12u) = vec<bfloat16_t, 4>(a3);
+"""
+
+_DUMMY_HCA_POOL_BF16: Optional[mx.array] = None
+
+
+@lru_cache(maxsize=4)
+def _hca_fused_partial_kernel(n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_hca_fused_part_bf16_d512_s{n_splits}",
+        input_names=["qb_og", "kv_loc", "kv_pool", "inv_freqs", "params", "fparams"],
+        output_names=["pm", "pl", "pacc"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HCA_FUSED_PARTIAL_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=4)
+def _hca_fused_combine_kernel(n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_hca_fused_comb_bf16_d512_s{n_splits}",
+        input_names=["pm", "pl", "pacc", "sinks", "inv_freqs", "params"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HCA_FUSED_COMBINE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def ernie_hca_fused_decode_attn(
+    qb_og: mx.array,
+    kv_loc: mx.array,
+    kv_pool: Optional[mx.array],
+    sinks_f32: mx.array,
+    inv_freqs_f32: mx.array,
+    fparams: mx.array,
+    *,
+    n_heads: int,
+    offset: int,
+    window: int,
+    compress_ratio: int,
+    params_u32: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """Two-pass Shared-KV Split-S HCA decode/verify megakernel (Q_RMSNorm+RoPE+TiedKV-SDPA+Sink+InvRoPE)."""
+    global _DUMMY_HCA_POOL_BF16
+    if os.environ.get("VMLX_ERNIE_HCA_MEGA", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or qb_og.ndim != 3
+        or qb_og.shape[0] != 1
+        or qb_og.dtype != mx.bfloat16
+        or kv_loc.dtype != mx.bfloat16
+        or kv_loc.shape[1] != 1
+        or kv_loc.shape[3] != 512
+        or inv_freqs_f32.shape[0] != 32
+        or (int(n_heads) % 8) != 0
+    ):
+        return None
+    L = int(qb_og.shape[1])
+    S_loc = int(kv_loc.shape[2])
+    S_pool = int(kv_pool.shape[1]) if (kv_pool is not None and kv_pool.shape[1] > 0) else 0
+    S_tot = S_loc + S_pool
+    if not (1 <= L <= 16) or S_tot > 2048:
+        return None
+    if S_pool == 0:
+        if _DUMMY_HCA_POOL_BF16 is None:
+            _DUMMY_HCA_POOL_BF16 = mx.zeros((1, 2, 512), dtype=mx.bfloat16)
+        pool_buf = _DUMMY_HCA_POOL_BF16
+    else:
+        pool_buf = kv_pool if kv_pool.dtype == mx.bfloat16 else kv_pool.astype(mx.bfloat16)
+    p_u32 = (
+        params_u32
+        if params_u32 is not None
+        else mx.array([S_pool, int(offset), int(window), int(compress_ratio), int(n_heads)], dtype=mx.uint32)
+    )
+    H = int(n_heads)
+    n_hb = H // 8
+    n_splits = 8 if (L == 1 and S_tot >= 64) else (4 if S_tot >= 32 else 1)
+    pm, pl, pacc = _hca_fused_partial_kernel(n_splits)(
+        inputs=[qb_og, kv_loc, pool_buf, inv_freqs_f32, p_u32, fparams],
+        template=[("N_SPLITS", n_splits)],
+        grid=(256, L * n_splits, n_hb),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(L, H, n_splits), (L, H, n_splits), (L, H, n_splits, 512)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return _hca_fused_combine_kernel(n_splits)(
+        inputs=[pm, pl, pacc, sinks_f32, inv_freqs_f32, p_u32],
+        template=[("N_SPLITS", n_splits)],
+        grid=(256, L, n_hb),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, L, H, 512)],
+        output_dtypes=[mx.bfloat16],
+    )[0]

@@ -211,12 +211,13 @@ def prepare_ernie_runtime(layers: Sequence[DecoderLayer]) -> Dict[str, int]:
                 attn.q_a_proj = None
                 attn.kv_a_proj_with_mqa = None
                 counts["attn_fused"] += 1
-            f2 = _concat_mxfp8_rows((attn.q_b_proj, attn.o_gate, attn.indexer.wq_b))
+            # Fuse (q_b_proj, o_gate) only; leave indexer.wq_b separate so S <= 2176 skips
+            # reading 51.9 MB/step of unused indexer weights across the 6 MLA layers!
+            f2 = _concat_mxfp8_rows((attn.q_b_proj, attn.o_gate))
             if f2 is not None:
                 attn._qb_og_idx_fused = f2
                 attn.q_b_proj = None
                 attn.o_gate = None
-                attn.indexer.wq_b = None
                 counts["attn_fused"] += 1
         elif hasattr(attn, "wq_a") and hasattr(attn, "wq_b") and hasattr(attn, "o_gate"):
             # DraftAttention in DSpark layers
@@ -462,7 +463,7 @@ class ErnieSwitchGLU(nn.Module):
         top_k = idx_2d.shape[1]
         routes = idx_2d.reshape(-1)
         order = mx.argsort(routes)
-        inv = mx.argsort(order)
+        inv = jh_kernels.invert_permutation(order)
         s_routes = routes[order]
         tok_idx = order // top_k
         use_nax = jh_kernels.nax_available()
@@ -565,7 +566,7 @@ class ErnieMXFP4SwitchGLU(nn.Module):
     """Native MXFP4 (bits=4, group_size=32, UE8M0) routed SwitchGLU for ERNIE 5.5 Flash."""
 
     accepts_route_weights = True
-    SORT_THRESHOLD = 160
+    SORT_THRESHOLD = 64
 
     def __init__(
         self,
@@ -600,8 +601,7 @@ class ErnieMXFP4SwitchGLU(nn.Module):
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
 
-        sort_threshold = max(self.SORT_THRESHOLD, int(1.5 * self.num_experts))
-        if T * top_k >= sort_threshold:
+        if T * top_k >= self.SORT_THRESHOLD:
             routes = idx_2d.reshape(-1)
             order = mx.argsort(routes)
             inv = jh_kernels.invert_permutation(order)

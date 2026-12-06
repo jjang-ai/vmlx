@@ -411,16 +411,32 @@ class HyV4EngramLayer(nn.Module):
 
         # Disk-backed (or in-memory test) embedding table attached by loader (NOT an nn.Module param!)
         self._table: Optional[HyV4DiskEngramTable | HyV4InMemoryEngramTable] = None
-        # Stacked head norm weights [16, 96] cached on eval for single-op vectorized RMSNorm
+        # Stacked head norm weights [16, 96] + fused [value; key0..3] projection + vectorized 4-stream weights
         self._head_norm_stack: Optional[mx.array] = None
+        self._vk_weight: Optional[mx.array] = None
+        self._vk_bias: Optional[mx.array] = None
+        self._norm_key_stack: Optional[mx.array] = None
+        self._norm_query_stack: Optional[mx.array] = None
+        self._hc_scales_stack: Optional[mx.array] = None
 
     def bind_table(self, table: HyV4DiskEngramTable | HyV4InMemoryEngramTable) -> None:
         self._table = table
 
     def prepare_runtime(self) -> None:
         w = mx.stack([n.weight for n in self.lookup_per_head_norms], axis=0)
-        mx.eval(w)
+        # Pack [value_proj; key_projs[0..3]] into ONE [5*D, engram_dim] BF16 linear + vectorized 4-stream norms!
+        vk_w = mx.concatenate([self.value_proj.weight] + [kp.weight for kp in self.key_projs], axis=0)
+        vk_b = mx.concatenate([self.value_proj.bias] + [kp.bias for kp in self.key_projs], axis=0)
+        nk_w = mx.stack([n.weight for n in self.norm_key], axis=0)          # [4, D]
+        nq_w = mx.stack([n.weight for n in self.norm_query], axis=0)        # [4, D]
+        sc_w = mx.stack(list(self.unified_per_hc_scales), axis=0)           # [4, D]
+        mx.eval(w, vk_w, vk_b, nk_w, nq_w, sc_w)
         self._head_norm_stack = w
+        self._vk_weight = vk_w
+        self._vk_bias = vk_b
+        self._norm_key_stack = nk_w
+        self._norm_query_stack = nq_w
+        self._hc_scales_stack = sc_w
 
     def __call__(
         self,
@@ -443,6 +459,29 @@ class HyV4EngramLayer(nn.Module):
             w_stack = mx.stack([n.weight for n in self.lookup_per_head_norms], axis=0)
             normed_h = mx.fast.rms_norm(raw_embeds, None, _ENGRAM_NORM_EPS) * w_stack
         e = normed_h.reshape(B, L, self.engram_dim)
+
+        # Fast vectorized path: 1 fused [value; key0..3] matmul + vectorized 4-stream gate (-35 ops/layer!)
+        if (
+            self._vk_weight is not None
+            and self._vk_bias is not None
+            and self._norm_key_stack is not None
+            and self._norm_query_stack is not None
+            and self._hc_scales_stack is not None
+            and C == self.hc_mult
+        ):
+            vk = (e @ self._vk_weight.T) + self._vk_bias  # [B, L, (1 + C) * D]
+            val = vk[..., :D]
+            keys = vk[..., D:].reshape(B, L, C, D)
+            main = mx.fast.rms_norm(val, None, _ENGRAM_NORM_EPS) * self.unified_pre_gamma  # [B, L, D]
+            k_all = mx.fast.rms_norm(keys, None, _ENGRAM_NORM_EPS) * self._norm_key_stack
+            q_all = mx.fast.rms_norm(hidden_hc, None, _ENGRAM_NORM_EPS) * self._norm_query_stack
+            dot = mx.sum(k_all.astype(mx.float32) * q_all.astype(mx.float32), axis=-1, keepdims=True) * self.inv_sqrt_d
+            signed_sqrt = mx.sign(dot) * mx.sqrt(mx.maximum(mx.abs(dot), 1e-6))
+            gate = mx.sigmoid(signed_sqrt).astype(hidden_hc.dtype)  # [B, L, C, 1]
+            delta = (gate + self._hc_scales_stack) * main[:, :, None, :]
+            if valid_mask is not None:
+                delta = delta * valid_mask.reshape(B, L, 1, 1).astype(hidden_hc.dtype)
+            return hidden_hc + delta
 
         # 2. Shared value path: main = unified_pre_gamma * unweighted_rmsnorm(value_proj(e))
         val = self.value_proj(e)

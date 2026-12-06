@@ -58,9 +58,9 @@ for (uint pass = 0; pass < 4; ++pass) {
         uint se = simd_prefix_exclusive_sum(v);
         if (lane < 8u) sg_tot[lane] = se;
     }
+    uint cur_need = need;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint prior = sg_tot[sg] + exc;
-    uint cur_need = need;
     if (prior < cur_need && (prior + bucket_total) >= cur_need) {
         threshold |= rev_digit << shift;
         need = cur_need - prior;
@@ -156,9 +156,9 @@ for (uint pass = 0; pass < 4; ++pass) {
         uint se = simd_prefix_exclusive_sum(v);
         if (lane < 8u) sg_tot[lane] = se;
     }
+    uint cur_need = need;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint prior = sg_tot[sg] + exc;
-    uint cur_need = need;
     if (prior < cur_need && (prior + bucket_total) >= cur_need) {
         threshold |= rev_digit << shift;
         need = cur_need - prior;

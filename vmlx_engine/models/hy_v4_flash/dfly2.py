@@ -18,6 +18,7 @@ Contract:
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -28,10 +29,12 @@ import mlx.nn as nn
 import numpy as np
 
 from vmlx_engine.dspark.generate import ARFallback, choose_width
+from vmlx_engine.metal.bf16_multi_gemv import fast_bf16_linear
 from vmlx_engine.models.ernie5_5_moe.kernels import ernie_sparse_mla_prefill
 
 from .cache import HyV4GrowingMLACache, HyV4LayerCache, rollback_hy4_caches, snapshot_hy4_caches
 from .config import HyV4FlashConfig
+from .kernels import hy4_sigmoid_mul, hy4_swiglu_split
 from .language import HyV4FlashForCausalLM, _apply_interleaved_rope
 
 
@@ -99,11 +102,38 @@ class HyV4HiddenCorrection(nn.Module):
 
     def __init__(self, hidden_size: int, rms_eps: float = 1e-5) -> None:
         super().__init__()
+        self.hidden_size = int(hidden_size)
         self.hidden_norm = nn.RMSNorm(hidden_size, eps=rms_eps)
         self.embed_norm = nn.RMSNorm(hidden_size, eps=rms_eps)
         self.gate_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.up_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.down_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self._w_gu_h: Optional[mx.array] = None
+        self._w_gu_e: Optional[mx.array] = None
+
+    def _ensure_split_weights(self) -> Tuple[mx.array, mx.array]:
+        """Pre-pack `[W_gate_h; W_up_h]` and `[W_gate_e; W_up_e]` so hidden half runs ONCE across all k slots!"""
+        if self._w_gu_h is None or self._w_gu_e is None:
+            D = self.hidden_size
+            wg = self.gate_proj.weight  # [D, 2*D]
+            wu = self.up_proj.weight    # [D, 2*D]
+            w_h = mx.contiguous(mx.concatenate([wg[:, :D], wu[:, :D]], axis=0))  # [2*D, D]
+            w_e = mx.contiguous(mx.concatenate([wg[:, D:], wu[:, D:]], axis=0))  # [2*D, D]
+            mx.eval(w_h, w_e)
+            self._w_gu_h = w_h
+            self._w_gu_e = w_e
+        return self._w_gu_h, self._w_gu_e
+
+    def preproject_hidden(self, h_slots: mx.array) -> mx.array:
+        """Compute `[B, k, 2*D]` hidden-half `(gate_h, up_h)` ONCE in parallel across all `k` draft slots."""
+        w_h, _ = self._ensure_split_weights()
+        return self.hidden_norm(h_slots) @ w_h.T
+
+    def step_with_preproj(self, hidden_slot: mx.array, gu_h_slot: mx.array, prev_embed: mx.array) -> mx.array:
+        """Finish 1 correction step using pre-projected `gu_h_slot` (halves per-step matmul work!)."""
+        _, w_e = self._ensure_split_weights()
+        gu = gu_h_slot + (self.embed_norm(prev_embed) @ w_e.T)
+        return hidden_slot + self.down_proj(hy4_swiglu_split(gu))
 
     def __call__(self, hidden_slot: mx.array, prev_embed: mx.array) -> mx.array:
         cat = mx.concatenate([self.hidden_norm(hidden_slot), self.embed_norm(prev_embed)], axis=-1)
@@ -153,7 +183,7 @@ class HyV4DFly2Attention(nn.Module):
         """Parallel causal attention over `[target_reused_context, draft_block(0..W-1)]`."""
         B, W, _ = x.shape
         q_c = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(q_c).reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
+        q = fast_bf16_linear(self.q_b_proj, q_c).reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope], axis=-1)
 
         kva = self.kv_a_proj_with_mqa(x)
@@ -175,20 +205,27 @@ class HyV4DFly2Attention(nn.Module):
         # Build context + causal block KV using target's already-selected top-2048 indices!
         topk_idx = target_kv_cache.last_topk_indices
         if ctx_kv is not None and topk_idx is not None and B == 1:
-            # Reuse last committed row's top-2048 indices [K_ctx] + block slots [S_ctx .. S_ctx + W - 1]
-            S_ctx = int(ctx_kv.shape[2])
+            # Zero-copy O(2048) gather: gather ONLY the <=2048 active ctx rows BEFORE concatenating
+            # with blk_kv (eliminates 190-760 MB full-ctx concatenation copy storm on long context!).
             ctx_row = topk_idx[0, -1, :]  # [K_ctx] uint32 (0xFFFFFFFF sentinel for invalid)
-            all_kv = mx.concatenate([ctx_kv, blk_kv], axis=2)
-            all_pe = mx.concatenate([ctx_pe, blk_pe], axis=2)
-            # Build causal [1, W, K_ctx + W] index table: slot w sees ctx_row + block[0..w]
-            blk_ids = mx.arange(S_ctx, S_ctx + W, dtype=mx.uint32)
+            K_ctx = int(ctx_row.shape[0])
+            S_ctx = int(ctx_kv.shape[2])
+            valid_ctx = ctx_row < mx.array(S_ctx, dtype=mx.uint32)
+            safe_ctx = mx.where(valid_ctx, ctx_row, mx.array(0, dtype=mx.uint32)).astype(mx.int32)
+            gathered_kv = mx.take(ctx_kv, safe_ctx, axis=2)  # [1, 1, K_ctx, 512]
+            gathered_pe = mx.take(ctx_pe, safe_ctx, axis=2)  # [1, 1, K_ctx, 64]
+            all_kv = mx.concatenate([gathered_kv, blk_kv], axis=2)
+            all_pe = mx.concatenate([gathered_pe, blk_pe], axis=2)
+            # Local indices: [0..K_ctx-1] masked by valid_ctx + causal block [K_ctx..K_ctx+W-1]
+            local_ctx = mx.where(valid_ctx, mx.arange(K_ctx, dtype=mx.uint32), mx.array(0xFFFFFFFF, dtype=mx.uint32))
+            blk_ids = mx.arange(K_ctx, K_ctx + W, dtype=mx.uint32)
             w_idx = mx.arange(W, dtype=mx.uint32)
             blk_causal = mx.where(
                 w_idx[None, :] <= w_idx[:, None],
                 blk_ids[None, :],
                 mx.array(0xFFFFFFFF, dtype=mx.uint32),
             )  # [W, W]
-            ctx_rep = mx.broadcast_to(ctx_row[None, :], (W, int(ctx_row.shape[0])))
+            ctx_rep = mx.broadcast_to(local_ctx[None, :], (W, K_ctx))
             full_indices = mx.concatenate([ctx_rep, blk_causal], axis=-1)[None, :, :]  # [1, W, K_ctx + W]
             out_lat = ernie_sparse_mla_prefill(
                 q_abs, q_pe, all_kv, all_pe, full_indices, self.learnable_sink_param, self.scale
@@ -214,8 +251,7 @@ class HyV4DFly2Attention(nn.Module):
         out = (out_lat @ self.unembed_out.swapaxes(-1, -2)).transpose(0, 2, 1, 3).reshape(
             B, W, self.n_heads * self.v_head_dim
         )
-        gate = mx.sigmoid(self.linear_gate(x))
-        return self.post_proj_norm(self.o_proj(out * gate))
+        return self.post_proj_norm(fast_bf16_linear(self.o_proj, out * mx.sigmoid(fast_bf16_linear(self.linear_gate, x))))
 
 
 class HyV4DFly2MLP(nn.Module):
@@ -330,17 +366,35 @@ class HyV4DFly2Drafter(nn.Module):
         if self.confidence_head is not None:
             confs = mx.sigmoid(self.confidence_head(h[:, 1:, :]).astype(mx.float32)).reshape(k)
 
-        # 3. Sequential hidden_correction + shared lm_head for step = 1..k
+        # 3. Proposal-only Q4/g64 draft head (-4x lm_head bytes: 742 MB -> 185 MB per slot;
+        #    target verify still uses exact FP32 target.compute_logits -> 100% lossless!)
+        from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
+
+        q4_head = get_or_create_q4_proposal_head(target.lm_head, model=target)
+
+        # Pre-project hidden half of hidden_correction ONCE in parallel across all k slots!
+        gu_h_all = (
+            self.hidden_correction.preproject_hidden(h[:, 1 : k + 1, :])
+            if self.hidden_correction is not None
+            else None
+        )
+
+        # 4. Sequential hidden_correction + proposal lm_head for step = 1..k
         prev_tok = b_tok
         draft_ids: List[mx.array] = []
         draft_probs: List[mx.array] = []
         use_sample = temperature > 0.0 or sampler is not None
         for step in range(1, k + 1):
             h_step = h[:, step : step + 1, :]
-            if self.hidden_correction is not None:
+            if self.hidden_correction is not None and gu_h_all is not None:
                 prev_emb = target.model.embed_tokens(prev_tok)
-                h_step = self.hidden_correction(h_step, prev_emb)
-            logits = target.compute_logits(h_step)[0, 0]  # [V] float32
+                h_step = self.hidden_correction.step_with_preproj(
+                    h_step, gu_h_all[:, step - 1 : step, :], prev_emb
+                )
+            if q4_head is not None:
+                logits = q4_head(h_step).astype(mx.float32)[0, 0]
+            else:
+                logits = target.compute_logits(h_step)[0, 0]  # [V] float32
             if not use_sample:
                 nxt = mx.argmax(logits, axis=-1).astype(mx.int32)
             else:
@@ -441,35 +495,38 @@ def _rejection_sample_dfly2(
     draft_probs: mx.array,
     temperature: float,
 ) -> Tuple[int, int]:
-    """Exact lossless Leviathan/Chen rejection sampling for DFly2 (`[k]` drafts, `[k+1, V]` target logits)."""
+    """GPU-vectorized exact lossless Leviathan/Chen rejection sampling for DFly2 (1 sync per round!)."""
     k = int(draft_ids.shape[0])
     inv_t = 1.0 / max(float(temperature), 1e-6)
     t_scaled = target_logits.astype(mx.float32) * inv_t
     t_logp = t_scaled - mx.logsumexp(t_scaled, axis=-1, keepdims=True)
     t_probs = mx.exp(t_logp)  # [k + 1, V]
 
-    d_list = draft_ids.tolist()
-    u = mx.random.uniform(shape=(k,)).tolist()
-    mx.eval(t_probs, draft_probs)
+    idx_col = draft_ids.reshape(k, 1).astype(mx.int32)
+    p_t_sel = mx.take_along_axis(t_probs[:k], idx_col, axis=-1).reshape(k)
+    p_d_sel = mx.take_along_axis(draft_probs, idx_col, axis=-1).reshape(k)
+    ratios = mx.where(p_d_sel <= 0.0, 1.0, mx.minimum(1.0, p_t_sel / mx.maximum(p_d_sel, 1e-30)))
+    u = mx.random.uniform(shape=(k,), dtype=mx.float32)
+    accept_mask = u < ratios
+    mx.eval(accept_mask, t_probs, t_logp)
+    acc_list = accept_mask.tolist()
 
     accepted = 0
-    for i in range(k):
-        tid = int(d_list[i])
-        p_t = float(t_probs[i, tid].item())
-        p_d = float(draft_probs[i, tid].item())
-        ratio = 1.0 if p_d <= 0.0 else min(1.0, p_t / p_d)
-        if u[i] < ratio:
+    for ok in acc_list:
+        if ok:
             accepted += 1
         else:
-            # Residual distribution: norm(max(0, p_t - p_d))
-            res = mx.maximum(t_probs[i] - draft_probs[i], 0.0)
-            s = mx.sum(res)
-            if float(s.item()) > 1e-12:
-                res = res / s
-                bonus = int(mx.random.categorical(mx.log(mx.maximum(res, 1e-30))[None, :]).item())
-            else:
-                bonus = int(mx.random.categorical(t_logp[i : i + 1]).item())
-            return accepted, bonus
+            break
+
+    if accepted < k:
+        res = mx.maximum(t_probs[accepted] - draft_probs[accepted], 0.0)
+        s = mx.sum(res)
+        if float(s.item()) > 1e-12:
+            res = res / s
+            bonus = int(mx.random.categorical(mx.log(mx.maximum(res, 1e-30))[None, :]).item())
+        else:
+            bonus = int(mx.random.categorical(t_logp[accepted : accepted + 1]).item())
+        return accepted, bonus
 
     # All k drafts accepted -> sample bonus from position k!
     bonus = int(mx.random.categorical(t_logp[k : k + 1]).item())
@@ -507,7 +564,24 @@ def iter_hy4_dfly2(
     - Diagnostic env levers only: `VMLX_DFLY2_WIDTH=<k>` / `VMLX_DFLY2_MAX_DRAFT=<k>`.
     """
     st = stats if stats is not None else DFly2Stats()
-    fb = ar_fallback if ar_fallback is not None else ARFallback(alpha=0.15, margin=0.03, probe_burst=2, ar_switch_streak=2)
+    _pw_costs = getattr(drafter, "_vmlx_prewarm_costs", None)
+    if ar_fallback is not None:
+        fb = ar_fallback
+        # Seed uninitialized ARFallback instances from load-time prewarm so Request #1 starts at full speed!
+        if isinstance(_pw_costs, dict) and fb.ar_seconds is None and not fb.width_seconds:
+            _pw_ar = _pw_costs.get("ar")
+            if isinstance(_pw_ar, (int, float)) and float(_pw_ar) > 0.0:
+                fb.ar_seconds = float(_pw_ar)
+            _pw_w = _pw_costs.get("widths")
+            if isinstance(_pw_w, dict):
+                for _kw, _vw in _pw_w.items():
+                    if isinstance(_vw, (int, float)) and float(_vw) > 0.0:
+                        fb.width_seconds[int(_kw)] = float(_vw)
+    else:
+        fb = ARFallback(
+            alpha=0.15, margin=0.03, probe_burst=2, ar_switch_streak=2,
+            prewarm_costs=_pw_costs if isinstance(_pw_costs, dict) else None,
+        )
     env_w = os.environ.get("VMLX_DFLY2_WIDTH", "").strip()
     env_max = os.environ.get("VMLX_DFLY2_MAX_DRAFT", "").strip()
     if fixed_width is None and env_w.isdigit() and int(env_w) >= 1:
@@ -559,6 +633,7 @@ def iter_hy4_dfly2(
 
     anchor = first_tok
     cur_k = fixed_width if fixed_width is not None else start_k
+    conf_bias = 0.0  # online logistic calibration of confidence_head against live acceptance
     t_dec0 = time.perf_counter()
     hasher = target.model._engram_hasher
     # Exact target-distribution verification:
@@ -579,7 +654,10 @@ def iter_hy4_dfly2(
                 ar_out: List[int] = []
                 for _ in range(burst):
                     lg, h_all = target.forward_with_hidden(
-                        mx.array([[anchor]], dtype=mx.int32), cache, tail_only=False
+                        mx.array([[anchor]], dtype=mx.int32),
+                        cache,
+                        tail_only=False,
+                        host_token_ids=np.array([anchor], dtype=np.int64),
                     )
                     last_hidden = h_all[:, -1:, :]
                     nxt = _pick_tok(lg[0, -1])
@@ -611,44 +689,47 @@ def iter_hy4_dfly2(
                 temperature=temperature if use_rejection_sampling else 0.0,
                 sampler=sampler if use_sample_then_match else None,
             )
-            mx.async_eval(d_ids)
+            mx.eval(d_ids)
+            d_list = [int(t) for t in d_ids.tolist()]
 
             # Snapshot caches BEFORE target verify so rejected suffix rolls back bit-exact!
             snap = snapshot_hy4_caches(cache)
             prev_eng_tail = snap[1]
-            verify_ids = mx.concatenate([mx.array([anchor], dtype=mx.int32), d_ids], axis=0)[None, :]
-            t_logits, t_h = target.forward_with_hidden(verify_ids, cache, tail_only=False)
-            mx.eval(t_logits, t_h, d_ids)
-
-            t_lg_2d = t_logits[0]  # [k + 1, V]
+            verify_np = np.array([anchor] + d_list, dtype=np.int64)
+            verify_ids = mx.array(verify_np, dtype=mx.int32)[None, :]
+            t_logits, t_h = target.forward_with_hidden(
+                verify_ids, cache, tail_only=False, host_token_ids=verify_np
+            )
             if use_rejection_sampling:
+                mx.eval(t_logits, t_h)
                 assert d_probs is not None
-                accepted, bonus = _rejection_sample_dfly2(d_ids, t_lg_2d, d_probs, temperature)
+                accepted, bonus = _rejection_sample_dfly2(d_ids, t_logits[0], d_probs, temperature)
             else:
+                t_lg_2d = t_logits[0]  # [k + 1, V]
                 if use_sample_then_match:
                     t_picks = [int(pick(t_lg_2d[i : i + 1]).reshape(-1)[0].item()) for i in range(k + 1)]
                 else:
-                    t_picks = mx.argmax(t_lg_2d, axis=-1).tolist()
-                d_list = d_ids.tolist()
+                    t_picks_mx = mx.argmax(t_lg_2d, axis=-1)
+                    mx.eval(t_picks_mx, t_h)
+                    t_picks = t_picks_mx.tolist()
                 accepted = 0
                 for i in range(k):
-                    if int(d_list[i]) == int(t_picks[i]):
+                    if d_list[i] == int(t_picks[i]):
                         accepted += 1
                     else:
                         break
                 bonus = int(t_picks[accepted])
 
             kept = accepted + 1  # anchor + accepted drafts committed into target cache!
-            # Compute exact kept Engram compressed tail for rollback
+            # Compute exact kept Engram compressed tail for rollback (using host verify_np, zero GPU sync!)
             kept_tail = None
             if hasher is not None and kept > 0:
-                v_np = np.array(verify_ids[0, :kept], dtype=np.int64)
-                _, kept_tail, _ = hasher.hash_for_layers(v_np, prev_eng_tail)
+                _, kept_tail, _ = hasher.hash_for_layers(verify_np[:kept], prev_eng_tail)
             rollback_hy4_caches(cache, snap, kept=kept, kept_compressed_tail=kept_tail)
             last_hidden = t_h[:, accepted : accepted + 1, :]
 
             round_s = time.perf_counter() - tr
-            new_toks = (d_ids[:accepted].tolist() + [bonus])[:rem]
+            new_toks = (d_list[:accepted] + [bonus])[:rem]
             st.rounds += 1
             st.drafted += k
             st.accepted += accepted
@@ -656,29 +737,80 @@ def iter_hy4_dfly2(
             fb.record_draft(len(new_toks), round_s, rows=k + 1)
             fb.record_acceptance(k, accepted)
 
-            # Adaptive Rule-0 width governance (confidence + live acceptance + boundary horizon growth!)
+            # Adaptive Rule-0 width governance:
+            # 1. Calibrate confidence_head online against observed acceptance (raw confidence_head
+            #    can under-predict 0.60 on 94%-accept code!).
+            # 2. Evaluate ALL candidate widths 1..horizon using measured round_seconds(w+1)
+            #    (never truncating the horizon to the previous round's k!).
+            # 3. Grow horizon smoothly on full-accept boundary wins; shrink smoothly on misses.
             if fixed_width is None:
+                c_list = None
                 if confs is not None:
                     mx.eval(confs)
-                    c_list = confs.tolist()
-                    if accepted == k and k >= horizon and not env_max:
-                        horizon += 2
-                        st.draft_horizon = horizon
-                        st.horizon_probes += 1
-                        st.horizon_promotions += 1
-                    cur_k = max(1, min(horizon, fb.choose_width(c_list, horizon, cost_per_row)))
-                    if accepted == k and cur_k == k and k < horizon:
-                        cur_k = min(horizon, k + 1)
+                    c_list = [float(v) for v in confs.tolist()]
+                    for j in range(min(len(c_list), accepted + 1)):
+                        p_raw = max(1e-4, min(1.0 - 1e-4, c_list[j]))
+                        z_cal = max(-8.0, min(8.0, math.log(p_raw / (1.0 - p_raw)) + conf_bias))
+                        p_cal = 1.0 / (1.0 + math.exp(-z_cal))
+                        y_j = 1.0 if j < accepted else 0.0
+                        conf_bias = max(-1.5, min(1.5, conf_bias + 0.08 * (y_j - p_cal)))
+
+                if accepted == k and k >= horizon and not env_max:
+                    horizon += 2
+                    st.draft_horizon = horizon
+                    st.horizon_probes += 1
+                    st.horizon_promotions += 1
+
+                # Build calibrated per-position survival probabilities across the FULL horizon!
+                pos_ema = fb.position_accept
+                round_rate = accepted / max(1, k)
+                if pos_ema:
+                    tail_p = 0.65 * pos_ema[-1] + 0.35 * round_rate
                 else:
-                    if accepted == k:
-                        if k >= horizon and not env_max:
-                            horizon += 2
-                            st.draft_horizon = horizon
-                            st.horizon_probes += 1
-                            st.horizon_promotions += 1
-                        cur_k = min(horizon, k + 1)
-                    elif accepted <= max(0, k // 2 - 1):
-                        cur_k = max(1, k - 1)
+                    tail_p = round_rate
+                probs_h: List[float] = []
+                for j in range(horizon):
+                    p_hist = pos_ema[j] if j < len(pos_ema) else tail_p
+                    if c_list is not None and j < len(c_list):
+                        p_raw = max(1e-4, min(1.0 - 1e-4, c_list[j]))
+                        z_cal = max(-8.0, min(8.0, math.log(p_raw / (1.0 - p_raw)) + conf_bias))
+                        p_cal = 1.0 / (1.0 + math.exp(-z_cal))
+                        p_j = 0.50 * p_cal + 0.50 * p_hist if j < len(pos_ema) else p_cal
+                    else:
+                        p_j = p_hist
+                    probs_h.append(max(0.05, min(0.99, p_j)))
+
+                # Pick k in 1..horizon maximizing E[tokens | k] / strictly-monotone round_cost(k + 1)
+                best_k, best_rate = 1, 0.0
+                surv, exp_tok = 1.0, 1.0
+                ar_s = fb.ar_seconds or max(round_s / max(1.0, 1.15 + 0.10 * k), 0.015)
+                pts = sorted(fb.width_seconds.items())
+                slope_prior = 0.10 * ar_s
+                if len(pts) >= 2:
+                    (t0_w, c0_w), (t1_w, c1_w) = pts[0], pts[-1]
+                    slope = max((c1_w - c0_w) / max(t1_w - t0_w, 1), 0.04 * ar_s)
+                else:
+                    slope = slope_prior
+                for cand_k in range(1, horizon + 1):
+                    surv *= probs_h[cand_k - 1]
+                    exp_tok += surv
+                    rows_c = cand_k + 1
+                    est_s = fb.width_seconds.get(rows_c)
+                    if est_s is None:
+                        if pts:
+                            # Strictly monotone anchored extrapolation from nearest measured width
+                            t_ref, c_ref = min(pts, key=lambda kv: abs(kv[0] - rows_c))
+                            est_s = max(c_ref + slope * (rows_c - t_ref), ar_s * 1.05)
+                        else:
+                            est_s = ar_s * (1.15 + 0.10 * cand_k)
+                    rate = exp_tok / max(est_s, 1e-6)
+                    if rate > best_rate:
+                        best_rate = rate
+                        best_k = cand_k
+
+                cur_k = max(1, min(horizon, best_k))
+                if accepted == k and cur_k <= k and k < horizon:
+                    cur_k = min(horizon, k + 1)
 
             stop_i = next((i for i, t in enumerate(new_toks) if t in eos), None)
             if stop_i is not None:

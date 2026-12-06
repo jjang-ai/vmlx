@@ -51,6 +51,7 @@ from vmlx_engine.metal.qwen4_moe_epilogue import (
     swiglu_split_fused,
 )
 from vmlx_engine.metal.qwen4_qsa_packed_verify import (
+    qwen4_qsa_query_norm_rope,
     sparse_packed_qsa_attention,
     sparse_packed_qsa_requested,
     sparse_packed_qsa_supported,
@@ -2191,6 +2192,8 @@ class QSAIndexer(nn.Module):
         return_blocks: bool = False,
         kv_cache_only: bool = False,
         precomputed_qk: Optional[mx.array] = None,
+        tree_prefix_blocks: Optional[int] = None,
+        qsa_shared: Optional[Dict[str, Any]] = None,
     ) -> Optional[mx.array | tuple[mx.array, mx.array]]:
         """Return selected blocks, an additive [B, 1, S, T] mask, or None.
 
@@ -2273,20 +2276,39 @@ class QSAIndexer(nn.Module):
         # Short-prompt zero-overhead fast path: when total complete blocks <=
         # block_topk, every token is visible so Q norm / RoPE / scoring are
         # provably unused (bit-exact skip).
-        if not is_padded_batch and (all_payload.shape[1] // self.compress_ratio) <= self.block_topk:
+        eff_blocks = (
+            min(all_payload.shape[1] // self.compress_ratio, int(tree_prefix_blocks))
+            if tree_prefix_blocks is not None
+            else (all_payload.shape[1] // self.compress_ratio)
+        )
+        if not is_padded_batch and eff_blocks <= self.block_topk:
             return None
         if q_raw is None:
             qk = self.index_qk_proj(hidden_states)
             q_raw, _ = mx.split(qk, [q_dim], axis=-1)
 
-        q = q_raw.reshape(B, S, self.n_heads, self.head_dim)
-        q = self.q_layernorm(q).transpose(0, 2, 1, 3)
-        if _qsa_exact_rope_enabled():
-            qcos, qsin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, q.dtype)
-        else:
-            qcos, qsin = self.rotary_emb(q, position_ids)
-        q, _ = apply_multimodal_rotary_pos_emb(q, q, qcos, qsin)
-        q = q.transpose(0, 2, 1, 3)
+        q_4d = q_raw.reshape(B, S, self.n_heads, self.head_dim)
+        # Share M-RoPE (qcos, qsin) across all 10 QSA layers within the same forward!
+        qcos_sin = None
+        _idx_cs_key = ("idx_cs", q_4d.dtype, _qsa_exact_rope_enabled())
+        if qsa_shared is not None:
+            qcos_sin = qsa_shared.get(_idx_cs_key)
+        if qcos_sin is None:
+            if _qsa_exact_rope_enabled():
+                qcos_sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, q_4d.dtype)
+            else:
+                qcos_sin = self.rotary_emb(q_4d.transpose(0, 2, 1, 3), position_ids)
+            if qsa_shared is not None:
+                qsa_shared[_idx_cs_key] = qcos_sin
+        qcos, qsin = qcos_sin
+        # Single-dispatch fused q_layernorm + partial M-RoPE (zero transpose, -70 ops across 10L!)
+        q = qwen4_qsa_query_norm_rope(
+            q_4d, self.q_layernorm.weight, qcos, qsin, eps=self.q_layernorm.eps
+        )
+        if q is None:
+            q = self.q_layernorm(q_4d).transpose(0, 2, 1, 3)
+            q, _ = apply_multimodal_rotary_pos_emb(q, q, qcos, qsin)
+            q = q.transpose(0, 2, 1, 3)
 
         if is_padded_batch:
             lp_arr = batch_cache.left_padding
@@ -2323,10 +2345,24 @@ class QSAIndexer(nn.Module):
                     ))
                 return mx.concatenate(masks, axis=0)
         return self._mask_from_payload(
-            q, all_payload, cache=cache, offset=offset, return_blocks=return_blocks
+            q,
+            all_payload,
+            cache=cache,
+            offset=offset,
+            return_blocks=return_blocks,
+            tree_prefix_blocks=tree_prefix_blocks,
         )
 
-    def _mask_from_payload(self, q, all_payload, *, cache, offset, return_blocks):
+    def _mask_from_payload(
+        self,
+        q,
+        all_payload,
+        *,
+        cache,
+        offset,
+        return_blocks,
+        tree_prefix_blocks: Optional[int] = None,
+    ):
         """Select logical four-token blocks; callers own physical padding."""
         B, S = q.shape[:2]
         all_keys = all_payload[..., : self.head_dim]
@@ -2334,11 +2370,14 @@ class QSAIndexer(nn.Module):
         T = all_payload.shape[1]
 
         # pooled block keys (block b = tokens [4b, 4b+4)). QSA selects 512
-        # complete blocks. At or below that count every complete block plus
-        # the current incomplete tail is visible, so building scores and an
-        # argpartition is both redundant and contrary to the upstream Qwen4
-        # fast path.
+        # complete blocks. On tree verify (tree_prefix_blocks is not None),
+        # sparse_packed_qsa_attention attends densely to every ancestor in the
+        # tree tail [tree_prefix_blocks*4, offset+S), so we restrict scoring and
+        # selection to the shared prefix blocks [0, tree_prefix_blocks) — hitting
+        # _QSAPooledFrontier 100% with ZERO tree-block pooling or rollback churn!
         num_blocks = T // self.compress_ratio
+        if tree_prefix_blocks is not None:
+            num_blocks = min(num_blocks, int(tree_prefix_blocks))
         if num_blocks <= self.block_topk:
             return None
         pooled = self._pooled_block_keys(cache, all_keys, all_positions, num_blocks, B)
@@ -2409,8 +2448,15 @@ class QSAIndexer(nn.Module):
             ncb_mx = mx.array([(offset + 1) // self.compress_ratio], dtype=mx.int32)
             complete = None
         else:
-            # Built on device: no per-call NumPy upload for the query positions.
-            ncb_mx = (mx.arange(offset + 1, offset + S + 1, dtype=mx.int32) // self.compress_ratio)  # [S]
+            all_complete = (
+                tree_prefix_blocks is not None
+                or ((offset + 1) // self.compress_ratio) >= num_blocks
+            )
+            ncb_mx = (
+                None
+                if all_complete
+                else (mx.arange(offset + 1, offset + S + 1, dtype=mx.int32) // self.compress_ratio)
+            )
             # Multi-row 1-dispatch chronological radix selector with inline causal ncb[s] bound:
             # skips complete mask + mx.where(-inf) + metal_radix_topk + mx.sort for both
             # return_blocks=True and return_blocks=False (identical tie-breaking across both paths).
@@ -2423,7 +2469,6 @@ class QSAIndexer(nn.Module):
             ):
                 from vmlx_engine.metal.qwen4_qsa_select import qwen4_qsa_select_rows
 
-                all_complete = ((offset + 1) // self.compress_ratio) >= num_blocks
                 sel_rows = qwen4_qsa_select_rows(
                     scores, None if all_complete else ncb_mx, k=k_sel, enabled=True
                 )
@@ -2453,9 +2498,13 @@ class QSAIndexer(nn.Module):
                         block_ids = mx.arange(num_blocks)
                         complete = block_ids[None, :] < ncb_mx[:, None]
             if top_idx is None:
-                block_ids = mx.arange(num_blocks)
-                complete = block_ids[None, :] < ncb_mx[:, None]  # [S, NB]
-                masked_scores = mx.where(complete[None], scores, _QSA_NEG_INF)
+                if all_complete:
+                    complete = None
+                    masked_scores = scores
+                else:
+                    block_ids = mx.arange(num_blocks)
+                    complete = block_ids[None, :] < ncb_mx[:, None]  # [S, NB]
+                    masked_scores = mx.where(complete[None], scores, _QSA_NEG_INF)
         if not (S == 1 and ((offset + 1) // self.compress_ratio) >= num_blocks):
             pass
         if "top_idx" not in locals():
@@ -2491,6 +2540,8 @@ class QSAIndexer(nn.Module):
             return selected, valid_mask
         keep_blocks = mx.zeros((B, S, num_blocks), dtype=mx.bool_)
         keep_blocks = mx.put_along_axis(keep_blocks, top_idx, mx.array(True), axis=-1)
+        if ncb_mx is None:
+            ncb_mx = mx.arange(offset + 1, offset + S + 1, dtype=mx.int32) // self.compress_ratio
         fused_mask = qsa_block_mask(
             keep_blocks, ncb_mx, ratio=self.compress_ratio, key_length=T,
             enabled=self._fused_block_mask,
@@ -2663,6 +2714,7 @@ class QSAAttention(nn.Module):
         position_ids: Optional[mx.array] = None,
         tree_mask: Optional[mx.array] = None,
         kv_cache_only: bool = False,
+        qsa_shared: Optional[Dict[str, Any]] = None,
     ) -> Optional[mx.array]:
         B, S, _ = x.shape
         offset = cache.offset if cache is not None else 0
@@ -2714,17 +2766,18 @@ class QSAAttention(nn.Module):
         # differently, so verification evaluates the same rotary row by row.
         row_exact = (1 < S <= _ROW_EXACT_MAX_ROWS and B == 1
                      and row_exact_scope_active() and not self.training)
-        if row_exact and not _qsa_exact_rope_attn_enabled():
-            cos, sin = rotary_rows_like_decode(self.rotary_emb, position_ids, values)
-        elif _qsa_exact_rope_attn_enabled():
-            # Opt-in numerical correction for the attention rotary (see
-            # _exact_mrope_cos_sin): the stock K=1 matmul rounds the angle
-            # with ~1e-3 RELATIVE error for any chunk of >= 2 rows, so prefill
-            # keys and decode queries disagree by radians on the highest
-            # frequencies at long positions. Separate A/B campaign.
-            cos, sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, values.dtype)
-        else:
-            cos, sin = self.rotary_emb(values, position_ids)
+        _attn_cs_key = ("attn_cs", values.dtype, row_exact, _qsa_exact_rope_attn_enabled())
+        cos_sin = qsa_shared.get(_attn_cs_key) if qsa_shared is not None else None
+        if cos_sin is None:
+            if row_exact and not _qsa_exact_rope_attn_enabled():
+                cos_sin = rotary_rows_like_decode(self.rotary_emb, position_ids, values)
+            elif _qsa_exact_rope_attn_enabled():
+                cos_sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, values.dtype)
+            else:
+                cos_sin = self.rotary_emb(values, position_ids)
+            if qsa_shared is not None:
+                qsa_shared[_attn_cs_key] = cos_sin
+        cos, sin = cos_sin
         queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
         if cache is not None:
@@ -2806,6 +2859,11 @@ class QSAAttention(nn.Module):
             )
         )
         sparse_offset = (int(T) - int(S)) if (B > 1 and not is_padded_batch) else offset
+        tree_prefix_blocks = (
+            int(sparse_offset) // self.indexer.compress_ratio
+            if (sparse_packed_decode and tree_mask is not None)
+            else None
+        )
         index_mask = self.indexer(
             x,
             cache,
@@ -2813,6 +2871,8 @@ class QSAAttention(nn.Module):
             position_ids=position_ids,
             return_blocks=direct_prefill or sparse_fused_prefill or sparse_packed_decode,
             precomputed_qk=precomputed_idx_qk,
+            tree_prefix_blocks=tree_prefix_blocks,
+            qsa_shared=qsa_shared,
         )
         if sparse_packed_decode and index_mask is not None:
             selected, valid = index_mask
@@ -2825,6 +2885,7 @@ class QSAAttention(nn.Module):
                 offset=int(sparse_offset),
                 scale=self.scale,
                 tree_mask=tree_mask,
+                qsa_shared=qsa_shared,
             )
             out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
             return self.o_proj(out * mx.sigmoid(gate))
@@ -3455,6 +3516,7 @@ class DecoderLayer(nn.Module):
         tree_fork_plan: Optional[tuple] = None,
         tree_mask: Optional[mx.array] = None,
         kv_cache_only: bool = False,
+        qsa_shared: Optional[Dict[str, Any]] = None,
     ):
         phase_ms: Dict[str, float] = {}
         if self.ple is not None:
@@ -3534,6 +3596,7 @@ class DecoderLayer(nn.Module):
                 cache=cache,
                 position_ids=position_ids,
                 tree_mask=tree_mask,
+                qsa_shared=qsa_shared,
             )
         if profile_layer is not None:
             phase_ms["gdn" if self.is_linear else "qsa"] = _profile_eval(r)
@@ -3779,6 +3842,7 @@ class Qwen4ExpTextModel(nn.Module):
                             prepared_reads[index] = ticket
             prenormed = None
             n_layers = len(self.layers)
+            qsa_shared: Dict[str, Any] = {}
             tree_fork_plan = None
             if tree_parents is not None and tree_parents_arr is not None and len(tree_parents) >= 2:
                 _ws_list, _n_slots = compute_tree_fork_plan(tree_parents)
@@ -3828,6 +3892,7 @@ class Qwen4ExpTextModel(nn.Module):
                     tree_parents_arr=tree_parents_arr,
                     tree_fork_plan=tree_fork_plan,
                     tree_mask=tree_mask,
+                    qsa_shared=qsa_shared,
                 )
                 if next_norm is not None:
                     h, prenormed = layer_out

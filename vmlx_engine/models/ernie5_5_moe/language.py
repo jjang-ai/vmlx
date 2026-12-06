@@ -19,13 +19,14 @@ from .kernels import (
     ernie_hc_expand,
     ernie_hc_expand_collapse_norm,
     ernie_hc_head_forward,
+    ernie_hca_fused_decode_attn,
     ernie_lm_head_forward,
     ernie_mhc_collapse_norm,
     ernie_multi_router_scores,
     ernie_multi_router_topk,
     ernie_mxfp8_linear,
     ernie_mxfp8_multi_gemv,
-    _should_use_mxfp8_multi_gemv,
+    _should_use_mxfp8_multi_gemv_shape,
     ernie_shared_situ_latent_norm_concat,
     ernie_sparse_mla_prefill,
     fused_situ,
@@ -116,7 +117,8 @@ class MXFP8MultiLinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        if _should_use_mxfp8_multi_gemv():
+        T = int(x.shape[0]) * int(x.shape[2]) if x.ndim == 4 else 0
+        if _should_use_mxfp8_multi_gemv_shape(T, self.output_dims, self.input_dims, grouped=True):
             y = ernie_mxfp8_multi_gemv(x, self.weight, self.scales, grouped=True)
             if y is not None:
                 return y
@@ -165,7 +167,15 @@ class ErnieRoPE(nn.Module):
             raise ValueError(f"Unsupported ERNIE RoPE type: {rope_type}")
 
         self._freqs = 1.0 / inv_freq
+        self._inv_freqs_f32: Optional[mx.array] = None
         self._freqs_cache: Dict[Tuple[int, bool], mx.array] = {}
+
+    def inv_freqs_f32(self) -> mx.array:
+        if self._inv_freqs_f32 is None:
+            f = (1.0 / self._freqs).astype(mx.float32)
+            mx.eval(f)
+            self._inv_freqs_f32 = f
+        return self._inv_freqs_f32
 
     def _get_freqs(self, head_dim: int, inverse: bool) -> mx.array:
         key = (head_dim, inverse)
@@ -462,8 +472,15 @@ class HCAAttention(nn.Module):
         self._qa_kv_fused: Optional[nn.Module] = None
         self._qb_ogate_fused: Optional[nn.Module] = None
         self._attn_sink_bf16: Optional[mx.array] = None
+        self._hca_fparams: Optional[mx.array] = None
 
-    def __call__(self, x: mx.array, cache: Optional[ErnieLayerCache] = None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Optional[ErnieLayerCache] = None,
+        *,
+        shared_hca_mask: Optional[Tuple[Optional[mx.array], Optional[mx.array], int, int, Optional[mx.array]]] = None,
+    ) -> mx.array:
         B, L, _ = x.shape
         local: Optional[ErnieRotatingCache] = cache[0] if cache is not None else None
         pool: Optional[ErniePoolingCache] = cache[1] if cache is not None else None
@@ -479,23 +496,61 @@ class HCAAttention(nn.Module):
 
         if self._qb_ogate_fused is not None:
             qb_og = ernie_mxfp8_linear(self._qb_ogate_fused, qr)
+            q_src = qb_og
             q_flat = qb_og[..., : self.n_heads * self.head_dim]
             ogate = qb_og[..., self.n_heads * self.head_dim :]
         else:
             q_flat = ernie_mxfp8_linear(self.wq_b, qr)
+            q_src = q_flat
             ogate = ernie_mxfp8_linear(self.o_gate, qr)
 
-        q = q_flat.reshape(B, L, self.n_heads, self.head_dim)
-        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps).transpose(0, 2, 1, 3)
-        q = self.rope(q, offset)
         kv = self.rope(self.kv_norm(kv_raw)[:, None], offset)
-
         if local is not None:
             kv, _ = local.update_and_fetch(kv)
 
         S_local = kv.shape[2]
         pooled = self.compressor(x, pool, offset)
         has_pool = pooled is not None and pooled.shape[1] > 0
+
+        # Single-dispatch HCA decode/verify megakernel (7 ops -> 1!):
+        # Q_RMSNorm + FwdRoPE + Tied-KV (K===V) SDPA + Sinks + Zero-Sincos InvRoPE -> [1, L, H, 512]
+        if B == 1 and 1 <= L <= 16 and self.head_dim == 512 and self.rope.dims == 64:
+            if self._hca_fparams is None:
+                self._hca_fparams = mx.array([float(self.scale), float(self.config.rms_norm_eps)], dtype=mx.float32)
+            s_pool = int(pooled.shape[1]) if has_pool else 0
+            shared_p = (
+                shared_hca_mask[4]
+                if (
+                    shared_hca_mask is not None
+                    and len(shared_hca_mask) >= 5
+                    and shared_hca_mask[4] is not None
+                    and shared_hca_mask[2] == S_local
+                    and shared_hca_mask[3] == s_pool
+                )
+                else None
+            )
+            mega_out = ernie_hca_fused_decode_attn(
+                q_src,
+                kv,
+                pooled if has_pool else None,
+                self.attn_sink,
+                self.rope.inv_freqs_f32(),
+                self._hca_fparams,
+                n_heads=self.n_heads,
+                offset=offset,
+                window=self.config.sliding_window,
+                compress_ratio=self.compress_ratio,
+                params_u32=shared_p,
+            )
+            if mega_out is not None:
+                out = self.vha(mega_out).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
+                out = self.wo_a(out).transpose(0, 2, 1, 3).flatten(-2)
+                return ernie_mxfp8_linear(self.wo_b, out * mx.sigmoid(ogate))
+
+        q = q_flat.reshape(B, L, self.n_heads, self.head_dim)
+        q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps).transpose(0, 2, 1, 3)
+        q = self.rope(q, offset)
+
         sinks = (
             self._attn_sink_bf16
             if (self._attn_sink_bf16 is not None and q.dtype == mx.bfloat16)
@@ -529,23 +584,34 @@ class HCAAttention(nn.Module):
                 outs.append(_scaled_dot_product_attention(qs, ks, ks, scale=self.scale, mask=smask, sinks=sinks))
             out = mx.concatenate(outs, axis=2)
         else:
-            mask = _create_sliding_causal_mask(B, L, S_local, self.config.sliding_window)
-            if has_pool:
-                if L == 1 and pool is not None:
-                    # At L == 1, every completed pooled window satisfies (w + 1) * R <= offset + 1,
-                    # so all local + pooled keys are visible: pass mask=None for MLX zero-mask FlashDecode!
+            if (
+                shared_hca_mask is not None
+                and shared_hca_mask[2] == S_local
+                and shared_hca_mask[3] == (int(pooled.shape[1]) if has_pool else 0)
+            ):
+                if has_pool:
                     kv = mx.concatenate((kv, pooled[:, None]), axis=2)
+                    mask = shared_hca_mask[1]
                 else:
-                    if pool is not None:
-                        pool_mask = pool.make_mask(L, offset)
+                    mask = shared_hca_mask[0]
+            else:
+                mask = _create_sliding_causal_mask(B, L, S_local, self.config.sliding_window)
+                if has_pool:
+                    if L == 1 and pool is not None:
+                        # At L == 1, every completed pooled window satisfies (w + 1) * R <= offset + 1,
+                        # so all local + pooled keys are visible: pass mask=None for MLX zero-mask FlashDecode!
+                        kv = mx.concatenate((kv, pooled[:, None]), axis=2)
                     else:
-                        pool_mask = mx.arange(pooled.shape[1])[None] < (
-                            mx.arange(1, L + 1)[:, None] // self.compress_ratio
-                        )
-                    if mask is None and pool_mask is not None:
-                        mask = mx.ones((B, 1, L, S_local), dtype=mx.bool_)
-                    kv = mx.concatenate((kv, pooled[:, None]), axis=2)
-                    mask = _extend_mask(mask, pool_mask, kv.shape[2])
+                        if pool is not None:
+                            pool_mask = pool.make_mask(L, offset)
+                        else:
+                            pool_mask = mx.arange(pooled.shape[1])[None] < (
+                                mx.arange(1, L + 1)[:, None] // self.compress_ratio
+                            )
+                        if mask is None and pool_mask is not None:
+                            mask = mx.ones((B, 1, L, S_local), dtype=mx.bool_)
+                        kv = mx.concatenate((kv, pooled[:, None]), axis=2)
+                        mask = _extend_mask(mask, pool_mask, kv.shape[2])
             out = _scaled_dot_product_attention(q, kv, kv, scale=self.scale, mask=mask, sinks=sinks)
         out = self.rope(out, offset, inverse=True).transpose(0, 2, 1, 3)
         out = self.vha(out).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
@@ -577,15 +643,16 @@ class Indexer(nn.Module):
     ) -> Tuple[Optional[mx.array], Optional[mx.array]]:
         B, L, _ = x.shape
         offset = int(cache.offset) if cache is not None else 0
-        q_raw = q_idx_pre if q_idx_pre is not None else self.wq_b(qr)
-        q = q_raw.reshape(B, L, self.heads, self.dim).transpose(0, 2, 1, 3)
         k = self.k_norm(self.wk(x))[:, None]
-        q, k = self.rope(q, offset), self.rope(k, offset)
+        k = self.rope(k, offset)
         if cache is not None:
             k, _ = cache.update_and_fetch(k, mx.zeros((B, 1, L, 0), dtype=k.dtype))
         S = k.shape[2]
         if S <= self.topk + self.window:
             return mask, None
+        q_raw = q_idx_pre if q_idx_pre is not None else ernie_mxfp8_linear(self.wq_b, qr)
+        q = q_raw.reshape(B, L, self.heads, self.dim).transpose(0, 2, 1, 3)
+        q = self.rope(q, offset)
 
         # Compute ReLU(q @ k^T) weighted across heads in FP32 without materializing
         # the [1, 64, L, S] intermediate (saves 26-262 GB at 100K-1M context!).
@@ -665,7 +732,13 @@ class MLAAttention(nn.Module):
         self._qb_og_idx_fused: Optional[nn.Module] = None
         self._attn_sink_bf16: Optional[mx.array] = None
 
-    def __call__(self, x: mx.array, cache: Optional[ErnieLayerCache] = None) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        cache: Optional[ErnieLayerCache] = None,
+        *,
+        shared_hca_mask: Optional[Tuple[Optional[mx.array], Optional[mx.array], int, int]] = None,
+    ) -> mx.array:
         B, L, _ = x.shape
         latent_cache: Optional[ErnieKVCache] = cache[0] if cache is not None else None
         index_cache: Optional[ErnieKVCache] = cache[1] if cache is not None else None
@@ -686,7 +759,7 @@ class MLAAttention(nn.Module):
             s_og = self.heads * self.value_dim
             q_raw = qoi[..., :s_qb]
             ogate = qoi[..., s_qb : s_qb + s_og]
-            q_idx_pre = qoi[..., s_qb + s_og :]
+            q_idx_pre = qoi[..., s_qb + s_og :] if qoi.shape[-1] > (s_qb + s_og) else None
         else:
             q_raw = ernie_mxfp8_linear(self.q_b_proj, qr)
             ogate = ernie_mxfp8_linear(self.o_gate, qr)
@@ -824,8 +897,13 @@ class DecoderLayer(nn.Module):
         comb_a: mx.array,
         cache: Optional[ErnieLayerCache] = None,
         next_layer: Optional["DecoderLayer"] = None,
+        *,
+        shared_hca_mask: Optional[Tuple[Optional[mx.array], Optional[mx.array], int, int]] = None,
     ):
-        sub_a = self.attn(h_attn, cache)
+        if shared_hca_mask is not None and isinstance(self.attn, HCAAttention):
+            sub_a = self.attn(h_attn, cache, shared_hca_mask=shared_hca_mask)
+        else:
+            sub_a = self.attn(h_attn, cache)
         x, h_ffn, post_f, comb_f = ernie_hc_expand_collapse_norm(
             sub_a, x, post_a, comb_a,
             self.ffn_hc.fn, self.ffn_hc.scale, self.ffn_hc.base, self.ffn_norm.weight,
@@ -866,16 +944,46 @@ class ErnieModel(nn.Module):
         taps: List[mx.array] = []
         n_layers = len(self.layers)
         if n_layers > 0:
+            from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+            B_seq, L_seq = int(h.shape[0]), int(h.shape[1])
+            _early = early_layer_submit_enabled(B_seq * L_seq)
+            # Hoist shared HCA params / verify mask once across all 37 HCA layers!
+            shared_hca_mask = None
+            if 1 <= L_seq < 512 and cache[0] is not None and isinstance(self.layers[0].attn, HCAAttention):
+                c0_local = cache[0][0]
+                off0 = int(c0_local.offset)
+                win = int(self.config.sliding_window)
+                ratio = int(self.layers[0].attn.compress_ratio)
+                keep_prev = min(int(c0_local.keys.shape[2]), win - 1) if (c0_local.keys is not None and off0 > 0 and win > 1) else 0
+                s_local = keep_prev + L_seq
+                new_pcount = (off0 + L_seq) // ratio
+                if B_seq == 1 and L_seq <= 16 and (s_local + new_pcount) <= 2048:
+                    # Fused HCA decode megakernel path: hoist ONE 5-uint32 params buffer across all 37 layers!
+                    p_u32 = mx.array([new_pcount, off0, win, ratio, int(self.layers[0].attn.n_heads)], dtype=mx.uint32)
+                    shared_hca_mask = (None, None, s_local, new_pcount, p_u32)
+                elif L_seq > 1:
+                    m_local = _create_sliding_causal_mask(B_seq, L_seq, s_local, win)
+                    m_full = m_local
+                    if new_pcount > 0:
+                        q_pos = off0 + mx.arange(1, L_seq + 1, dtype=mx.int32)[:, None]
+                        w_idx = mx.arange(new_pcount, dtype=mx.int32)[None, :]
+                        pm = w_idx < (q_pos // ratio)
+                        base_m = mx.ones((B_seq, 1, L_seq, s_local), dtype=mx.bool_) if m_local is None else m_local
+                        m_full = _extend_mask(base_m, pm, s_local + new_pcount)
+                    shared_hca_mask = (m_local, m_full, s_local, new_pcount, None)
+
             h_attn, post_a, comb_a = self.layers[0].attn_hc.collapse_and_norm(h, self.layers[0].attn_norm)
             for idx in range(n_layers):
                 nxt = self.layers[idx + 1] if (idx + 1) < n_layers else None
                 h, h_attn, post_a, comb_a = self.layers[idx].forward_fused(
-                    h, h_attn, post_a, comb_a, cache[idx], next_layer=nxt
+                    h, h_attn, post_a, comb_a, cache[idx], next_layer=nxt,
+                    shared_hca_mask=shared_hca_mask,
                 )
-                if (idx + 1) in tap_set:
+                if idx in tap_set:
                     taps.append(mx.mean(h.astype(mx.float32), axis=-2).astype(h.dtype))
-                if (idx + 1) % 4 == 0 and nxt is not None and h.shape[1] <= 16:
-                    mx.async_eval(h, h_attn, post_a, comb_a)
+                if _early and nxt is not None:
+                    early_submit_layer(h, h_attn, post_a, comb_a)
         if tail_only and h.shape[1] > 1:
             h = h[:, -1:, :, :]
         out = self.norm(self.hc_head(h))

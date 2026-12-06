@@ -78,13 +78,22 @@ def _lit(v: float) -> str:
 def _cb_header() -> str:
     """tq_level<bits>(q) with the codebook as literal immediates (program-scope `constant` variables measured slower:
     they can be emitted as constant-buffer loads instead of folded immediates)."""
-    lv = codebook(2)
-    out = ["template <int bits> METAL_FUNC float tq_level(uint q);",
-           "template <> METAL_FUNC float tq_level<2>(uint q) {"
-           f" float lo = (q & 1u) ? {_lit(lv[1])} : {_lit(lv[0])}; float hi = (q & 1u) ? {_lit(lv[3])} : {_lit(lv[2])};"
-           " return (q & 2u) ? hi : lo; }"]
+    lv2 = codebook(2)
+    lv3 = codebook(3)
+    out = [
+        "template <int bits> METAL_FUNC float tq_level(uint q);",
+        "template <> METAL_FUNC float tq_level<2>(uint q) {"
+        f" float lo = (q & 1u) ? {_lit(lv2[1])} : {_lit(lv2[0])}; float hi = (q & 1u) ? {_lit(lv2[3])} : {_lit(lv2[2])};"
+        " return (q & 2u) ? hi : lo; }",
+        "template <> METAL_FUNC float tq_level<3>(uint q) {"
+        " uint mag = (q & 4u) ? (q & 3u) : (3u - (q & 3u));"
+        f" float lo = (mag & 1u) ? {_lit(lv3[5])} : {_lit(lv3[4])};"
+        f" float hi = (mag & 1u) ? {_lit(lv3[7])} : {_lit(lv3[6])};"
+        " float v = (mag & 2u) ? hi : lo;"
+        " return (q & 4u) ? v : -v; }",
+    ]
     for b in SUPPORTED_BITS:
-        if b == 2:
+        if b in (2, 3):
             continue
         a, c = cubic_params(b)
         out.append(f"template <> METAL_FUNC float tq_level<{b}>(uint q) {{ float u = float(q) - {_lit(((1 << b) - 1) / 2)};"

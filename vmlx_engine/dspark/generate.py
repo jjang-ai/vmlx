@@ -15,10 +15,11 @@ P_target(draft) instead of 1[argmax = draft].
 from __future__ import annotations
 
 import inspect
+import math
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Iterator, List, Optional, Sequence
+from typing import Callable, Iterator, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 
@@ -409,6 +410,190 @@ def _pick(logits: mx.array, sampler: Optional[Callable]) -> mx.array:
     return sampler(lp - mx.logsumexp(lp, axis=-1, keepdims=True)).reshape(-1)
 
 
+def _extract_dspark_sampler_spec(
+    sampler: Optional[Callable], pick: Optional[Callable]
+) -> Optional[Tuple[float, float, float, int]]:
+    """Return (temp, top_p, min_p, top_k) if exact Leviathan/Chen rejection sampling applies, else None."""
+    if os.environ.get("VMLX_DSPARK_REJECTION_SAMPLING", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return None
+    if sampler is None or getattr(sampler, "_vmlx_is_greedy", False):
+        return None
+    if pick is not None and pick is not sampler:
+        return None
+    if getattr(sampler, "_vmlx_sampler_kind", None) == "minimax_m3_runtime":
+        return None
+    if getattr(sampler, "_vmlx_categorical", None) is not None:
+        return None
+
+    temp = getattr(sampler, "temp", None)
+    top_p = getattr(sampler, "top_p", None)
+    min_p = getattr(sampler, "min_p", None)
+    top_k = getattr(sampler, "top_k", None)
+
+    fn = getattr(sampler, "_sampler", sampler)
+    closure = getattr(fn, "__closure__", None)
+    code = getattr(fn, "__code__", None)
+    if closure and code:
+        freevars = dict(zip(code.co_freevars, (c.cell_contents for c in closure)))
+        if temp is None and "temp" in freevars:
+            temp = freevars["temp"]
+        methods = freevars.get("sampling_methods")
+        if isinstance(methods, (list, tuple)):
+            for m in methods:
+                mc = getattr(m, "__closure__", None)
+                mcode = getattr(m, "__code__", None)
+                if mc and mcode:
+                    mfv = dict(zip(mcode.co_freevars, (c.cell_contents for c in mc)))
+                    if "top_p" in mfv and top_p is None:
+                        top_p = mfv["top_p"]
+                    if "min_p" in mfv and min_p is None:
+                        min_p = mfv["min_p"]
+                    if "min_tokens_to_keep" in mfv and int(mfv["min_tokens_to_keep"] or 1) > 1:
+                        return None
+                    if "top_k" in mfv and top_k is None:
+                        top_k = mfv["top_k"]
+                    if "xtc_probability" in mfv and float(mfv["xtc_probability"] or 0.0) > 0.0:
+                        return None
+
+    s_temp = float(temp or 0.0)
+    if s_temp <= 0.0:
+        return None
+    s_top_p = float(top_p) if (top_p is not None and float(top_p) > 0.0) else 1.0
+    s_min_p = float(min_p or 0.0)
+    s_top_k = int(top_k or 0)
+    if s_top_k > 0 and not hasattr(sampler, "_vmlx_acceptance_logprobs"):
+        return None
+    return (s_temp, s_top_p, s_min_p, s_top_k)
+
+
+def _full_vocab_target_probs(
+    t_logits: mx.array,
+    sampler: Callable,
+    temp: float,
+    top_p: float,
+    min_p: float,
+    top_k: int,
+) -> mx.array:
+    """Compute exact full-vocabulary target distribution p[k, V] matching `sampler`."""
+    lp = t_logits - mx.logsumexp(t_logits, axis=-1, keepdims=True)
+    acc_fn = getattr(sampler, "_vmlx_acceptance_logprobs", None)
+    if acc_fn is not None:
+        return mx.exp(acc_fn(lp))
+    if 0.0 < top_p < 1.0:
+        from mlx_lm.sample_utils import apply_top_p
+        lp = apply_top_p(lp, top_p)
+    if 0.0 < min_p < 1.0:
+        floor = mx.max(lp, axis=-1, keepdims=True) + math.log(min_p)
+        lp = mx.where(lp >= floor, lp, -float("inf"))
+    return mx.softmax(lp * (1.0 / temp), axis=-1)
+
+
+def _rejection_sample_dspark(
+    logits: mx.array,
+    feats: mx.array,
+    proposal: mx.array,
+    cand_ids: mx.array,
+    cand_probs: mx.array,
+    chosen_q: mx.array,
+    sampler: Callable,
+    choose: Callable,
+    spec: Tuple[float, float, float, int],
+) -> Tuple[List[int], int, int]:
+    """100% lossless GPU-vectorized Leviathan/Chen speculative rejection sampling.
+
+    Returns ``(drafted_list, accepted_count, bonus_token_id)`` where every emitted
+    token follows the exact target distribution defined by ``sampler``.
+    """
+    temp, top_p, min_p, top_k = spec
+    k = int(proposal.shape[0])
+    V = int(logits.shape[-1])
+    t_logits = logits[:k].astype(mx.float32)
+
+    # Fast exact compact Top-256 path when 0 < top_p < 1 and top_k == 0 (avoids 201K full argsort!)
+    use_compact_top_p = (
+        0.0 < top_p < 1.0
+        and top_k == 0
+        and getattr(sampler, "_vmlx_acceptance_logprobs", None) is None
+        and V > 256
+    )
+    if use_compact_top_p:
+        from vmlx_engine.metal.sparse_topk import metal_radix_topk
+
+        lp = t_logits - mx.logsumexp(t_logits, axis=-1, keepdims=True)
+        top_idx = metal_radix_topk(lp, 256)
+        if top_idx is not None:
+            top_lp = mx.take_along_axis(lp, top_idx.astype(mx.int32), axis=-1)
+            order = mx.argsort(-top_lp, axis=-1)
+            s_lp = mx.take_along_axis(top_lp, order, axis=-1)
+            s_idx = mx.take_along_axis(top_idx, order, axis=-1)
+            s_raw_p = mx.exp(s_lp)
+            mass_256 = mx.sum(s_raw_p, axis=-1)
+            cum_desc = mx.cumsum(s_raw_p, axis=-1)
+            keep = ((cum_desc - s_raw_p) < top_p) | (mx.arange(256)[None, :] == 0)
+            s_lp_f = mx.where(keep, s_lp, -float("inf"))
+            if 0.0 < min_p < 1.0:
+                s_lp_f = mx.where(s_lp_f >= s_lp_f[:, :1] + math.log(min_p), s_lp_f, -float("inf"))
+            s_p = mx.softmax(s_lp_f * (1.0 / temp), axis=-1)
+            p_chosen = mx.sum(
+                mx.where(s_idx.astype(mx.int32) == proposal[:, None], s_p, 0.0),
+                axis=-1,
+            )
+            u = mx.random.uniform(shape=(k,), dtype=mx.float32)
+            accept_mask = u < (p_chosen / mx.maximum(chosen_q, 1e-30))
+            mx.eval(accept_mask, mass_256, proposal, feats)
+            if all(m >= top_p - 1e-6 for m in mass_256.tolist()):
+                drafted = proposal.tolist()
+                acc_list = accept_mask.tolist()
+                accepted = 0
+                while accepted < k and acc_list[accepted]:
+                    accepted += 1
+                if accepted == k:
+                    bonus = int(choose(logits[k : k + 1]).reshape(-1)[0].item())
+                    return drafted, accepted, bonus
+                # Exact residual max(0, p_r - q_r) has support strictly inside s_idx[r] (256 tokens!)
+                s_idx_r = s_idx[accepted]
+                s_p_r = s_p[accepted]
+                c_ids_r = cand_ids[accepted]
+                c_p_r = cand_probs[accepted]
+                q_on_s = mx.sum(
+                    mx.where(s_idx_r[:, None] == c_ids_r[None, :], c_p_r[None, :], 0.0),
+                    axis=-1,
+                )
+                res = mx.maximum(s_p_r - q_on_s, 0.0)
+                res_sum = mx.sum(res)
+                probs_r = mx.where(res_sum > 1e-7, res / mx.maximum(res_sum, 1e-30), s_p_r)
+                local_pick = mx.random.categorical(mx.log(mx.maximum(probs_r, 1e-30)))
+                bonus = int(s_idx_r[local_pick].item())
+                return drafted, accepted, bonus
+
+    # Exact full-vocabulary path (pure temp, temp+min_p, compact top_k, or rare ultra-flat top_p row)
+    p_full = _full_vocab_target_probs(t_logits, sampler, temp, top_p, min_p, top_k)
+    p_chosen = mx.take_along_axis(p_full, proposal[:, None].astype(mx.int32), axis=-1).squeeze(-1)
+    u = mx.random.uniform(shape=(k,), dtype=mx.float32)
+    accept_mask = u < (p_chosen / mx.maximum(chosen_q, 1e-30))
+    mx.eval(accept_mask, proposal, feats)
+    drafted = proposal.tolist()
+    acc_list = accept_mask.tolist()
+    accepted = 0
+    while accepted < k and acc_list[accepted]:
+        accepted += 1
+    if accepted == k:
+        bonus = int(choose(logits[k : k + 1]).reshape(-1)[0].item())
+        return drafted, accepted, bonus
+    p_row = p_full[accepted]
+    c_ids_r = cand_ids[accepted]
+    c_p_r = cand_probs[accepted]
+    valid = c_ids_r < V
+    safe_ids = mx.where(valid, c_ids_r.astype(mx.int32), 0)
+    safe_p = mx.where(valid, c_p_r, 0.0)
+    q_row = mx.zeros((V,), dtype=mx.float32).at[safe_ids].add(safe_p)
+    res = mx.maximum(p_row - q_row, 0.0)
+    res_sum = mx.sum(res)
+    probs_r = mx.where(res_sum > 1e-7, res / mx.maximum(res_sum, 1e-30), p_row)
+    bonus = int(mx.random.categorical(mx.log(mx.maximum(probs_r, 1e-30))).item())
+    return drafted, accepted, bonus
+
+
 def iter_dspark(
     target,
     drafter,
@@ -531,6 +716,12 @@ def iter_dspark(
     if first in eos or max_new <= 1:
         return
     draft_from_anchor = getattr(drafter, "draft_from_anchor", None)
+    draft_from_anchor_with_probs = getattr(drafter, "draft_from_anchor_with_probs", None)
+    rejection_spec = (
+        _extract_dspark_sampler_spec(sampler, pick)
+        if draft_from_anchor_with_probs is not None
+        else None
+    )
     mask_embed = (
         target.embed_tokens(mx.array([[drafter.mask_token_id]]))
         if draft_from_anchor is None else None
@@ -634,6 +825,7 @@ def iter_dspark(
                 if width_probe is not None:
                     k = width_probe[0]
                 k = max(1, min(int(k), n))
+            draft_probs_pack = None
             if draft_from_anchor is not None:
                 if n >= 1:
                     if not pipelined:
@@ -645,9 +837,16 @@ def iter_dspark(
                             k = n
                         k = width_probe[0] if width_probe is not None else k
                         k = max(1, min(int(k), n))
-                    proposal = draft_from_anchor(anchor, k, sampler)
-                    if pipelined:
-                        mx.async_eval(proposal)
+                    if rejection_spec is not None:
+                        draft_probs_pack = draft_from_anchor_with_probs(anchor, k, sampler)
+                    if draft_probs_pack is not None:
+                        proposal = draft_probs_pack[0]
+                        if pipelined:
+                            mx.async_eval(*draft_probs_pack)
+                    else:
+                        proposal = draft_from_anchor(anchor, k, sampler)
+                        if pipelined:
+                            mx.async_eval(proposal)
                 else:
                     k, proposal = 0, mx.array([], dtype=anchor.dtype)
             else:
@@ -680,16 +879,24 @@ def iter_dspark(
                     k, proposal = 0, mx.array([], dtype=anchor.dtype)
             rows = mx.concatenate([anchor, proposal]).reshape(1, k + 1)
             logits, feats, sink = target.verify(rows, cache, taps)
-            picks = choose(logits)
-            mx.eval(picks, feats)
-            if pipelined and k:
-                mx.eval(proposal)
-            drafted = proposal.tolist() if k else []
-            target_picks = picks.tolist()
-            accepted = 0
-            while accepted < k and drafted[accepted] == target_picks[accepted]:
-                accepted += 1
-            new = drafted[:accepted] + [target_picks[accepted]]
+            if draft_probs_pack is not None and rejection_spec is not None and k > 0:
+                _, cand_ids, cand_probs, chosen_q = draft_probs_pack
+                drafted, accepted, bonus = _rejection_sample_dspark(
+                    logits, feats, proposal, cand_ids, cand_probs, chosen_q,
+                    sampler, choose, rejection_spec,
+                )
+                new = drafted[:accepted] + [bonus]
+            else:
+                picks = choose(logits)
+                mx.eval(picks, feats)
+                if pipelined and k:
+                    mx.eval(proposal)
+                drafted = proposal.tolist() if k else []
+                target_picks = picks.tolist()
+                accepted = 0
+                while accepted < k and drafted[accepted] == target_picks[accepted]:
+                    accepted += 1
+                new = drafted[:accepted] + [target_picks[accepted]]
             target.rollback(cache, sink, kept=accepted + 1, total=k + 1)
             drafter.add_context(feats[:, :accepted + 1])
             forwarded.extend(rows[0, :accepted + 1].tolist())

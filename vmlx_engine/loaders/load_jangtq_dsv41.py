@@ -465,7 +465,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                             sc = mx.where(shared.candidates, sc, -mx.inf)
                         idx = None
                         try:
-                            from vmlx_engine.metal.radix_topk import metal_radix_topk
+                            from vmlx_engine.metal.sparse_topk import metal_radix_topk
 
                             idx = metal_radix_topk(sc, k)
                         except Exception:
@@ -488,6 +488,13 @@ def _install_dsv41_fast_hooks(model) -> None:
 
         if mla_sparse_available() and not getattr(dm.Attention._core, "_vmlx_mla_nax_patched", False):
             orig_core = dm.Attention._core
+            try:
+                # Default MIN_S=9 keeps S=1..8 decode/verify on pure Metal 3 attend_decode
+                # (avoiding the 40-layer M5 MPP pipeline-switch cliff) while prefill (S>=9)
+                # uses M5 MPP gather-free Sparse MLA (2.83x faster 2K prefill!).
+                _mla_nax_min_s = int(os.environ.get("VMLX_DSV41_MLA_NAX_MIN_S", "9"))
+            except ValueError:
+                _mla_nax_min_s = 9
 
             def _fast_core(self, x, qr, q, kv, start, cache, shared):
                 S = x.shape[1]
@@ -496,8 +503,14 @@ def _install_dsv41_fast_hooks(model) -> None:
                 raw = kv if prev is None else mx.concatenate([prev, kv], axis=1)
                 base = start - (0 if prev is None else prev.shape[1])
                 K = min(win, start + S)
-                wpos = (start + mx.arange(S))[:, None] - (K - 1) + mx.arange(K)[None]
-                widx = mx.where(wpos < 0, -1, wpos - base)[None].astype(mx.int32)
+                wkey = (start, S, base, K)
+                wcache = getattr(shared, "_vmlx_widx_cache", None)
+                if wcache is not None and wcache[0] == wkey:
+                    widx = wcache[1]
+                else:
+                    wpos = (start + mx.arange(S))[:, None] - (K - 1) + mx.arange(K)[None]
+                    widx = mx.where(wpos < 0, -1, wpos - base)[None].astype(mx.int32)
+                    shared._vmlx_widx_cache = (wkey, widx)
                 cache.window = raw[:, -win:]
                 if shared.capture:
                     cache.verify_kv = (start, kv)
@@ -507,7 +520,11 @@ def _install_dsv41_fast_hooks(model) -> None:
                 if self.ratio:
                     T, cidx = self._compressed(x, qr, start, cache, shared)
 
-                if (not T or isinstance(shared.compress_kv, dm.QuantGrowBuffer)) and q.dtype == mx.bfloat16:
+                if (
+                    S >= _mla_nax_min_s
+                    and (not T or isinstance(shared.compress_kv, dm.QuantGrowBuffer))
+                    and q.dtype == mx.bfloat16
+                ):
                     pool = shared.compress_kv
                     pool_t = (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None
                     o = dsv41_sparse_mla_nax(
@@ -518,7 +535,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if o is not None:
                         return o[None]
 
-                # Fallback when MLA NAX declines (e.g. non-BF16 or unexpected dim)
+                # Fallback when MLA NAX declines or S < _mla_nax_min_s (pure Metal 3 attend_decode)
                 if dm.ATTN_SPLIT and S <= dm.GATHER_MAX_QUERIES and (not T or isinstance(shared.compress_kv, dm.QuantGrowBuffer)) and dm._attn_split_ok():
                     from jang_tools.dsv41.metal_decode import attend_decode
                     pool = shared.compress_kv
@@ -534,7 +551,10 @@ def _install_dsv41_fast_hooks(model) -> None:
 
             _fast_core._vmlx_mla_nax_patched = True
             dm.Attention._core = _fast_core
-            logger.info("DSV4.1: enabled M5 MPP gather-free Sparse MLA hook (prefill + verify + AR)")
+            logger.info(
+                "DSV4.1: enabled M5 MPP gather-free Sparse MLA hook (min_S=%d, hoisted widx)",
+                _mla_nax_min_s,
+            )
     except Exception as exc:
         logger.debug("DSV4.1: MLA NAX hook skipped: %s", exc)
 
@@ -610,6 +630,34 @@ def _install_dsv41_fast_hooks(model) -> None:
                         sw = self.ffn.experts
                         if getattr(sw, "is_jangt", False):
                             return self._shared(xf, sw.routed(xf, idx, w).astype(mx.float32)).astype(x.dtype).reshape(B, S, D)
+                        n = xf.shape[0]
+                        do_sort = n * self.topk >= 64
+                        xe = xf[:, None, None, :]
+                        if do_sort:
+                            flat = idx.reshape(-1)
+                            order = mx.argsort(flat)
+                            inv = mx.argsort(order)
+                            xe = xe.reshape(n, D)[order // self.topk][:, None, :]
+                            e_idx = flat[order]
+                        else:
+                            e_idx = idx
+                        gate = sw.gate_proj(xe, e_idx, do_sort).astype(mx.float32)
+                        up = sw.up_proj(xe, e_idx, do_sort).astype(mx.float32)
+                        lim = self.swiglu_limit
+                        if lim > 0:
+                            up = mx.clip(up, -lim, lim)
+                            gate = mx.minimum(gate, lim)
+                        h = nn.silu(gate) * up
+                        if do_sort:
+                            h = h * w.reshape(-1)[order][:, None, None]
+                        else:
+                            h = h * w[:, :, None, None]
+                        y = sw.down_proj(h.astype(mx.bfloat16), e_idx, do_sort).astype(mx.float32)
+                        if do_sort:
+                            y = y[inv].reshape(n, self.topk, D)
+                        else:
+                            y = y.reshape(n, self.topk, D)
+                        return self._shared(xf, mx.sum(y, axis=1)).astype(x.dtype).reshape(B, S, D)
                 return orig_block_moe(self, x, image_mask)
 
             _fast_block_moe._vmlx_prefill_router_patched = True
@@ -618,10 +666,17 @@ def _install_dsv41_fast_hooks(model) -> None:
     except Exception as exc:
         logger.debug("DSV4.1: mHC prefill hook skipped: %s", exc)
 
-    # 5. Auto-tuned B=1 MxLinear (use MLX 0.33+ M5 NAX mxfp8 when faster than fp8_rows_qmv; keep FP8_ROWS for grouped wo_a)
+    # 5. Pure Metal 3 B=1 MxLinear selector for R=2..8 (0.000 ms load overhead, ZERO MPP pipeline switches):
+    #    Every surrounding op in the 40-layer DSV4.1 decode/verify loop (mHC, attend_decode, grouped_qmm,
+    #    JANGT MoE) is pure Metal 3. Mixing M5 MPP (NAX) mxfp8 GEMM into MxLinear pays ~60 us/layer
+    #    (~2.5 ms/forward) in Metal 3 <-> MPP pipeline-switch barriers (live M5 Ultra A/B:
+    #    all-NAX R=4/6 = 28.12/31.62 ms vs pure-Metal3 ernie_wqb + fp8_rows = 25.61/29.24 ms!).
+    #    At R=1 MLX's native mxfp8 QMV is already pure Metal 3; at R=2..8 route tall-N narrow-K
+    #    (wq_b 32768x1280) to branchless-LUT ernie_mxfp8_multi_gemv and all other shapes to fp8_rows_qmv.
     try:
         import jang_tools.dsv41.model as dm
         from vmlx_engine.metal.fp8_rows_qmv import fp8_rows_qmv
+        from vmlx_engine.models.ernie5_5_moe.kernels import ernie_mxfp8_multi_gemv
 
         if (
             os.environ.get("VMLX_DSV41_AUTOTUNE_MXFP8", "1").strip().lower() not in _OFF_VALUES
@@ -629,36 +684,26 @@ def _install_dsv41_fast_hooks(model) -> None:
             and not getattr(dm.MxLinear.__call__, "_vmlx_mxfp8_autotuned", False)
             and mx.default_device() == mx.gpu
         ):
-            k1, k2 = mx.random.split(mx.random.key(99), 2)
-            xp = mx.random.normal((1, 6, 8192), key=k1).astype(mx.bfloat16)
-            wp = mx.random.normal((5120, 8192), key=k2).astype(mx.bfloat16)
-            wqp, scp = mx.quantize(wp, group_size=32, bits=8, mode="mxfp8")
-            mx.eval(xp, wqp, scp)
-            for _ in range(2):
-                mx.eval(fp8_rows_qmv(xp, wqp, scp))
-                mx.eval(mx.quantized_matmul(xp, wqp, scp, None, transpose=True, group_size=32, bits=8, mode="mxfp8"))
-            mx.synchronize()
-            t_qmv = []
-            for _ in range(3):
-                t0 = time.perf_counter()
-                mx.eval(fp8_rows_qmv(xp, wqp, scp)); mx.synchronize()
-                t_qmv.append(time.perf_counter() - t0)
-            t_nax = []
-            for _ in range(3):
-                t0 = time.perf_counter()
-                mx.eval(mx.quantized_matmul(xp, wqp, scp, None, transpose=True, group_size=32, bits=8, mode="mxfp8")); mx.synchronize()
-                t_nax.append(time.perf_counter() - t0)
-            med_qmv, med_nax = sorted(t_qmv)[1], sorted(t_nax)[1]
-            if med_nax < med_qmv * 0.95:
-                def _fast_mxlinear_call(self, x):
-                    return nn.QuantizedLinear.__call__(self, x)
+            def _fast_mxlinear_call(self, x):
+                rows = x.size // x.shape[-1]
+                if 2 <= rows <= 8:
+                    N = int(self.weight.shape[0])
+                    K = int(self.weight.shape[1]) * 4
+                    if x.dtype in (mx.bfloat16, mx.float16) and N >= 16384 and K <= 2048 and K % 256 == 0:
+                        y = ernie_mxfp8_multi_gemv(x.reshape(rows, K), self.weight, self.scales)
+                        if y is not None:
+                            return y.reshape(*x.shape[:-1], N)
+                    if x.dtype in (mx.bfloat16, mx.float16, mx.float32):
+                        y = fp8_rows_qmv(x.reshape(1, rows, K), self.weight, self.scales)
+                        if y is not None:
+                            return y.reshape(*x.shape[:-1], N)
+                return nn.QuantizedLinear.__call__(self, x)
 
-                _fast_mxlinear_call._vmlx_mxfp8_autotuned = True
-                dm.MxLinear.__call__ = _fast_mxlinear_call
-                logger.info(
-                    "DSV4.1: auto-tuned B=1 MxLinear -> MLX native mxfp8 NAX (%.3f vs %.3f ms @ M=6; grouped wo_a keeps fp8_rows_qmv)",
-                    med_nax * 1000.0, med_qmv * 1000.0,
-                )
+            _fast_mxlinear_call._vmlx_mxfp8_autotuned = True
+            dm.MxLinear.__call__ = _fast_mxlinear_call
+            logger.info(
+                "DSV4.1: enabled pure-Metal3 R=2..8 MxLinear selector (zero MPP pipeline-switch barriers)"
+            )
     except Exception as exc:
         logger.debug("DSV4.1: MxLinear autotune skipped: %s", exc)
 
@@ -669,7 +714,11 @@ def _install_dsv41_fast_hooks(model) -> None:
         import jang_tools.dsv41.metal_decode as md
         from vmlx_engine.metal.dsv41_mla_nax import dsv41_sparse_mla_nax, mla_nax_available
 
-        # 6a. Vectorized ushort4 BF16 Markov argmax
+        # 6a. Single-TG Top-256 Markov chain + Q4 proposal lm_head for DSpark.draft
+        #     (falls back to full-vocab vectorized ushort4 BF16 Markov if Top-256 is disabled)
+        from vmlx_engine.metal.dsv41_decode_kernels import dsv41_markov_topk_chain
+        from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
+
         if not getattr(ds.markov_chain, "_vmlx_markov_patched", False):
             orig_markov = ds.markov_chain
 
@@ -718,6 +767,71 @@ def _install_dsv41_fast_hooks(model) -> None:
                 _fast_markov_head_t._vmlx_bf16_patched = True
                 ds.DSpark._markov_head_t = _fast_markov_head_t
 
+        if hasattr(ds, "DSpark") and not getattr(ds.DSpark.draft, "_vmlx_draft_fast_patched", False):
+            import numpy as np
+
+            orig_ds_draft = ds.DSpark.draft
+
+            def _fast_ds_draft(self, seed_tok, start_pos, noise=None, temperature=1.0):
+                bs = self.bs
+                ids = np.full(bs, self.noise, np.int32)
+                ids[0] = seed_tok
+                x = self.embed(mx.array(ids)[None])
+                x = mx.repeat(x[:, :, None, :], self.hc, axis=2)
+                pre_mix = mx.zeros((1, bs, self.hc), mx.float32)
+                pre_mix[..., 0] = 1.0
+                positions = (start_pos + 1, 1)
+                for st in self.stages:
+                    x, pre_mix = st.forward(x, pre_mix, positions)
+                last = self.stages[-1]
+                xc = ds._hc_pre(x, pre_mix)
+                # Proposal-only Q4/g64 draft head (-341 MB/round); target verification still uses exact self.head!
+                p_head = getattr(self, "_vmlx_q4_proposal_head", None)
+                if p_head is None and not getattr(self, "_vmlx_q4_proposal_tried", False):
+                    object.__setattr__(self, "_vmlx_q4_proposal_tried", True)
+                    p_head = get_or_create_q4_proposal_head(self.head)
+                    if p_head is not None:
+                        object.__setattr__(self, "_vmlx_q4_proposal_head", p_head)
+                head_mod = p_head if p_head is not None else self.head
+                logits = head_mod(last.norm(xc)).astype(mx.float32)[0]
+                inv_t = 1.0 / float(temperature) if noise is not None else 1.0
+                # Single-TG Top-256 Markov chain (uses row-major last.markov_head [V, 256] directly!)
+                mh_cache = getattr(self, "_vmlx_markov_head_bf16", None)
+                if mh_cache is None or mh_cache[0] is not last.markov_head:
+                    mh_bf16 = (
+                        last.markov_head
+                        if last.markov_head.dtype == mx.bfloat16
+                        else last.markov_head.astype(mx.bfloat16)
+                    )
+                    mx.eval(mh_bf16)
+                    mh_cache = (last.markov_head, mh_bf16)
+                    object.__setattr__(self, "_vmlx_markov_head_bf16", mh_cache)
+                res = dsv41_markov_topk_chain(
+                    logits, last.markov_embed, mh_cache[1], seed_tok, noise=noise, inv_temp=inv_t
+                )
+                if res is not None:
+                    drafted, me = res
+                else:
+                    drafted, me = ds.markov_chain(
+                        logits, last.markov_embed, self._markov_head_t(), seed_tok, noise, inv_t
+                    )
+                conf = (mx.concatenate([xc[0], me], axis=-1) @ last.conf_proj.T)[:, 0]
+                mx.eval(drafted, conf)
+                return [int(seed_tok)] + [int(t) for t in drafted.tolist()], conf
+
+            _fast_ds_draft._vmlx_draft_fast_patched = True
+            ds.DSpark.draft = _fast_ds_draft
+            # Eagerly build Q4 proposal head & BF16 Markov head cache at load time (zero Request #1 stall)
+            ds_inst = getattr(model, "_dspark", None)
+            if ds_inst is not None:
+                try:
+                    p_head = get_or_create_q4_proposal_head(ds_inst.head, model=model)
+                    object.__setattr__(ds_inst, "_vmlx_q4_proposal_tried", True)
+                    if p_head is not None:
+                        object.__setattr__(ds_inst, "_vmlx_q4_proposal_head", p_head)
+                except Exception:
+                    pass
+
         # 6b. Fused DSparkAttention.attend via gather-free sparse MLA (M5 MPP + M1-M4 Metal 3)
         if mla_sparse_available() and hasattr(ds, "DSparkAttention") and not getattr(ds.DSparkAttention.attend, "_vmlx_mla_patched", False):
             orig_ds_attend = ds.DSparkAttention.attend
@@ -725,9 +839,16 @@ def _install_dsv41_fast_hooks(model) -> None:
             def _fast_ds_attend(self, x, positions):
                 B, bs, _ = x.shape
                 if B == 1 and x.dtype == mx.bfloat16 and self.head_dim == 512 and self.n_heads % 16 == 0:
-                    qr = self.q_norm(self.wq_a(x))
+                    wqkv = getattr(self, "_vmlx_wqkv", None)
+                    if wqkv is not None:
+                        qkv = wqkv(x)
+                        q_rank = self._vmlx_q_lora_rank
+                        qr = self.q_norm(qkv[..., :q_rank])
+                        kv = self._rope(self.kv_norm(qkv[..., q_rank:]), positions)
+                    else:
+                        qr = self.q_norm(self.wq_a(x))
+                        kv = self._rope(self.kv_norm(self.wkv(x)), positions)
                     q = self._rope(self.wq_b(qr).reshape(B, bs, self.n_heads, self.head_dim), positions)
-                    kv = self._rope(self.kv_norm(self.wkv(x)), positions)
                     win = self.window.view()
                     full = mx.concatenate([win, kv], axis=1) if win is not None else kv
                     L = int(full.shape[1])
@@ -803,6 +924,14 @@ def _install_dsv41_fast_hooks(model) -> None:
                                 y = self.experts.routed(xf, idx, w).astype(mx.float32)
                             else:
                                 y = self._routed_affine(xf, idx, w)
+                            sw13 = getattr(self, "_vmlx_sw13", None)
+                            if sw13 is not None:
+                                from vmlx_engine.metal.dsv41_decode_kernels import dsv41_clamped_swiglu_split_bf16
+
+                                h_sh = dsv41_clamped_swiglu_split_bf16(sw13(xf), float(lim))
+                                if h_sh is not None:
+                                    y = y + self.sw2(h_sh).astype(mx.float32)
+                                    return y.astype(x.dtype).reshape(B, S, D)
                             sg = self.sw1(xf).astype(mx.float32)
                             su = self.sw3(xf).astype(mx.float32)
                             if lim > 0:
@@ -863,8 +992,9 @@ def _install_dsv41_fast_hooks(model) -> None:
                     bw_scale = max(0.35, min(2.0, 614.0 / max(bw_gbs, 200.0)))
                 except Exception:
                     bw_scale = 1.0
-                t_base_ms = 33.5 * bw_scale
-                t_row_ms = 3.8 * bw_scale
+                t_base_ms = 24.0 * bw_scale
+                t_row_ms = 2.6 * bw_scale
+                t_draft_ms = 4.5 * bw_scale
                 cached_p0 = None  # truth[k] carried from previous verify -> skips duplicate 129K argmax + sync!
                 vocab = None
                 seen_widths = set()
@@ -925,6 +1055,7 @@ def _install_dsv41_fast_hooks(model) -> None:
 
                     n_spec += 1
                     bs_max = int(ds_head.bs)
+                    t_d0 = self.clock()
                     if sampler is not None:
                         # G_spec covers positions c+2 .. c+2+bs_max (length bs_max + 1)
                         G_spec = sampler.noise(c + 2, 1 + bs_max, vocab)
@@ -932,6 +1063,9 @@ def _install_dsv41_fast_hooks(model) -> None:
                     else:
                         G_spec = None
                         draft_ids, conf = ds_head.draft(p0, c)
+                    dt_draft_ms = (self.clock() - t_d0) * 1000.0
+                    if 0.5 < dt_draft_ms < 80.0:
+                        t_draft_ms = 0.85 * t_draft_ms + 0.15 * dt_draft_ms
 
                     W = int(self.width)
                     conf_vals = None
@@ -949,7 +1083,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                                     p_j = 1.0 / (1.0 + math.exp(-z))
                                     surv *= p_j
                                     exp_emit += surv
-                                    cpt = (t_base_ms + w_cand * t_row_ms) / exp_emit
+                                    cpt = (t_draft_ms + t_base_ms + w_cand * t_row_ms) / exp_emit
                                     if cpt < best_cpt:
                                         best_cpt = cpt
                                         best_w = w_cand
@@ -1055,7 +1189,7 @@ def _install_dsv41_fast_hooks(model) -> None:
     except Exception as exc:
         logger.debug("DSV4.1: DSparkRunner turbo hook skipped: %s", exc)
 
-    # 8. Parallel Engram NVMe prefetch across all Engram tables (no serial `after=prev` chain!).
+    # 8. Parallel Engram NVMe prefetch + async Engram on decode/verify (ENGRAM_LAZY_MIN = 1).
     try:
         import jang_tools.dsv41.model as dm
 
@@ -1071,5 +1205,253 @@ def _install_dsv41_fast_hooks(model) -> None:
             _parallel_read_ahead._vmlx_parallel_engram = True
             dm.DSV41._read_ahead = _parallel_read_ahead
             logger.info("DSV4.1: enabled parallel Engram NVMe prefetch hook (removed serial after=prev chain)")
+        try:
+            lazy_min = int(os.environ.get("VMLX_DSV41_ENGRAM_LAZY_MIN", "1"))
+        except ValueError:
+            lazy_min = 1
+        if lazy_min >= 1 and hasattr(dm, "ENGRAM_LAZY_MIN") and dm.ENGRAM_LAZY_MIN > lazy_min:
+            dm.ENGRAM_LAZY_MIN = lazy_min
+            logger.info("DSV4.1: enabled async Engram NVMe overlap (ENGRAM_LAZY_MIN=%d)", lazy_min)
     except Exception as exc:
         logger.debug("DSV4.1: parallel Engram prefetch hook skipped: %s", exc)
+
+    # 9. Pure Metal 3 Multi-Row mHC Mix, Constant-XOR Sinkhorn Boundary, Multi-Row Router & Zero-Alloc Route
+    try:
+        import jang_tools.dsv41.metal_decode as md
+        from vmlx_engine.metal.dsv41_decode_kernels import (
+            dsv41_hc_boundary_decode_fast,
+            dsv41_hc_mix_decode_fast,
+            dsv41_router_logits_fast,
+        )
+        from vmlx_engine.metal.dsv41_mhc_prefill import dsv41_route_topk_prefill
+
+        if not getattr(md.hc_mix_decode, "_vmlx_multirow_patched", False):
+            orig_hc_mix = md.hc_mix_decode
+
+            def _fast_hc_mix_decode(x, fn, h=None, post=None, comb=None):
+                res = dsv41_hc_mix_decode_fast(x, fn, h, post, comb, tf32=bool(md._tf32()))
+                if res is not None:
+                    return res
+                return orig_hc_mix(x, fn, h, post, comb)
+
+            _fast_hc_mix_decode._vmlx_multirow_patched = True
+            md.hc_mix_decode = _fast_hc_mix_decode
+
+        if not getattr(md.hc_boundary_decode, "_vmlx_xor_patched", False):
+            orig_hc_bnd = md.hc_boundary_decode
+
+            def _fast_hc_boundary_decode(x, part, pre, scale, base, norm_w, norm_eps, rms_eps, hc_eps, iters):
+                res = dsv41_hc_boundary_decode_fast(
+                    x, part, pre, scale, base, norm_w, norm_eps, rms_eps, hc_eps, iters
+                )
+                if res is not None:
+                    return res
+                return orig_hc_bnd(x, part, pre, scale, base, norm_w, norm_eps, rms_eps, hc_eps, iters)
+
+            _fast_hc_boundary_decode._vmlx_xor_patched = True
+            md.hc_boundary_decode = _fast_hc_boundary_decode
+
+        if not getattr(md.router_logits, "_vmlx_multirow_patched", False):
+            orig_router = md.router_logits
+
+            def _fast_router_logits(x, weight):
+                res = dsv41_router_logits_fast(x, weight)
+                if res is not None:
+                    return res
+                return orig_router(x, weight)
+
+            _fast_router_logits._vmlx_multirow_patched = True
+            md.router_logits = _fast_router_logits
+
+        if not getattr(md.route_decode, "_vmlx_zeroalloc_patched", False):
+            orig_route = md.route_decode
+
+            def _fast_route_decode(logits, bias, topk, route_scale, norm):
+                res = dsv41_route_topk_prefill(logits, bias, topk, route_scale, norm)
+                if res is not None:
+                    return res
+                return orig_route(logits, bias, topk, route_scale, norm)
+
+            _fast_route_decode._vmlx_zeroalloc_patched = True
+            md.route_decode = _fast_route_decode
+        logger.info("DSV4.1: enabled multi-row mHC mix/router + constant-XOR Sinkhorn + zero-alloc route hooks")
+    except Exception as exc:
+        logger.debug("DSV4.1: metal_decode multi-row hooks skipped: %s", exc)
+
+    # 10. Zero-RAM-delta load-time packing of [w1; w3] shared experts (+ fused clamped-SwiGLU)
+    #     and [wq_a; wkv] attention input projections across all 40 backbone layers + 3 DSpark stages.
+    try:
+        import jang_tools.dsv41.model as dm
+        from vmlx_engine.metal.dsv41_decode_kernels import dsv41_clamped_swiglu_split_bf16
+
+        def _pack_two_linears(lin_a, lin_b):
+            if lin_a is None or lin_b is None or type(lin_a) is not type(lin_b):
+                return None
+            if "bias" in lin_a or "bias" in lin_b:
+                return None
+            if isinstance(lin_a, nn.QuantizedLinear):
+                if (
+                    lin_a.bits != lin_b.bits
+                    or lin_a.group_size != lin_b.group_size
+                    or getattr(lin_a, "mode", "affine") != getattr(lin_b, "mode", "affine")
+                    or (getattr(lin_a, "biases", None) is None) != (getattr(lin_b, "biases", None) is None)
+                ):
+                    return None
+                if lin_a.weight.shape[-1] != lin_b.weight.shape[-1]:
+                    return None
+                w = mx.concatenate([lin_a.weight, lin_b.weight], axis=0)
+                s = mx.concatenate([lin_a.scales, lin_b.scales], axis=0)
+                b = (
+                    mx.concatenate([lin_a.biases, lin_b.biases], axis=0)
+                    if getattr(lin_a, "biases", None) is not None
+                    else None
+                )
+                mx.eval(w, s) if b is None else mx.eval(w, s, b)
+                out = type(lin_a)(
+                    max(64, int(lin_a.group_size)),
+                    64,
+                    bias=False,
+                    group_size=int(lin_a.group_size),
+                    bits=int(lin_a.bits),
+                    mode=str(getattr(lin_a, "mode", "affine")),
+                )
+                out.weight = w
+                out.scales = s
+                if b is not None:
+                    out.biases = b
+                return out
+            if type(lin_a) is nn.Linear:
+                if lin_a.weight.shape[-1] != lin_b.weight.shape[-1]:
+                    return None
+                w = mx.concatenate([lin_a.weight, lin_b.weight], axis=0)
+                mx.eval(w)
+                out = nn.Linear(1, 1, bias=False)
+                out.weight = w
+                return out
+            return None
+
+        rt = getattr(model, "runtime", None)
+        n_w13 = n_wqkv = 0
+        if rt is not None and hasattr(rt, "model") and hasattr(rt.model, "layers"):
+            for layer in rt.model.layers:
+                # Pack shared expert [w1; w3] on JANGT layers (Affine R=1 moe_decode reads w1/w3 directly)
+                sw = getattr(getattr(layer, "ffn", None), "experts", None)
+                se = getattr(getattr(layer, "ffn", None), "shared_experts", None)
+                if (
+                    se is not None
+                    and getattr(sw, "is_jangt", False)
+                    and getattr(se, "_vmlx_w13", None) is None
+                    and hasattr(se, "w1")
+                    and hasattr(se, "w3")
+                ):
+                    w13 = _pack_two_linears(se.w1, se.w3)
+                    if w13 is not None:
+                        se._vmlx_w13 = w13
+                        del se["w1"]
+                        del se["w3"]
+                        n_w13 += 1
+                att = getattr(layer, "attn", None)
+                if (
+                    att is not None
+                    and getattr(att, "_vmlx_wqkv", None) is None
+                    and hasattr(att, "wq_a")
+                    and hasattr(att, "wkv")
+                ):
+                    q_rank = int(att.wq_a.weight.shape[0])
+                    wqkv = _pack_two_linears(att.wq_a, att.wkv)
+                    if wqkv is not None:
+                        att._vmlx_wqkv = wqkv
+                        att._vmlx_q_lora_rank = q_rank
+                        del att["wq_a"]
+                        del att["wkv"]
+                        n_wqkv += 1
+        ds_inst = getattr(model, "_dspark", None)
+        if ds_inst is not None and hasattr(ds_inst, "stages"):
+            for st in ds_inst.stages:
+                moe = getattr(st, "moe", None)
+                if moe is not None and getattr(moe, "_vmlx_sw13", None) is None and hasattr(moe, "sw1") and hasattr(moe, "sw3"):
+                    sw13 = _pack_two_linears(moe.sw1, moe.sw3)
+                    if sw13 is not None:
+                        moe._vmlx_sw13 = sw13
+                        del moe["sw1"]
+                        del moe["sw3"]
+                        n_w13 += 1
+
+        if not getattr(dm.Block._shared, "_vmlx_w13_patched", False):
+            orig_shared = dm.Block._shared
+
+            def _fast_shared(self, xf, y):
+                se, lim = self.ffn.shared_experts, self.swiglu_limit
+                w13 = getattr(se, "_vmlx_w13", None)
+                if w13 is not None:
+                    h_sh = dsv41_clamped_swiglu_split_bf16(w13(xf), float(lim))
+                    if h_sh is not None:
+                        return y + se.w2(h_sh).astype(mx.float32)
+                return orig_shared(self, xf, y)
+
+            _fast_shared._vmlx_w13_patched = True
+            dm.Block._shared = _fast_shared
+
+        if not getattr(dm.Attention.__call__, "_vmlx_wqkv_patched", False):
+            orig_attn_call = dm.Attention.__call__
+
+            def _fast_attn_call(self, x, segs):
+                wqkv = getattr(self, "_vmlx_wqkv", None)
+                if wqkv is None:
+                    return orig_attn_call(self, x, segs)
+                B, N, _ = x.shape
+                pos = (
+                    mx.concatenate([mx.arange(s.start, s.start + s.n) for s in segs])
+                    if len(segs) > 1
+                    else (segs[0].start, 1)
+                )
+                qkv = wqkv(x)
+                q_rank = self._vmlx_q_lora_rank
+                qr = self.q_norm(qkv[..., :q_rank])
+                q = self._rope(self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim), pos)
+                kv = self._rope(self.kv_norm(qkv[..., q_rank:]), pos)
+                outs = []
+                for s in segs:
+                    sl = slice(s.lo, s.lo + s.n)
+                    outs.append(
+                        self._core(x[:, sl], qr[:, sl], q[:, sl], kv[:, sl], s.start, s.caches[self.layer_id], s.shared)
+                    )
+                o = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+                o = self._rope(o, pos, inverse=True).astype(mx.bfloat16)
+                if B * N > 1:
+                    og = o.reshape(B * N, self.n_groups, -1).transpose(1, 0, 2)
+                    og = dm.grouped_qmm(og, self.wo_a, self.n_groups, self.o_lora_rank)
+                    return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
+                o = dm.grouped_qmm(o.reshape(B * N, self.n_groups, 1, -1), self.wo_a, self.n_groups, self.o_lora_rank)
+                return self.wo_b(o.reshape(B, N, -1))
+
+            _fast_attn_call._vmlx_wqkv_patched = True
+            dm.Attention.__call__ = _fast_attn_call
+
+        if n_w13 or n_wqkv:
+            logger.info("DSV4.1: packed zero-RAM-delta [w1;w3]=%d and [wq_a;wkv]=%d linears", n_w13, n_wqkv)
+    except Exception as exc:
+        logger.debug("DSV4.1: weight packing hook skipped: %s", exc)
+
+    # 11. Zero-transpose, zero-concat trailing-64 partial RoPE (-280 dispatches, -94 MB copies/step)
+    try:
+        import jang_tools.dsv41.model as dm
+        from vmlx_engine.metal.dsv41_decode_kernels import dsv41_partial_rope_fast
+
+        if (
+            os.environ.get("VMLX_DSV41_FAST_PARTIAL_ROPE", "1").strip().lower() not in _OFF_VALUES
+            and not getattr(dm._fast_rope, "_vmlx_prope_patched", False)
+        ):
+            orig_fast_rope = dm._fast_rope
+
+            def _vmlx_fast_rope(x, dim, start: int, step: int, wavelen):
+                res = dsv41_partial_rope_fast(x, dim, start, step, wavelen)
+                if res is not None:
+                    return res
+                return orig_fast_rope(x, dim, start, step, wavelen)
+
+            _vmlx_fast_rope._vmlx_prope_patched = True
+            dm._fast_rope = _vmlx_fast_rope
+            logger.info("DSV4.1: enabled zero-transpose, zero-concat partial RoPE kernel")
+    except Exception as exc:
+        logger.debug("DSV4.1: partial RoPE hook skipped: %s", exc)

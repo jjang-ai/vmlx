@@ -326,10 +326,8 @@ def dspark_prewarm_enabled() -> bool:
 
 
 def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
-    """Compile DSpark Metal shaders & seed warmed AR/verify timings at load time (zero persistent RAM)."""
+    """Compile DSpark/DFly2 Metal shaders & seed warmed AR/verify timings at load time (0 B persistent KV)."""
     if not isinstance(dspark_rt, dict) or not dspark_prewarm_enabled():
-        return None
-    if dspark_rt.get("kind") == "dfly2":
         return None
     target = dspark_rt.get("target")
     drafter = dspark_rt.get("drafter")
@@ -353,6 +351,70 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
             phys_mem / (1024 ** 3),
         )
         return None
+
+    # Inline DFly2 load-time prewarm (HY4-Flash): compiles prefill, S=1 AR, DFly2 draft_block +
+    # Q4 proposal head, and verify widths [2, 5, 7] with 0 B persistent KV!
+    if dspark_rt.get("kind") == "dfly2":
+        t0 = time.perf_counter()
+        try:
+            from ..models.hy_v4_flash.dfly2 import HyV4DFly2Target, iter_hy4_dfly2
+
+            prompt_ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
+            best_ar: Optional[float] = None
+            # 1. Warm S=1 AR path explicitly so 1-row Metal PSOs compile and prewarm_costs["ar"] is seeded!
+            try:
+                adapter = HyV4DFly2Target(owner_model)
+                ar_cache = adapter.make_cache()
+                lg0, _ = adapter.prefill(prompt_ids, ar_cache)
+                tok_id = int(mx.argmax(lg0, axis=-1).item())
+                for step_i in range(3):
+                    ts = time.perf_counter()
+                    lg_s, h_s = owner_model.forward_with_hidden(
+                        mx.array([[tok_id]], dtype=mx.int32), ar_cache, tail_only=False
+                    )
+                    nxt = mx.argmax(lg_s[0, -1], axis=-1)
+                    mx.eval(nxt, h_s)
+                    dt_ar = time.perf_counter() - ts
+                    tok_id = int(nxt.item())
+                    if step_i >= 1 and dt_ar > 0.0:
+                        best_ar = dt_ar if best_ar is None else min(best_ar, dt_ar)
+                del ar_cache
+            except Exception:
+                pass
+
+            # 2. Warm DFly2 draft_block + Q4 proposal head + verify widths [2, 5, 7] (2+ rounds each
+            #    so steady-state warm round time replaces the cold PSO compile spike!)
+            costs_widths: dict[int, float] = {}
+            for pw in (2, 5, 7):
+                fb = ARFallback(burst=3, probe_every=32, prewarm_costs={"ar": best_ar} if best_ar else None)
+                for _ in iter_hy4_dfly2(
+                    owner_model, drafter, prompt_ids, max_new=max(10, pw + 4), eos=set(),
+                    fixed_width=pw, ar_fallback=fb,
+                ):
+                    pass
+                for k_w, v_s in fb.width_seconds.items():
+                    if v_s > 0.0 and (best_ar is None or v_s < 4.0 * best_ar):
+                        prev = costs_widths.get(int(k_w))
+                        costs_widths[int(k_w)] = v_s if prev is None else min(prev, v_s)
+            mx.clear_cache()
+            costs = {"ar": best_ar, "widths": costs_widths}
+            dspark_rt["prewarm_costs"] = costs
+            try:
+                object.__setattr__(drafter, "_vmlx_prewarm_costs", costs)
+            except Exception:
+                pass
+            _WARMED_DSPARK_IDS.add(pair_key)
+            logger.info(
+                "DFly2 prewarm (%s): ar=%s ms widths=%s in %.2fs",
+                dspark_rt.get("model_type", "?"),
+                "-" if best_ar is None else f"{best_ar * 1000:.1f}",
+                {k: round(v * 1000.0, 1) for k, v in sorted(costs_widths.items())},
+                time.perf_counter() - t0,
+            )
+            return costs
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("DFly2 prewarm skipped: %s", exc)
+            return None
 
     t0 = time.perf_counter()
     try:

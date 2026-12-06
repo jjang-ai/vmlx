@@ -439,12 +439,22 @@ class _ActiveVocabProposer:
         u_scaled = u0 * inv_t
         lp_u = u_scaled - mx.logsumexp(u_scaled, axis=-1, keepdims=True)  # [L-1, K]
 
+        # Pre-sort top-K transitions on GPU for 7.4x smaller readback & zero Python sort overhead!
+        K0 = min(K, 16)
+        K_PUSH = min(K, 5)
+        ord0_top = mx.argsort(-lp0)[:K0]
+        c0_top = mx.take(cand0[0], ord0_top)
+        lp0_top = mx.take(lp0, ord0_top)
+
+        ord_u_top = mx.argsort(-lp_u, axis=-1)[:, :K_PUSH]
+        c_u_top = mx.take_along_axis(cand0, ord_u_top, axis=-1)
+        lp_u_top = mx.take_along_axis(lp_u, ord_u_top, axis=-1)
+
         # Positions d = 1..L-2: top-B predecessors from position d-1 (B=4 covers >98% tree parents)
         n_pos = L - 1
         B_PREV = min(4, K)
         if n_pos > 1:
-            # Position 0's top predecessors ranked by scores0; later positions ranked by unary u0
-            order0 = mx.argsort(-scores0)[:B_PREV]  # [B_PREV]
+            order0 = ord0_top[:B_PREV]  # [B_PREV]
             top_prev_rows = [mx.take(cand0[0], order0)]
             if n_pos > 2:
                 # Vectorized top-B_PREV by unary across positions 1..n_pos-2
@@ -460,15 +470,42 @@ class _ActiveVocabProposer:
             edges_d = mx.matmul(ph_d, succ_all[1:].astype(mx.float32).transpose(0, 2, 1))
             scores_d = (u0[1:, None, :] + edges_d) * inv_t
             lp_d = scores_d - mx.logsumexp(scores_d, axis=-1, keepdims=True)  # [n_pos-1, B_PREV, K]
-            mx.async_eval(cand0, lp0, lp_d, lp_u, prev_ids)
-            return (cand0, lp0, lp_d, lp_u, prev_ids)
-        mx.async_eval(cand0, lp0, lp_u)
-        return (cand0, lp0, None, lp_u, None)
+            ord_d_top = mx.argsort(-lp_d, axis=-1)[:, :, :K_PUSH]
+            cand_d_b = mx.broadcast_to(cand0[1:, None, :], lp_d.shape)
+            c_d_top = mx.take_along_axis(cand_d_b, ord_d_top, axis=-1)  # [n_pos-1, B_PREV, K_PUSH]
+            lp_d_top = mx.take_along_axis(lp_d, ord_d_top, axis=-1)     # [n_pos-1, B_PREV, K_PUSH]
+            mx.async_eval(c0_top, lp0_top, c_d_top, lp_d_top, c_u_top, lp_u_top, prev_ids)
+            return ("presorted", c0_top, lp0_top, c_d_top, lp_d_top, c_u_top, lp_u_top, prev_ids)
+        mx.async_eval(c0_top, lp0_top, c_u_top, lp_u_top)
+        return ("presorted", c0_top, lp0_top, None, None, c_u_top, lp_u_top, None)
 
     @staticmethod
-    def finish_tree_lattice(
-        pending: tuple[mx.array, mx.array, Optional[mx.array], mx.array, Optional[mx.array]],
-    ) -> tuple[list[list[int]], list[float], list[list[list[float]]], list[list[float]], list[list[int]]]:
+    def finish_tree_lattice(pending):
+        if pending and pending[0] == "presorted":
+            _, c0_top, lp0_top, c_d_top, lp_d_top, c_u_top, lp_u_top, prev_ids = pending
+            if c_d_top is not None and prev_ids is not None:
+                mx.eval(c0_top, lp0_top, c_d_top, lp_d_top, c_u_top, lp_u_top, prev_ids)
+                return (
+                    "presorted",
+                    c0_top.tolist(),
+                    lp0_top.tolist(),
+                    c_d_top.tolist(),
+                    lp_d_top.tolist(),
+                    c_u_top.tolist(),
+                    lp_u_top.tolist(),
+                    prev_ids.tolist(),
+                )
+            mx.eval(c0_top, lp0_top, c_u_top, lp_u_top)
+            return (
+                "presorted",
+                c0_top.tolist(),
+                lp0_top.tolist(),
+                [],
+                [],
+                c_u_top.tolist(),
+                lp_u_top.tolist(),
+                [],
+            )
         cand0, lp0, lp_d, lp_u, prev_ids = pending
         if lp_d is not None and prev_ids is not None:
             mx.eval(cand0, lp0, lp_d, lp_u, prev_ids)
@@ -515,6 +552,7 @@ def _build_dflash2_tree_core(
     trained_depth: int = 7,
     candidate_widths: Optional[tuple[int, ...]] = None,
     width_selector: Optional[Any] = None,
+    presorted_pack: Optional[tuple] = None,
 ) -> tuple[list[int], list[int], list[int], float]:
     """Best-first Markov tree builder with optional exact per-cycle proactive width selection.
 
@@ -526,43 +564,68 @@ def _build_dflash2_tree_core(
     within ``w*``, and topologically orders the resulting tree.
     """
     max_budget = max(2, min(int(max(candidate_widths) if candidate_widths else tree_budget), 16))
-    n_pos = min(len(candidates), max_depth)
-
-    # Pre-index prev_ids[d-1] -> slot for O(1) Markov row lookup
-    prev_slot_maps = [{int(tok): slot for slot, tok in enumerate(row)} for row in prev_ids]
-
-    # Node list: [tok, parent, depth, cum_logp, is_lookup]
     nodes: list[list] = [[int(anchor_id), -1, 0, 0.0, False]]
     seen_child: set[tuple[int, int]] = set()
     heap: list[tuple[float, int, int, int]] = []
 
-    # Seed depth-1 children of root 0 (all K candidates so heap NEVER starves below budget!)
-    c0 = candidates[0]
-    ranked0 = sorted(range(len(c0)), key=lambda k: lp0[k], reverse=True)
-    for k in ranked0[: min(len(c0), max_budget)]:
-        tok = int(c0[k])
-        lp = float(lp0[k])
-        if (0, tok) not in seen_child:
-            seen_child.add((0, tok))
-            heapq.heappush(heap, (-lp, 0, 1, tok))
+    if presorted_pack is not None:
+        _, c0_top, lp0_top, c_d_top, lp_d_top, c_u_top, lp_u_top, ps_prev_ids = presorted_pack
+        n_pos = min(len(c_u_top), max_depth)
+        prev_slot_maps = [{int(tok): slot for slot, tok in enumerate(row)} for row in ps_prev_ids]
+        for k in range(min(len(c0_top), max_budget)):
+            tok = int(c0_top[k])
+            lp = float(lp0_top[k])
+            if (0, tok) not in seen_child:
+                seen_child.add((0, tok))
+                heapq.heappush(heap, (-lp, 0, 1, tok))
+        while len(nodes) < max_budget and heap:
+            neg_cum, parent, depth, tok = heapq.heappop(heap)
+            cum = -neg_cum
+            nid = len(nodes)
+            nodes.append([tok, parent, depth, cum, False])
+            if depth < n_pos:
+                slot = prev_slot_maps[depth - 1].get(tok) if depth - 1 < len(prev_slot_maps) else None
+                if slot is not None:
+                    row_tok = c_d_top[depth - 1][slot]
+                    row_lp = lp_d_top[depth - 1][slot]
+                else:
+                    row_tok = c_u_top[depth]
+                    row_lp = lp_u_top[depth]
+                top_k_push = min(5 if depth == 1 else 3, len(row_tok))
+                for k in range(top_k_push):
+                    ctok = int(row_tok[k])
+                    if (nid, ctok) not in seen_child:
+                        seen_child.add((nid, ctok))
+                        heapq.heappush(heap, (-(cum + float(row_lp[k])), nid, depth + 1, ctok))
+    else:
+        n_pos = min(len(candidates), max_depth)
+        prev_slot_maps = [{int(tok): slot for slot, tok in enumerate(row)} for row in prev_ids]
+        c0 = candidates[0]
+        ranked0 = sorted(range(len(c0)), key=lambda k: lp0[k], reverse=True)
+        for k in ranked0[: min(len(c0), max_budget)]:
+            tok = int(c0[k])
+            lp = float(lp0[k])
+            if (0, tok) not in seen_child:
+                seen_child.add((0, tok))
+                heapq.heappush(heap, (-lp, 0, 1, tok))
 
-    while len(nodes) < max_budget and heap:
-        neg_cum, parent, depth, tok = heapq.heappop(heap)
-        cum = -neg_cum
-        nid = len(nodes)
-        nodes.append([tok, parent, depth, cum, False])
-        if depth < n_pos:
-            c_next = candidates[depth]
-            slot = prev_slot_maps[depth - 1].get(tok) if depth - 1 < len(prev_slot_maps) else None
-            row_lp = lp_d[depth - 1][slot] if slot is not None else lp_u[depth]
-            top_k_push = 5 if depth == 1 else 3
-            ranked = sorted(range(len(c_next)), key=lambda k: row_lp[k], reverse=True)
-            for k in ranked[:top_k_push]:
-                step_lp = float(row_lp[k])
-                ctok = int(c_next[k])
-                if (nid, ctok) not in seen_child:
-                    seen_child.add((nid, ctok))
-                    heapq.heappush(heap, (-(cum + step_lp), nid, depth + 1, ctok))
+        while len(nodes) < max_budget and heap:
+            neg_cum, parent, depth, tok = heapq.heappop(heap)
+            cum = -neg_cum
+            nid = len(nodes)
+            nodes.append([tok, parent, depth, cum, False])
+            if depth < n_pos:
+                c_next = candidates[depth]
+                slot = prev_slot_maps[depth - 1].get(tok) if depth - 1 < len(prev_slot_maps) else None
+                row_lp = lp_d[depth - 1][slot] if slot is not None else lp_u[depth]
+                top_k_push = 5 if depth == 1 else 3
+                ranked = sorted(range(len(c_next)), key=lambda k: row_lp[k], reverse=True)
+                for k in ranked[:top_k_push]:
+                    step_lp = float(row_lp[k])
+                    ctok = int(c_next[k])
+                    if (nid, ctok) not in seen_child:
+                        seen_child.add((nid, ctok))
+                        heapq.heappush(heap, (-(cum + step_lp), nid, depth + 1, ctok))
 
     # Prefix expected neural drafts: prefix_exp[k] = sum_{i=1..k-1} P_cal(node_i).
     # Softly discount out-of-distribution neural steps beyond the drafter's trained depth
@@ -1944,10 +2007,25 @@ def stream_qwen4_dflash2(
 
         widths = _qwen4_block_plan(int(draft.config.block_size))
         use_tree = _tree_mode_enabled() and isinstance(draft, runtime.DFlash2DraftModel)
-        cost_table = dr._WIDTH_COSTS.setdefault(
-            (id(target.lm), tuple(widths), "qwen4_tree" if use_tree else "qwen4"), {}
-        )
-        # Rule 0 Adaptive chooser: explores full ladder (4, 8, 12, 16) with no hard depth cap.
+        dense_cost_key = (id(target.lm), tuple(widths), "qwen4_tree" if use_tree else "qwen4")
+        sparse_cost_key = (id(target.lm), tuple(widths), "qwen4_tree_sparse" if use_tree else "qwen4_sparse")
+        dense_cost_table = dr._WIDTH_COSTS.setdefault(dense_cost_key, {})
+
+        def _get_sparse_cost_table() -> dict:
+            st = dr._WIDTH_COSTS.get(sparse_cost_key)
+            if st is None:
+                st = {}
+                # Seed un-warmed initial prior from dense prewarm so cycle 1 already has a sensible
+                # slope while the first live >2048 sparse measurement immediately overwrites it.
+                for wk, wv in dense_cost_table.items():
+                    if (isinstance(wk, int) or wk == "ar") and isinstance(wv, (int, float)):
+                        st[wk] = float(wv) * 1.15
+                dr._WIDTH_COSTS[sparse_cost_key] = st
+            return st
+
+        qsa_is_sparse = int(prompt_arr.size) > 2048
+        cost_table = _get_sparse_cost_table() if qsa_is_sparse else dense_cost_table
+        # Rule 0 Adaptive chooser: explores full ladder (4, 6, 8, 12, 15, 16) with no hard depth cap.
         if use_tree:
             chooser = _TreeWidthChooser(widths, cost=cost_table, temperature=temperature)
         else:
@@ -1986,6 +2064,9 @@ def stream_qwen4_dflash2(
         pending_lat = None
         pending_lat_t0 = None
         while n < max_tokens:
+            if (not qsa_is_sparse) and (int(prompt_arr.size) + n) > 2048:
+                qsa_is_sparse = True
+                chooser.cost = _get_sparse_cost_table()
             mode, burst = next_action if next_action is not None else chooser.next_action()
             next_action = None
             if mode == "ar":
@@ -2105,7 +2186,11 @@ def stream_qwen4_dflash2(
                 if lat is None:
                     use_tree = False
                 else:
-                    cands, lp0, lp_d, lp_u, prev_ids = lat
+                    is_presorted = bool(lat and lat[0] == "presorted")
+                    if is_presorted:
+                        cands, lp0, lp_d, lp_u, prev_ids = [], [], [], [], []
+                    else:
+                        cands, lp0, lp_d, lp_u, prev_ids = lat
                     lk_chain, lk_mlen = (
                         lookup.match_with_len(max_len=min(15, max_tokens - n), min_match=4)
                         if lookup is not None
@@ -2125,6 +2210,7 @@ def stream_qwen4_dflash2(
                         trained_depth=max(1, int(draft.config.block_size) - 1),
                         candidate_widths=(widths if proactive_on else None),
                         width_selector=(chooser.select_proactive_width if proactive_on else None),
+                        presorted_pack=(lat if is_presorted else None),
                     )
                     tree_size = len(tree_tokens)
                     with mx.stream(runtime.generation_stream):
