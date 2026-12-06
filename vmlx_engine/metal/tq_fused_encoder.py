@@ -22,7 +22,9 @@ from typing import Any
 import mlx.core as mx
 
 _OFF_VALUES = frozenset({"", "0", "false", "off", "no"})
-_CHUNK_ROWS = 65536
+# 64,000 is an exact multiple of 10 so 3-bit chunks pack into an exact integer
+# number of uint32 words per chunk without retaining full uint8 arrays.
+_CHUNK_ROWS = 64000
 
 
 def tq_fused_encoder_enabled() -> bool:
@@ -117,11 +119,11 @@ def _fused_encode_kernel(dim: int, bits: int, emit_residual: bool, pack_direct: 
     if emit_residual:
         res_code = f"""
             float rnorm2 = 0.0f;
-            device float* r_dst = residual_out + (size_t)row * {dim}u + lane * {e}u;
+            device half* r_dst = residual_out + (size_t)row * {dim}u + lane * {e}u;
             #pragma unroll
             for (uint j = 0u; j < {e}u; ++j) {{
                 float r = v[j] - cb[idx[j]];
-                r_dst[j] = r;
+                r_dst[j] = half(r);
                 rnorm2 = fma(r, r, rnorm2);
             }}
             float rnorm = metal::sqrt(simd_sum(rnorm2));
@@ -243,8 +245,98 @@ def _pack_signs_fast(projected: mx.array) -> mx.array:
     )[0]
 
 
+@lru_cache(maxsize=2)
+def _pack_3bit_kernel():
+    source = r"""
+        const uint word_idx = thread_position_in_grid.x;
+        const uint total_words = params[0];
+        const uint total_elems = params[1];
+        if (word_idx >= total_words) return;
+        const size_t base = (size_t)word_idx * 10u;
+        uint w = 0u;
+        #pragma unroll
+        for (uint j = 0u; j < 10u; ++j) {
+            const size_t idx = base + (size_t)j;
+            if (idx < (size_t)total_elems) {
+                w |= (uint(src[idx] & 7u) << (j * 3u));
+            }
+        }
+        out[word_idx] = w;
+    """
+    return mx.fast.metal_kernel(
+        name="vmlx_tq_pack_3bit_v1",
+        input_names=["src", "params"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=2)
+def _concat_3bit_kernel():
+    source = r"""
+        const uint word_idx = thread_position_in_grid.x;
+        const uint total_words = params[0];
+        const uint total_elems = params[1];
+        const uint t1 = params[2];
+        const uint t2 = params[3];
+        const uint dim = params[4];
+        if (word_idx >= total_words) return;
+
+        const size_t t_out = (size_t)(t1 + t2);
+        const size_t row_stride_out = t_out * (size_t)dim;
+        const size_t row_stride_a = (size_t)t1 * (size_t)dim;
+        const size_t row_stride_b = (size_t)t2 * (size_t)dim;
+        const size_t base = (size_t)word_idx * 10u;
+        uint w = 0u;
+        #pragma unroll
+        for (uint j = 0u; j < 10u; ++j) {
+            const size_t g = base + (size_t)j;
+            if (g < (size_t)total_elems) {
+                const size_t bh = g / row_stride_out;
+                const size_t rem = g - bh * row_stride_out;
+                const size_t t = rem / (size_t)dim;
+                const size_t d = rem - t * (size_t)dim;
+                uint val;
+                if (t < (size_t)t1) {
+                    const size_t sg = bh * row_stride_a + t * (size_t)dim + d;
+                    val = (a_packed[sg / 10u] >> uint((sg % 10u) * 3u)) & 7u;
+                } else {
+                    const size_t sg = bh * row_stride_b + (t - (size_t)t1) * (size_t)dim + d;
+                    val = (b_packed[sg / 10u] >> uint((sg % 10u) * 3u)) & 7u;
+                }
+                w |= (val << (j * 3u));
+            }
+        }
+        out[word_idx] = w;
+    """
+    return mx.fast.metal_kernel(
+        name="vmlx_tq_concat_3bit_v1",
+        input_names=["a_packed", "b_packed", "params"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 def _pack_u8_bits_vectorized(indices_u8: mx.array, bits: int) -> mx.array:
-    """Vectorized fallback bitpacker for non-power-of-2 bit widths (e.g. bits == 3)."""
+    """Pack uint8 codes into uint32 (1-dispatch Metal 3 for bits==3, vectorized fallback otherwise)."""
+    if bits == 3 and mx.default_device() == mx.gpu and mx.metal.is_available():
+        flat_u8 = mx.contiguous(indices_u8.reshape(-1).astype(mx.uint8))
+        n = int(flat_u8.size)
+        n_words = (n + 9) // 10
+        if n_words == 0:
+            return mx.zeros((0,), dtype=mx.uint32)
+        tg = min(256, max(32, ((n_words + 31) // 32) * 32))
+        return _pack_3bit_kernel()(
+            inputs=[flat_u8, mx.array([n_words, n], dtype=mx.uint32)],
+            grid=(n_words, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[(n_words,)],
+            output_dtypes=[mx.uint32],
+        )[0]
     vals_per_u32 = 32 // bits
     flat = indices_u8.reshape(-1).astype(mx.uint32)
     n = int(flat.shape[0])
@@ -254,6 +346,159 @@ def _pack_u8_bits_vectorized(indices_u8: mx.array, bits: int) -> mx.array:
     flat = flat.reshape(-1, vals_per_u32)
     shifts = mx.arange(vals_per_u32, dtype=mx.uint32) * bits
     return mx.sum(flat << shifts[None, :], axis=-1).astype(mx.uint32)
+
+
+def _concat_packed_indices_seq(
+    a_packed: mx.array,
+    shape_a: tuple[int, ...],
+    b_packed: mx.array,
+    shape_b: tuple[int, ...],
+    bits: int,
+) -> mx.array:
+    """Concatenate two packed index streams along sequence axis (axis=2) with zero float decode."""
+    if len(shape_a) != 4 or len(shape_b) != 4:
+        raise ValueError(f"Expected 4D TQ shapes, got {shape_a} and {shape_b}")
+    B, H, t1, dim = (int(x) for x in shape_a)
+    B2, H2, t2, dim2 = (int(x) for x in shape_b)
+    if (B, H, dim) != (B2, H2, dim2):
+        raise ValueError(f"Incompatible TQ concat shapes {shape_a} vs {shape_b}")
+    if t1 == 0:
+        return b_packed
+    if t2 == 0:
+        return a_packed
+    if bits in (1, 2, 4):
+        vals_per_u32 = 32 // bits
+        if dim % vals_per_u32 == 0:
+            wpr = dim // vals_per_u32
+            a_4d = a_packed.reshape(B, H, t1, wpr)
+            b_4d = b_packed.reshape(B, H, t2, wpr)
+            return mx.concatenate([a_4d, b_4d], axis=2).reshape(-1)
+    if bits == 3 and mx.default_device() == mx.gpu and mx.metal.is_available():
+        total_elems = B * H * (t1 + t2) * dim
+        total_words = (total_elems + 9) // 10
+        tg = min(256, max(32, ((total_words + 31) // 32) * 32))
+        return _concat_3bit_kernel()(
+            inputs=[
+                mx.contiguous(a_packed),
+                mx.contiguous(b_packed),
+                mx.array([total_words, total_elems, t1, t2, dim], dtype=mx.uint32),
+            ],
+            grid=(total_words, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[(total_words,)],
+            output_dtypes=[mx.uint32],
+        )[0]
+    from jang_tools.turboquant.pipeline import unpack_bits
+
+    ua = unpack_bits(a_packed, bits, B * H * t1 * dim).reshape(B, H, t1, dim)
+    ub = unpack_bits(b_packed, bits, B * H * t2 * dim).reshape(B, H, t2, dim)
+    return _pack_u8_bits_vectorized(mx.concatenate([ua, ub], axis=2), bits)
+
+
+def concat_encoded_keys(a: Any, b: Any) -> Any:
+    """Concatenate two ``EncodedKeys`` along axis=2 (sequence) with zero FP16 decode."""
+    from jang_tools.turboquant.pipeline import EncodedKeys
+
+    if a is None:
+        return b
+    if b is None:
+        return a
+    B, H, t1, dim = (int(x) for x in a.shape)
+    B2, H2, t2, dim2 = (int(x) for x in b.shape)
+    if (B, H, dim) != (B2, H2, dim2) or int(a.index_bits) != int(b.index_bits):
+        raise ValueError(
+            f"Cannot concat incompatible EncodedKeys: {a.shape}/{a.index_bits} vs {b.shape}/{b.index_bits}"
+        )
+    if t1 == 0:
+        return b
+    if t2 == 0:
+        return a
+    idx_packed = _concat_packed_indices_seq(
+        a.indices_packed, a.shape, b.indices_packed, b.shape, int(a.index_bits)
+    )
+    if dim % 32 == 0:
+        qw = dim // 32
+        qjl_packed = mx.concatenate(
+            [a.qjl_packed.reshape(B, H, t1, qw), b.qjl_packed.reshape(B, H, t2, qw)],
+            axis=2,
+        ).reshape(-1)
+    else:
+        from jang_tools.turboquant.pipeline import unpack_signs
+
+        qa = unpack_signs(a.qjl_packed, B * H * t1 * dim).reshape(B, H, t1, dim)
+        qb = unpack_signs(b.qjl_packed, B * H * t2 * dim).reshape(B, H, t2, dim)
+        qjl_packed = _pack_signs_fast(mx.concatenate([qa, qb], axis=2))
+    return EncodedKeys(
+        indices_packed=idx_packed,
+        qjl_packed=qjl_packed,
+        residual_norms=mx.concatenate([a.residual_norms, b.residual_norms], axis=2),
+        vector_norms=mx.concatenate([a.vector_norms, b.vector_norms], axis=2),
+        shape=(B, H, t1 + t2, dim),
+        index_bits=int(a.index_bits),
+    )
+
+
+def concat_encoded_values(a: Any, b: Any) -> Any:
+    """Concatenate two ``EncodedValues`` along axis=2 (sequence) with zero FP16 decode."""
+    from jang_tools.turboquant.pipeline import EncodedValues
+
+    if a is None:
+        return b
+    if b is None:
+        return a
+    B, H, t1, dim = (int(x) for x in a.shape)
+    B2, H2, t2, dim2 = (int(x) for x in b.shape)
+    if (B, H, dim) != (B2, H2, dim2) or int(a.index_bits) != int(b.index_bits):
+        raise ValueError(
+            f"Cannot concat incompatible EncodedValues: {a.shape}/{a.index_bits} vs {b.shape}/{b.index_bits}"
+        )
+    if t1 == 0:
+        return b
+    if t2 == 0:
+        return a
+    idx_packed = _concat_packed_indices_seq(
+        a.indices_packed, a.shape, b.indices_packed, b.shape, int(a.index_bits)
+    )
+    return EncodedValues(
+        indices_packed=idx_packed,
+        vector_norms=mx.concatenate([a.vector_norms, b.vector_norms], axis=2),
+        shape=(B, H, t1 + t2, dim),
+        index_bits=int(a.index_bits),
+    )
+
+
+def _cached_enc_arrays(enc: Any, *, for_keys: bool):
+    signs = getattr(enc, "_vmlx_signs_f32", None)
+    if signs is None:
+        signs = mx.contiguous(enc.rotation_signs.astype(mx.float32))
+        try:
+            enc._vmlx_signs_f32 = signs
+        except Exception:
+            pass
+    if for_keys:
+        cb = getattr(enc, "_vmlx_key_cb_f32", None)
+        if cb is None:
+            cb = mx.contiguous(enc.key_codebook.astype(mx.float32))
+            try:
+                enc._vmlx_key_cb_f32 = cb
+            except Exception:
+                pass
+        qjl_s_t = getattr(enc, "_vmlx_qjl_s_t_f16", None)
+        if qjl_s_t is None:
+            qjl_s_t = mx.contiguous(enc.qjl_S.T.astype(mx.float16))
+            try:
+                enc._vmlx_qjl_s_t_f16 = qjl_s_t
+            except Exception:
+                pass
+        return signs, cb, qjl_s_t
+    cb = getattr(enc, "_vmlx_val_cb_f32", None)
+    if cb is None:
+        cb = mx.contiguous(enc.value_codebook.astype(mx.float32))
+        try:
+            enc._vmlx_val_cb_f32 = cb
+        except Exception:
+            pass
+    return signs, cb, None
 
 
 def _can_use_fused(arr: mx.array, bits: int) -> bool:
@@ -282,31 +527,44 @@ def encode_values_fused(values: mx.array, enc: Any):
     if n_rows == 0:
         return _stock_encode_values(values, enc)
 
-    signs = enc.rotation_signs.astype(mx.float32)
-    codebook = enc.value_codebook.astype(mx.float32)
+    signs, codebook, _ = _cached_enc_arrays(enc, for_keys=False)
     pack_direct = bits in (1, 2, 4)
     kern = _fused_encode_kernel(dim, bits, False, pack_direct)
-    tg = 128 if n_rows >= 4 else max(32, n_rows * 32)
-    if pack_direct:
-        words_per_row = dim // (32 // bits)
-        packed, vnorms = kern(
-            inputs=[flat, signs, codebook],
-            template=[("T", flat.dtype)],
-            grid=(n_rows * 32, 1, 1),
+    words_per_row = dim // (32 // bits) if pack_direct else 0
+
+    def _run_v_chunk(chunk_x: mx.array):
+        m = int(chunk_x.shape[0])
+        tg = 128 if m >= 4 else max(32, m * 32)
+        if pack_direct:
+            return kern(
+                inputs=[chunk_x, signs, codebook],
+                template=[("T", chunk_x.dtype)],
+                grid=(m * 32, 1, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(m * words_per_row,), (m,)],
+                output_dtypes=[mx.uint32, mx.float16],
+            )
+        raw_u8, vn = kern(
+            inputs=[chunk_x, signs, codebook],
+            template=[("T", chunk_x.dtype)],
+            grid=(m * 32, 1, 1),
             threadgroup=(tg, 1, 1),
-            output_shapes=[(n_rows * words_per_row,), (n_rows,)],
-            output_dtypes=[mx.uint32, mx.float16],
-        )
-    else:
-        raw_u8, vnorms = kern(
-            inputs=[flat, signs, codebook],
-            template=[("T", flat.dtype)],
-            grid=(n_rows * 32, 1, 1),
-            threadgroup=(tg, 1, 1),
-            output_shapes=[(n_rows, dim), (n_rows,)],
+            output_shapes=[(m, dim), (m,)],
             output_dtypes=[mx.uint8, mx.float16],
         )
-        packed = _pack_u8_bits_vectorized(raw_u8, bits)
+        return _pack_u8_bits_vectorized(raw_u8, bits), vn
+
+    if n_rows <= _CHUNK_ROWS:
+        packed, vnorms = _run_v_chunk(flat)
+    else:
+        p_parts, vn_parts = [], []
+        for r0 in range(0, n_rows, _CHUNK_ROWS):
+            p_c, vn_c = _run_v_chunk(flat[r0 : min(n_rows, r0 + _CHUNK_ROWS)])
+            mx.eval(p_c, vn_c)
+            p_parts.append(p_c)
+            vn_parts.append(vn_c)
+        packed = mx.concatenate(p_parts, axis=0)
+        vnorms = mx.concatenate(vn_parts, axis=0)
 
     return EncodedValues(
         indices_packed=packed,
@@ -331,9 +589,7 @@ def encode_keys_fused(keys: mx.array, enc: Any):
     if n_rows == 0:
         return _stock_encode_keys(keys, enc)
 
-    signs = enc.rotation_signs.astype(mx.float32)
-    codebook = enc.key_codebook.astype(mx.float32)
-    qjl_s_t = mx.contiguous(enc.qjl_S.T.astype(mx.float32))
+    signs, codebook, qjl_s_t = _cached_enc_arrays(enc, for_keys=True)
     pack_direct = bits in (1, 2, 4)
     kern = _fused_encode_kernel(dim, bits, True, pack_direct)
     words_per_row = dim // (32 // bits) if pack_direct else 0
@@ -348,24 +604,24 @@ def encode_keys_fused(keys: mx.array, enc: Any):
                 grid=(m * 32, 1, 1),
                 threadgroup=(tg, 1, 1),
                 output_shapes=[(m * words_per_row,), (m,), (m,), (m, dim)],
-                output_dtypes=[mx.uint32, mx.float16, mx.float16, mx.float32],
+                output_dtypes=[mx.uint32, mx.float16, mx.float16, mx.float16],
             )
         else:
-            p_out, vn, rn, res = kern(
+            raw_u8, vn, rn, res = kern(
                 inputs=[chunk_x, signs, codebook],
                 template=[("T", chunk_x.dtype)],
                 grid=(m * 32, 1, 1),
                 threadgroup=(tg, 1, 1),
                 output_shapes=[(m, dim), (m,), (m,), (m, dim)],
-                output_dtypes=[mx.uint8, mx.float16, mx.float16, mx.float32],
+                output_dtypes=[mx.uint8, mx.float16, mx.float16, mx.float16],
             )
+            p_out = _pack_u8_bits_vectorized(raw_u8, bits)
         proj = res @ qjl_s_t
         qjl_p = _pack_signs_fast(proj)
         return p_out, qjl_p, vn, rn
 
     if n_rows <= _CHUNK_ROWS:
-        p_out, qjl_p, vn, rn = _run_chunk(flat)
-        packed = p_out if pack_direct else _pack_u8_bits_vectorized(p_out, bits)
+        packed, qjl_p, vn, rn = _run_chunk(flat)
     else:
         p_parts, q_parts, vn_parts, rn_parts = [], [], [], []
         for r0 in range(0, n_rows, _CHUNK_ROWS):
@@ -375,8 +631,7 @@ def encode_keys_fused(keys: mx.array, enc: Any):
             q_parts.append(q_c)
             vn_parts.append(vn_c)
             rn_parts.append(rn_c)
-        raw_p = mx.concatenate(p_parts, axis=0)
-        packed = raw_p if pack_direct else _pack_u8_bits_vectorized(raw_p, bits)
+        packed = mx.concatenate(p_parts, axis=0)
         qjl_p = mx.concatenate(q_parts, axis=0)
         vn = mx.concatenate(vn_parts, axis=0)
         rn = mx.concatenate(rn_parts, axis=0)
@@ -392,6 +647,8 @@ def encode_keys_fused(keys: mx.array, enc: Any):
 
 
 __all__ = [
+    "concat_encoded_keys",
+    "concat_encoded_values",
     "encode_keys_fused",
     "encode_values_fused",
     "tq_fused_encoder_enabled",

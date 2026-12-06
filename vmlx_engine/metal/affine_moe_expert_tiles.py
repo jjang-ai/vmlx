@@ -667,7 +667,9 @@ def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, n
         return False
     if int(proj.weight.shape[2]) != (input_dims * bits) // 32:
         return False
-    if proj.biases is None or proj.scales.dtype != dtype or proj.biases.dtype != dtype:
+    if proj.biases is None or proj.scales.dtype != proj.biases.dtype:
+        return False
+    if proj.scales.dtype != dtype and not (dtype == mx.bfloat16 and proj.scales.dtype == mx.float16):
         return False
     if proj.scales.shape != (num_experts, output_dims, input_dims // gs) or proj.biases.shape != proj.scales.shape:
         return False
@@ -784,11 +786,18 @@ def affine_switchglu_prefill(
             False, tname, 0,
         )
 
+    g_s = gate.scales.astype(x.dtype) if gate.scales.dtype != x.dtype else gate.scales
+    g_b = gate.biases.astype(x.dtype) if gate.biases.dtype != x.dtype else gate.biases
+    u_s = up.scales.astype(x.dtype) if up.scales.dtype != x.dtype else up.scales
+    u_b = up.biases.astype(x.dtype) if up.biases.dtype != x.dtype else up.biases
+    d_s = down.scales.astype(x.dtype) if down.scales.dtype != x.dtype else down.scales
+    d_b = down.biases.astype(x.dtype) if down.biases.dtype != x.dtype else down.biases
+
     activated = gu_kern(
         inputs=[
             xs,
-            gate.weight, gate.scales, gate.biases,
-            up.weight, up.scales, up.biases,
+            gate.weight, g_s, g_b,
+            up.weight, u_s, u_b,
             starts, tiles, meta_gu, lim_arr,
         ],
         grid=(n_row_tiles * tg_gu, (inter + bn_gu - 1) // bn_gu, 1),
@@ -800,8 +809,8 @@ def affine_switchglu_prefill(
     down_out = dn_kern(
         inputs=[
             activated,
-            down.weight, down.scales, down.biases,
-            down.weight, down.scales, down.biases,
+            down.weight, d_s, d_b,
+            down.weight, d_s, d_b,
             starts, tiles, meta_dn, lim_arr,
         ],
         grid=(n_row_tiles * tg_dn, (hidden + bn_dn - 1) // bn_dn, 1),

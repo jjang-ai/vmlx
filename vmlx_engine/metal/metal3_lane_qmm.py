@@ -278,10 +278,21 @@ def _gate_up_swiglu_kernel(bits: int, group_size: int, bm: int, n: int, k: int, 
     for (int r = 0; r < MR; ++r) for (int c = 0; c < 2; ++c) C[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0; k0 < {k}u; k0 += 32u) {{
-      for (uint idx = tid; idx < {bm}u * 32u; idx += 128u) {{
-        const uint m = idx >> 5u;
-        const uint kk = idx & 31u;
-        A_sh[m * LD + kk] = (int(m) < M) ? half(X[(size_t)m * {k}u + k0 + kk]) : half(0.0h);
+      for (uint idx4 = tid; idx4 < ({bm}u * 32u) / 4u; idx4 += 128u) {{
+        const uint m = idx4 >> 3u;
+        const uint kk = (idx4 & 7u) * 4u;
+        if (int(m) < M) {{
+          const bfloat4 v = *reinterpret_cast<const device bfloat4*>(X + (size_t)m * {k}u + k0 + kk);
+          A_sh[m * LD + kk + 0] = half(v.x);
+          A_sh[m * LD + kk + 1] = half(v.y);
+          A_sh[m * LD + kk + 2] = half(v.z);
+          A_sh[m * LD + kk + 3] = half(v.w);
+        }} else {{
+          A_sh[m * LD + kk + 0] = half(0.0h);
+          A_sh[m * LD + kk + 1] = half(0.0h);
+          A_sh[m * LD + kk + 2] = half(0.0h);
+          A_sh[m * LD + kk + 3] = half(0.0h);
+        }}
       }}
       if (col_ok) {{
         const uint g = k0 / {group_size}u;
@@ -381,10 +392,21 @@ def _dual_kernel(bits: int, group_size: int, bm: int, n0: int, n1: int, k: int, 
 
     for (uint ch = c_begin; ch < c_end; ++ch) {{
       const uint k0 = ch * 32u;
-      for (uint idx = sub_tid; idx < {bm}u * 32u; idx += 64u) {{
-        const uint m = idx >> 5u;
-        const uint kk = idx & 31u;
-        A_sh[ks][m * LD + kk] = (int(m) < M) ? half(X[(size_t)m * {k}u + k0 + kk]) : half(0.0h);
+      for (uint idx4 = sub_tid; idx4 < ({bm}u * 32u) / 4u; idx4 += 64u) {{
+        const uint m = idx4 >> 3u;
+        const uint kk = (idx4 & 7u) * 4u;
+        if (int(m) < M) {{
+          const bfloat4 v = *reinterpret_cast<const device bfloat4*>(X + (size_t)m * {k}u + k0 + kk);
+          A_sh[ks][m * LD + kk + 0] = half(v.x);
+          A_sh[ks][m * LD + kk + 1] = half(v.y);
+          A_sh[ks][m * LD + kk + 2] = half(v.z);
+          A_sh[ks][m * LD + kk + 3] = half(v.w);
+        }} else {{
+          A_sh[ks][m * LD + kk + 0] = half(0.0h);
+          A_sh[ks][m * LD + kk + 1] = half(0.0h);
+          A_sh[ks][m * LD + kk + 2] = half(0.0h);
+          A_sh[ks][m * LD + kk + 3] = half(0.0h);
+        }}
       }}
       if (col_ok) {{
         const uint g = k0 / {group_size}u;
@@ -512,7 +534,12 @@ def matmul(
 
 
 def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module) -> Optional[mx.array]:
-    """Metal 3 fused Gate+Up+SiLU for ``2 <= M <= 16`` BF16 rows on M1-M4."""
+    """Metal 3 fused Gate+Up+SiLU for ``2 <= M <= 16`` rows on M1-M4."""
+    from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_gate_up_swiglu
+
+    fast_q8 = q8_multirow_gate_up_swiglu(x, gate, up)
+    if fast_q8 is not None:
+        return fast_q8
     if not metal3_lane_qmm_enabled() or not _gpu_ready() or x.dtype != mx.bfloat16:
         return None
     if not (supports(gate) and supports(up)):
@@ -532,6 +559,16 @@ def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module) -> Optiona
     m = int(x2.shape[0])
     if not (2 <= m <= 16):
         return None
+    if m >= 5 and gate["scales"].dtype == mx.float16:
+        g_out = lazy_matched_quantized_matmul(
+            x, gate["weight"], gate["scales"], gate["biases"],
+            group_size=int(gate.group_size), bits=int(gate.bits), mode=str(gate.mode),
+        )
+        u_out = lazy_matched_quantized_matmul(
+            x, up["weight"], up["scales"], up["biases"],
+            group_size=int(up.group_size), bits=int(up.bits), mode=str(up.mode),
+        )
+        return nn.silu(g_out) * u_out
     bm = 8 if m <= 8 else 16
     kern = _gate_up_swiglu_kernel(
         int(gate.bits), int(gate.group_size), bm, n, k, gate["scales"].dtype == mx.float16
@@ -557,7 +594,12 @@ def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module) -> Optiona
 
 
 def fused_dual(x: mx.array, first: nn.Module, second: nn.Module) -> Optional[tuple[mx.array, mx.array]]:
-    """Metal 3 fused dual projection ``(first(x), second(x))`` in 1 launch for ``2 <= M <= 16`` BF16 rows."""
+    """Metal 3 fused dual projection ``(first(x), second(x))`` in 1 launch for ``2 <= M <= 16`` rows."""
+    from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_dual
+
+    fast_q8 = q8_multirow_dual(x, first, second)
+    if fast_q8 is not None:
+        return fast_q8
     if not metal3_lane_qmm_enabled() or not _gpu_ready() or x.dtype != mx.bfloat16:
         return None
     if not (supports(first) and supports(second)):
@@ -578,6 +620,16 @@ def fused_dual(x: mx.array, first: nn.Module, second: nn.Module) -> Optional[tup
     m = int(x2.shape[0])
     if not (2 <= m <= 16):
         return None
+    if m >= 5 and first["scales"].dtype == mx.float16:
+        y0 = lazy_matched_quantized_matmul(
+            x, first["weight"], first["scales"], first["biases"],
+            group_size=int(first.group_size), bits=int(first.bits), mode=str(first.mode),
+        )
+        y1 = lazy_matched_quantized_matmul(
+            x, second["weight"], second["scales"], second["biases"],
+            group_size=int(second.group_size), bits=int(second.bits), mode=str(second.mode),
+        )
+        return y0, y1
     bm = 8 if m <= 8 else 16
     sk = _split_k(n0 + n1, k)
     kern = _dual_kernel(
@@ -605,12 +657,27 @@ def fused_dual(x: mx.array, first: nn.Module, second: nn.Module) -> Optional[tup
 
 
 class Metal3QuantizedLinear(nn.QuantizedLinear):
-    """Zero-copy ``QuantizedLinear`` subclass routing ``2..16`` BF16 rows to ``Metal3LaneQMM``."""
+    """Zero-copy ``QuantizedLinear`` subclass routing small rows to Q8 GEMV, native qmm_t, or Metal3LaneQMM."""
 
     def __call__(self, x: mx.array) -> mx.array:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
+        if self.bits == 8 and mx.default_device() == mx.gpu:
+            fast_q8 = q8_multirow_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+            if fast_q8 is not None:
+                return fast_q8 + self["bias"] if "bias" in self else fast_q8
+        if rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16:
+            y = lazy_matched_quantized_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=self.bits, mode=self.mode,
+            )
+            return y + self["bias"] if "bias" in self else y
         if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
             fast = matmul(
                 x,
@@ -622,12 +689,11 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
             )
             if fast is not None:
                 return fast + self["bias"] if "bias" in self else fast
-        y = mx.quantized_matmul(
+        y = lazy_matched_quantized_matmul(
             x,
             self["weight"],
-            scales=self["scales"],
-            biases=self["biases"],
-            transpose=True,
+            self["scales"],
+            self["biases"],
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
@@ -635,6 +701,8 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
         return y + self["bias"] if "bias" in self else y
 
     def call_row_slice(self, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
         slice_n = hi - lo
         if slice_n <= 0 or lo < 0 or hi > int(self["weight"].shape[0]) or lo % 32 != 0 or hi % 32 != 0:
             return None
@@ -643,11 +711,21 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
             rows *= int(d)
         w_s, s_s, b_s = self["weight"][lo:hi], self["scales"][lo:hi], self["biases"][lo:hi]
         y = None
-        if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
+        if self.bits == 8 and mx.default_device() == mx.gpu:
+            y = q8_multirow_matmul(
+                x, w_s, s_s, b_s,
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+        if y is None and rows >= 4 and x.dtype == mx.bfloat16 and s_s.dtype == mx.float16:
+            y = lazy_matched_quantized_matmul(
+                x, w_s, s_s, b_s,
+                group_size=self.group_size, bits=self.bits, mode=self.mode,
+            )
+        if y is None and 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
             y = matmul(x, w_s, s_s, b_s, bits=self.bits, group_size=self.group_size)
         if y is None:
-            y = mx.quantized_matmul(
-                x, w_s, scales=s_s, biases=b_s, transpose=True,
+            y = lazy_matched_quantized_matmul(
+                x, w_s, s_s, b_s,
                 group_size=self.group_size, bits=self.bits, mode=self.mode,
             )
         if "bias" in self:
@@ -656,12 +734,26 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
 
 
 class Metal3QuantizedProjectionGroup(QuantizedProjectionGroup):
-    """Zero-copy ``QuantizedProjectionGroup`` routing ``2..16`` BF16 rows to ``Metal3LaneQMM``."""
+    """Zero-copy ``QuantizedProjectionGroup`` routing small rows to Q8 GEMV, native qmm_t, or Metal3LaneQMM."""
 
     def raw(self, x: mx.array) -> mx.array:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
+        if self.bits == 8 and mx.default_device() == mx.gpu:
+            fast_q8 = q8_multirow_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+            if fast_q8 is not None:
+                return fast_q8
+        if rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16:
+            return lazy_matched_quantized_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=self.bits, mode=self.mode,
+            )
         if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
             fast = matmul(
                 x,
@@ -673,12 +765,11 @@ class Metal3QuantizedProjectionGroup(QuantizedProjectionGroup):
             )
             if fast is not None:
                 return fast
-        return mx.quantized_matmul(
+        return lazy_matched_quantized_matmul(
             x,
             self["weight"],
-            scales=self["scales"],
-            biases=self["biases"],
-            transpose=True,
+            self["scales"],
+            self["biases"],
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,

@@ -42,6 +42,8 @@ from vmlx_engine.metal.qwen4_hc_mix_fused import (
     hc_mix_fused_quantized,
 )
 from vmlx_engine.metal.qwen4_moe_epilogue import (
+    fused_direct_slots_presig_shared_add,
+    fused_direct_slots_shared_gate_add,
     fused_moe_epilogue_requested,
     moe_router_topk,
     shared_gate_add_fused,
@@ -88,6 +90,7 @@ from vmlx_engine.native_mtp_prompt_priming import (
     capture_requested,
 )
 from vmlx_engine.metal.qwen4_affine_moe_decode import qwen4_affine_switchglu
+from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
 from vmlx_engine.metal.gated_rmsnorm_decode import (
     fused_gated_rmsnorm_requested,
     sigmoid_gated_rmsnorm_small_rows,
@@ -2121,6 +2124,7 @@ class QSAIndexer(nn.Module):
         offset: Optional[int] = None,
         position_ids: Optional[mx.array] = None,
         return_blocks: bool = False,
+        kv_cache_only: bool = False,
     ) -> Optional[mx.array | tuple[mx.array, mx.array]]:
         """Return selected blocks, an additive [B, 1, S, T] mask, or None.
 
@@ -2141,12 +2145,13 @@ class QSAIndexer(nn.Module):
             and not return_blocks
             and isinstance(batch_cache, _BatchSparseIndexerKVCache)
         )
-        # Pillar 3 short-prompt key-only row slice (-80% QSA indexer compute & DRAM):
+        # Short-prompt / kv-cache-only key-only row slice (-80% QSA indexer compute & DRAM):
         # index_qk_proj is [n_heads*D + D, H] = [640, 2048]. When total tokens <=
-        # indexer_budget (2048), Q heads are provably unused; project ONLY the
-        # trailing key rows [q_dim:] while persisting exact raw_k into QSACache.
+        # indexer_budget (2048) OR kv_cache_only is True (MTP prompt priming),
+        # Q heads are provably unused; project ONLY the trailing key rows [q_dim:]
+        # while persisting exact raw_k into QSACache.
         q_dim = self.n_heads * self.head_dim
-        short_key_only = (
+        short_key_only = kv_cache_only or (
             not is_padded_batch
             and ((offset + S) // self.compress_ratio) <= self.block_topk
             and os.environ.get("VMLX_QSA_SHORT_KEY_ONLY", "1").strip().lower()
@@ -2191,6 +2196,9 @@ class QSAIndexer(nn.Module):
             all_payload = cache.update_index(payload[:, None, :, :])[:, 0, :, :]
         else:
             all_payload = payload
+
+        if kv_cache_only:
+            return None
 
         # Short-prompt zero-overhead fast path: when total complete blocks <=
         # block_topk, every token is visible so Q norm / RoPE / scoring are
@@ -2266,13 +2274,30 @@ class QSAIndexer(nn.Module):
         pooled = self._pooled_block_keys(cache, all_keys, all_positions, num_blocks, B)
 
         # scores: relu(q·k) summed over heads / sqrt(D) → [B, S, NB]
-        scores = sparse_index_scores_decode(
-            q.astype(mx.float32),
-            pooled.astype(mx.float32),
-            family="qwen4_exp",
-            scale=self.head_dim**-0.5,
-            enabled=self._fused_score_decode,
-        )
+        scores = None
+        if (
+            B == 1
+            and S > 32
+            and q.dtype in (mx.float16, mx.bfloat16)
+            and pooled.dtype in (mx.float16, mx.bfloat16, mx.float32)
+        ):
+            from vmlx_engine.metal.dsa_index_scores_mpp import qsa_index_scores_fused
+
+            pooled_q = pooled if pooled.dtype == q.dtype else pooled.astype(q.dtype)
+            scores = qsa_index_scores_fused(
+                q,
+                pooled_q,
+                scale=self.head_dim**-0.5,
+                enabled=True,
+            )
+        if scores is None:
+            scores = sparse_index_scores_decode(
+                q.astype(mx.float32),
+                pooled.astype(mx.float32),
+                family="qwen4_exp",
+                scale=self.head_dim**-0.5,
+                enabled=self._fused_score_decode,
+            )
         if scores is None:
             scores = mx.einsum(
                 "bshd,bnd->bshn",
@@ -2534,6 +2559,11 @@ class QSAAttention(nn.Module):
             return self.qkv_group(x)
         return self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
+    def _project_kv_only(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        if self.qkv_group is not None:
+            return self.qkv_group.project_tail_pair(x)
+        return self.k_proj(x), self.v_proj(x)
+
     def __call__(
         self,
         x: mx.array,
@@ -2541,9 +2571,33 @@ class QSAAttention(nn.Module):
         cache: Optional[QSACache] = None,
         position_ids: Optional[mx.array] = None,
         tree_mask: Optional[mx.array] = None,
-    ) -> mx.array:
+        kv_cache_only: bool = False,
+    ) -> Optional[mx.array]:
         B, S, _ = x.shape
         offset = cache.offset if cache is not None else 0
+
+        if kv_cache_only and cache is not None:
+            key_states, value_states = self._project_kv_only(x)
+            keys = key_states.reshape(B, S, self.num_kv_heads, self.head_dim)
+            values = value_states.reshape(B, S, self.num_kv_heads, self.head_dim)
+            keys = self.k_norm(keys).transpose(0, 2, 1, 3)
+            values = values.transpose(0, 2, 1, 3)
+            if position_ids is None:
+                position_ids = mx.arange(offset, offset + S)[None, :]
+            if _qsa_exact_rope_attn_enabled():
+                cos, sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, values.dtype)
+            else:
+                cos, sin = self.rotary_emb(values, position_ids)
+            _, keys = apply_multimodal_rotary_pos_emb(keys, keys, cos, sin)
+            cache.update_and_fetch(keys, values)
+            self.indexer(
+                x,
+                cache,
+                offset=offset,
+                position_ids=position_ids,
+                kv_cache_only=True,
+            )
+            return None
 
         qg, key_states, value_states = self._project_qkv(x)
         qg = qg.reshape(B, S, self.num_heads, 2 * self.head_dim)
@@ -2592,9 +2646,9 @@ class QSAAttention(nn.Module):
             # The helper owns the measured upper row bound. Keep media bulk
             # chunks eligible for its checks instead of duplicating a stale
             # smaller limit here; decode and verification remain excluded.
-            and S >= 256 and B == 1 and not self.training
+            and S >= 33 and B == 1 and not self.training
             and self.indexer.compress_ratio == 4 and self.indexer.block_topk == 512
-            and 2052 <= T <= 131072
+            and 2052 <= T <= 1048576
         ):
             from vmlx_engine.metal import qwen4_sparse_fused_prefill
             block_shape = mx.zeros((S, 512), dtype=mx.int32)
@@ -2624,11 +2678,21 @@ class QSAAttention(nn.Module):
                 queries, keys, values, block_shape, block_shape == 0,
                 pos_start=offset, total_tokens=T, scale=self.scale,
             ) and direct_ready()
-        is_padded_batch = (
+        is_padded_batch = False
+        if (
             cache is not None
             and getattr(cache, "left_padding", None) is not None
             and B > 1
-        )
+        ):
+            lp_arr = cache.left_padding
+            lp_id = id(lp_arr)
+            if getattr(cache, "_vmlx_cached_lp_id", None) == lp_id:
+                _lp_list = cache._vmlx_cached_lp_list
+            else:
+                _lp_list = lp_arr.tolist()
+                cache._vmlx_cached_lp_id = lp_id
+                cache._vmlx_cached_lp_list = _lp_list
+            is_padded_batch = any(_lp_list)
         sparse_packed_decode = (
             not is_padded_batch
             and not direct_prefill
@@ -2645,10 +2709,11 @@ class QSAAttention(nn.Module):
                 tree_mask=tree_mask,
             )
         )
+        sparse_offset = (int(T) - int(S)) if (B > 1 and not is_padded_batch) else offset
         index_mask = self.indexer(
             x,
             cache,
-            offset=offset,
+            offset=sparse_offset if sparse_packed_decode else offset,
             position_ids=position_ids,
             return_blocks=direct_prefill or sparse_fused_prefill or sparse_packed_decode,
         )
@@ -2660,7 +2725,7 @@ class QSAAttention(nn.Module):
                 values,
                 selected,
                 valid,
-                offset=offset,
+                offset=int(sparse_offset),
                 scale=self.scale,
                 tree_mask=tree_mask,
             )
@@ -2812,12 +2877,44 @@ class SharedExpertMLP(nn.Module):
             if ane_out is not None:
                 return ane_out
         if self.gate_up_group is not None:
+            g = self.gate_up_group
+            if (
+                g.bits == 8
+                and g.mode == "affine"
+                and not getattr(g, "_lane_tiled", False)
+                and len(g.split_indices) == 1
+                and int(g.split_indices[0]) * 2 == int(g.output_dims)
+                and x.ndim >= 2
+                and int(x.shape[-1]) > 0
+                and (int(x.size) // int(x.shape[-1])) >= 2
+            ):
+                from vmlx_engine.chip_caps import get_chip_caps
+
+                if not get_chip_caps().has_nax:
+                    from vmlx_engine.metal.q8_multirow_gemv import q8_multirow_gate_up_swiglu_tensors
+
+                    s_i = int(g.split_indices[0])
+                    activated = q8_multirow_gate_up_swiglu_tensors(
+                        x,
+                        g.weight[:s_i], g.scales[:s_i], g.biases[:s_i] if g.biases is not None else None,
+                        g.weight[s_i:], g.scales[s_i:], g.biases[s_i:] if g.biases is not None else None,
+                        group_size=int(g.group_size),
+                        bits=8,
+                        mode="affine",
+                    )
+                    if activated is not None:
+                        return self.down_proj(activated)
             if fused_moe_epilogue_requested() and x.ndim >= 2 and 1 <= int(x.shape[-2]) <= 4096:
                 activated = swiglu_split_fused(self.gate_up_group.raw(x))
                 if activated is not None:
                     return self.down_proj(activated)
             gate, up = self.gate_up_group(x)
         else:
+            from vmlx_engine.metal.q8_multirow_gemv import q8_multirow_gate_up_swiglu
+
+            activated = q8_multirow_gate_up_swiglu(x, self.gate_proj, self.up_proj)
+            if activated is not None:
+                return self.down_proj(activated)
             gate, up = self.gate_proj(x), self.up_proj(x)
         return self.down_proj(nn.silu(gate) * up)
 
@@ -3111,6 +3208,43 @@ class SparseMoeBlock(nn.Module):
         ):
             ane_future = self.shared_expert.submit_ane_prefill_async(x)
 
+        direct_slots = None
+        _rows_x = int(x.size) // int(x.shape[-1]) if x.ndim >= 2 and int(x.shape[-1]) > 0 else 0
+        if (
+            self._fused_epilogue
+            and profile_phases is None
+            and ane_future is None
+            and _rows_x >= 3
+            and not getattr(self.switch_mlp, "is_jangtq2", False)
+            and not callable(getattr(self.switch_mlp, "routed", None))
+            and not row_exact_scope_active()
+        ):
+            from vmlx_engine.metal.dedup_affine_moe_v3 import direct_moe_dedup_slots
+
+            direct_slots = direct_moe_dedup_slots(self.switch_mlp, x, inds)
+
+        if direct_slots is not None:
+            shared = self.shared_expert(x)
+            if fused_sg is not None:
+                fused_out = fused_direct_slots_presig_shared_add(
+                    direct_slots, scores, shared, fused_sg, apply_sigmoid=False
+                )
+                if fused_out is not None:
+                    return fused_out
+            elif type(self.shared_expert_gate) is nn.Linear and "bias" not in self.shared_expert_gate:
+                fused_out = fused_direct_slots_shared_gate_add(
+                    direct_slots, scores, shared, x, self.shared_expert_gate.weight
+                )
+                if fused_out is not None:
+                    return fused_out
+            from vmlx_engine.metal.dedup_affine_moe_v3 import direct_weighted_sum
+
+            routed = direct_weighted_sum(direct_slots, scores, x.shape)
+            fused_reduction = True
+            if fused_sg is not None:
+                return routed + fused_sg * shared
+            return routed + mx.sigmoid(self.shared_expert_gate(x)) * shared
+
         if getattr(self.switch_mlp, "is_jangtq2", False) or callable(
             getattr(self.switch_mlp, "routed", None)
         ):
@@ -3209,6 +3343,7 @@ class DecoderLayer(nn.Module):
         tree_parents: Optional[list[int]] = None,
         tree_parents_arr: Optional[mx.array] = None,
         tree_mask: Optional[mx.array] = None,
+        kv_cache_only: bool = False,
     ):
         phase_ms: Dict[str, float] = {}
         if self.ple is not None:
@@ -3265,6 +3400,15 @@ class DecoderLayer(nn.Module):
             tap_attn_in_sink.append(x)
         if profile_layer is not None:
             phase_ms["attn_hc"] = _profile_eval(x)
+        if kv_cache_only and not self.is_linear and self.ple is None and cache is not None:
+            self.self_attn(
+                x,
+                mask=mask,
+                cache=cache,
+                position_ids=position_ids,
+                kv_cache_only=True,
+            )
+            return None
         if self.is_linear:
             r = self.linear_attn(
                 x, mask=mask, cache=cache, n_confirmed=n_confirmed,
@@ -3562,12 +3706,18 @@ class Qwen4ExpTextModel(nn.Module):
                 else:
                     h, prenormed = layer_out, None
                 if eager_dispatch:
-                    # Dependencies remain on the caller's MLX stream; cache
-                    # consumers and terminal durability fences stay unchanged.
-                    if SUBMISSION_PROFILE_ENABLED:
-                        profile_submission(mx.async_eval, h)
-                    else:
-                        mx.async_eval(h)
+                    # Dependencies remain on the caller's MLX stream; default stride=1
+                    # preserves CPU/GPU graph-build overlap across layers on M5 NAX.
+                    _stride = (
+                        max(1, int(os.environ.get("VMLX_QWEN4_VERIFY_FLUSH_STRIDE", "1")))
+                        if inputs.shape[1] > 1
+                        else 1
+                    )
+                    if ((layer_index + 1) % _stride) == 0 or layer_index == n_layers - 1:
+                        if SUBMISSION_PROFILE_ENABLED:
+                            profile_submission(mx.async_eval, h)
+                        else:
+                            mx.async_eval(h)
                 if _layer_fp:
                     _log_layer_fingerprint(layer_index, h, c)
                     if layer_index < 2:
@@ -3789,13 +3939,28 @@ class MTPModule(nn.Module):
         embed_tokens,
         cache=None,
         return_expanded: bool = False,
+        kv_cache_only: bool = False,
+        last_token_only: bool = False,
     ):
         fused = self.fuse_inputs(hidden_states, embed_tokens(next_token_ids))
         if cache is None:
             cache = [None] * len(self.layers)
         prenormed_attn = None
         n_layers = len(self.layers)
+        seq_len = int(fused.shape[1]) if fused.ndim >= 2 else 1
         for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            is_last = (i == n_layers - 1)
+            if is_last and kv_cache_only and layer_cache is not None:
+                layer(
+                    fused,
+                    mask=None,
+                    cache=layer_cache,
+                    input_ids=next_token_ids,
+                    prenormed_attn=prenormed_attn,
+                    kv_cache_only=True,
+                )
+                return (None, None) if return_expanded else None
+            layer_last_only = bool(is_last and last_token_only and not return_expanded and seq_len > 1)
             next_norm = (
                 self.layers[i + 1].attn_hyper_connection.hc_norm
                 if i + 1 < n_layers
@@ -3806,6 +3971,7 @@ class MTPModule(nn.Module):
                 mask=None,
                 cache=layer_cache,
                 input_ids=next_token_ids,
+                last_token_only=layer_last_only,
                 prenormed_attn=prenormed_attn,
                 next_hc_norm=next_norm,
             )
@@ -4140,6 +4306,35 @@ class LanguageModel(nn.Module):
         return_logits: bool = True,
         last_logits_only: bool = False,
     ):
+        want_kv_only = (not return_logits) and (not return_hidden)
+        want_last_only = (
+            bool(last_logits_only)
+            and (not return_hidden)
+            and getattr(hidden_states, "ndim", 0) >= 2
+            and int(hidden_states.shape[1]) > 1
+        )
+        if want_kv_only:
+            self.mtp(
+                hidden_states,
+                next_token_ids,
+                self.model.embed_tokens,
+                mtp_cache,
+                return_expanded=False,
+                kv_cache_only=True,
+            )
+            return None
+        if want_last_only:
+            mtp_hidden = self.mtp(
+                hidden_states,
+                next_token_ids,
+                self.model.embed_tokens,
+                mtp_cache,
+                return_expanded=False,
+                last_token_only=True,
+            )
+            if mtp_hidden.ndim >= 2 and int(mtp_hidden.shape[1]) > 1:
+                mtp_hidden = mtp_hidden[:, -1:, :]
+            return self._mtp_project_logits(mtp_hidden)
         mtp_hidden, expanded_hidden = self.mtp(
             hidden_states,
             next_token_ids,

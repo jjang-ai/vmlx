@@ -71,12 +71,34 @@ class QuantizedProjectionGroup(nn.Module):
             )
             if output is not None:
                 return output
-        return mx.quantized_matmul(
+        from vmlx_engine.metal.q8_multirow_gemv import (
+            lazy_matched_quantized_matmul,
+            q8_multirow_matmul,
+        )
+
+        if (
+            self.bits == 8
+            and self.mode == "affine"
+            and x.ndim >= 2
+            and int(x.shape[-1]) > 0
+            and (int(x.size) // int(x.shape[-1])) >= 2
+        ):
+            from vmlx_engine.chip_caps import get_chip_caps
+
+            # On M1-M4 Metal 3 (!has_nax), zero-barrier Q8 multi-row GEMV beats tiled
+            # MLX qmm through M=4; on M5 Metal 4 NAX, native qmm_t_nax / lane_matmul wins.
+            if not get_chip_caps().has_nax:
+                fast_q8 = q8_multirow_matmul(
+                    x, self.weight, self.scales, self.biases,
+                    group_size=self.group_size, bits=8, mode="affine",
+                )
+                if fast_q8 is not None:
+                    return fast_q8
+        return lazy_matched_quantized_matmul(
             x,
             self.weight,
-            scales=self.scales,
-            biases=self.biases,
-            transpose=True,
+            self.scales,
+            self.biases,
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
@@ -84,6 +106,26 @@ class QuantizedProjectionGroup(nn.Module):
 
     def __call__(self, x: mx.array) -> tuple[mx.array, ...]:
         return tuple(mx.split(self.raw(x), self.split_indices, axis=-1))
+
+    def project_tail_pair(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        """Project only the trailing two grouped members (e.g. K and V of a QKV group)."""
+        if len(self.split_indices) != 2:
+            raise ValueError(f"Expected 3-member group, got split_indices={self.split_indices}")
+        start = self.split_indices[0]
+        rel_split = (self.split_indices[1] - start,)
+        from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
+
+        kv = lazy_matched_quantized_matmul(
+            x,
+            self.weight[start:],
+            self.scales[start:],
+            self.biases[start:] if self.biases is not None else None,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        k_out, v_out = mx.split(kv, rel_split, axis=-1)
+        return k_out, v_out
 
     def separate(self, x: mx.array) -> tuple[mx.array, ...]:
         """Run original-size QMMs from non-owning row slices of grouped storage.
@@ -108,13 +150,14 @@ class QuantizedProjectionGroup(nn.Module):
             )
             if all(y is not None for y in exact):
                 return exact
+        from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
+
         return tuple(
-            mx.quantized_matmul(
+            lazy_matched_quantized_matmul(
                 x,
                 self.weight[start:end],
-                scales=self.scales[start:end],
-                biases=(self.biases[start:end] if self.biases is not None else None),
-                transpose=True,
+                self.scales[start:end],
+                (self.biases[start:end] if self.biases is not None else None),
                 group_size=self.group_size,
                 bits=self.bits,
                 mode=self.mode,

@@ -510,27 +510,108 @@ def one_row_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, bits: int, g
 # weight (rebuilt per call when tiled: one weight copy per call, ~1-2 % of a 2048-row chunk's compute).
 
 
+_UNTILED_F16_MAX_ROWS = int(os.environ.get("VMLX_LANE_QMM_UNTILED_MAX_ROWS", "8"))
+
+
+def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module):
+    """Fused ``silu(gate(x)) * up(x)`` preferring zero-barrier Q8 GEMV, then Metal 3 when !NAX."""
+    from .q8_multirow_gemv import q8_multirow_gate_up_swiglu
+
+    fast_q8 = q8_multirow_gate_up_swiglu(x, gate, up)
+    if fast_q8 is not None:
+        return fast_q8
+    if not available():
+        from . import metal3_lane_qmm
+
+        return metal3_lane_qmm.fused_gate_up_swiglu(x, gate, up)
+    return None
+
+
+def fused_dual(x: mx.array, first: nn.Module, second: nn.Module):
+    """Fused dual projection preferring zero-barrier Q8 GEMV, then Metal 3 when !NAX."""
+    from .q8_multirow_gemv import q8_multirow_dual
+
+    fast_q8 = q8_multirow_dual(x, first, second)
+    if fast_q8 is not None:
+        return fast_q8
+    if not available():
+        from . import metal3_lane_qmm
+
+        return metal3_lane_qmm.fused_dual(x, first, second)
+    return None
+
+
 class LaneQuantizedLinear(nn.QuantizedLinear):
+    def _scales_biases(self) -> tuple[mx.array, mx.array]:
+        if "scales" in self:
+            return self["scales"], self["biases"]
+        sbt = self._lane_sbt
+        return mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
+
     def __call__(self, x: mx.array) -> mx.array:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
         tiled = getattr(self, "_lane_tiled", False)
+        scale_f16 = self._lane_sbt.dtype == mx.float16
+        eff_max_rows = min(MAX_ROWS, _UNTILED_F16_MAX_ROWS) if (not tiled and scale_f16) else MAX_ROWS
+
+        if (
+            not tiled
+            and self.bits == 8
+            and "scales" in self
+            and mx.default_device() == mx.gpu
+            and not available()
+        ):
+            fast_q8 = q8_multirow_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+            if fast_q8 is not None:
+                return fast_q8 + self["bias"] if "bias" in self else fast_q8
+
         if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False) and mx.default_device() == mx.gpu:
             y = one_row_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
-        elif rows <= MAX_ROWS and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
+        elif rows <= eff_max_rows and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             y = lane_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
         else:
             weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
-            if "scales" in self:
-                scales, biases = self["scales"], self["biases"]
-            else:  # dropped at install: rebuilt per call from the packed pairs (same bf16 values)
-                sbt = self._lane_sbt
-                scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
-            y = mx.quantized_matmul(x, weight, scales, biases, transpose=True,
-                                    group_size=self.group_size, bits=self.bits)
+            scales, biases = self._scales_biases()
+            y = lazy_matched_quantized_matmul(
+                x, weight, scales, biases,
+                group_size=self.group_size, bits=self.bits, mode=self.mode,
+            )
         if "bias" in self:
             y = y + self["bias"]
+        return y
+
+    def call_row_slice(self, x: mx.array, lo: int, hi: int):
+        """Zero-copy contiguous axis-0 row slice evaluation (e.g. active-vocab draft heads)."""
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
+        if getattr(self, "_lane_tiled", False):
+            return None
+        slice_n = hi - lo
+        if slice_n <= 0 or lo < 0 or hi > int(self["weight"].shape[0]) or (lo % 4) != 0 or (hi % 4) != 0:
+            return None
+        w_s = self["weight"][lo:hi]
+        scales, biases = self._scales_biases()
+        s_s, b_s = scales[lo:hi], biases[lo:hi]
+        y = None
+        if self.bits == 8 and mx.default_device() == mx.gpu:
+            y = q8_multirow_matmul(
+                x, w_s, s_s, b_s,
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+        if y is None:
+            y = lazy_matched_quantized_matmul(
+                x, w_s, s_s, b_s,
+                group_size=self.group_size, bits=self.bits, mode=self.mode,
+            )
+        if "bias" in self:
+            y = y + self["bias"][lo:hi]
         return y
 
 
@@ -541,13 +622,24 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
     """QuantizedProjectionGroup routed through Metal 4 NAX lane_matmul for 1..MAX_ROWS bf16 rows."""
 
     def raw(self, x: mx.array) -> mx.array:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul, q8_multirow_matmul
+
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
         tiled = getattr(self, "_lane_tiled", False)
+        scale_f16 = self._lane_sbt.dtype == mx.float16
+        eff_max_rows = min(MAX_ROWS, _UNTILED_F16_MAX_ROWS) if (not tiled and scale_f16) else MAX_ROWS
+        if not tiled and self.bits == 8 and "scales" in self and mx.default_device() == mx.gpu:
+            fast_q8 = q8_multirow_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode=self.mode,
+            )
+            if fast_q8 is not None:
+                return fast_q8
         if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False) and mx.default_device() == mx.gpu:
             return one_row_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
-        if rows <= MAX_ROWS and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
+        if rows <= eff_max_rows and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             return lane_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
         weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
         if "scales" in self:
@@ -555,18 +647,19 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
         else:
             sbt = self._lane_sbt
             scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
-        return mx.quantized_matmul(
+        return lazy_matched_quantized_matmul(
             x,
             weight,
-            scales=scales,
-            biases=biases,
-            transpose=True,
+            scales,
+            biases,
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
         )
 
     def separate(self, x: mx.array) -> tuple[mx.array, ...]:
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul
+
         tiled = getattr(self, "_lane_tiled", False)
         if not tiled and "scales" in self:
             return super().separate(x)
@@ -578,12 +671,11 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
             scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
         boundaries = (0, *self.split_indices, self.output_dims)
         return tuple(
-            mx.quantized_matmul(
+            lazy_matched_quantized_matmul(
                 x,
                 weight[start:end],
-                scales=scales[start:end],
-                biases=(biases[start:end] if biases is not None else None),
-                transpose=True,
+                scales[start:end],
+                (biases[start:end] if biases is not None else None),
                 group_size=self.group_size,
                 bits=self.bits,
                 mode=self.mode,

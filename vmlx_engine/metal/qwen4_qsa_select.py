@@ -20,12 +20,16 @@ inline uint qsa_key(float value) {
 """
 _SOURCE = r"""
 uint tid = thread_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup;
+uint sg = simdgroup_index_in_threadgroup;
 uint n = scores_shape[2];
 threadgroup atomic_uint hist[2048];
 threadgroup uint threshold;
 threadgroup uint need;
 threadgroup uint counts[256];
 threadgroup uint equal_counts[256];
+threadgroup uint sg_tot[8];
+threadgroup uint sg_eq_tot[8];
 if (tid == 0) { threshold = 0; need = K; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint pass = 0; pass < 4; ++pass) {
@@ -38,20 +42,28 @@ for (uint pass = 0; pass < 4; ++pass) {
     for (uint i = tid; i < n; i += 256u) {
         uint key = qsa_key(scores[i]);
         if ((key & mask) == prefix)
-            atomic_fetch_add_explicit(&hist[(tid / 32u) * 256u + ((key >> shift) & 255u)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist[sg * 256u + ((key >> shift) & 255u)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Parallel descending-digit suffix scan via simd_prefix_exclusive_sum on rev = 255 - tid
+    uint rev_digit = 255u - tid;
     uint bucket_total = 0;
     for (uint group = 0; group < 8u; ++group)
-        bucket_total += atomic_load_explicit(&hist[group * 256u + tid], memory_order_relaxed);
-    counts[tid] = bucket_total;
+        bucket_total += atomic_load_explicit(&hist[group * 256u + rev_digit], memory_order_relaxed);
+    uint exc = simd_prefix_exclusive_sum(bucket_total);
+    if (lane == 31u) sg_tot[sg] = exc + bucket_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        for (int digit = 255; digit >= 0; --digit) {
-            uint count = counts[digit];
-            if (count >= need) { threshold |= uint(digit) << shift; break; }
-            need -= count;
-        }
+    if (sg == 0u) {
+        uint v = (lane < 8u) ? sg_tot[lane] : 0u;
+        uint se = simd_prefix_exclusive_sum(v);
+        if (lane < 8u) sg_tot[lane] = se;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint prior = sg_tot[sg] + exc;
+    uint cur_need = need;
+    if (prior < cur_need && (prior + bucket_total) >= cur_need) {
+        threshold |= rev_digit << shift;
+        need = cur_need - prior;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -62,24 +74,32 @@ for (uint i = begin; i < end; ++i) {
     uint key = qsa_key(scores[i]);
     greater += key > threshold; equal += key == threshold;
 }
-counts[tid] = greater; equal_counts[tid] = equal;
+uint g_exc = simd_prefix_exclusive_sum(greater);
+uint e_exc = simd_prefix_exclusive_sum(equal);
+if (lane == 31u) {
+    sg_tot[sg] = g_exc + greater;
+    sg_eq_tot[sg] = e_exc + equal;
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (tid == 0) {
-    uint prior_equal = 0, prior_selected = 0;
-    for (uint lane = 0; lane < 256u; ++lane) {
-        uint eq = equal_counts[lane];
-        uint selected_count = counts[lane] + min(eq, need - min(need, prior_equal));
-        equal_counts[lane] = prior_equal;
-        counts[lane] = prior_selected;
-        prior_equal += eq; prior_selected += selected_count;
+if (sg == 0u) {
+    uint gv = (lane < 8u) ? sg_tot[lane] : 0u;
+    uint ev = (lane < 8u) ? sg_eq_tot[lane] : 0u;
+    uint ge = simd_prefix_exclusive_sum(gv);
+    uint ee = simd_prefix_exclusive_sum(ev);
+    if (lane < 8u) {
+        sg_tot[lane] = ge;
+        sg_eq_tot[lane] = ee;
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-uint position = counts[tid], eq_rank = equal_counts[tid];
+uint prior_greater = sg_tot[sg] + g_exc;
+uint eq_rank = sg_eq_tot[sg] + e_exc;
+uint cur_need_fin = need;
+uint position = prior_greater + min(eq_rank, cur_need_fin);
 for (uint i = begin; i < end; ++i) {
     uint key = qsa_key(scores[i]);
     bool take = key > threshold;
-    if (key == threshold) { take = eq_rank < need; ++eq_rank; }
+    if (key == threshold) { take = eq_rank < cur_need_fin; ++eq_rank; }
     if (take) selected[position++] = int(i);
 }
 """
@@ -87,6 +107,8 @@ for (uint i = begin; i < end; ++i) {
 
 _ROWS_SOURCE = r"""
 uint tid = thread_index_in_threadgroup;
+uint lane = thread_index_in_simdgroup;
+uint sg = simdgroup_index_in_threadgroup;
 uint row = threadgroup_position_in_grid.y;
 uint total_rows = scores_shape[0] * scores_shape[1];
 if (row >= total_rows) return;
@@ -105,8 +127,8 @@ if (n <= K) {
 threadgroup atomic_uint hist[2048];
 threadgroup uint threshold;
 threadgroup uint need;
-threadgroup uint counts[256];
-threadgroup uint equal_counts[256];
+threadgroup uint sg_tot[8];
+threadgroup uint sg_eq_tot[8];
 if (tid == 0) { threshold = 0; need = K; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint pass = 0; pass < 4; ++pass) {
@@ -119,20 +141,27 @@ for (uint pass = 0; pass < 4; ++pass) {
     for (uint i = tid; i < n; i += 256u) {
         uint key = qsa_key(scores[row_base + i]);
         if ((key & mask) == prefix)
-            atomic_fetch_add_explicit(&hist[(tid / 32u) * 256u + ((key >> shift) & 255u)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist[sg * 256u + ((key >> shift) & 255u)], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rev_digit = 255u - tid;
     uint bucket_total = 0;
     for (uint group = 0; group < 8u; ++group)
-        bucket_total += atomic_load_explicit(&hist[group * 256u + tid], memory_order_relaxed);
-    counts[tid] = bucket_total;
+        bucket_total += atomic_load_explicit(&hist[group * 256u + rev_digit], memory_order_relaxed);
+    uint exc = simd_prefix_exclusive_sum(bucket_total);
+    if (lane == 31u) sg_tot[sg] = exc + bucket_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        for (int digit = 255; digit >= 0; --digit) {
-            uint count = counts[digit];
-            if (count >= need) { threshold |= uint(digit) << shift; break; }
-            need -= count;
-        }
+    if (sg == 0u) {
+        uint v = (lane < 8u) ? sg_tot[lane] : 0u;
+        uint se = simd_prefix_exclusive_sum(v);
+        if (lane < 8u) sg_tot[lane] = se;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint prior = sg_tot[sg] + exc;
+    uint cur_need = need;
+    if (prior < cur_need && (prior + bucket_total) >= cur_need) {
+        threshold |= rev_digit << shift;
+        need = cur_need - prior;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -143,24 +172,32 @@ for (uint i = begin; i < end; ++i) {
     uint key = qsa_key(scores[row_base + i]);
     greater += key > threshold; equal += key == threshold;
 }
-counts[tid] = greater; equal_counts[tid] = equal;
+uint g_exc = simd_prefix_exclusive_sum(greater);
+uint e_exc = simd_prefix_exclusive_sum(equal);
+if (lane == 31u) {
+    sg_tot[sg] = g_exc + greater;
+    sg_eq_tot[sg] = e_exc + equal;
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (tid == 0) {
-    uint prior_equal = 0, prior_selected = 0;
-    for (uint lane = 0; lane < 256u; ++lane) {
-        uint eq = equal_counts[lane];
-        uint selected_count = counts[lane] + min(eq, need - min(need, prior_equal));
-        equal_counts[lane] = prior_equal;
-        counts[lane] = prior_selected;
-        prior_equal += eq; prior_selected += selected_count;
+if (sg == 0u) {
+    uint gv = (lane < 8u) ? sg_tot[lane] : 0u;
+    uint ev = (lane < 8u) ? sg_eq_tot[lane] : 0u;
+    uint ge = simd_prefix_exclusive_sum(gv);
+    uint ee = simd_prefix_exclusive_sum(ev);
+    if (lane < 8u) {
+        sg_tot[lane] = ge;
+        sg_eq_tot[lane] = ee;
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-uint position = counts[tid], eq_rank = equal_counts[tid];
+uint prior_greater = sg_tot[sg] + g_exc;
+uint eq_rank = sg_eq_tot[sg] + e_exc;
+uint cur_need_fin = need;
+uint position = prior_greater + min(eq_rank, cur_need_fin);
 for (uint i = begin; i < end; ++i) {
     uint key = qsa_key(scores[row_base + i]);
     bool take = key > threshold;
-    if (key == threshold) { take = eq_rank < need; ++eq_rank; }
+    if (key == threshold) { take = eq_rank < cur_need_fin; ++eq_rank; }
     if (take) row_out[position++] = int(i);
 }
 """

@@ -233,6 +233,20 @@ class Fp8KVCache:
             out.offset = safe
         return out
 
+    def compact_tree_path(self, path: list[int], tree_size: int) -> None:
+        """Compact trailing ``tree_size`` speculative verify rows down to the winning ``path``."""
+        keep = len(path)
+        old_off = int(self.offset) - int(tree_size)
+        if old_off < 0:
+            raise ValueError(f"tree_size={tree_size} exceeds cache offset={self.offset}")
+        if self.k_u8 is not None and path != list(range(keep)):
+            idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+            self.k_u8[..., old_off : old_off + keep, :] = mx.take(self.k_u8, idx, axis=2)
+            self.k_scales[..., old_off : old_off + keep] = mx.take(self.k_scales, idx, axis=2)
+            self.v_u8[..., old_off : old_off + keep, :] = mx.take(self.v_u8, idx, axis=2)
+            self.v_scales[..., old_off : old_off + keep] = mx.take(self.v_scales, idx, axis=2)
+        self.offset = old_off + keep
+
     @property
     def state(self):
         if self.offset == 0 or self.k_u8 is None:
@@ -255,7 +269,7 @@ class Fp8KVCache:
 
     @property
     def meta_state(self):
-        return (int(self.offset),)
+        return (str(int(self.offset)),)
 
     @meta_state.setter
     def meta_state(self, v):
@@ -576,7 +590,12 @@ class RotatingFp8KVCache(Fp8KVCache):
 
     @property
     def meta_state(self):
-        return (int(self.keep), int(self.max_size), int(self.offset), int(self.stored_len))
+        return (
+            str(int(self.keep)),
+            str(int(self.max_size)),
+            str(int(self.offset)),
+            str(int(self.stored_len)),
+        )
 
     @meta_state.setter
     def meta_state(self, v):

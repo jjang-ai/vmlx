@@ -177,6 +177,64 @@ _SHARED_DOT_ADD_SRC = r"""
     }
 """
 
+# Single-launch fusion of router-weighted direct-slots reduction + shared_expert_gate(x) dot +
+# sigmoid + routed + sig * shared (eliminates intermediate [rows, D] routed HBM round-trip).
+_DIRECT_SLOTS_SHARED_DOT_ADD_SRC = r"""
+    threadgroup float sg_sums[8];
+    threadgroup float shared_sig[1];
+    const uint r = threadgroup_position_in_grid.y;
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const size_t base = size_t(r) * uint(D);
+    float gacc = 0.0f;
+    for (uint j = lid; j < uint(D); j += 256u) {
+        gacc = fma(float(x[base + j]), float(gate_w[j]), gacc);
+    }
+    gacc = simd_sum(gacc);
+    if (lane == 0u) sg_sums[sg] = gacc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float total = (lane < 8u) ? sg_sums[lane] : 0.0f;
+        total = simd_sum(total);
+        if (lane == 0u) {
+            const float g = float(T(total));
+            const float mag = metal::precise::exp(-metal::abs(g));
+            shared_sig[0] = g < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sig = shared_sig[0];
+    const size_t sbase = size_t(r) * uint(ROUTES);
+    for (uint j = lid; j < uint(D); j += 256u) {
+        float racc = 0.0f;
+        for (uint k = 0u; k < uint(ROUTES); ++k) {
+            racc = fma(float(down_slots[(sbase + k) * uint(D) + j]), float(scores[sbase + k]), racc);
+        }
+        const size_t idx = base + j;
+        out[idx] = T(float(T(racc)) + float(T(sig * float(shared[idx]))));
+    }
+"""
+
+# Single-launch fusion of router-weighted direct-slots reduction + precomputed shared gate * shared.
+_DIRECT_SLOTS_PRESIG_SHARED_ADD_SRC = r"""
+    const uint j = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    if (j >= uint(D)) return;
+    const size_t sbase = size_t(r) * uint(ROUTES);
+    float racc = 0.0f;
+    for (uint k = 0u; k < uint(ROUTES); ++k) {
+        racc = fma(float(down_slots[(sbase + k) * uint(D) + j]), float(scores[sbase + k]), racc);
+    }
+    float g = float(gate[r]);
+    if (APPLY_SIGMOID) {
+        const float mag = metal::precise::exp(-metal::abs(g));
+        g = g < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+    }
+    const size_t idx = size_t(r) * uint(D) + j;
+    out[idx] = T(float(T(racc)) + float(T(g * float(shared[idx]))));
+"""
+
 
 @lru_cache(maxsize=1)
 def _router_kernel():
@@ -222,6 +280,30 @@ def _shared_dot_add_kernel():
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=_SHARED_DOT_ADD_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _direct_slots_shared_dot_add_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_fused_direct_slots_shared_gate_add",
+        input_names=["down_slots", "scores", "shared", "x", "gate_w"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DIRECT_SLOTS_SHARED_DOT_ADD_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _direct_slots_presig_shared_add_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_fused_direct_slots_presig_shared_add",
+        input_names=["down_slots", "scores", "shared", "gate"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DIRECT_SLOTS_PRESIG_SHARED_ADD_SRC,
         ensure_row_contiguous=True,
     )
 
@@ -370,7 +452,92 @@ def shared_gate_dot_add_fused(
     return out.reshape(*lead, hidden)
 
 
+def fused_direct_slots_shared_gate_add(
+    down_slots: mx.array,
+    scores: mx.array,
+    shared: mx.array,
+    x: mx.array,
+    gate_w: mx.array,
+) -> mx.array | None:
+    """Fused router-weighted ``down_slots`` reduction + ``sigmoid(x @ gate_w.T) * shared``."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if down_slots.ndim != 3 or shared.shape != x.shape:
+        return None
+    if down_slots.dtype not in (mx.float16, mx.bfloat16):
+        return None
+    if shared.dtype != down_slots.dtype or x.dtype != down_slots.dtype or gate_w.dtype != down_slots.dtype:
+        return None
+    if scores.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    rows, routes, d = int(down_slots.shape[0]), int(down_slots.shape[1]), int(down_slots.shape[2])
+    if not (1 <= rows <= 64 and routes >= 1 and d > 0):
+        return None
+    if int(gate_w.size) != d or int(shared.size) != rows * d or int(scores.size) != rows * routes:
+        return None
+    out = _direct_slots_shared_dot_add_kernel()(
+        inputs=[
+            down_slots,
+            scores.reshape(rows, routes),
+            shared.reshape(rows, d),
+            x.reshape(rows, d),
+            gate_w.reshape(d),
+        ],
+        template=[("T", down_slots.dtype), ("D", d), ("ROUTES", routes)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, d)],
+        output_dtypes=[down_slots.dtype],
+    )[0]
+    return out.reshape(x.shape)
+
+
+def fused_direct_slots_presig_shared_add(
+    down_slots: mx.array,
+    scores: mx.array,
+    shared: mx.array,
+    gate: mx.array,
+    *,
+    apply_sigmoid: bool = False,
+) -> mx.array | None:
+    """Fused router-weighted ``down_slots`` reduction + ``(sigmoid(gate) if apply_sigmoid else gate) * shared``."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if down_slots.ndim != 3 or down_slots.dtype not in (mx.float16, mx.bfloat16):
+        return None
+    if shared.dtype != down_slots.dtype or gate.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    if scores.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    rows, routes, d = int(down_slots.shape[0]), int(down_slots.shape[1]), int(down_slots.shape[2])
+    if not (1 <= rows <= _MAX_ROWS and routes >= 1 and d > 0):
+        return None
+    if int(shared.size) != rows * d or int(scores.size) != rows * routes or int(gate.size) != rows:
+        return None
+    out = _direct_slots_presig_shared_add_kernel()(
+        inputs=[
+            down_slots,
+            scores.reshape(rows, routes),
+            shared.reshape(rows, d),
+            gate.reshape(rows),
+        ],
+        template=[
+            ("T", down_slots.dtype),
+            ("D", d),
+            ("ROUTES", routes),
+            ("APPLY_SIGMOID", 1 if apply_sigmoid else 0),
+        ],
+        grid=(d, rows, 1),
+        threadgroup=(min(256, d), 1, 1),
+        output_shapes=[(rows, d)],
+        output_dtypes=[down_slots.dtype],
+    )[0]
+    return out.reshape(shared.shape)
+
+
 __all__ = [
+    "fused_direct_slots_presig_shared_add",
+    "fused_direct_slots_shared_gate_add",
     "fused_moe_epilogue_requested",
     "moe_router_topk",
     "shared_gate_add_fused",

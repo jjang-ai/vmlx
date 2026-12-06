@@ -144,6 +144,49 @@ def _metadata_cache_classes(metadata: Optional[Dict[str, Any]]) -> List[str]:
 # save_metadata is element 1 of [cache_info, save_metadata, cache_classes].
 _WIDENED_DTYPES_META_KEY = "widened_dtypes"
 _BITCAST_DTYPES_META_KEY = "bitcast_dtypes"
+_DELTA_BLOCKS_META_KEY = "vmlx_delta_blocks_v1"
+_DELTA_SENTINEL_KEY = "__vmlx_delta_sentinel__"
+_SLICEABLE_DELTA_KV_CLASSES = frozenset({
+    "KVCache",
+    "Fp8KVCache",
+    "QuantizedKVCache",
+    "MiniMaxM3SparseCache",
+})
+
+
+def _disk_delta_blocks_enabled() -> bool:
+    return os.environ.get("VMLX_DISK_DELTA_BLOCKS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+
+
+def _metadata_delta_manifest(metadata: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(metadata, dict):
+        return None
+    raw = metadata.get(f"1.{_DELTA_BLOCKS_META_KEY}") or metadata.get(_DELTA_BLOCKS_META_KEY)
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("v") == 1:
+            return parsed
+    except (TypeError, ValueError):
+        logger.warning("Disk cache delta-block manifest is malformed")
+    return None
+
+
+def _slice_axis2(arr: Any, start: int, end: int) -> Any:
+    """Slice an array of rank >= 3 along sequence axis 2."""
+    if arr.ndim == 3:
+        return arr[:, :, start:end]
+    if arr.ndim == 4:
+        return arr[:, :, start:end, :]
+    slices = [slice(None)] * arr.ndim
+    slices[2] = slice(start, end)
+    return arr[tuple(slices)]
 
 
 def _metadata_widened_dtypes(metadata: Optional[Dict[str, Any]]) -> Dict[str, str]:
@@ -342,9 +385,17 @@ class DiskCacheManager:
         pool_root: Optional[str] = None,
         pool_max_size_gb: float = 0.0,
         pool_model_key: Optional[str] = None,
+        delta_block_size: Optional[int] = None,
     ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.blocks_dir = self.cache_dir / "blocks"
+        if delta_block_size is None:
+            try:
+                delta_block_size = int(os.environ.get("VMLX_DISK_DELTA_BLOCK_SIZE", "4096") or 4096)
+            except ValueError:
+                delta_block_size = 4096
+        self._delta_block_size = max(0, int(delta_block_size))
         self.max_size_bytes = int(max_size_gb * 1024 * 1024 * 1024) if max_size_gb > 0 else 0
         # Pool mode (--disk-cache-pool): record files live in the managed aggregate SSD pool (the block store's root),
         # published and accounted through OmniSessionDiskStore and evicted oldest-first by the pool across every cache;
@@ -406,6 +457,10 @@ class DiskCacheManager:
         # TQ-native stats: track how many stores/hits used TQ compressed format
         self.tq_native_stores = 0
         self.tq_native_hits = 0
+        # 4K-block content-addressed delta SSD stats
+        self.delta_blocks_written = 0
+        self.delta_blocks_reused = 0
+        self.delta_bytes_written = 0
         # Flag set by fetch() to indicate last fetch was TQ-native.
         # Checked by scheduler to annotate cache_detail as "disk+tq".
         self._last_fetch_tq_native = False
@@ -419,6 +474,8 @@ class DiskCacheManager:
         # Transient by construction: an entry lives exactly as long as the writer still holds the same payload, so the
         # retained-RAM contract (no RAM tier on SSD-only lanes) is unchanged.
         self._inflight: Dict[str, Dict[str, Any]] = {}
+        self._inflight_block_pins: Dict[str, int] = {}
+        self._inflight_blocks: Dict[str, Tuple[Dict[str, Any], Dict[str, str]]] = {}
         self._inflight_lock = threading.Lock()
         self._protected_hashes: set[str] = set()
         self._protected_lock = threading.Lock()
@@ -433,6 +490,8 @@ class DiskCacheManager:
 
         # Clean up orphaned .tmp files from crashed writes
         self._cleanup_orphaned_tmp()
+        if self._pool_store is None:
+            self._gc_orphan_blocks()
         if self._pool_store is not None:
             self._reclaim_local_records()
             self._reclaim_stale_sibling_namespaces()
@@ -499,6 +558,12 @@ class DiskCacheManager:
             )
         except sqlite3.OperationalError:
             pass  # Column already exists
+        try:
+            conn.execute(
+                "ALTER TABLE cache_entries ADD COLUMN block_hashes TEXT"
+            )
+        except sqlite3.OperationalError:
+            pass  # Column already exists
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_last_accessed
             ON cache_entries(last_accessed)
@@ -520,17 +585,77 @@ class DiskCacheManager:
         appending .safetensors to the path)."""
         try:
             count = 0
-            for pattern in ("*.tmp", "*.tmp.safetensors"):
-                for tmp in self.cache_dir.glob(pattern):
-                    try:
-                        tmp.unlink()
-                        count += 1
-                    except OSError:
-                        pass
+            search_dirs = [self.cache_dir]
+            if self.blocks_dir.is_dir():
+                search_dirs.append(self.blocks_dir)
+            for d in search_dirs:
+                for pattern in ("*.tmp", "*.tmp.safetensors"):
+                    for tmp in d.glob(pattern):
+                        try:
+                            tmp.unlink()
+                            count += 1
+                        except OSError:
+                            pass
             if count:
                 logger.info(f"Disk cache: cleaned up {count} orphaned tmp file(s)")
         except Exception:
             pass
+
+    def _gc_orphan_blocks(self) -> int:
+        """Delete immutable delta block files no longer referenced by SQLite or in-flight writes."""
+        if self._pool_store is not None or not self.blocks_dir.is_dir():
+            return 0
+        live: set[str] = set()
+        conn = self._pool.get()
+        try:
+            rows = conn.execute(
+                "SELECT block_hashes FROM cache_entries WHERE block_hashes IS NOT NULL"
+            ).fetchall()
+            for (raw_bh,) in rows:
+                if not raw_bh:
+                    continue
+                try:
+                    parsed = json.loads(raw_bh)
+                    if isinstance(parsed, list):
+                        live.update(str(h) for h in parsed)
+                except (TypeError, ValueError):
+                    pass
+        finally:
+            self._pool.put(conn)
+        with self._inflight_lock:
+            live.update(self._inflight_block_pins.keys())
+        removed = 0
+        try:
+            for blk_file in self.blocks_dir.glob("blk_*.safetensors"):
+                stem = blk_file.stem  # blk_<hash>
+                if stem.endswith(".tmp"):
+                    continue
+                bh = stem[4:] if stem.startswith("blk_") else ""
+                if bh and bh not in live:
+                    try:
+                        blk_file.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
+
+    def _blocks_total_size(self) -> int:
+        if self._pool_store is not None or not self.blocks_dir.is_dir():
+            return 0
+        total = 0
+        try:
+            for blk_file in self.blocks_dir.glob("blk_*.safetensors"):
+                if blk_file.name.endswith(".tmp.safetensors"):
+                    continue
+                try:
+                    total += blk_file.stat().st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return total
 
     def _count_entries(self) -> int:
         conn = self._pool.get()
@@ -541,13 +666,13 @@ class DiskCacheManager:
             self._pool.put(conn)
 
     def _total_size(self) -> int:
-        """Get total size of all cached files in bytes."""
+        """Get total size of all cached files (manifests + immutable delta blocks) in bytes."""
         conn = self._pool.get()
         try:
             result = conn.execute("SELECT COALESCE(SUM(file_size), 0) FROM cache_entries").fetchone()[0]
-            return result
         finally:
             self._pool.put(conn)
+        return int(result) + self._blocks_total_size()
 
     def _total_tokens(self) -> int:
         """Get total prompt tokens represented by persistent L2 entries."""
@@ -853,21 +978,38 @@ class DiskCacheManager:
                         f"from {file_name}"
                     )
                 else:
-                    # ─── Step 3: Standard format (mlx-lm or legacy TQ remap) ───
+                    # ─── Step 3: Standard format (monolithic or 4K-block delta) ───
                     is_tq_hit = False
                     self._last_fetch_tq_native = False
-                    # Reverse the serialization widening BEFORE cache objects
-                    # are built: mlx-lm's from_state has no dtype hook, and a
-                    # cache restored as f32 stays f32 for its whole life
-                    # (update_and_fetch extends through mx.concatenate, which
-                    # promotes bf16+f32 to f32). Old files carry no record and
-                    # pass through unchanged.
-                    raw_arrays = _restore_bitcast_dtypes(
-                        raw_arrays, file_metadata
-                    )
-                    raw_arrays = _restore_widened_dtypes(
-                        raw_arrays, file_metadata
-                    )
+                    delta_manifest = _metadata_delta_manifest(file_metadata)
+                    if delta_manifest is not None:
+                        reassembled = self._reassemble_delta_arrays(
+                            raw_arrays, file_metadata, delta_manifest
+                        )
+                        if reassembled is None:
+                            conn.execute(
+                                "DELETE FROM cache_entries WHERE token_hash = ?",
+                                (token_hash,),
+                            )
+                            conn.commit()
+                            self._discard_record_file(file_path)
+                            with self._stats_lock:
+                                self.misses += 1
+                            return None
+                        raw_arrays = reassembled
+                    else:
+                        # Reverse the serialization widening BEFORE cache objects
+                        # are built: mlx-lm's from_state has no dtype hook, and a
+                        # cache restored as f32 stays f32 for its whole life
+                        # (update_and_fetch extends through mx.concatenate, which
+                        # promotes bf16+f32 to f32). Old files carry no record and
+                        # pass through unchanged.
+                        raw_arrays = _restore_bitcast_dtypes(
+                            raw_arrays, file_metadata
+                        )
+                        raw_arrays = _restore_widened_dtypes(
+                            raw_arrays, file_metadata
+                        )
                     try:
                         # Same construction as mlx-lm's load_prompt_cache, but
                         # from the arrays this function already loaded (and
@@ -1124,6 +1266,87 @@ class DiskCacheManager:
         if self._pool_store is None:
             file_path.unlink(missing_ok=True)
 
+    def _reassemble_delta_arrays(
+        self,
+        raw_arrays: Dict[str, Any],
+        file_metadata: Dict[str, Any],
+        delta_manifest: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Reassemble sliced KV tensors from immutable 4K blocks + manifest tail."""
+        import numpy as np
+        from .utils.fast_safetensors_reader import fast_load_safetensors
+
+        block_hashes = delta_manifest.get("block_hashes")
+        sliced_keys = delta_manifest.get("sliced_keys")
+        tail_len = int(delta_manifest.get("tail_len", 0) or 0)
+        if not isinstance(block_hashes, list) or not isinstance(sliced_keys, list) or not block_hashes:
+            return None
+
+        # Restore tail & non-sliced layer dtypes first, dropping any empty-tail sentinel.
+        merged: Dict[str, Any] = {
+            k: v for k, v in raw_arrays.items() if k != _DELTA_SENTINEL_KEY
+        }
+        merged = _restore_bitcast_dtypes(merged, file_metadata)
+        merged = _restore_widened_dtypes(merged, file_metadata)
+
+        block_dicts: List[Dict[str, Any]] = []
+        for bh in block_hashes:
+            bh_str = str(bh)
+            inflight_blk = None
+            with self._inflight_lock:
+                inflight_blk = self._inflight_blocks.get(bh_str)
+            if inflight_blk is not None:
+                blk_np, blk_meta = inflight_blk
+                blk_raw = {
+                    k: (mx.array(v) if isinstance(v, np.ndarray) else v)
+                    for k, v in blk_np.items()
+                }
+                blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
+                block_dicts.append(blk_raw)
+                continue
+
+            blk_path = self.blocks_dir / f"blk_{bh_str}.safetensors"
+            if not blk_path.is_file():
+                logger.warning("Disk cache delta block missing: %s", blk_path.name)
+                return None
+            try:
+                from .cache_record_validator import reject_safetensors_or_warn
+
+                if not reject_safetensors_or_warn(
+                    str(blk_path),
+                    source=f"L2-delta-block:{bh_str[:12]}",
+                    delete_on_reject=True,
+                ):
+                    return None
+            except Exception:
+                pass
+            try:
+                blk_raw, blk_meta = fast_load_safetensors(blk_path)
+            except Exception as exc:
+                logger.warning("Failed loading delta block %s: %s", blk_path.name, exc)
+                return None
+            blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
+            blk_raw = _restore_widened_dtypes(blk_raw, blk_meta)
+            block_dicts.append(blk_raw)
+
+        for key in sliced_keys:
+            parts = []
+            for blk_d in block_dicts:
+                arr = blk_d.get(key)
+                if arr is None:
+                    logger.warning("Disk cache delta block missing key %s", key)
+                    return None
+                parts.append(arr)
+            if tail_len > 0:
+                tail_arr = merged.get(key)
+                if tail_arr is None:
+                    logger.warning("Disk cache delta manifest missing tail key %s", key)
+                    return None
+                parts.append(tail_arr)
+            merged[key] = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+
+        return merged
+
     def _cache_from_inflight(self, entry: Dict[str, Any]) -> Optional[List[Any]]:
         """Rebuild cache objects from an in-flight record exactly as a file hit would.
 
@@ -1143,8 +1366,14 @@ class DiskCacheManager:
                 for k, v in entry["arrays"].items()
             }
             metadata = dict(entry["metadata"])
-            raw_arrays = _restore_bitcast_dtypes(raw_arrays, metadata)
-            raw_arrays = _restore_widened_dtypes(raw_arrays, metadata)
+            delta_manifest = _metadata_delta_manifest(metadata)
+            if delta_manifest is not None:
+                raw_arrays = self._reassemble_delta_arrays(raw_arrays, metadata, delta_manifest)
+                if raw_arrays is None:
+                    return None
+            else:
+                raw_arrays = _restore_bitcast_dtypes(raw_arrays, metadata)
+                raw_arrays = _restore_widened_dtypes(raw_arrays, metadata)
 
             arrays = tree_unflatten(list(raw_arrays.items()))
             info, _save_meta, classes = tree_unflatten(list(metadata.items()))
@@ -1516,6 +1745,28 @@ class DiskCacheManager:
                 or "ErnieLayerCache" in cache_classes
                 or "HyV4LayerCache" in cache_classes
             )
+            # ─── 4K-Block Content-Addressed Delta Path (eliminates O(N^2) SSD rewrites) ───
+            if (
+                _disk_delta_blocks_enabled()
+                and self._pool_store is None
+                and self._delta_block_size > 0
+                and not glm_typed_payload
+                and len(tokens) >= self._delta_block_size
+            ):
+                delta_plan = self._try_prepare_delta_store(
+                    token_hash=token_hash,
+                    tokens=tokens,
+                    cache_data_flat=cache_data_flat,
+                    cache_info=cache_info,
+                    cache_classes=cache_classes,
+                    metadata=metadata,
+                    cache_type=cache_type,
+                    extra_marker=extra_marker,
+                    payload_prefix_hash=payload_prefix_hash,
+                )
+                if delta_plan is not None:
+                    return delta_plan
+
             bitcast_dtypes = {
                 key: "bfloat16"
                 for key, value in cache_data_flat.items()
@@ -1539,7 +1790,9 @@ class DiskCacheManager:
                 save_metadata.pop(_BITCAST_DTYPES_META_KEY, None)
 
             cache_metadata = [cache_info, save_metadata, cache_classes]
-            cache_metadata_flat = dict(tree_flatten(cache_metadata))
+            cache_metadata_flat = {
+                k: str(v) for k, v in tree_flatten(cache_metadata)
+            }
 
             # Convert all MLX arrays to numpy on the main thread.
             # Even mx.eval'd arrays can trigger Metal buffer access when
@@ -1631,6 +1884,265 @@ class DiskCacheManager:
             self._release_inflight(token_hash, cache_data_flat)
             logger.warning("Disk cache write queue full, dropping store request")
             return False
+
+    def _try_prepare_delta_store(
+        self,
+        *,
+        token_hash: str,
+        tokens: List[int],
+        cache_data_flat: Dict[str, Any],
+        cache_info: List[Any],
+        cache_classes: List[str],
+        metadata: Optional[Dict[str, str]],
+        cache_type: str,
+        extra_marker: Optional[str],
+        payload_prefix_hash: Optional[str],
+    ) -> Optional[bool]:
+        """Split append-only positional KV tensors into immutable 4K blocks + small tail/SSM manifest.
+
+        Already-persisted prefix blocks are skipped completely on the main thread (zero MLX eval,
+        zero CPU copy, zero SSD write). Returns ``True``/``False`` if handled, or ``None`` to
+        fall back cleanly to the monolithic path.
+        """
+        import hashlib
+        import struct
+        import numpy as np
+        from mlx_lm.utils import tree_flatten
+
+        BS = self._delta_block_size
+        n_tok = len(tokens)
+        sliced_keys: List[str] = []
+        seq_len: Optional[int] = None
+
+        keys_by_layer: Dict[int, List[str]] = {}
+        for k in cache_data_flat:
+            prefix = k.split(".", 1)[0]
+            if prefix.isdigit():
+                keys_by_layer.setdefault(int(prefix), []).append(k)
+
+        for idx, cls_name in enumerate(cache_classes):
+            if cls_name not in _SLICEABLE_DELTA_KV_CLASSES:
+                continue
+            l_keys = keys_by_layer.get(idx)
+            if not l_keys:
+                continue
+            layer_seq: Optional[int] = None
+            ok_layer = True
+            for k in l_keys:
+                v = cache_data_flat[k]
+                if not isinstance(v, mx.array) or v.ndim < 3:
+                    ok_layer = False
+                    break
+                cur_t = int(v.shape[2])
+                if layer_seq is None:
+                    layer_seq = cur_t
+                elif cur_t != layer_seq:
+                    ok_layer = False
+                    break
+            if not ok_layer or layer_seq is None:
+                continue
+            if layer_seq < BS or layer_seq not in (n_tok, n_tok - 1):
+                continue
+            if seq_len is None:
+                seq_len = layer_seq
+            elif layer_seq != seq_len:
+                return None
+            sliced_keys.extend(sorted(l_keys))
+
+        if not sliced_keys or seq_len is None:
+            return None
+
+        n_full_blocks = seq_len // BS
+        if n_full_blocks < 1:
+            return None
+        tail_len = seq_len - n_full_blocks * BS
+        sliced_key_set = set(sliced_keys)
+
+        # Build deterministic Merkle-chained content hashes scoped to runtime + geometry.
+        scope_parts = [
+            _runtime_cache_fingerprint(),
+            extra_marker or "",
+            str(BS),
+            ",".join(cache_classes),
+        ]
+        for k in sliced_keys:
+            v = cache_data_flat[k]
+            non_seq = tuple(int(d) for ax, d in enumerate(v.shape) if ax != 2)
+            scope_parts.append(f"{k}:{v.dtype}:{non_seq}")
+        prev_digest = hashlib.sha256("|".join(scope_parts).encode("utf-8")).digest()
+
+        tok_arr = np.asarray(tokens[: n_full_blocks * BS], dtype=np.int64)
+        block_hashes: List[str] = []
+        for b in range(n_full_blocks):
+            h = hashlib.sha256()
+            h.update(prev_digest)
+            h.update(struct.pack("<I", b))
+            h.update(tok_arr[b * BS : (b + 1) * BS].tobytes())
+            prev_digest = h.digest()
+            block_hashes.append(prev_digest.hex()[:32])
+
+        # Pin all referenced block hashes BEFORE inspecting/evicting so no live block can vanish.
+        missing_indices: List[int] = []
+        with self._inflight_lock:
+            for b, bh in enumerate(block_hashes):
+                self._inflight_block_pins[bh] = self._inflight_block_pins.get(bh, 0) + 1
+                if (
+                    bh not in self._inflight_blocks
+                    and not (self.blocks_dir / f"blk_{bh}.safetensors").is_file()
+                ):
+                    missing_indices.append(b)
+
+        registered_new_blocks: List[Tuple[str, Dict[str, Any]]] = []
+        try:
+            # Batch ALL missing-block arrays + tail arrays into ONE single mx.eval()
+            # so there is at most one GPU sync per store()!
+            all_to_eval: List[Any] = []
+            pending_blocks: List[Tuple[str, List[Tuple[str, Any]], Dict[str, Any], Dict[str, str]]] = []
+            for b in missing_indices:
+                bh = block_hashes[b]
+                start = b * BS
+                end = start + BS
+                blk_pending: List[Tuple[str, Any]] = []
+                blk_np: Dict[str, Any] = {}
+                blk_bc: Dict[str, str] = {}
+                for k in sliced_keys:
+                    val = _slice_axis2(cache_data_flat[k], start, end)
+                    if isinstance(val, mx.array):
+                        arr = mx.contiguous(val)
+                        if arr.dtype == mx.bfloat16:
+                            blk_bc[k] = "bfloat16"
+                            arr = arr.view(mx.uint16)
+                        blk_pending.append((k, arr))
+                        all_to_eval.append(arr)
+                    else:
+                        blk_np[k] = val
+                pending_blocks.append((bh, blk_pending, blk_np, blk_bc))
+
+            tail_pending: List[Tuple[str, Any]] = []
+            tail_np: Dict[str, Any] = {}
+            tail_bc: Dict[str, str] = {}
+            for k, v in cache_data_flat.items():
+                if k in sliced_key_set:
+                    if tail_len <= 0:
+                        continue
+                    val = _slice_axis2(v, n_full_blocks * BS, seq_len)
+                else:
+                    val = v
+                if isinstance(val, mx.array):
+                    arr = mx.contiguous(val)
+                    if arr.dtype == mx.bfloat16:
+                        tail_bc[k] = "bfloat16"
+                        arr = arr.view(mx.uint16)
+                    tail_pending.append((k, arr))
+                    all_to_eval.append(arr)
+                else:
+                    tail_np[k] = val
+            if not tail_pending and not tail_np:
+                tail_np[_DELTA_SENTINEL_KEY] = np.zeros((1,), dtype=np.uint8)
+
+            if all_to_eval:
+                mx.eval(*all_to_eval)
+
+            new_blocks: List[Tuple[str, Dict[str, Any], Dict[str, str]]] = []
+            for bh, blk_pending, blk_np, blk_bc in pending_blocks:
+                for k_name, arr in blk_pending:
+                    try:
+                        blk_np[k_name] = np.asarray(memoryview(arr))
+                    except (TypeError, ValueError, BufferError):
+                        blk_np[k_name] = np.array(arr)
+                blk_meta: Dict[str, str] = {}
+                if blk_bc:
+                    blk_meta[_BITCAST_DTYPES_META_KEY] = json.dumps(blk_bc)
+                new_blocks.append((bh, blk_np, blk_meta))
+
+            for k_name, arr in tail_pending:
+                try:
+                    tail_np[k_name] = np.asarray(memoryview(arr))
+                except (TypeError, ValueError, BufferError):
+                    tail_np[k_name] = np.array(arr)
+
+            save_metadata = dict(metadata or {})
+            save_metadata["num_tokens"] = str(n_tok)
+            save_metadata["created_at"] = str(time.time())
+            save_metadata["runtime_cache_fingerprint"] = _runtime_cache_fingerprint()
+            save_metadata.pop(_WIDENED_DTYPES_META_KEY, None)
+            if tail_bc:
+                save_metadata[_BITCAST_DTYPES_META_KEY] = json.dumps(tail_bc)
+            else:
+                save_metadata.pop(_BITCAST_DTYPES_META_KEY, None)
+            save_metadata[_DELTA_BLOCKS_META_KEY] = json.dumps(
+                {
+                    "v": 1,
+                    "block_size": BS,
+                    "seq_len": seq_len,
+                    "tail_len": tail_len,
+                    "block_hashes": block_hashes,
+                    "sliced_keys": sliced_keys,
+                }
+            )
+            cache_metadata_flat = {
+                k: str(v) for k, v in tree_flatten([cache_info, save_metadata, cache_classes])
+            }
+
+            with self._inflight_lock:
+                for bh, blk_np, blk_meta in new_blocks:
+                    if bh not in self._inflight_blocks:
+                        self._inflight_blocks[bh] = (blk_np, blk_meta)
+                        registered_new_blocks.append((bh, blk_np))
+                self._inflight[token_hash] = {
+                    "arrays": tail_np,
+                    "metadata": cache_metadata_flat,
+                    "num_tokens": n_tok,
+                    "payload_prefix_hash": payload_prefix_hash,
+                    "cache_type": cache_type,
+                    "cache_extra_marker": extra_marker,
+                }
+
+            try:
+                self._write_queue.put_nowait(
+                    (
+                        "__delta_v1__",
+                        token_hash,
+                        tokens,
+                        tail_np,
+                        cache_metadata_flat,
+                        cache_type,
+                        extra_marker,
+                        block_hashes,
+                        new_blocks,
+                    )
+                )
+            except queue.Full:
+                self._release_inflight(token_hash, tail_np)
+                self._release_delta_block_pins(block_hashes, registered_new_blocks)
+                logger.warning("Disk cache write queue full, dropping delta store request")
+                return False
+
+            reused = n_full_blocks - len(missing_indices)
+            with self._stats_lock:
+                self.delta_blocks_reused += reused
+            return True
+        except Exception as exc:
+            self._release_delta_block_pins(block_hashes, registered_new_blocks)
+            logger.warning("Delta disk store preparation failed (%s); falling back to monolith", exc)
+            return None
+
+    def _release_delta_block_pins(
+        self,
+        block_hashes: List[str],
+        written_blocks: List[Tuple[str, Any]],
+    ) -> None:
+        with self._inflight_lock:
+            for bh, blk_np in written_blocks:
+                cur = self._inflight_blocks.get(bh)
+                if cur is not None and cur[0] is blk_np:
+                    del self._inflight_blocks[bh]
+            for bh in block_hashes:
+                cnt = self._inflight_block_pins.get(bh, 0) - 1
+                if cnt <= 0:
+                    self._inflight_block_pins.pop(bh, None)
+                else:
+                    self._inflight_block_pins[bh] = cnt
 
     def _release_inflight(self, token_hash: str, arrays: Any) -> None:
         """Drop an in-flight entry once its write finished (or failed). Identity-checked: a later store of the same
@@ -1770,7 +2282,34 @@ class DiskCacheManager:
         """Persist one queued write (standard or TQ-native). Shared by the writer thread and shutdown's drain so both
         handle every tuple shape the same way and release in-flight entries."""
         # ─── Dispatch based on queue item format ───
-        if isinstance(item[0], str) and item[0] == "__tq_native__":
+        if isinstance(item[0], str) and item[0] == "__delta_v1__":
+            (
+                _,
+                token_hash,
+                tokens,
+                tail_np,
+                cache_metadata_flat,
+                cache_type,
+                cache_extra_marker,
+                block_hashes,
+                new_blocks,
+            ) = item
+            written_pairs = [(bh, blk_np) for bh, blk_np, _ in new_blocks]
+            try:
+                self._write_delta_cache(
+                    token_hash=token_hash,
+                    tokens=tokens,
+                    tail_np=tail_np,
+                    cache_metadata_flat=cache_metadata_flat,
+                    cache_type=cache_type,
+                    cache_extra_marker=cache_extra_marker,
+                    block_hashes=block_hashes,
+                    new_blocks=new_blocks,
+                )
+            finally:
+                self._release_delta_block_pins(block_hashes, written_pairs)
+                self._release_inflight(token_hash, tail_np)
+        elif isinstance(item[0], str) and item[0] == "__tq_native__":
             # TQ-native: file already written, just rename + DB update.
             # 6-tuple includes cache_type (F3); fall back to 5-tuple
             # for any in-flight items enqueued before this upgrade.
@@ -1849,6 +2388,126 @@ class DiskCacheManager:
                 # The index row (if the write succeeded) is committed before this release, so a reader moves
                 # from the in-flight copy to the file without a gap.
                 self._release_inflight(token_hash, cache_data_flat)
+
+    def _write_delta_cache(
+        self,
+        *,
+        token_hash: str,
+        tokens: List[int],
+        tail_np: Dict[str, Any],
+        cache_metadata_flat: Dict[str, str],
+        cache_type: str,
+        cache_extra_marker: Optional[str],
+        block_hashes: List[str],
+        new_blocks: List[Tuple[str, Dict[str, Any], Dict[str, str]]],
+    ) -> None:
+        """Persist new immutable 4K blocks atomically before publishing the delta manifest."""
+        from safetensors.numpy import save_file as np_save_file
+
+        conn = self._pool.get()
+        try:
+            existing = conn.execute(
+                "SELECT 1 FROM cache_entries WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+            if existing:
+                return
+        finally:
+            self._pool.put(conn)
+
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.blocks_dir.mkdir(parents=True, exist_ok=True)
+        file_name = f"cache_{token_hash[:16]}_{len(tokens)}tok.safetensors"
+        file_path = self.cache_dir / file_name
+        tmp_path = self.cache_dir / f"cache_{token_hash[:16]}_{len(tokens)}tok.tmp.safetensors"
+
+        blocks_written_now = 0
+        bytes_written_now = 0
+        try:
+            # 1) Atomically write every new immutable 4K block BEFORE publishing the manifest.
+            for bh, blk_np, blk_meta in new_blocks:
+                blk_final = self.blocks_dir / f"blk_{bh}.safetensors"
+                if blk_final.is_file():
+                    continue
+                blk_tmp = self.blocks_dir / f"blk_{bh}.tmp.safetensors"
+                try:
+                    np_save_file(blk_np, str(blk_tmp), metadata=blk_meta or None)
+                    os.rename(str(blk_tmp), str(blk_final))
+                    blocks_written_now += 1
+                    bytes_written_now += blk_final.stat().st_size
+                except Exception:
+                    blk_tmp.unlink(missing_ok=True)
+                    raise
+
+            # 2) Atomically write the tail + SSM/conv manifest file.
+            np_save_file(tail_np, str(tmp_path), metadata=cache_metadata_flat)
+            os.rename(str(tmp_path), str(file_path))
+            file_size = file_path.stat().st_size
+            bytes_written_now += file_size
+            now = time.time()
+
+            db_meta = {
+                "num_tokens": str(len(tokens)),
+                "created_at": str(now),
+                "delta_blocks": str(len(block_hashes)),
+                "runtime_cache_fingerprint": _runtime_cache_fingerprint(),
+            }
+            conn = self._pool.get()
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO cache_entries "
+                    "(token_hash, file_name, num_tokens, file_size, created_at, "
+                    "last_accessed, access_count, metadata, cache_type, "
+                    "payload_prefix_hash, cache_extra_marker, block_hashes) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
+                    (
+                        token_hash,
+                        file_name,
+                        len(tokens),
+                        file_size,
+                        now,
+                        now,
+                        json.dumps(db_meta),
+                        cache_type,
+                        _hash_tokens_with_marker(tokens[:-1], cache_extra_marker)
+                        if len(tokens) > 1
+                        else None,
+                        cache_extra_marker,
+                        json.dumps(block_hashes),
+                    ),
+                )
+                conn.commit()
+            finally:
+                self._pool.put(conn)
+
+            with self._stats_lock:
+                self.stores += 1
+                self.delta_blocks_written += blocks_written_now
+                self.delta_bytes_written += bytes_written_now
+
+            logger.info(
+                "Disk cache stored (4K-delta): %d tokens, manifest=%.1fMB, "
+                "new_blocks=%d/%d, written=%.1fMB → %s",
+                len(tokens),
+                file_size / 1024 / 1024,
+                blocks_written_now,
+                len(block_hashes),
+                bytes_written_now / 1024 / 1024,
+                file_name,
+            )
+
+            self.protect_hash(token_hash)
+            try:
+                self._evict_if_needed()
+            finally:
+                self.unprotect_hash(token_hash)
+        except Exception as exc:
+            logger.warning("Failed to store 4K-delta disk cache: %s", exc)
+            for p in (tmp_path, file_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def _write_cache(
         self,
@@ -2157,6 +2816,33 @@ class DiskCacheManager:
         finally:
             self._pool.put(conn)
 
+        if evicted:
+            self._gc_orphan_blocks()
+            # If shared blocks still keep disk usage above budget, run one follow-up pass.
+            if self._total_size() > self.max_size_bytes:
+                conn2 = self._pool.get()
+                try:
+                    rem = conn2.execute(
+                        "SELECT token_hash, file_name FROM cache_entries "
+                        "ORDER BY last_accessed ASC, created_at ASC, token_hash ASC"
+                    ).fetchall()
+                    for th, fn in rem:
+                        if self._total_size() <= self.max_size_bytes:
+                            break
+                        if th in protected and len(rem) > 1:
+                            continue
+                        fp = self.cache_dir / fn
+                        if fp.exists():
+                            try:
+                                fp.unlink()
+                            except OSError:
+                                continue
+                        conn2.execute("DELETE FROM cache_entries WHERE token_hash = ?", (th,))
+                        conn2.commit()
+                        self._gc_orphan_blocks()
+                finally:
+                    self._pool.put(conn2)
+
     def clear(self) -> None:
         """Remove all cached files and reset the index."""
         if self._pool_store is not None:
@@ -2182,12 +2868,21 @@ class DiskCacheManager:
             conn.commit()
         finally:
             self._pool.put(conn)
+        if self._pool_store is None and self.blocks_dir.is_dir():
+            for blk_file in self.blocks_dir.glob("blk_*.safetensors"):
+                try:
+                    blk_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         with self._stats_lock:
             self.hits = 0
             self.misses = 0
             self.stores = 0
             self.tq_native_stores = 0
             self.tq_native_hits = 0
+            self.delta_blocks_written = 0
+            self.delta_blocks_reused = 0
+            self.delta_bytes_written = 0
         logger.info("Disk cache cleared")
 
     def shutdown(self) -> None:
@@ -2294,4 +2989,10 @@ class DiskCacheManager:
             if self.tq_native_stores > 0 or self.tq_native_hits > 0:
                 result["tq_native_stores"] = self.tq_native_stores
                 result["tq_native_hits"] = self.tq_native_hits
+            if self.delta_blocks_written > 0 or self.delta_blocks_reused > 0:
+                result["delta_blocks_written"] = self.delta_blocks_written
+                result["delta_blocks_reused"] = self.delta_blocks_reused
+                result["delta_bytes_written_mb"] = round(
+                    self.delta_bytes_written / 1024 / 1024, 2
+                )
             return result

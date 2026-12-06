@@ -852,21 +852,85 @@ class MemoryAwarePrefixCache:
         def _clone_turboquant_layer(src, length):
             """Rebuild a TurboQuantKVCache as a fresh, independent cache.
 
-            _get_full_cache() is pure: it returns the decoded float view the source
-            itself attends over (joined buffer if it has compressed, else the float
-            buffer), so slicing it is faithful even when part of the source is packed.
-            The clone starts in the pre-compress state with empty packed buffers and
-            will re-compress on its own once it passes compress_after; keeping the
-            source's encoders or packed arrays would re-share mutable state, which is
-            the whole thing we are here to prevent.
+            When ``src`` is in direct-compressed mode (``_vmlx_tq_direct_active=True``)
+            and ``length`` falls at or within the trailing float window, clone the
+            packed ``EncodedKeys`` / ``EncodedValues`` and small float sink/window
+            directly with ZERO FP16 decode (preserving ~5.9x KV RAM savings).
+            Otherwise fall back to decoding via ``_get_full_cache()``.
 
             Reset to the clean single-sequence contract (_idx=None, no padding) — the
             live-cache validator whitelists _idx=None for genuine TQ classes (F10).
             """
             try:
                 from jang_tools.turboquant.cache import TurboQuantKVCache
+                from jang_tools.turboquant.pipeline import EncodedKeys, EncodedValues
             except Exception:
                 return None
+
+            src_off = int(getattr(src, "offset", 0) or 0)
+            target_len = int(length)
+            if (
+                getattr(src, "_vmlx_tq_direct_active", False)
+                and getattr(src, "_compressed_keys", None) is not None
+                and getattr(src, "_compressed_values", None) is not None
+                and target_len <= src_off
+            ):
+                wlen = int(getattr(src, "_tq_win_len", 0) or 0)
+                trim_n = src_off - target_len
+                if trim_n <= wlen:
+                    new_wlen = wlen - trim_n
+                    ck = src._compressed_keys
+                    cv = src._compressed_values
+                    clone = TurboQuantKVCache(
+                        key_dim=src.key_dim,
+                        value_dim=src.value_dim,
+                        key_bits=src.key_bits,
+                        value_bits=src.value_bits,
+                        seed=src._seed,
+                        compress_after=src.compress_after,
+                        sink_tokens=src.sink_tokens,
+                    )
+                    clone._compressed_keys = EncodedKeys(
+                        indices_packed=_copy_positional_slice(ck.indices_packed),
+                        qjl_packed=_copy_positional_slice(ck.qjl_packed),
+                        residual_norms=_copy_positional_slice(ck.residual_norms),
+                        vector_norms=_copy_positional_slice(ck.vector_norms),
+                        shape=tuple(ck.shape),
+                        index_bits=int(ck.index_bits),
+                    )
+                    clone._compressed_values = EncodedValues(
+                        indices_packed=_copy_positional_slice(cv.indices_packed),
+                        vector_norms=_copy_positional_slice(cv.vector_norms),
+                        shape=tuple(cv.shape),
+                        index_bits=int(cv.index_bits),
+                    )
+                    clone._compressed_tokens = int(getattr(src, "_compressed_tokens", ck.shape[-2]))
+                    sk = getattr(src, "_tq_sink_k", None)
+                    sv = getattr(src, "_tq_sink_v", None)
+                    clone._tq_sink_k = _copy_positional_slice(sk) if sk is not None else None
+                    clone._tq_sink_v = _copy_positional_slice(sv) if sv is not None else None
+                    wk = getattr(src, "_tq_win_k", None)
+                    wv = getattr(src, "_tq_win_v", None)
+                    if new_wlen > 0 and wk is not None and wv is not None:
+                        clone._tq_win_k = _copy_positional_slice(wk[..., :new_wlen, :])
+                        clone._tq_win_v = _copy_positional_slice(wv[..., :new_wlen, :])
+                        clone._tq_win_len = new_wlen
+                    else:
+                        clone._tq_win_k = None
+                        clone._tq_win_v = None
+                        clone._tq_win_len = 0
+                    clone._vmlx_tq_key_dtype = getattr(src, "_vmlx_tq_key_dtype", None)
+                    clone._vmlx_tq_value_dtype = getattr(src, "_vmlx_tq_value_dtype", None)
+                    clone._decoded_k_buffer = None
+                    clone._decoded_v_buffer = None
+                    clone._joined_k = None
+                    clone._joined_v = None
+                    clone.keys = None
+                    clone.values = None
+                    clone.offset = target_len
+                    clone._vmlx_tq_direct_active = True
+                    return clone
+
             full_k, full_v = src._get_full_cache()
             if full_k is None or full_v is None or length > full_k.shape[2]:
                 return None

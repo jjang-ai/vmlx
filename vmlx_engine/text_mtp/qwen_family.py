@@ -690,9 +690,24 @@ def _hook_text_model(qwen3_5: Any) -> None:
             return logits, (normed if post_norm_head else hidden)
         return logits
 
-    def mtp_forward(self, hidden_states, next_token_ids, mtp_cache, return_hidden=False):
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
+    ):
         head_hidden = self.mtp(hidden_states, next_token_ids, self.model.embed_tokens, mtp_cache)
-        logits = vocab_logits(self, head_hidden)
+        if not return_logits:
+            return (None, head_hidden) if return_hidden else None
+        logit_in = (
+            head_hidden[:, -1:, :]
+            if last_logits_only and getattr(head_hidden, "ndim", 0) >= 2 and int(head_hidden.shape[1]) > 1
+            else head_hidden
+        )
+        logits = vocab_logits(self, logit_in)
         if return_hidden:
             return logits, head_hidden
         return logits
@@ -774,9 +789,22 @@ def _hook_wrapper_model(qwen3_5: Any) -> None:
             n_confirmed=n_confirmed,
         )
 
-    def mtp_forward(self, hidden_states, next_token_ids, mtp_cache, return_hidden=False):
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
+    ):
         return self.language_model.mtp_forward(
-            hidden_states, next_token_ids, mtp_cache, return_hidden=return_hidden
+            hidden_states,
+            next_token_ids,
+            mtp_cache,
+            return_hidden=return_hidden,
+            return_logits=return_logits,
+            last_logits_only=last_logits_only,
         )
 
     def make_mtp_cache(self):

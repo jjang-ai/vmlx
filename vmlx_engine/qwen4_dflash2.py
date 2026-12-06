@@ -203,29 +203,38 @@ class _ActiveVocabProposer:
                     token_id,
                 )
 
-    def _subset_logits(self, hidden: mx.array) -> Optional[mx.array]:
+    def _subset_logits(
+        self,
+        hidden: mx.array,
+        *,
+        sampling_controls: Any = None,
+        history: Optional[list[int]] = None,
+    ) -> Optional[mx.array]:
         head = self.draft.lm_head
         if isinstance(head, nn.QuantizedLinear) and "bias" not in head:
-            p0 = mx.quantized_matmul(
-                hidden,
-                head.weight[: self.prefix],
-                scales=head.scales[: self.prefix],
-                biases=(head.biases[: self.prefix] if getattr(head, "biases", None) is not None else None),
-                transpose=True,
-                group_size=head.group_size,
-                bits=head.bits,
-                mode=head.mode,
-            )
-            p1 = mx.quantized_matmul(
-                hidden,
-                head.weight[self.suffix :],
-                scales=head.scales[self.suffix :],
-                biases=(head.biases[self.suffix :] if getattr(head, "biases", None) is not None else None),
-                transpose=True,
-                group_size=head.group_size,
-                bits=head.bits,
-                mode=head.mode,
-            )
+            row_slice = getattr(head, "call_row_slice", None)
+            p0 = row_slice(hidden, 0, self.prefix) if callable(row_slice) else None
+            p1 = row_slice(hidden, self.suffix, int(head.weight.shape[0])) if (callable(row_slice) and p0 is not None) else None
+            if p0 is None or p1 is None:
+                from .metal.q8_multirow_gemv import (
+                    lazy_matched_quantized_matmul,
+                    q8_multirow_matmul,
+                )
+
+                h_b = getattr(head, "biases", None)
+                w0, s0, b0 = head.weight[: self.prefix], head.scales[: self.prefix], (h_b[: self.prefix] if h_b is not None else None)
+                w1, s1, b1 = head.weight[self.suffix :], head.scales[self.suffix :], (h_b[self.suffix :] if h_b is not None else None)
+                p0 = q8_multirow_matmul(hidden, w0, s0, b0, group_size=head.group_size, bits=head.bits, mode=head.mode)
+                p1 = q8_multirow_matmul(hidden, w1, s1, b1, group_size=head.group_size, bits=head.bits, mode=head.mode) if p0 is not None else None
+                if p0 is None or p1 is None:
+                    p0 = lazy_matched_quantized_matmul(
+                        hidden, w0, s0, b0,
+                        group_size=head.group_size, bits=head.bits, mode=head.mode,
+                    )
+                    p1 = lazy_matched_quantized_matmul(
+                        hidden, w1, s1, b1,
+                        group_size=head.group_size, bits=head.bits, mode=head.mode,
+                    )
         elif type(head) is nn.Linear and "bias" not in head:
             p0 = hidden @ head.weight[: self.prefix].T
             p1 = hidden @ head.weight[self.suffix :].T
@@ -238,6 +247,32 @@ class _ActiveVocabProposer:
         cap = getattr(cfg, "final_logit_softcapping", None)
         if cap is not None and cap > 0:
             logits = mx.tanh(logits / cap) * cap
+        if (
+            sampling_controls is not None
+            and getattr(sampling_controls, "history_dependent", False)
+            and history is not None
+        ):
+            from .metal.dflash2_penalties import (
+                GPUHistoryTracker,
+                apply_metal_draft_subset_penalties,
+            )
+
+            trk = getattr(sampling_controls, "_gpu_tracker", None)
+            if trk is None or trk.vocab_size != self.vocab_size:
+                trk = GPUHistoryTracker(self.vocab_size, repetition_window=20)
+                sampling_controls._gpu_tracker = trk
+            pen = apply_metal_draft_subset_penalties(
+                logits,
+                trk,
+                history,
+                prefix=self.prefix,
+                gap=self.gap,
+                presence_penalty=getattr(sampling_controls, "presence_penalty", 0.0),
+                frequency_penalty=getattr(sampling_controls, "frequency_penalty", 0.0),
+                repetition_penalty=getattr(sampling_controls, "repetition_penalty", 1.0),
+            )
+            if pen is not None:
+                logits = pen
         return logits
 
     def propose(self, inputs, target_hidden, cache, temperature: float, logits_start: int = 1):
@@ -829,18 +864,28 @@ class Qwen4DFlashTarget:
         tree_mask = _build_tree_attention_mask(tree_parents, offset, mask_dtype)
         tree_parents_arr = mx.array(tree_parents, dtype=mx.int32)
         sink: list[mx.array] = []
-        mixed = self.inner(
-            ids,
-            cache=cache,
-            position_ids=pos_ids,
-            n_confirmed=0,
-            last_token_only=False,
-            dflash_tap_next_layers=self.tap_next_layers,
-            dflash_tap_sink=sink,
-            tree_parents=tree_parents,
-            tree_parents_arr=tree_parents_arr,
-            tree_mask=tree_mask,
-        )
+        tq_tagged = []
+        if cache is not None:
+            for c in cache:
+                if getattr(c, "_vmlx_tq_direct_active", False):
+                    c._vmlx_tree_mask_ref = tree_mask
+                    tq_tagged.append(c)
+        try:
+            mixed = self.inner(
+                ids,
+                cache=cache,
+                position_ids=pos_ids,
+                n_confirmed=0,
+                last_token_only=False,
+                dflash_tap_next_layers=self.tap_next_layers,
+                dflash_tap_sink=sink,
+                tree_parents=tree_parents,
+                tree_parents_arr=tree_parents_arr,
+                tree_mask=tree_mask,
+            )
+        finally:
+            for c in tq_tagged:
+                c._vmlx_tree_mask_ref = None
         if self._tap_needs_final:
             sink.append(mixed)
         self._last_taps = sink
@@ -1024,6 +1069,10 @@ class _TreeWidthChooser:
             self.width = self.widths[-1]
         self.ema_tok: dict[int, float] = {}
         self.obs_n: dict[int, int] = {}
+        self.tree_tok_sum: dict[int, float] = {}
+        self.tree_tok_wt: dict[int, float] = {}
+        self.tree_last_cycle: dict[int, int] = {}
+        self.tree_cycle_counter = 0
         self.cycles = 0
         self.ar_tokens = 0
         self.ar_since_probe = 0
@@ -1042,18 +1091,39 @@ class _TreeWidthChooser:
         # Empirically measured Qwen4 scaling (~0.017 + 0.0012 * w): much flatter than linear!
         return self.cost[near] * (14.0 + w) / (14.0 + near)
 
+    def _expected_tokens(self, w: int) -> float:
+        wt = self.tree_tok_wt.get(w, 0.0)
+        if wt > 0.0 and w in self.tree_tok_sum:
+            avg = self.tree_tok_sum[w] / wt
+            if self.tree_last_cycle.get(w, -1) == self.tree_cycle_counter:
+                return avg
+            # Stale wider width not observed on recent narrow-width cycles: blend decayed
+            # evidence with current narrowest-fresh floor so narrow saturation never starves wider rungs.
+            fresh_widths = [
+                fw for fw in self.widths
+                if fw < w and self.tree_last_cycle.get(fw, -1) == self.tree_cycle_counter and self.tree_tok_wt.get(fw, 0.0) > 0.0
+            ]
+            if fresh_widths:
+                fmax = max(fresh_widths)
+                f_avg = self.tree_tok_sum[fmax] / self.tree_tok_wt[fmax]
+                # Extrapolate monotonically when the narrower rung is near saturation
+                extrap = f_avg * (1.0 + 0.35 * max(0.0, (f_avg - 1.0) / max(1.0, float(fmax - 1)))) if f_avg >= 0.7 * fmax else f_avg
+                return max((self.tree_tok_sum[w] + extrap) / (wt + 1.0), extrap)
+            return avg
+        et = self.ema_tok.get(w)
+        return 0.0 if et is None else et
+
     def _rate_of(self, w: int) -> float:
         c = self._cost_of(w)
         if c is None or c <= 0:
             return 0.0
-        et = self.ema_tok.get(w)
-        if et is None:
-            # Never let an unmeasured width hallucinate a fake win over a measured width!
+        et = self._expected_tokens(w)
+        if et <= 0.0:
             return 0.0
         return et / c
 
     def _best_width(self) -> int:
-        measured = [w for w in self.widths if w in self.ema_tok and self._cost_of(w)]
+        measured = [w for w in self.widths if (w in self.ema_tok or self.tree_tok_wt.get(w, 0.0) > 0.0) and self._cost_of(w)]
         if not measured:
             return self.width
         return max(measured, key=self._rate_of)
@@ -1099,7 +1169,14 @@ class _TreeWidthChooser:
         c = self.cost.get("ar")
         self.cost["ar"] = per if c is None else (c + 0.3 * (per - c))
 
-    def observe(self, width: int, tokens: int, seconds: float, after_ar: bool = False) -> None:
+    def observe(
+        self,
+        width: int,
+        tokens: int,
+        seconds: float,
+        after_ar: bool = False,
+        tree_kept_rows: Optional[list[int]] = None,
+    ) -> None:
         if seconds <= 0 or width not in self.widths:
             return
         self.cycles += 1
@@ -1110,6 +1187,26 @@ class _TreeWidthChooser:
         prev_et = self.ema_tok.get(width)
         alpha = 0.55 if (after_ar and prev_et is not None and tokens > prev_et) else 0.25
         self.ema_tok[width] = float(tokens) if prev_et is None else (prev_et + alpha * (float(tokens) - prev_et))
+        if tree_kept_rows is not None and width > 1:
+            decay = 0.85
+            self.tree_cycle_counter += 1
+            for w in self.widths:
+                if w <= 1:
+                    continue
+                if w <= width:
+                    pfx_cnt = 0
+                    for row_idx in tree_kept_rows:
+                        if row_idx < w:
+                            pfx_cnt += 1
+                        else:
+                            break
+                    emitted_w = float(max(1, min(tokens, pfx_cnt)))
+                    self.tree_tok_sum[w] = self.tree_tok_sum.get(w, 0.0) * decay + emitted_w
+                    self.tree_tok_wt[w] = self.tree_tok_wt.get(w, 0.0) * decay + 1.0
+                    self.tree_last_cycle[w] = self.tree_cycle_counter
+                elif w in self.tree_tok_wt:
+                    self.tree_tok_sum[w] *= decay
+                    self.tree_tok_wt[w] *= decay
 
         warm = self.cost.setdefault("warm", set())
         if width not in warm:
@@ -1138,8 +1235,8 @@ class _TreeWidthChooser:
                 self.cost[width] = c + 0.5 * (seconds - c)
                 streaks[width] = 0
             elif not after_ar and (seconds <= 1.8 * c or streaks.get(width, 0) >= 1):
-                # Slowly track upward drift; reject one-off cold SSD / GC spikes (>1.8x)!
-                self.cost[width] = c + 0.12 * (seconds - c)
+                # Smoothly track upward MHz/thermal drift; reject one-off cold SSD / GC spikes (>1.8x)!
+                self.cost[width] = c + 0.20 * (seconds - c)
                 streaks[width] = 0
             elif not after_ar:
                 streaks[width] = streaks.get(width, 0) + 1
@@ -1622,12 +1719,19 @@ def stream_qwen4_dflash2(
                 if sampling_controls is not None:
                     last = sampling_controls.process(last, history)
                 if temperature > 0:
-                    probs = (
-                        sampling_controls.probabilities(runtime, last, temperature, top_p, top_k)
-                        if sampling_controls is not None
-                        else runtime._sampling_probs(last, temperature, top_p, top_k)
+                    from .metal.dflash2_gpu_accept import sample_sparse_topk_token
+
+                    min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+                    nxt = sample_sparse_topk_token(
+                        last, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
                     )
-                    nxt = runtime._sample_probs(probs)
+                    if nxt is None:
+                        probs = (
+                            sampling_controls.probabilities(runtime, last, temperature, top_p, top_k)
+                            if sampling_controls is not None
+                            else runtime._sampling_probs(last, temperature, top_p, top_k)
+                        )
+                        nxt = runtime._sample_probs(probs)
                 else:
                     nxt = mx.argmax(last, axis=-1)
             return nxt, h_step
@@ -1643,7 +1747,7 @@ def stream_qwen4_dflash2(
                 pending_lat = None
                 pending_lat_t0 = None
                 k = min(int(burst), max_tokens - n)
-                pipelined = sampling_controls is None
+                pipelined = sampling_controls is None or not sampling_controls.history_dependent
                 emitted: list[int] = []
                 rows: list[mx.array] = []
                 launched_past = False
@@ -1718,8 +1822,6 @@ def stream_qwen4_dflash2(
                     resp.drafted = 0
                     yield resp
                     return
-                if n // 256 > (n - len(emitted)) // 256:
-                    mx.clear_cache()
                 resp = _respond(
                     detokenizer.last_segment, emitted, len(emitted),
                     prompt_arr.size, prompt_tps, n, tic,
@@ -1789,23 +1891,42 @@ def stream_qwen4_dflash2(
                             logits_v = sampling_controls.process(
                                 logits_v, prompt_list + tokens, ancestors_matrix=anc_mat
                             )
+                        sparse_tk = None
                         if temperature > 0:
-                            if sampling_controls is not None:
-                                target_probs = sampling_controls.probabilities(
-                                    runtime, logits_v, temperature, top_p, top_k
-                                )
-                            else:
-                                target_probs = runtime._sampling_probs(
-                                    logits_v, temperature, top_p, top_k
-                                )
+                            from .metal.dflash2_gpu_accept import (
+                                sparse_topk_target_probs,
+                                verify_tree_sampled_topk_fast,
+                            )
+
+                            min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+                            sparse_tk = sparse_topk_target_probs(
+                                logits_v, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
+                            )
+                            if sparse_tk is None:
+                                if sampling_controls is not None:
+                                    target_probs = sampling_controls.probabilities(
+                                        runtime, logits_v, temperature, top_p, top_k
+                                    )
+                                else:
+                                    target_probs = runtime._sampling_probs(
+                                        logits_v, temperature, top_p, top_k
+                                    )
                         else:
                             target_tokens = mx.argmax(logits_v, axis=-1)
-                    mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
+                    if sparse_tk is not None:
+                        mx.async_eval(sparse_tk[0], sparse_tk[1], hidden_v)
+                    else:
+                        mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
 
                     if temperature > 0:
-                        path, new_tokens = _verify_tree_sampled(
-                            tree_tokens, tree_parents, target_probs
-                        )
+                        if sparse_tk is not None:
+                            path, new_tokens = verify_tree_sampled_topk_fast(
+                                tree_tokens, tree_parents, sparse_tk[0], sparse_tk[1]
+                            )
+                        else:
+                            path, new_tokens = _verify_tree_sampled(
+                                tree_tokens, tree_parents, target_probs
+                            )
                     else:
                         t_list = target_tokens[0].tolist()
                         path, new_tokens = _verify_tree_greedy(
@@ -1867,7 +1988,11 @@ def stream_qwen4_dflash2(
 
                     if n < max_tokens:
                         chooser.observe(
-                            tree_size, len(new_tokens), time.perf_counter() - _cycle_t0, after_ar=after_ar
+                            tree_size,
+                            len(new_tokens),
+                            time.perf_counter() - _cycle_t0,
+                            after_ar=after_ar,
+                            tree_kept_rows=keep_path,
                         )
                         after_ar = False
                         next_action = chooser.next_action()

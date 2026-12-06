@@ -99,9 +99,21 @@ def install_kv_growth_patch() -> bool:
             self.values[..., prev : self.offset, :] = values
             return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
 
+        def _kv_compact_tree_path(self, path: list[int], tree_size: int) -> None:
+            keep = len(path)
+            old_off = int(self.offset) - int(tree_size)
+            if old_off < 0:
+                raise ValueError(f"tree_size={tree_size} exceeds cache offset={self.offset}")
+            if self.keys is not None and path != list(range(keep)):
+                idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+                self.keys[..., old_off : old_off + keep, :] = mx.take(self.keys, idx, axis=2)
+                self.values[..., old_off : old_off + keep, :] = mx.take(self.values, idx, axis=2)
+            self.offset = old_off + keep
+
         _kv_update_and_fetch._vmlx_geometric_patched = True  # type: ignore[attr-defined]
         KVCache.reserve_rows = _kv_reserve_rows  # type: ignore[attr-defined]
         KVCache.update_and_fetch = _kv_update_and_fetch  # type: ignore[method-assign]
+        KVCache.compact_tree_path = _kv_compact_tree_path  # type: ignore[attr-defined]
 
     if not getattr(QuantizedKVCache.update_and_fetch, "_vmlx_geometric_patched", False):
         def _qkv_reserve_rows(self, total_rows: int) -> None:
@@ -158,9 +170,22 @@ def install_kv_growth_patch() -> bool:
 
             return tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
 
+        def _qkv_compact_tree_path(self, path: list[int], tree_size: int) -> None:
+            keep = len(path)
+            old_off = int(self.offset) - int(tree_size)
+            if old_off < 0:
+                raise ValueError(f"tree_size={tree_size} exceeds cache offset={self.offset}")
+            if self.keys is not None and path != list(range(keep)):
+                idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+                for i in range(len(self.keys)):
+                    self.keys[i][..., old_off : old_off + keep, :] = mx.take(self.keys[i], idx, axis=-2)
+                    self.values[i][..., old_off : old_off + keep, :] = mx.take(self.values[i], idx, axis=-2)
+            self.offset = old_off + keep
+
         _qkv_update_and_fetch._vmlx_geometric_patched = True  # type: ignore[attr-defined]
         QuantizedKVCache.reserve_rows = _qkv_reserve_rows  # type: ignore[attr-defined]
         QuantizedKVCache.update_and_fetch = _qkv_update_and_fetch  # type: ignore[method-assign]
+        QuantizedKVCache.compact_tree_path = _qkv_compact_tree_path  # type: ignore[attr-defined]
 
     # Symbolic "causal" mask on append-only QuantizedKVCache & TurboQuantKVCache
     # (prevents multi-GB [chunk, N] Bool mask allocations at long context & unlocks QKV Flash-Decode L=2..16).
@@ -311,8 +336,13 @@ def _patch_turboquant_direct_and_ram_leak(cls) -> None:
             if ck is not None and cv is not None:
                 dk = _decode_keys(ck, self._key_encoder)
                 dv = _decode_values(cv, self._value_encoder)
+                _dt_map = {"float16": mx.float16, "bfloat16": mx.bfloat16, "float32": mx.float32}
                 kdt = getattr(self, "_vmlx_tq_key_dtype", None)
                 vdt = getattr(self, "_vmlx_tq_value_dtype", None)
+                if isinstance(kdt, str):
+                    kdt = _dt_map.get(kdt)
+                if isinstance(vdt, str):
+                    vdt = _dt_map.get(vdt)
                 if kdt is not None and dk.dtype != kdt:
                     dk = dk.astype(kdt)
                 if vdt is not None and dv.dtype != vdt:
@@ -521,7 +551,7 @@ def _patch_turboquant_direct_and_ram_leak(cls) -> None:
             return self._get_full_cache()
         return self.keys[..., :need, :], self.values[..., :need, :]
 
-    def _tq_method_direct_attend(self, queries: mx.array, *, scale: float, mask=None):
+    def _tq_method_direct_attend(self, queries: mx.array, *, scale: float, mask=None, window_mask_bits=None):
         if not getattr(self, "_vmlx_tq_direct_active", False):
             return None
         ck = self._compressed_keys
@@ -547,7 +577,40 @@ def _patch_turboquant_direct_and_ram_leak(cls) -> None:
             window_length=wlen,
             scale=float(scale),
             mask=mask,
+            window_mask_bits=window_mask_bits,
         )
+
+    def _tq_compact_tree_path(self, path: list[int], tree_size: int) -> None:
+        keep = len(path)
+        ts = int(tree_size)
+        old_off = int(self.offset) - ts
+        if old_off < 0:
+            raise ValueError(f"tree_size={tree_size} exceeds cache offset={self.offset}")
+        if getattr(self, "_vmlx_tq_direct_active", False):
+            wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+            if ts <= wlen and self._tq_win_k is not None and self._tq_win_v is not None:
+                w_base = wlen - ts
+                if path != list(range(keep)):
+                    idx = mx.array([w_base + int(p) for p in path], dtype=mx.int32)
+                    self._tq_win_k[..., w_base : w_base + keep, :] = mx.take(self._tq_win_k, idx, axis=2)
+                    self._tq_win_v[..., w_base : w_base + keep, :] = mx.take(self._tq_win_v, idx, axis=2)
+                self._tq_win_len = w_base + keep
+                self.offset = old_off + keep
+                return
+            self._materialize_float_buffers()
+        if getattr(self, "_joined_k", None) is not None and getattr(self, "_joined_v", None) is not None:
+            if path != list(range(keep)):
+                idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+                self._joined_k[..., old_off : old_off + keep, :] = mx.take(self._joined_k, idx, axis=2)
+                self._joined_v[..., old_off : old_off + keep, :] = mx.take(self._joined_v, idx, axis=2)
+            self.offset = old_off + keep
+            return
+        if self.keys is not None and self.values is not None:
+            if path != list(range(keep)):
+                idx = mx.array([old_off + int(p) for p in path], dtype=mx.int32)
+                self.keys[..., old_off : old_off + keep, :] = mx.take(self.keys, idx, axis=2)
+                self.values[..., old_off : old_off + keep, :] = mx.take(self.values, idx, axis=2)
+            self.offset = old_off + keep
 
     orig_trim = getattr(cls, "trim", None)
 
@@ -574,6 +637,7 @@ def _patch_turboquant_direct_and_ram_leak(cls) -> None:
     cls._get_full_cache = _tq_get_full_cache  # type: ignore[method-assign]
     cls._materialize_float_buffers = _tq_materialize  # type: ignore[method-assign]
     cls.direct_attend = _tq_method_direct_attend  # type: ignore[attr-defined]
+    cls.compact_tree_path = _tq_compact_tree_path  # type: ignore[attr-defined]
     cls.trim = _tq_trim  # type: ignore[method-assign]
     cls._vmlx_tq_wave9e_patched = True  # type: ignore[attr-defined]
 

@@ -567,6 +567,7 @@ const int win_len = meta[8];
 const int is_causal = meta[9];
 const int causal_base_win = meta[10];
 const float scale = as_type<float>(meta[12]);
+const int has_win_mask = meta[13];
 
 const int gqa = H_q / H_kv;
 const int P = gqa * L;
@@ -691,7 +692,10 @@ if (tail_len > 0) {
     }
 }
 
-const int win_limit = (is_causal != 0) ? min(win_len, causal_base_win + l_idx + 1) : win_len;
+const uint row_win_bits = (has_win_mask != 0) ? win_mask_bits[l_idx] : 0u;
+const int win_limit = (has_win_mask != 0)
+    ? win_len
+    : ((is_causal != 0) ? min(win_len, causal_base_win + l_idx + 1) : win_len);
 if (win_limit > 0) {
     const size_t wk_base = (size_t)b * wk_strides[0] + (size_t)hkv * wk_strides[1]
         + (size_t)(lane * E) * wk_strides[3];
@@ -702,6 +706,10 @@ if (win_limit > 0) {
     const size_t wv_rstride = wv_strides[2];
     const size_t wv_dstride = wv_strides[3];
     for (int t = 0; t < win_limit; t++) {
+        if (has_win_mask != 0 && t >= causal_base_win) {
+            const uint rel = uint(t - causal_base_win);
+            if (rel >= 32u || ((row_win_bits >> rel) & 1u) == 0u) continue;
+        }
         const size_t ko = wk_base + (size_t)t * wk_rstride;
         float dot = 0.0f;
         _Pragma("clang loop unroll(full)")
@@ -774,7 +782,7 @@ def _pass1_kernel():
 @functools.lru_cache(maxsize=1)
 def _pass2_merge_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_tq_flash_pass2_merge_v4",
+        name="vmlx_tq_flash_pass2_merge_v5",
         input_names=[
             "pm",
             "pl",
@@ -787,6 +795,7 @@ def _pass2_merge_kernel():
             "tv",
             "wk",
             "wv",
+            "win_mask_bits",
             "meta",
         ],
         output_names=["out"],
@@ -794,6 +803,27 @@ def _pass2_merge_kernel():
         header=_SHARED_HEADER,
         ensure_row_contiguous=False,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _dummy_win_mask_bits() -> mx.array:
+    arr = mx.zeros((16,), dtype=mx.uint32)
+    mx.eval(arr)
+    return arr
+
+
+def _extract_tree_window_mask_bits(mask: Any, L: int) -> Optional[mx.array]:
+    """Convert an ``[1, 1, L, L]`` or ``[1, 1, L, total_kv]`` tree mask to ``uint32[L]`` bitmasks."""
+    if not isinstance(mask, mx.array) or L <= 0 or L > 16:
+        return None
+    if mask.ndim != 4 or int(mask.shape[0]) != 1 or int(mask.shape[1]) != 1:
+        return None
+    if int(mask.shape[2]) != L or int(mask.shape[3]) < L:
+        return None
+    sub = mask[0, 0, :, -L:]
+    allow = sub if sub.dtype == mx.bool_ else (sub >= -1e4)
+    shifts = mx.arange(L, dtype=mx.uint32)[None, :]
+    return mx.sum(allow.astype(mx.uint32) << shifts, axis=-1).astype(mx.uint32)
 
 
 def _choose_sg_per_tg(pair_count: int) -> int:
@@ -826,6 +856,7 @@ def _attend_chunk(
     causal_base_win: int,
     scale: float,
     is_causal: int,
+    window_mask_bits: Optional[mx.array] = None,
 ) -> mx.array:
     B, n_q_heads, L, D = (int(x) for x in queries.shape)
     n_kv_heads = int(encoded_keys.shape[1])
@@ -852,6 +883,7 @@ def _attend_chunk(
 
     sink_len = int(sink_keys.shape[2]) if sink_keys is not None else 0
     tail_len = int(tail_keys.shape[2]) if tail_keys is not None else 0
+    has_win_mask = 1 if window_mask_bits is not None else 0
     meta = mx.array(
         [
             B,
@@ -867,6 +899,7 @@ def _attend_chunk(
             int(causal_base_win),
             total_q,
             _float_to_int32_bits(scale),
+            has_win_mask,
         ],
         dtype=mx.int32,
     )
@@ -928,8 +961,13 @@ def _attend_chunk(
         wv = dummy
 
     v_signs = value_encoder.rotation_signs.astype(mx.float32)
+    wmask_in = (
+        mx.contiguous(window_mask_bits.astype(mx.uint32))
+        if window_mask_bits is not None
+        else _dummy_win_mask_bits()
+    )
     out = _pass2_merge_kernel()(
-        inputs=[pm, pl, pacc, v_signs, queries, sk, sv, tk, tv, wk, wv, meta],
+        inputs=[pm, pl, pacc, v_signs, queries, sk, sv, tk, tv, wk, wv, wmask_in, meta],
         template=[("T", q_dtype), ("D", D)],
         grid=(B * n_kv_heads * tg_threads, pair_groups, 1),
         threadgroup=(tg_threads, 1, 1),
@@ -955,16 +993,22 @@ def attend(
     window_length: int = 0,
     scale: float,
     mask: Any = None,
+    window_mask_bits: Optional[mx.array] = None,
 ) -> mx.array:
     """Direct Split-KV attention over TurboQuant-compressed KV + exact float sink/tail/window.
 
-    Handles decode (``L=1``), speculative verify (``L=2..16``), and multi-turn continuation
+    Handles decode (``L=1``), speculative verify (``L=2..16``, causal chain OR arbitrary tree
+    via ``window_mask_bits`` / compact ``[1, 1, L, L]`` tree mask), and multi-turn continuation
     (``L>16``, automatically chunked into 16-query slabs to keep scratch O(1)).
     """
     global _SERVED_CALLS
     _SERVED_CALLS += 1
     L_total = int(queries.shape[2])
     is_causal = 1 if mask == "causal" else 0
+    if window_mask_bits is None and isinstance(mask, mx.array) and L_total <= 16:
+        window_mask_bits = _extract_tree_window_mask_bits(mask, L_total)
+        if window_mask_bits is not None:
+            is_causal = 0
     if L_total > 16:
         chunks = []
         for start in range(0, L_total, 16):
@@ -1008,6 +1052,7 @@ def attend(
         int(window_length) - L_total,
         float(scale),
         is_causal,
+        window_mask_bits=window_mask_bits,
     )
 
 
@@ -1042,11 +1087,27 @@ def install_turboquant_flash_attn_hook() -> bool:
         def _make_wrapper(base_fn):
             @functools.wraps(base_fn)
             def _wrapped(queries, keys, values, cache, scale, mask, sinks=None):
+                _mask_ok = (mask is None or mask == "causal")
+                if (
+                    not _mask_ok
+                    and isinstance(mask, mx.array)
+                    and mask.ndim == 4
+                    and int(mask.shape[0]) == 1
+                    and int(mask.shape[1]) == 1
+                    and 1 <= int(queries.shape[2]) <= 16
+                    and int(mask.shape[2]) == int(queries.shape[2])
+                    and int(getattr(cache, "_tq_win_len", 0) or 0) >= int(queries.shape[2])
+                    and (
+                        int(mask.shape[3]) == int(queries.shape[2])
+                        or getattr(cache, "_vmlx_tree_mask_ref", None) is mask
+                    )
+                ):
+                    _mask_ok = True
                 if (
                     sinks is None
                     and cache is not None
                     and getattr(cache, "_vmlx_tq_direct_active", False)
-                    and (mask is None or mask == "causal")
+                    and _mask_ok
                     and tq_flash_attn_enabled()
                 ):
                     direct_fn = getattr(cache, "direct_attend", None)

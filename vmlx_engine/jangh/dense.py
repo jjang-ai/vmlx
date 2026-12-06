@@ -132,9 +132,9 @@ class TQLinear(nn.Module):
                     gate.bits, rotate=False, limit=limit, out_dtype=x.dtype,
                 )
             return down(h).reshape(*lead, down.output_dims)
-        # M>=33 (> SPLITK_MAX_ROWS=32) fused cold prefill (eliminates separate
-        # up_proj + swiglu + down H32 rotation while keeping DFlash2 width=16/32 on Split-K)
-        min_prefill_m = int(os.environ.get("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M", "33") or "33")
+        # Fused cold prefill (M>=33 on NAX past Split-K=32, M>=17 on Metal 3 past Split-K=16)
+        default_min_m = "33" if K.nax_available() else "17"
+        min_prefill_m = int(os.environ.get("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M", default_min_m) or default_min_m)
         if T >= min_prefill_m and gate.bits in (2, 3, 4, 6):
             xr = K.h32_rows(x2, x.dtype) if rot_gu else x2
             idx = mx.zeros((T,), dtype=mx.uint32)

@@ -11,6 +11,7 @@ installed by ``models/qwen3_5_family``). This module only adds:
 
 from __future__ import annotations
 
+import os
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -78,6 +79,10 @@ def install_exact_qwen35_numerics(language_model: nn.Module) -> dict:
         if getattr(layer, "is_linear", False):
             gdn = layer.linear_attn
             gdn.qk_l2norm_eps = QWEN35_QK_L2NORM_EPS
+            if "VMLX_QWEN35_FUSED_GDN_CONV" not in os.environ:
+                gdn._fused_gdn_conv = False
+            if "VMLX_QWEN35_FUSED_GDN_GATES" not in os.environ:
+                gdn._fused_gdn_gates = False
             counts["gdn_qk_eps"] += 1
         else:
             swap(layer.self_attn, "q_norm")

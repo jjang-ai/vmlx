@@ -43,8 +43,15 @@ import importlib
 from typing import List, Optional, Sequence
 
 import mlx.core as mx
-from mlx_lm.models.gated_delta import gated_delta_update
+from mlx_lm.models.gated_delta import gated_delta_kernel
 
+from ..metal.gdn_conv_decode import gdn_fused_ba_g
+from ..metal.gdn_packed import (
+    gated_delta_update,
+    packed_eligible,
+    packed_enabled,
+    packed_gated_delta,
+)
 from ..metal.row_exact_qmv import MAX_ROWS, rotary_rows_like_decode, row_exact_verify_scope
 
 MAX_VERIFY_ROWS = MAX_ROWS
@@ -305,16 +312,49 @@ class MiniCPMDSparkTarget:
             if len(entry) == 11:  # native-MTP patch layout (A_log/dt_bias inline)
                 q, k, v, a, b, a_log, dt_bias, state0, mask, conv_input, kernel = entry
                 use_kernel = self._patched_kernel_enabled(module)
+                vendored_layout = False
             else:  # vendored layer layout
                 q, k, v, a, b, state0, mask, conv_input, kernel = entry
                 a_log, dt_bias = module.A_log, module.dt_bias
                 use_kernel = not module.training
-            _, state = gated_delta_update(
-                q[:, :kept], k[:, :kept], v[:, :kept], a[:, :kept], b[:, :kept],
-                a_log, dt_bias, state0,
-                None if mask is None else mask[:, :kept],
-                use_kernel=use_kernel,
-            )
+                vendored_layout = True
+            q_k = q[:, :kept]
+            k_k = k[:, :kept]
+            v_k = v[:, :kept]
+            a_k = a[:, :kept]
+            b_k = b[:, :kept]
+            mask_k = None if mask is None else mask[:, :kept]
+            replayed = None
+            if vendored_layout and use_kernel and 1 <= kept <= 16 and mask_k is None:
+                ba_g = gdn_fused_ba_g(a_k, b_k, a_log, dt_bias)
+                if ba_g is not None:
+                    g_f, beta_f = ba_g
+                    st_in = (
+                        state0
+                        if state0 is not None
+                        else mx.zeros(
+                            (
+                                int(q_k.shape[0]),
+                                int(module.num_v_heads),
+                                int(module.head_v_dim),
+                                int(module.head_k_dim),
+                            ),
+                            dtype=mx.float32,
+                        )
+                    )
+                    if packed_enabled() and packed_eligible(q_k, k_k, v_k, g_f, st_in, mask_k):
+                        replayed = packed_gated_delta(q_k, k_k, v_k, g_f, beta_f, st_in)
+                    else:
+                        replayed = gated_delta_kernel(q_k, k_k, v_k, g_f, beta_f, st_in, mask_k)
+            if replayed is not None:
+                _, state = replayed
+            else:
+                _, state = gated_delta_update(
+                    q_k, k_k, v_k, a_k, b_k,
+                    a_log, dt_bias, state0,
+                    mask_k,
+                    use_kernel=use_kernel,
+                )
             c[1] = state
             c[0] = mx.contiguous(conv_input[:, kept:kept + int(kernel) - 1])
         if index != len(sink):

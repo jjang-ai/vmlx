@@ -63,9 +63,16 @@ def _collect_arrays_from_layer(layer: Any, out: list[Any]) -> None:
             for x in v:
                 _walk(x)
 
-    for attr in ("keys", "values", "cache", "caches", "idx_keys"):
+    for attr in ("keys", "values", "cache", "caches", "idx_keys", "_tq_sink_k", "_tq_sink_v", "_tq_win_k", "_tq_win_v"):
         if hasattr(layer, attr):
             _walk(getattr(layer, attr))
+    for enc_attr in ("_compressed_keys", "_compressed_values"):
+        enc_obj = getattr(layer, enc_attr, None)
+        if enc_obj is not None:
+            for field in ("indices_packed", "qjl_packed", "residual_norms", "vector_norms"):
+                val = getattr(enc_obj, field, None)
+                if isinstance(val, mx.array):
+                    out.append(val)
 
 
 def _clone_exact_layer(layer: Any) -> Any:
@@ -194,6 +201,66 @@ def _clone_exact_layer(layer: Any) -> Any:
             return fresh
 
         if cls_name == "TurboQuantKVCache":
+            if (
+                getattr(layer, "_vmlx_tq_direct_active", False)
+                and getattr(layer, "_compressed_keys", None) is not None
+                and getattr(layer, "_compressed_values", None) is not None
+            ):
+                from jang_tools.turboquant.cache import TurboQuantKVCache
+                from jang_tools.turboquant.pipeline import EncodedKeys, EncodedValues
+
+                ck = layer._compressed_keys
+                cv = layer._compressed_values
+                wlen = int(getattr(layer, "_tq_win_len", 0) or 0)
+                sk = getattr(layer, "_tq_sink_k", None)
+                sv = getattr(layer, "_tq_sink_v", None)
+                wk = getattr(layer, "_tq_win_k", None)
+                wv = getattr(layer, "_tq_win_v", None)
+                clone = TurboQuantKVCache(
+                    key_dim=layer.key_dim,
+                    value_dim=layer.value_dim,
+                    key_bits=layer.key_bits,
+                    value_bits=layer.value_bits,
+                    seed=layer._seed,
+                    compress_after=layer.compress_after,
+                    sink_tokens=layer.sink_tokens,
+                )
+                clone._compressed_keys = EncodedKeys(
+                    indices_packed=mx.contiguous(mx.array(ck.indices_packed)),
+                    qjl_packed=mx.contiguous(mx.array(ck.qjl_packed)),
+                    residual_norms=mx.contiguous(mx.array(ck.residual_norms)),
+                    vector_norms=mx.contiguous(mx.array(ck.vector_norms)),
+                    shape=tuple(ck.shape),
+                    index_bits=int(ck.index_bits),
+                )
+                clone._compressed_values = EncodedValues(
+                    indices_packed=mx.contiguous(mx.array(cv.indices_packed)),
+                    vector_norms=mx.contiguous(mx.array(cv.vector_norms)),
+                    shape=tuple(cv.shape),
+                    index_bits=int(cv.index_bits),
+                )
+                clone._compressed_tokens = int(getattr(layer, "_compressed_tokens", ck.shape[-2]))
+                clone._tq_sink_k = mx.contiguous(mx.array(sk)) if sk is not None else None
+                clone._tq_sink_v = mx.contiguous(mx.array(sv)) if sv is not None else None
+                if wlen > 0 and wk is not None and wv is not None:
+                    clone._tq_win_k = mx.contiguous(mx.array(wk[..., :wlen, :]))
+                    clone._tq_win_v = mx.contiguous(mx.array(wv[..., :wlen, :]))
+                    clone._tq_win_len = wlen
+                else:
+                    clone._tq_win_k = None
+                    clone._tq_win_v = None
+                    clone._tq_win_len = 0
+                clone._vmlx_tq_key_dtype = getattr(layer, "_vmlx_tq_key_dtype", None)
+                clone._vmlx_tq_value_dtype = getattr(layer, "_vmlx_tq_value_dtype", None)
+                clone._decoded_k_buffer = None
+                clone._decoded_v_buffer = None
+                clone._joined_k = None
+                clone._joined_v = None
+                clone.keys = None
+                clone.values = None
+                clone.offset = int(getattr(layer, "offset", 0) or 0)
+                clone._vmlx_tq_direct_active = True
+                return clone
             if hasattr(layer, "copy") and callable(layer.copy):
                 return layer.copy()
             fresh = object.__new__(type(layer))
@@ -294,6 +361,8 @@ class ExactBoundaryMemoryStore:
         self._misses = 0
         self._evictions = 0
         self._pressure_evictions = 0
+        self._evicted_bytes_since_gc = 0
+        self._last_gc_ts = 0.0
 
     @property
     def memory_limit_mb(self) -> float:
@@ -463,15 +532,26 @@ class ExactBoundaryMemoryStore:
             self._current_memory += mem_bytes
             self._protected_key = key
 
-            evicted = False
+            evicted_bytes = 0
             while (
                 self._current_memory > self._max_memory
                 or len(self._entries) > self._max_entries
             ):
+                before_mem = self._current_memory
                 if not self._evict_oldest_locked(protect_key=key):
                     break
-                evicted = True
-        if evicted:
+                evicted_bytes += max(0, before_mem - self._current_memory)
+            if evicted_bytes > 0:
+                self._evicted_bytes_since_gc += evicted_bytes
+        # Avoid stalling decode/turn transitions with a 45-70 ms gc.collect() on every
+        # single LRU pop; collect only once substantial evicted bytes accumulate or
+        # under genuine phys_footprint pressure below.
+        if (
+            self._evicted_bytes_since_gc >= 512 * _BYTES_PER_MB
+            and (now - self._last_gc_ts) >= 5.0
+        ):
+            self._evicted_bytes_since_gc = 0
+            self._last_gc_ts = now
             gc.collect()
 
         self.trim_for_memory_pressure(protect_key=key)

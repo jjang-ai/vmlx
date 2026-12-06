@@ -56,8 +56,36 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         if hasattr(self.switch_mlp, "routed"):
             y = self.switch_mlp.routed(x, inds, scores)
         else:
-            y = self.switch_mlp(x, inds)
-            y = (y * scores[..., None]).sum(axis=-2)
+            from vmlx_engine.metal.dedup_affine_moe_v3 import (
+                direct_moe_dedup_slots,
+                direct_weighted_sum,
+                q4_fast_decode_reduced,
+            )
+            from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
+
+            direct_slots = None
+            _rows_x = int(x.size) // int(x.shape[-1]) if x.ndim >= 2 and int(x.shape[-1]) > 0 else 0
+            if not self.training and _rows_x >= 3 and not row_exact_scope_active():
+                direct_slots = direct_moe_dedup_slots(self.switch_mlp, x, inds)
+            if direct_slots is not None:
+                shared_y = self.shared_expert(x)
+                if isinstance(self.shared_expert_gate, nn.Linear) and "bias" not in self.shared_expert_gate:
+                    from vmlx_engine.metal.qwen4_moe_epilogue import fused_direct_slots_shared_gate_add
+
+                    fused_out = fused_direct_slots_shared_gate_add(
+                        direct_slots, scores, shared_y, x, self.shared_expert_gate.weight
+                    )
+                    if fused_out is not None:
+                        return fused_out
+                y = direct_weighted_sum(direct_slots, scores, x.shape)
+                return y + mx.sigmoid(self.shared_expert_gate(x)) * shared_y
+
+            y = None
+            if not self.training and not row_exact_scope_active():
+                y = q4_fast_decode_reduced(self.switch_mlp, x, inds, scores, max_rows=2)
+            if y is None:
+                y = self.switch_mlp(x, inds)
+                y = (y * scores[..., None]).sum(axis=-2)
 
         shared_y = self.shared_expert(x)
         if not self.training and isinstance(self.shared_expert_gate, nn.Linear) and "bias" not in self.shared_expert_gate:

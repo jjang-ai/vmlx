@@ -26,7 +26,8 @@ from . import qwen4_qsa_sparse_kernels as kernels
 logger = logging.getLogger(__name__)
 MATH_ABI = kernels.MATH_ABI
 MIN_CONTEXT = 2052
-MAX_CONTEXT = 131072
+MAX_CONTEXT = 1048576
+MIN_QUERY_ROWS = 33
 MAX_QUERY_ROWS = 4096
 DISPATCH_COUNT = 0
 _state = "unproven"
@@ -164,7 +165,7 @@ def ready(hq: int = 24, hkv: int = 2, dtype: mx.Dtype = mx.float16):
 def supported(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
     if not enabled() or not isinstance(q, mx.array) or q.dtype not in (mx.float16, mx.bfloat16):
         return False
-    if not 256 <= q.shape[2] <= MAX_QUERY_ROWS:
+    if not MIN_QUERY_ROWS <= q.shape[2] <= MAX_QUERY_ROWS:
         return False
     if not MIN_CONTEXT <= total_tokens <= MAX_CONTEXT:
         return False

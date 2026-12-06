@@ -452,10 +452,25 @@ def _head_step(batch: Any, lane: LaneState, hidden, tokens):
     import mlx.core as mx
 
     lane.stats.mtp_forwards += 1
+    _want_last_only = getattr(hidden, "ndim", 0) >= 2 and int(hidden.shape[1]) > 1
     with mx.stream(generation_stream()):
-        logits, head_hidden = batch.model.mtp_forward(
-            hidden, tokens, lane.mtp_cache, return_hidden=True
-        )
+        if _want_last_only:
+            try:
+                logits, head_hidden = batch.model.mtp_forward(
+                    hidden,
+                    tokens,
+                    lane.mtp_cache,
+                    return_hidden=True,
+                    last_logits_only=True,
+                )
+            except TypeError:
+                logits, head_hidden = batch.model.mtp_forward(
+                    hidden, tokens, lane.mtp_cache, return_hidden=True
+                )
+        else:
+            logits, head_hidden = batch.model.mtp_forward(
+                hidden, tokens, lane.mtp_cache, return_hidden=True
+            )
         row = logits[:, -1, :]
     return row, head_hidden
 

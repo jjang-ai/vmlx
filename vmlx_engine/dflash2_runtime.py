@@ -1875,29 +1875,55 @@ def _stream_generate_resumable(
                 hidden_v = mx.concatenate(adapter._hidden_states, axis=-1)
                 if sampling_controls is not None:
                     logits = sampling_controls.process(logits, prompt_list + tokens, draft_tokens)
+                sparse_tk = None
                 if temperature > 0:
-                    if sampling_controls is not None:
-                        target_probs = sampling_controls.probabilities(
-                            runtime, logits, temperature, top_p, top_k
+                    from .metal.dflash2_gpu_accept import (
+                        gpu_accept_enabled,
+                        sparse_topk_target_probs,
+                        verify_chain_sampled_topk_fast,
+                        verify_chain_sampled_with_draft_probs_fast,
+                        verify_chain_sampled_with_draft_probs_sparse_fast,
+                    )
+
+                    if (
+                        gpu_accept_enabled()
+                        and getattr(runtime._rejection_sample, "__module__", "") == "dflash.model_mlx"
+                    ):
+                        min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+                        sparse_tk = sparse_topk_target_probs(
+                            logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
                         )
-                    else:
-                        target_probs = runtime._sampling_probs(
-                            logits, temperature, top_p, top_k
-                        )
+                    if sparse_tk is None:
+                        if sampling_controls is not None:
+                            target_probs = sampling_controls.probabilities(
+                                runtime, logits, temperature, top_p, top_k
+                            )
+                        else:
+                            target_probs = runtime._sampling_probs(
+                                logits, temperature, top_p, top_k
+                            )
                 else:
                     target_tokens = mx.argmax(logits, axis=-1)
-            mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
+            if sparse_tk is not None:
+                mx.async_eval(sparse_tk[0], sparse_tk[1], hidden_v)
+            else:
+                mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
 
             d_list = lookup_chain if used_lookup else draft_tokens[0].tolist()
             if temperature > 0:
-                if used_lookup:
+                if sparse_tk is not None:
+                    if used_lookup:
+                        accepted, _em = verify_chain_sampled_topk_fast(
+                            d_list, sparse_tk[0], sparse_tk[1]
+                        )
+                        bonus = int(_em[-1])
+                    else:
+                        accepted, bonus = verify_chain_sampled_with_draft_probs_sparse_fast(
+                            d_list, sparse_tk[0], sparse_tk[1], draft_probs, draft_indices
+                        )
+                elif used_lookup:
                     accepted, bonus = _rejection_sample_deterministic(d_list, target_probs)
                 else:
-                    from .metal.dflash2_gpu_accept import (
-                        gpu_accept_enabled,
-                        verify_chain_sampled_with_draft_probs_fast,
-                    )
-
                     if (
                         gpu_accept_enabled()
                         and getattr(runtime._rejection_sample, "__module__", "") == "dflash.model_mlx"

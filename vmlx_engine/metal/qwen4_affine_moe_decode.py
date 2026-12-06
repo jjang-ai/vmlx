@@ -336,6 +336,21 @@ def qwen4_affine_switchglu(
                 mx.concatenate([out for out, _ in pieces], axis=1),
                 all(owned for _, owned in pieces),
             )
+    if not row_exact_scope_active():
+        from vmlx_engine.metal.dedup_affine_moe_v3 import (
+            direct_moe_dedup_reduced,
+            q4_fast_decode_reduced,
+        )
+
+        rows = int(x.size) // int(x.shape[-1]) if x.ndim >= 2 and int(x.shape[-1]) > 0 else 0
+        if rows == 2:
+            fast_q4 = q4_fast_decode_reduced(switch, x, indices, scores, max_rows=2)
+            if fast_q4 is not None:
+                return fast_q4, True
+        elif rows >= 3:
+            dedup_out = direct_moe_dedup_reduced(switch, x, indices, scores)
+            if dedup_out is not None:
+                return dedup_out, True
     aligned = aligned_switchglu(switch, x, indices)
     if aligned is not None:
         return (aligned * scores[..., None]).sum(axis=-2), True
@@ -372,24 +387,22 @@ def qwen4_affine_switchglu(
             _STATUS["observed_calls"] = 1
         return output, True
     if not getattr(switch, _OK_ATTR, False):
-        from vmlx_engine.jangh import kernels as _jk
-        if _jk.nax_available():
-            from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
-            expert_out = affine_switchglu_prefill(switch, x, indices, scores)
-            if expert_out is not None:
-                return expert_out, True
+        from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
+
+        expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+        if expert_out is not None:
+            return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
             return reduced, True
         routed = switch(x, indices)
         return (routed * scores[..., None]).sum(axis=-2), False
     if not full_fused_eligible:
-        from vmlx_engine.jangh import kernels as _jk
-        if _jk.nax_available():
-            from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
-            expert_out = affine_switchglu_prefill(switch, x, indices, scores)
-            if expert_out is not None:
-                return expert_out, True
+        from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
+
+        expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+        if expert_out is not None:
+            return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
             return reduced, True

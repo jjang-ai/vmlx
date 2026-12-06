@@ -305,12 +305,37 @@ class DSparkDrafter(nn.Module):
         k = _markov_candidates() if candidates is None else int(candidates)
         if 0 < k < int(self.markov_head.markov_w2.weight.shape[0]):
             return self._draft_candidates(block_hidden, anchor, lm_head, count, sampler, k)
-        logits = lm_head(block_hidden[:, :count, :])[0].astype(mx.float32)
+        raw_logits = lm_head(block_hidden[:, :count, :])[0]
         w1 = self.markov_head.markov_w1
         w2 = self.markov_head.markov_w2
         proj = self.confidence_head.proj
         conf_w = _float_weight(proj).astype(mx.float32)
         conf_b = proj.bias.astype(mx.float32)
+        use_fused_argmax = (
+            sampler is None
+            and isinstance(w2, nn.Linear)
+            and not hasattr(w2, "scales")
+            and "bias" not in w2
+        )
+        if use_fused_argmax:
+            from ..metal.dspark_kernels import dspark_full_vocab_argmax_step
+
+            prev = anchor.reshape(1)
+            tokens, confs = [], []
+            for i in range(count):
+                lat = w1(prev)  # (1, r)
+                lat_f32 = lat[0].astype(mx.float32)
+                feat = mx.concatenate([block_hidden[0, i].astype(mx.float32), lat_f32])
+                confs.append(mx.sigmoid(feat @ conf_w[0] + conf_b[0]))
+                tok = dspark_full_vocab_argmax_step(raw_logits[i], w2.weight, lat_f32)
+                if tok is None:
+                    row = raw_logits[i].astype(mx.float32) + w2(lat)[0].astype(mx.float32)
+                    tok = mx.argmax(row).reshape(1)
+                tokens.append(tok)
+                prev = tok
+            return mx.concatenate(tokens), mx.stack(confs)
+
+        logits = raw_logits.astype(mx.float32)
         prev = anchor.reshape(1)
         tokens, confs = [], []
         for i in range(count):
@@ -329,14 +354,47 @@ class DSparkDrafter(nn.Module):
 
 
     def _draft_candidates(self, block_hidden, anchor, lm_head, count: int, sampler, k: int):
-        logits = lm_head(block_hidden[:, :count, :])[0].astype(mx.float32)          # (count, V)
-        cand = mx.argpartition(-logits, kth=k - 1, axis=-1)[:, :k]                   # (count, K)
-        base = mx.take_along_axis(logits, cand, axis=-1)                              # (count, K)
+        raw_logits = lm_head(block_hidden[:, :count, :])[0]                           # (count, V)
+        base = None
+        cand = None
+        if 1 <= k <= 64 and raw_logits.dtype in (mx.float16, mx.bfloat16, mx.float32):
+            try:
+                from ..models.inkling2.dflash2_kernels import dflash2_topk
+
+                base, cand = dflash2_topk(raw_logits, top_k=k)
+            except Exception:
+                base, cand = None, None
+        if base is None or cand is None:
+            logits = raw_logits.astype(mx.float32)
+            cand = mx.argpartition(-logits, kth=k - 1, axis=-1)[:, :k]               # (count, K)
+            base = mx.take_along_axis(logits, cand, axis=-1)                          # (count, K)
         w1 = self.markov_head.markov_w1                                               # (V, r)
         w2 = self.markov_head.markov_w2                                               # (draft V, r)
         proj = self.confidence_head.proj
         conf_w = _float_weight(proj).astype(mx.float32)
         conf_b = proj.bias.astype(mx.float32)
+        if (
+            sampler is None
+            and isinstance(w1, nn.Embedding)
+            and isinstance(w2, nn.Linear)
+            and not hasattr(w1, "scales")
+            and not hasattr(w2, "scales")
+            and "bias" not in w2
+        ):
+            from ..metal.dspark_kernels import dspark_markov_chain_fused
+
+            fused = dspark_markov_chain_fused(
+                base,
+                cand,
+                anchor,
+                w1.weight,
+                w2.weight,
+                block_hidden,
+                conf_w[0],
+                conf_b,
+            )
+            if fused is not None:
+                return fused
         prev = anchor.reshape(())
         tokens, confs = [], []
         for i in range(count):

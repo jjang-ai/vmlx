@@ -1623,18 +1623,33 @@ def _patch_language_model(qlang: Any) -> None:
             return logits, (normed if post_norm_head_input else hidden)
         return qlang.LanguageModelOutput(logits=logits)
 
-    def mtp_forward(self, hidden_states, next_token_ids, mtp_cache, return_hidden=False):
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
+    ):
         mtp_out = self.mtp(
             hidden_states,
             next_token_ids,
             self.model.embed_tokens,
             mtp_cache,
         )
+        if not return_logits:
+            return (None, mtp_out) if return_hidden else None
+        logit_in = (
+            mtp_out[:, -1:, :]
+            if last_logits_only and getattr(mtp_out, "ndim", 0) >= 2 and int(mtp_out.shape[1]) > 1
+            else mtp_out
+        )
         if self.args.tie_word_embeddings:
-            logits = self.model.embed_tokens.as_linear(mtp_out)
+            logits = self.model.embed_tokens.as_linear(logit_in)
         else:
             head = _qwen35_mtp_proposal_head(self)
-            logits = head(mtp_out) if head is not None else self.lm_head(mtp_out)
+            logits = head(logit_in) if head is not None else self.lm_head(logit_in)
         if return_hidden:
             return logits, mtp_out
         return logits
@@ -1760,9 +1775,22 @@ def _patch_outer_model(qvl: Any) -> None:
             **kwargs,
         )
 
-    def mtp_forward(self, hidden_states, next_token_ids, mtp_cache, return_hidden=False):
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
+    ):
         return self.language_model.mtp_forward(
-            hidden_states, next_token_ids, mtp_cache, return_hidden=return_hidden
+            hidden_states,
+            next_token_ids,
+            mtp_cache,
+            return_hidden=return_hidden,
+            return_logits=return_logits,
+            last_logits_only=last_logits_only,
         )
 
     def make_mtp_cache(self):
@@ -1918,9 +1946,22 @@ def _patch_moe_outer_model(qmoe_vl: Any) -> None:
             **kwargs,
         )
 
-    def mtp_forward(self, hidden_states, next_token_ids, mtp_cache, return_hidden=False):
+    def mtp_forward(
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
+    ):
         return self.language_model.mtp_forward(
-            hidden_states, next_token_ids, mtp_cache, return_hidden=return_hidden
+            hidden_states,
+            next_token_ids,
+            mtp_cache,
+            return_hidden=return_hidden,
+            return_logits=return_logits,
+            last_logits_only=last_logits_only,
         )
 
     def make_mtp_cache(self):

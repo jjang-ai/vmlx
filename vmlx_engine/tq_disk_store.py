@@ -319,7 +319,7 @@ def encode_tq_block(
     if token_count <= 0 or int(values.shape[-2]) != token_count:
         raise ValueError("TQ block key/value token lengths must match and be nonzero")
 
-    from jang_tools.turboquant.pipeline import encode_keys, encode_values
+    from .metal.tq_fused_encoder import encode_keys_fused as encode_keys, encode_values_fused as encode_values
 
     key_bits = int(config.get("key_bits", 8) or 8)
     value_bits = int(config.get("value_bits", 8) or 8)
@@ -1056,19 +1056,100 @@ def canonicalize_tq_cache_for_storage(cache: List[Any]) -> List[Any]:
                 ) from exc
         if type(layer).__name__ != _TQ_CLASS_NAME:
             return layer
+        offset = int(getattr(layer, "offset", 0) or 0)
+        ck_live = getattr(layer, "_compressed_keys", None)
+        cv_live = getattr(layer, "_compressed_values", None)
+        if (
+            getattr(layer, "_vmlx_tq_direct_active", False)
+            and ck_live is not None
+            and cv_live is not None
+            and offset > 0
+        ):
+            sk = getattr(layer, "_tq_sink_k", None)
+            sv = getattr(layer, "_tq_sink_v", None)
+            sink_len = int(sk.shape[-2]) if (sk is not None and sv is not None) else 0
+            comp_len = int(ck_live.shape[-2]) if len(ck_live.shape) >= 2 else 0
+            comp_v_len = int(cv_live.shape[-2]) if len(cv_live.shape) >= 2 else 0
+            win_len = int(getattr(layer, "_tq_win_len", 0) or 0)
+            wk = getattr(layer, "_tq_win_k", None)
+            wv = getattr(layer, "_tq_win_v", None)
+            if (
+                comp_len == comp_v_len
+                and sink_len + comp_len + win_len == offset
+                and (win_len == 0 or (wk is not None and wv is not None and int(wk.shape[-2]) >= win_len))
+            ):
+                from .metal.tq_fused_encoder import (
+                    concat_encoded_keys,
+                    concat_encoded_values,
+                    encode_keys_fused,
+                    encode_values_fused,
+                )
+
+                layer._ensure_encoders()
+                ck_full = ck_live
+                cv_full = cv_live
+                if sink_len > 0:
+                    ck_s = encode_keys_fused(mx.contiguous(sk), layer._key_encoder)
+                    cv_s = encode_values_fused(mx.contiguous(sv), layer._value_encoder)
+                    ck_full = concat_encoded_keys(ck_s, ck_full)
+                    cv_full = concat_encoded_values(cv_s, cv_full)
+                if win_len > 0:
+                    ck_w = encode_keys_fused(mx.contiguous(wk[..., :win_len, :]), layer._key_encoder)
+                    cv_w = encode_values_fused(mx.contiguous(wv[..., :win_len, :]), layer._value_encoder)
+                    ck_full = concat_encoded_keys(ck_full, ck_w)
+                    cv_full = concat_encoded_values(cv_full, cv_w)
+
+                clone = TurboQuantKVCache(
+                    key_dim=int(getattr(layer, "key_dim", ck_full.shape[-1])),
+                    value_dim=int(getattr(layer, "value_dim", cv_full.shape[-1])),
+                    key_bits=int(getattr(layer, "key_bits", 8) or 8),
+                    value_bits=int(getattr(layer, "value_bits", 8) or 8),
+                    seed=int(getattr(layer, "_seed", 42) or 42),
+                    compress_after=0,
+                    sink_tokens=0,
+                )
+                clone._compressed_keys = ck_full
+                clone._compressed_values = cv_full
+                clone._compressed_tokens = offset
+                clone.offset = offset
+                clone.keys = None
+                clone.values = None
+                clone._tq_sink_k = None
+                clone._tq_sink_v = None
+                clone._tq_win_k = None
+                clone._tq_win_v = None
+                clone._tq_win_len = 0
+                clone._decoded_k_buffer = None
+                clone._decoded_v_buffer = None
+                clone._joined_k = None
+                clone._joined_v = None
+                clone._vmlx_tq_key_dtype = _TQ_RESTORE_DTYPES[
+                    _canonical_tq_dtype(getattr(layer, "_vmlx_tq_key_dtype", "float16"))
+                ]
+                clone._vmlx_tq_value_dtype = _TQ_RESTORE_DTYPES[
+                    _canonical_tq_dtype(getattr(layer, "_vmlx_tq_value_dtype", "float16"))
+                ]
+                clone._vmlx_tq_direct_active = True
+                return clone
+
         state = getattr(layer, "state", None)
         if not isinstance(state, (tuple, list)) or len(state) != 2:
             raise ValueError(f"TQ layer {label} has no readable KV state")
         keys, values = state
         if keys is None or values is None:
             raise ValueError(f"TQ layer {label} has empty KV state")
-        offset = int(getattr(layer, "offset", 0) or 0)
         seq_len = int(keys.shape[-2])
         if offset != seq_len:
             raise ValueError(
                 f"TQ layer {label} offset/state mismatch: offset={offset}, "
                 f"state_tokens={seq_len}"
             )
+        try:
+            from .cache.kv_growth_patch import install_kv_runtime_speedups
+
+            install_kv_runtime_speedups()
+        except Exception:
+            pass
         clone = TurboQuantKVCache(
             key_dim=int(keys.shape[-1]),
             value_dim=int(values.shape[-1]),

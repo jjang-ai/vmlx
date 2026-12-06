@@ -210,8 +210,107 @@ def apply_metal_dflash2_penalties(
     return out.reshape(1, rows, vocab)
 
 
+_DRAFT_SUBSET_PENALTY_SRC = r"""
+    // Grid: (C, P, 1). Applies exact history penalties to active-vocab compact draft logits
+    // where compact column c maps to vocab id (c < PREFIX ? c : c + GAP).
+    const uint c = thread_position_in_grid.x;
+    const uint p = thread_position_in_grid.y;
+    if (c >= (uint)C || p >= (uint)P) return;
+
+    const uint v = (c < (uint)PREFIX) ? c : (c + (uint)GAP);
+    const size_t idx = (size_t)p * (uint)C + c;
+    float val = float(logits[idx]);
+
+    const float pp = params[0];
+    const float fp = params[1];
+    const float rp = params[2];
+
+    if (pp != 0.0f || fp != 0.0f) {
+        int cnt = hist_counts[v];
+        if (cnt > 0) {
+            if (pp != 0.0f) val -= pp;
+            if (fp != 0.0f) val -= fp * float(cnt);
+        }
+    }
+    if (rp != 1.0f) {
+        const int wlen = recent_len[0];
+        bool in_win = false;
+        for (int j = 0; j < wlen; ++j) {
+            if ((uint)recent_ids[j] == v) {
+                in_win = true;
+                break;
+            }
+        }
+        if (in_win) {
+            val = (val < 0.0f) ? (val * rp) : (val / rp);
+        }
+    }
+    out[idx] = T(val);
+"""
+
+
+@lru_cache(maxsize=1)
+def _draft_subset_penalty_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dflash2_draft_subset_penalties_v1",
+        input_names=["logits", "hist_counts", "recent_ids", "recent_len", "params"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DRAFT_SUBSET_PENALTY_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def apply_metal_draft_subset_penalties(
+    compact_logits: mx.array,
+    tracker: GPUHistoryTracker,
+    history: list[int],
+    *,
+    prefix: int,
+    gap: int,
+    presence_penalty: float = 0.0,
+    frequency_penalty: float = 0.0,
+    repetition_penalty: float = 1.0,
+) -> mx.array | None:
+    """Apply exact history penalties to active-vocab compact draft logits ``[1, P, C]``."""
+    if not metal_penalties_enabled():
+        return None
+    if presence_penalty == 0.0 and frequency_penalty == 0.0 and repetition_penalty == 1.0:
+        return compact_logits
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if compact_logits.ndim != 3 or int(compact_logits.shape[0]) != 1:
+        return None
+    if compact_logits.dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return None
+    P, C = int(compact_logits.shape[1]), int(compact_logits.shape[2])
+    if P < 1 or C < 1 or (C + gap) > tracker.vocab_size:
+        return None
+    counts, recent_ids, recent_len = tracker.sync(history)
+    params = mx.array(
+        [float(presence_penalty), float(frequency_penalty), float(repetition_penalty)],
+        dtype=mx.float32,
+    )
+    out = _draft_subset_penalty_kernel()(
+        inputs=[compact_logits.reshape(P, C), counts, recent_ids, recent_len, params],
+        template=[
+            ("T", compact_logits.dtype),
+            ("C", C),
+            ("P", P),
+            ("PREFIX", int(prefix)),
+            ("GAP", int(gap)),
+        ],
+        grid=(C, P, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(P, C)],
+        output_dtypes=[compact_logits.dtype],
+    )[0]
+    return out.reshape(1, P, C)
+
+
 __all__ = [
     "GPUHistoryTracker",
     "apply_metal_dflash2_penalties",
+    "apply_metal_draft_subset_penalties",
     "metal_penalties_enabled",
 ]

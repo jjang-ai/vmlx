@@ -306,3 +306,269 @@ def dsa_decode_index_scores_mpp(
         output_shapes=[(1, L, S)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# Weightless QSA Lightning Indexer (M5 NAX matmul2d + M1-M4 Metal 3 fallback):
+#   out[s, n] = sum_{h=0..H-1} relu(q[s, h] . k[n]) * scale
+# Eliminates [1, S, H, N_blk] FP32 DRAM materialization (1+ GB/layer at 128K!)
+# across both M5 NAX and M1-M4 Metal 3 GPUs.
+# ---------------------------------------------------------------------------
+_QSA_NAX_SOURCE = r"""
+  const int S = int(q_shape[1]);
+  const int T = int(k_shape[1]);
+  const int c0 = min(int(threadgroup_position_in_grid.x) * TK, T - TK);
+  const int r0 = min(int(threadgroup_position_in_grid.y) * TQ, S - TQ);
+  const float sc = scale[0];
+
+  constexpr auto desc = matmul2d_descriptor(TQ, TK, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
+      (device elem_t*)q + (size_t)r0 * (H * D), dextents<int32_t, 2>(H * D, TQ));
+  tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tK(
+      (device elem_t*)k + (size_t)c0 * D, dextents<int32_t, 2>(D, TK));
+  auto b = tK.slice<D, TK>(0, 0);
+  auto a0 = tQ.slice<D, TQ>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b), float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+  for (int h = 0; h < H; ++h) {
+    auto a = tQ.slice<D, TQ>(h * D, 0);
+    auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    op.run(a, b, P);
+    #pragma unroll
+    for (uint16_t i = 0; i < P.get_capacity(); ++i) {
+      if (P.is_valid_element(i)) {
+        acc[i] += metal::max(P[i], 0.0f);
+      }
+    }
+  }
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+    if (acc.is_valid_element(i)) acc[i] *= sc;
+  }
+
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(
+      out + (size_t)r0 * T + c0, dextents<int32_t, 2>(TK, TQ), array<int32_t, 2>{1, T});
+  acc.store(tO);
+"""
+
+_QSA_M3_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+"""
+
+_QSA_M3_SOURCE = r"""
+  // 4 SGs (128 threads) own TQ=16 x TK=32 output tile (2x2 SG layout -> 8x16 = 2 half8x8 tiles/SG).
+  // Stages K_sh[32][32] ONCE per d0 slice and reuses across up to 4 query heads simultaneously!
+  const int S = int(q_shape[1]);
+  const int T = int(k_shape[1]);
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int sg_r = int(sg >> 1u) * 8;
+  const int sg_c = int(sg & 1u) * 16;
+  const int r0 = int(threadgroup_position_in_grid.y) * 16;
+  const int c0 = int(threadgroup_position_in_grid.x) * 32;
+  if (r0 >= S || c0 >= T) return;
+  const float sc = scale[0];
+
+  constexpr int LD = 40;
+  threadgroup half K_sh[32 * LD];
+  threadgroup half Q_sh[4][16 * LD];
+  threadgroup float P_sh[16 * 32];
+  threadgroup float A_sh[16 * 32];
+
+  for (uint i = tid; i < 16u * 32u; i += 128u) A_sh[i] = 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int h0 = 0; h0 < H; h0 += 4) {
+    const int hb = min(4, H - h0);
+    simdgroup_float8x8 acc0[4];
+    simdgroup_float8x8 acc1[4];
+    #pragma clang loop unroll(full)
+    for (int hh = 0; hh < 4; ++hh) {
+      acc0[hh] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      acc1[hh] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (int d0 = 0; d0 < D; d0 += 32) {
+      // Load K[32, 32] ONCE using 64-bit vec<T, 4> loads (256 vec4 = 2 per thread!)
+      for (uint idx4 = tid; idx4 < (32u * 32u) / 4u; idx4 += 128u) {
+        const int c = int(idx4 >> 3u);
+        const int dd = int((idx4 & 7u) * 4u);
+        const int gc = c0 + c;
+        if (gc < T) {
+          const vec<ElemT, 4> v = *reinterpret_cast<const device vec<ElemT, 4>*>(k + (size_t)gc * D + d0 + dd);
+          K_sh[c * LD + dd + 0] = half(v.x);
+          K_sh[c * LD + dd + 1] = half(v.y);
+          K_sh[c * LD + dd + 2] = half(v.z);
+          K_sh[c * LD + dd + 3] = half(v.w);
+        } else {
+          K_sh[c * LD + dd + 0] = half(0.0h);
+          K_sh[c * LD + dd + 1] = half(0.0h);
+          K_sh[c * LD + dd + 2] = half(0.0h);
+          K_sh[c * LD + dd + 3] = half(0.0h);
+        }
+      }
+      // Load Q[hb, 16, 32] using vec<T, 4> loads (128 vec4/head = 1 per thread!)
+      for (int hh = 0; hh < hb; ++hh) {
+        const int r = int(tid >> 3u);
+        const int dd = int((tid & 7u) * 4u);
+        const int gr = r0 + r;
+        if (gr < S) {
+          const vec<ElemT, 4> v = *reinterpret_cast<const device vec<ElemT, 4>*>(
+              q + ((size_t)gr * H + (h0 + hh)) * D + d0 + dd);
+          Q_sh[hh][r * LD + dd + 0] = half(v.x);
+          Q_sh[hh][r * LD + dd + 1] = half(v.y);
+          Q_sh[hh][r * LD + dd + 2] = half(v.z);
+          Q_sh[hh][r * LD + dd + 3] = half(v.w);
+        } else {
+          Q_sh[hh][r * LD + dd + 0] = half(0.0h);
+          Q_sh[hh][r * LD + dd + 1] = half(0.0h);
+          Q_sh[hh][r * LD + dd + 2] = half(0.0h);
+          Q_sh[hh][r * LD + dd + 3] = half(0.0h);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (int dd = 0; dd < 32; dd += 8) {
+        simdgroup_half8x8 b0, b1;
+        simdgroup_load(b0, K_sh + (sg_c + 0) * LD + dd, LD, ulong2(0, 0), true);
+        simdgroup_load(b1, K_sh + (sg_c + 8) * LD + dd, LD, ulong2(0, 0), true);
+        #pragma clang loop unroll(full)
+        for (int hh = 0; hh < 4; ++hh) {
+          if (hh < hb) {
+            simdgroup_half8x8 a;
+            simdgroup_load(a, Q_sh[hh] + sg_r * LD + dd, LD);
+            simdgroup_multiply_accumulate(acc0[hh], a, b0, acc0[hh]);
+            simdgroup_multiply_accumulate(acc1[hh], a, b1, acc1[hh]);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int hh = 0; hh < hb; ++hh) {
+      simdgroup_store(acc0[hh], P_sh + sg_r * 32 + sg_c + 0, 32);
+      simdgroup_store(acc1[hh], P_sh + sg_r * 32 + sg_c + 8, 32);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < 16u * 32u; i += 128u) {
+        A_sh[i] += metal::max(P_sh[i], 0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  for (uint i = tid; i < 16u * 32u; i += 128u) {
+    const int r = int(i >> 5u);
+    const int c = int(i & 31u);
+    const int gr = r0 + r;
+    const int gc = c0 + c;
+    if (gr < S && gc < T) {
+      out[(size_t)gr * T + gc] = A_sh[i] * sc;
+    }
+  }
+"""
+
+_QSA_NAX_COMPILED: dict = {}
+_QSA_M3_COMPILED: dict = {}
+
+
+def _qsa_nax_kernel(elem: str, H: int, D: int):
+    key = (elem, H, D)
+    run = _QSA_NAX_COMPILED.get(key)
+    if run is None:
+        consts = (
+            f"  using elem_t = {elem};\n"
+            + "".join(
+                f"  constexpr int {n} = {int(v)};\n"
+                for n, v in (("H", H), ("D", D), ("TQ", TQ), ("TK", TK), ("NSG", NSG))
+            )
+        )
+        source = consts + _QSA_NAX_SOURCE
+        name = f"vmlx_qsa_nax_index_{hashlib.sha256((_HEADER + source).encode()).hexdigest()[:16]}"
+        run = _QSA_NAX_COMPILED[key] = mx.fast.metal_kernel(
+            name=name,
+            input_names=["q", "k", "scale"],
+            output_names=["out"],
+            source=source,
+            header=_HEADER,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def _qsa_m3_kernel(H: int, D: int):
+    key = (H, D)
+    run = _QSA_M3_COMPILED.get(key)
+    if run is None:
+        consts = f"  constexpr int H = {int(H)};\n  constexpr int D = {int(D)};\n"
+        source = consts + _QSA_M3_SOURCE
+        name = f"vmlx_qsa_m3_index_h{H}_d{D}"
+        run = _QSA_M3_COMPILED[key] = mx.fast.metal_kernel(
+            name=name,
+            input_names=["q", "k", "scale"],
+            output_names=["out"],
+            source=source,
+            header=_QSA_M3_HEADER,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def qsa_index_scores_fused(
+    q: mx.array,
+    pool_keys: mx.array,
+    scale: float,
+    *,
+    enabled: bool = True,
+) -> mx.array | None:
+    """Fused QSA Lightning Indexer ``sum_h relu(q . k) * scale`` -> ``[1, S, P]`` fp32.
+
+    Uses Metal 4 NAX ``matmul2d`` on M5+ and ``simdgroup_half8x8`` on M1-M4,
+    eliminating the ``[1, S, H, P]`` FP32 DRAM intermediate completely.
+    """
+    if not enabled or not mpp_index_requested():
+        return None
+    if os.environ.get("VMLX_QSA_FUSED_INDEXER", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if q.ndim != 4 or pool_keys.ndim != 3:
+        return None
+    B, S, H, D = (int(d) for d in q.shape)
+    if B != 1 or int(pool_keys.shape[0]) != 1 or int(pool_keys.shape[2]) != D:
+        return None
+    P = int(pool_keys.shape[1])
+    if q.dtype not in _ELEM or pool_keys.dtype != q.dtype:
+        return None
+    if (D % 32) != 0 or D > 512 or not (1 <= H <= 64) or S < 1 or P < 1:
+        return None
+
+    sc_arr = mx.array([float(scale)], dtype=mx.float32)
+    if available():
+        pad_s, pad_p = max(0, TQ - S), max(0, TK - P)
+        qq = mx.pad(q, [(0, 0), (0, pad_s), (0, 0), (0, 0)]) if pad_s else q
+        kk = mx.pad(pool_keys, [(0, 0), (0, pad_p), (0, 0)]) if pad_p else pool_keys
+        s_eff = S + pad_s
+        p_eff = P + pad_p
+        out = _qsa_nax_kernel(_ELEM[q.dtype], H, D)(
+            inputs=[qq, kk, sc_arr],
+            grid=(-(-p_eff // TK) * 32 * NSG, -(-s_eff // TQ), 1),
+            threadgroup=(32 * NSG, 1, 1),
+            output_shapes=[(1, s_eff, p_eff)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out[:, :S, :P] if (pad_s or pad_p) else out
+
+    out = _qsa_m3_kernel(H, D)(
+        inputs=[q, pool_keys, sc_arr],
+        template=[("ElemT", q.dtype)],
+        grid=(-(-P // 32) * 128, -(-S // 16), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, S, P)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out

@@ -1454,18 +1454,27 @@ class Scheduler:
                 or (getattr(self.config, "cache_memory_mb", None) or 0) > 0
             )
         )
+        _explicit_hybrid_l1_l2_ram = bool(
+            self.config.enable_prefix_cache
+            and self.config.enable_disk_cache
+            and not self.config.enable_block_disk_cache
+            and not self.config.use_paged_cache
+            and self.config.use_memory_aware_cache
+            and os.environ.get("VMLX_SSD_ONLY_RAM_RELEASE", "1").strip().lower()
+            in ("0", "false", "no", "off")
+        )
         if (
             self.config.enable_prefix_cache
             and not self.config.use_paged_cache
             and self._uses_zaya_cache
         ):
-            if _pure_ram_only_requested:
-                # Pure RAM-only mode (SSD caches explicitly OFF, RAM cache explicitly ON):
-                # use ExactBoundaryMemoryStore so ZAYA/CCA still gets sub-ms per-tool-call
-                # exact-boundary reuse with zero SSD wear. Default loads keep RAM cache OFF.
+            if _pure_ram_only_requested or _explicit_hybrid_l1_l2_ram:
+                # Pure RAM-only mode OR explicit Keep-Cache-in-RAM L1+L2 mode:
+                # use ExactBoundaryMemoryStore so ZAYA/CCA gets sub-ms per-tool-call
+                # exact-boundary reuse. Default loads keep RAM cache OFF.
                 logger.info(
-                    "Pure RAM-only mode enabled for ZAYA/CCA: routing through "
-                    "ExactBoundaryMemoryStore (zero SSD wear, exact boundary isolation)"
+                    "ExactBoundaryMemoryStore enabled for ZAYA/CCA (%s, exact boundary isolation)",
+                    "RAM L1 + SSD L2" if _explicit_hybrid_l1_l2_ram else "pure RAM-only, zero SSD wear",
                 )
                 self._use_exact_boundary_ram_store = True
                 self.config.use_memory_aware_cache = True
@@ -1488,14 +1497,13 @@ class Scheduler:
             and (self._is_hybrid or getattr(self, "_mixed_attention_cache_model", False))
             and not self.config.enable_block_disk_cache
         ):
-            if _pure_ram_only_requested:
-                # Pure RAM-only mode (enable_disk_cache=False & enable_block_disk_cache=False,
-                # RAM cache explicitly ON): give hybrid/rotating models (Qwen4, Qwen3.5,
-                # Gemma4, DSV4, ERNIE) sub-ms in-RAM exact-boundary per-tool-call reuse with
-                # zero SSD wear. Default model loads keep RAM cache OFF.
+            if _pure_ram_only_requested or _explicit_hybrid_l1_l2_ram:
+                # Pure RAM-only mode OR explicit Keep-Cache-in-RAM L1+L2 mode:
+                # give hybrid/rotating models sub-ms in-RAM exact-boundary reuse.
+                # Default loads keep RAM cache OFF.
                 logger.info(
-                    "Pure RAM-only mode enabled for hybrid/rotating model: routing through "
-                    "ExactBoundaryMemoryStore (zero SSD wear, exact boundary isolation)"
+                    "ExactBoundaryMemoryStore enabled for hybrid/rotating model (%s, exact boundary isolation)",
+                    "RAM L1 + SSD L2" if _explicit_hybrid_l1_l2_ram else "pure RAM-only, zero SSD wear",
                 )
                 self._use_exact_boundary_ram_store = True
             else:

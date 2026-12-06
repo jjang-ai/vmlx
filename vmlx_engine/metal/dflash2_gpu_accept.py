@@ -392,3 +392,247 @@ def verify_chain_sampled_with_draft_probs_fast(
 
     bonus = sample_residual_probs_gpu(p_rows[W], ())
     return W, int(bonus)
+
+
+def sparse_topk_target_probs(
+    logits: mx.array,
+    temperature: float,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+) -> tuple[mx.array, mx.array] | None:
+    """Exact sparse ``(ids [rows, K], probs [rows, K])`` for ``1 <= top_k <= 64`` sampled verify.
+
+    Matches ``dflash.model_mlx._sampling_probs`` + ``min_p`` bit-for-bit in distribution while
+    avoiding full-vocab ``[rows, V]`` FP32 cast, ``argpartition``, ``argsort``, and scatter.
+    """
+    if temperature <= 0.0 or not (1 <= int(top_k) <= 64):
+        return None
+    if not gpu_accept_enabled() or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    from vmlx_engine.models.inkling2.dflash2_kernels import dflash2_topk
+
+    V = int(logits.shape[-1])
+    rows = int(logits.size) // V if V > 0 else 0
+    k = int(top_k)
+    if rows < 1 or V <= k:
+        return None
+    l3 = logits.reshape(1, rows, V)
+    tk = dflash2_topk(l3, k)
+    if tk is None:
+        return None
+    vals, ids = tk  # [1, rows, K] already sorted descending
+    probs = mx.softmax(vals[0] * (1.0 / float(temperature)), axis=-1)
+    if 0.0 < float(top_p) < 1.0:
+        keep = (mx.cumsum(probs, axis=-1) - probs) < float(top_p)
+        probs = mx.where(keep, probs, 0.0)
+        denom = mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-12)
+        probs = probs / denom
+    if float(min_p) > 0.0:
+        # Since vals are sorted descending, probs[:, :1] is the exact row max!
+        thresh = float(min_p) * probs[:, :1]
+        probs = mx.where(probs >= thresh, probs, 0.0)
+        denom = mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-12)
+        probs = probs / denom
+    return ids[0], probs
+
+
+def sample_sparse_topk_token(
+    logits: mx.array,
+    temperature: float,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+) -> mx.array | None:
+    """Sample a single token ``[1, 1]`` int32 directly from sparse top-K probabilities (no [V] buffer)."""
+    sp = sparse_topk_target_probs(logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p)
+    if sp is None:
+        return None
+    ids, probs = sp  # [1, K], [1, K]
+    slot = mx.random.categorical(mx.log(mx.maximum(probs, 1e-30)))  # [1]
+    tok = mx.take_along_axis(ids, slot[:, None], axis=-1)  # [1, 1]
+    return tok
+
+
+def verify_tree_sampled_topk_fast(
+    tree_tokens: Sequence[int],
+    tree_parents: Sequence[int],
+    topk_ids: mx.array,
+    topk_probs: mx.array,
+) -> tuple[list[int], list[int]]:
+    """100% distribution-exact SpecInfer tree verification over sparse ``[S, K]`` top-K support.
+
+    Zero ``[S, V]`` buffer allocation and zero full-vocab GPU scan: pulls only ``S * K``
+    scalars (<= 1.2 KB) in a single sync and executes exact tree acceptance + residual
+    categorical bonus sampling directly on the ``K``-element support.
+    """
+    import random
+
+    mx.eval(topk_ids, topk_probs)
+    ids_rows = topk_ids.tolist()
+    prob_rows = topk_probs.tolist()
+
+    children: dict[int, list[int]] = {}
+    for i in range(1, len(tree_parents)):
+        children.setdefault(int(tree_parents[i]), []).append(i)
+
+    def _sample_row_excluding(row_idx: int, excluded: set[int]) -> int:
+        row_ids = ids_rows[row_idx]
+        row_ps = prob_rows[row_idx]
+        total = 0.0
+        for tid, pv in zip(row_ids, row_ps):
+            if tid not in excluded and pv > 0.0:
+                total += float(pv)
+        if total > 0.0:
+            u = random.random() * total
+            acc = 0.0
+            last_tid = int(row_ids[0])
+            for tid, pv in zip(row_ids, row_ps):
+                if tid not in excluded and pv > 0.0:
+                    last_tid = int(tid)
+                    acc += float(pv)
+                    if u < acc:
+                        return last_tid
+            return last_tid
+        # Degenerate case where all probability mass lay on excluded tokens: sample from full row
+        u = random.random()
+        acc = 0.0
+        for tid, pv in zip(row_ids, row_ps):
+            acc += float(pv)
+            if u < acc:
+                return int(tid)
+        return int(row_ids[0])
+
+    cur = 0
+    path = [0]
+    emitted: list[int] = []
+    while True:
+        ch_list = children.get(cur)
+        if not ch_list:
+            emitted.append(_sample_row_excluding(cur, set()))
+            break
+        # Build token -> prob lookup for this sparse K-element row (K <= 64)
+        p_map = {int(tid): float(pv) for tid, pv in zip(ids_rows[cur], prob_rows[cur]) if pv > 0.0}
+        u = random.random()
+        acc = 0.0
+        picked_child = None
+        picked_tok = None
+        ch_toks: list[int] = []
+        for c in ch_list:
+            tok_c = int(tree_tokens[c])
+            ch_toks.append(tok_c)
+            pc = p_map.get(tok_c, 0.0)
+            if pc > 0.0:
+                acc += pc
+                if u < acc:
+                    picked_child = c
+                    picked_tok = tok_c
+                    break
+        if picked_child is not None:
+            emitted.append(int(picked_tok))
+            cur = picked_child
+            path.append(cur)
+        else:
+            emitted.append(_sample_row_excluding(cur, set(ch_toks)))
+            break
+    return path, emitted
+
+
+def verify_chain_sampled_topk_fast(
+    draft_tokens: Sequence[int],
+    topk_ids: mx.array,
+    topk_probs: mx.array,
+) -> tuple[int, list[int]]:
+    """Exact SpecInfer linear-chain verification over sparse ``[W+1, K]`` top-K support."""
+    tree_tokens = [0] + [int(t) for t in draft_tokens]
+    tree_parents = [-1] + list(range(len(draft_tokens)))
+    path, emitted = verify_tree_sampled_topk_fast(tree_tokens, tree_parents, topk_ids, topk_probs)
+    return len(path) - 1, emitted
+
+
+def verify_chain_sampled_with_draft_probs_sparse_fast(
+    draft_tokens: Sequence[int],
+    topk_ids: mx.array,
+    topk_probs: mx.array,
+    draft_probs: mx.array | None = None,
+    draft_indices: mx.array | None = None,
+) -> tuple[int, int]:
+    """100% distribution-exact SpecInfer chain verification for ``d ~ q`` over sparse ``[W+1, K]`` target support.
+
+    Because ``p_j(v) == 0`` for all ``v`` outside ``topk_ids[j]``, the exact residual
+    ``max(p_j(v) - q_j(v), 0)`` is strictly supported on ``topk_ids[j]`` (``K <= 64``),
+    eliminating every ``[S, V]`` FP32 tensor, ``argpartition``, and full-vocab scan.
+    """
+    import random
+
+    W = len(draft_tokens)
+    if W == 0:
+        mx.eval(topk_ids, topk_probs)
+        ids0 = topk_ids[0].tolist()
+        ps0 = topk_probs[0].tolist()
+        u = random.random()
+        acc = 0.0
+        for tid, pv in zip(ids0, ps0):
+            acc += float(pv)
+            if u < acc:
+                return 0, int(tid)
+        return 0, int(ids0[0])
+
+    if draft_probs is None:
+        acc, emitted = verify_chain_sampled_topk_fast(draft_tokens, topk_ids, topk_probs)
+        return acc, int(emitted[-1])
+
+    q_rows = draft_probs[0] if draft_probs.ndim == 3 else draft_probs  # [W, V] or [W, K_d]
+    rows_arr = mx.arange(W, dtype=mx.int32)
+    toks_arr = mx.array([int(t) for t in draft_tokens], dtype=mx.int32)
+    if draft_indices is not None:
+        idx_rows = draft_indices[0] if draft_indices.ndim == 3 else draft_indices  # [W, K_d]
+        match = (idx_rows == toks_arr[:, None]).astype(mx.float32)
+        q_draft = mx.sum(q_rows.astype(mx.float32) * match, axis=-1)
+    else:
+        q_draft = q_rows[rows_arr, toks_arr].astype(mx.float32)
+
+    mx.eval(topk_ids, topk_probs, q_draft)
+    ids_rows = topk_ids.tolist()
+    prob_rows = topk_probs.tolist()
+    q_list = q_draft.tolist()
+
+    def _sample_discrete(row_ids: list[int], weights: list[float]) -> int:
+        tot = sum(w for w in weights if w > 0.0)
+        if tot <= 0.0:
+            return int(row_ids[0])
+        u = random.random() * tot
+        acc = 0.0
+        last_tid = int(row_ids[0])
+        for tid, w in zip(row_ids, weights):
+            if w > 0.0:
+                last_tid = int(tid)
+                acc += float(w)
+                if u < acc:
+                    return last_tid
+        return last_tid
+
+    for j in range(W):
+        dj = int(draft_tokens[j])
+        qv = float(q_list[j])
+        pv = 0.0
+        for tid, pval in zip(ids_rows[j], prob_rows[j]):
+            if int(tid) == dj:
+                pv = float(pval)
+                break
+        if qv > 0.0 and random.random() < min(1.0, pv / qv):
+            continue
+        # Rejected at j: gather q_j ONLY at the K <= 64 target support ids!
+        if draft_indices is not None:
+            q_j_ids = (draft_indices[0] if draft_indices.ndim == 3 else draft_indices)[j].tolist()
+            q_j_ps = q_rows[j].astype(mx.float32).tolist()
+            q_map = {int(t): float(p) for t, p in zip(q_j_ids, q_j_ps)}
+            res_w = [max(float(p) - q_map.get(int(t), 0.0), 0.0) for t, p in zip(ids_rows[j], prob_rows[j])]
+        else:
+            q_at_k = q_rows[j][topk_ids[j]].astype(mx.float32).tolist()
+            res_w = [max(float(p) - float(q), 0.0) for p, q in zip(prob_rows[j], q_at_k)]
+        if sum(res_w) <= 0.0:
+            res_w = [float(p) for p in prob_rows[j]]
+        return j, _sample_discrete(ids_rows[j], res_w)
+
+    return W, _sample_discrete(ids_rows[W], [float(p) for p in prob_rows[W]])

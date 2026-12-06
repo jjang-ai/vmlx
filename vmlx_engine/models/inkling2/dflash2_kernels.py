@@ -20,11 +20,12 @@ import mlx.core as mx
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact 2-Stage Metal Top-K (K <= 32, e.g. K=16) over V (~200,058)
+# 1. Exact 2-Stage Metal Top-K (K <= 64) over native bf16/f16/f32 logits
+#    + Fused Exact Top-K with Full-Vocab Safe LogSumExp (`dflash2_topk_lse`)
 # ---------------------------------------------------------------------------
 _TOPK_STAGE1_SRC = r"""
   // Grid: (256 * N_BLOCKS, P, 1), TG: (256, 1, 1) (8 simdgroups).
-  // Each TG scans a contiguous slice of [V] and extracts its exact top-K.
+  // Each TG scans a contiguous slice of [V] in native dtype T and extracts its exact top-K.
   const uint tid  = thread_position_in_threadgroup.x;
   const uint sg   = tid >> 5;
   const uint lane = tid & 31u;
@@ -37,18 +38,16 @@ _TOPK_STAGE1_SRC = r"""
   const uint base = blk * chunk;
   const uint end  = min(base + chunk, V);
 
-  // Max chunk for V <= 262144 and n_blk = 256 is 1024 -> <= 4 elements/thread!
-  constexpr uint MAX_E = 6u;
   float vals[MAX_E];
   uint  idxs[MAX_E];
   uint count = 0u;
-  const device float* row = logits + size_t(pos) * size_t(V);
-  for (uint j = base + tid; j < end && count < MAX_E; j += 256u) {
-    vals[count] = row[j];
+  const device T* row = logits + size_t(pos) * size_t(V);
+  for (uint j = base + tid; j < end && count < uint(MAX_E); j += 256u) {
+    vals[count] = float(row[j]);
     idxs[count] = j;
     count++;
   }
-  for (uint c = count; c < MAX_E; ++c) {
+  for (uint c = count; c < uint(MAX_E); ++c) {
     vals[c] = -INFINITY;
     idxs[c] = 0xFFFFFFFFu;
   }
@@ -63,7 +62,7 @@ _TOPK_STAGE1_SRC = r"""
     uint  bi = idxs[0];
     uint  bc = 0u;
     #pragma unroll
-    for (uint c = 1u; c < MAX_E; ++c) {
+    for (uint c = 1u; c < uint(MAX_E); ++c) {
       if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
         bv = vals[c];
         bi = idxs[c];
@@ -100,8 +99,7 @@ _TOPK_STAGE1_SRC = r"""
 
 _TOPK_STAGE2_SRC = r"""
   // Grid: (256, P, 1), TG: (256, 1, 1).
-  // Merges M = N_BLOCKS * TOPK (e.g. 256 * 16 = 4096) candidates -> exact global top-K!
-  // Each thread owns TOPK elements (16 floats in registers).
+  // Merges M = N_BLOCKS * TOPK candidates -> exact global top-K!
   const uint tid  = thread_position_in_threadgroup.x;
   const uint sg   = tid >> 5;
   const uint lane = tid & 31u;
@@ -111,10 +109,10 @@ _TOPK_STAGE2_SRC = r"""
   const device float* rv = blk_vals + size_t(pos) * size_t(M);
   const device uint*  ri = blk_idxs + size_t(pos) * size_t(M);
 
-  float vals[TOPK];
-  uint  idxs[TOPK];
+  float vals[S2_E];
+  uint  idxs[S2_E];
   #pragma unroll
-  for (uint c = 0u; c < uint(TOPK); ++c) {
+  for (uint c = 0u; c < uint(S2_E); ++c) {
     uint j = tid + c * 256u;
     if (j < M) {
       vals[c] = rv[j];
@@ -135,7 +133,7 @@ _TOPK_STAGE2_SRC = r"""
     uint  bi = idxs[0];
     uint  bc = 0u;
     #pragma unroll
-    for (uint c = 1u; c < uint(TOPK); ++c) {
+    for (uint c = 1u; c < uint(S2_E); ++c) {
       if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
         bv = vals[c];
         bi = idxs[c];
@@ -170,11 +168,206 @@ _TOPK_STAGE2_SRC = r"""
   }
 """
 
+_TOPK_LSE_STAGE1_SRC = r"""
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint blk  = threadgroup_position_in_grid.x;
+  const uint pos  = threadgroup_position_in_grid.y;
 
-@lru_cache(maxsize=8)
-def _topk_stage1_kernel(top_k: int):
+  const uint V = uint(logits_shape[1]);
+  const uint n_blk = threadgroups_per_grid.x;
+  const uint chunk = (V + n_blk - 1u) / n_blk;
+  const uint base = blk * chunk;
+  const uint end  = min(base + chunk, V);
+  const float invT = inv_temp[0];
+
+  float vals[MAX_E];
+  uint  idxs[MAX_E];
+  uint count = 0u;
+  const device T* row = logits + size_t(pos) * size_t(V);
+  for (uint j = base + tid; j < end && count < uint(MAX_E); j += 256u) {
+    vals[count] = float(row[j]) * invT;
+    idxs[count] = j;
+    count++;
+  }
+  for (uint c = count; c < uint(MAX_E); ++c) {
+    vals[c] = -INFINITY;
+    idxs[c] = 0xFFFFFFFFu;
+  }
+
+  threadgroup float sg_v[8];
+  threadgroup float sg_s[8];
+  threadgroup uint  sg_i[8];
+  threadgroup uint  win_idx_sh;
+
+  // Block-level safe logSumExp over all valid elements BEFORE top-K peeling mutates `vals`.
+  float tmax = -INFINITY;
+  for (uint c = 0u; c < uint(MAX_E); ++c) {
+    tmax = metal::max(tmax, vals[c]);
+  }
+  float smax = simd_max(tmax);
+  if (lane == 0u) sg_v[sg] = smax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float bmax = sg_v[0];
+  for (uint s = 1u; s < 8u; ++s) bmax = metal::max(bmax, sg_v[s]);
+  float tsum = 0.0f;
+  if (bmax > -INFINITY) {
+    for (uint c = 0u; c < uint(MAX_E); ++c) {
+      if (idxs[c] != 0xFFFFFFFFu) {
+        tsum += metal::exp(vals[c] - bmax);
+      }
+    }
+  }
+  float ssum = simd_sum(tsum);
+  if (lane == 0u) sg_s[sg] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float bsum = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) bsum += sg_s[s];
+    const size_t loff = size_t(pos) * size_t(n_blk) + size_t(blk);
+    blk_max[loff] = bmax;
+    blk_sum[loff] = bsum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const size_t out_off = (size_t(pos) * size_t(n_blk) + size_t(blk)) * uint(TOPK);
+  for (uint k = 0u; k < uint(TOPK); ++k) {
+    float bv = vals[0];
+    uint  bi = idxs[0];
+    uint  bc = 0u;
+    for (uint c = 1u; c < uint(MAX_E); ++c) {
+      if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+        bv = vals[c];
+        bi = idxs[c];
+        bc = c;
+      }
+    }
+    float sm = simd_max(bv);
+    uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      sg_v[sg] = sm;
+      sg_i[sg] = si;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float gv = sg_v[0];
+      uint  gi = sg_i[0];
+      for (uint s = 1u; s < 8u; ++s) {
+        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+          gv = sg_v[s];
+          gi = sg_i[s];
+        }
+      }
+      win_idx_sh = gi;
+      blk_vals[out_off + k] = gv;
+      blk_idxs[out_off + k] = gi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+      vals[bc] = -INFINITY;
+      idxs[bc] = 0xFFFFFFFFu;
+    }
+  }
+"""
+
+_TOPK_LSE_STAGE2_SRC = r"""
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint pos  = threadgroup_position_in_grid.y;
+
+  const uint n_blk = uint(blk_max_shape[1]);
+  const device float* rmax = blk_max + size_t(pos) * size_t(n_blk);
+  const device float* rsum = blk_sum + size_t(pos) * size_t(n_blk);
+
+  threadgroup float sg_v[8];
+  threadgroup float sg_s[8];
+  threadgroup uint  sg_i[8];
+  threadgroup uint  win_idx_sh;
+  threadgroup float lse_sh;
+
+  const float bm = (tid < n_blk) ? rmax[tid] : -INFINITY;
+  const float bs = (tid < n_blk) ? rsum[tid] : 0.0f;
+  float smax = simd_max(bm);
+  if (lane == 0u) sg_v[sg] = smax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float gmax = sg_v[0];
+  for (uint s = 1u; s < 8u; ++s) gmax = metal::max(gmax, sg_v[s]);
+  const float contrib = (bs > 0.0f && gmax > -INFINITY) ? (bs * metal::exp(bm - gmax)) : 0.0f;
+  float ssum = simd_sum(contrib);
+  if (lane == 0u) sg_s[sg] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float gsum = 0.0f;
+    for (uint s = 0u; s < 8u; ++s) gsum += sg_s[s];
+    lse_sh = (gsum > 0.0f) ? (gmax + metal::log(gsum)) : gmax;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float lse = lse_sh;
+
+  const uint M = uint(blk_vals_shape[1]);
+  const device float* rv = blk_vals + size_t(pos) * size_t(M);
+  const device uint*  ri = blk_idxs + size_t(pos) * size_t(M);
+
+  float vals[S2_E];
+  uint  idxs[S2_E];
+  for (uint c = 0u; c < uint(S2_E); ++c) {
+    uint j = tid + c * 256u;
+    if (j < M) {
+      vals[c] = rv[j];
+      idxs[c] = ri[j];
+    } else {
+      vals[c] = -INFINITY;
+      idxs[c] = 0xFFFFFFFFu;
+    }
+  }
+
+  const size_t out_off = size_t(pos) * uint(TOPK);
+  for (uint k = 0u; k < uint(TOPK); ++k) {
+    float bv = vals[0];
+    uint  bi = idxs[0];
+    uint  bc = 0u;
+    for (uint c = 1u; c < uint(S2_E); ++c) {
+      if (vals[c] > bv || (vals[c] == bv && idxs[c] < bi)) {
+        bv = vals[c];
+        bi = idxs[c];
+        bc = c;
+      }
+    }
+    float sm = simd_max(bv);
+    uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      sg_v[sg] = sm;
+      sg_i[sg] = si;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float gv = sg_v[0];
+      uint  gi = sg_i[0];
+      for (uint s = 1u; s < 8u; ++s) {
+        if (sg_v[s] > gv || (sg_v[s] == gv && sg_i[s] < gi)) {
+          gv = sg_v[s];
+          gi = sg_i[s];
+        }
+      }
+      win_idx_sh = gi;
+      out_logprobs[out_off + k] = gv - lse;
+      out_idxs[out_off + k] = gi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (bi == win_idx_sh && bi != 0xFFFFFFFFu) {
+      vals[bc] = -INFINITY;
+      idxs[bc] = 0xFFFFFFFFu;
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _topk_stage1_kernel():
     return mx.fast.metal_kernel(
-        name=f"vmlx_dflash2_topk_s1_k{top_k}",
+        name="vmlx_dflash2_topk_s1_native",
         input_names=["logits"],
         output_names=["blk_vals", "blk_idxs"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -183,10 +376,10 @@ def _topk_stage1_kernel(top_k: int):
     )
 
 
-@lru_cache(maxsize=8)
-def _topk_stage2_kernel(top_k: int):
+@lru_cache(maxsize=1)
+def _topk_stage2_kernel():
     return mx.fast.metal_kernel(
-        name=f"vmlx_dflash2_topk_s2_k{top_k}",
+        name="vmlx_dflash2_topk_s2_native",
         input_names=["blk_vals", "blk_idxs"],
         output_names=["out_vals", "out_idxs"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -195,40 +388,126 @@ def _topk_stage2_kernel(top_k: int):
     )
 
 
+@lru_cache(maxsize=1)
+def _topk_lse_stage1_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dflash2_topk_lse_s1",
+        input_names=["logits", "inv_temp"],
+        output_names=["blk_vals", "blk_idxs", "blk_max", "blk_sum"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_TOPK_LSE_STAGE1_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _topk_lse_stage2_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dflash2_topk_lse_s2",
+        input_names=["blk_vals", "blk_idxs", "blk_max", "blk_sum"],
+        output_names=["out_logprobs", "out_idxs"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_TOPK_LSE_STAGE2_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 def dflash2_topk(logits: mx.array, top_k: int) -> Optional[Tuple[mx.array, mx.array]]:
-    """Exact 2-stage Metal top-K over [1, P, V] float32 logits (returns (vals, idxs) of shape [1, P, K])."""
+    """Exact 2-stage Metal top-K (``1 <= top_k <= 64``) over native bf16/f16/f32 ``[1, P, V]`` logits."""
     if (
         not mx.metal.is_available()
         or mx.default_device() != mx.gpu
         or logits.ndim != 3
         or logits.shape[0] != 1
-        or not (1 <= top_k <= 24)
+        or logits.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or not (1 <= top_k <= 64)
     ):
         return None
     P = int(logits.shape[1])
     V = int(logits.shape[2])
-    # Stage 1 holds up to 6 elems/thread across 256 threads * 256 blocks = 393,216 vocab max!
-    n_blocks = 256
-    if P < 1 or V <= top_k or V > n_blocks * 256 * 6:
+    k = int(top_k)
+    if k <= 24:
+        n_blocks, max_e, s2_e = 256, 6, k
+    else:
+        n_blocks, max_e = 64, 16
+        s2_e = (n_blocks * k + 255) // 256
+    if P < 1 or V <= k or V > n_blocks * 256 * max_e:
         return None
-    l2 = logits.reshape(P, V).astype(mx.float32)
-    bvals, bidxs = _topk_stage1_kernel(int(top_k))(
+    l2 = logits.reshape(P, V)
+    bvals, bidxs = _topk_stage1_kernel()(
         inputs=[l2],
-        template=[("TOPK", int(top_k))],
+        template=[("T", l2.dtype), ("TOPK", k), ("MAX_E", max_e)],
         grid=(n_blocks * 256, P, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(P, n_blocks * int(top_k)), (P, n_blocks * int(top_k))],
+        output_shapes=[(P, n_blocks * k), (P, n_blocks * k)],
         output_dtypes=[mx.float32, mx.uint32],
     )
-    vals, idxs = _topk_stage2_kernel(int(top_k))(
+    vals, idxs = _topk_stage2_kernel()(
         inputs=[bvals, bidxs],
-        template=[("TOPK", int(top_k))],
+        template=[("TOPK", k), ("S2_E", s2_e)],
         grid=(256, P, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[(P, int(top_k)), (P, int(top_k))],
+        output_shapes=[(P, k), (P, k)],
         output_dtypes=[mx.float32, mx.uint32],
     )
-    return vals.reshape(1, P, int(top_k)), idxs.reshape(1, P, int(top_k)).astype(mx.int32)
+    return vals.reshape(1, P, k), idxs.reshape(1, P, k).astype(mx.int32)
+
+
+def dflash2_topk_lse(
+    logits: mx.array, top_k: int, inverse_temperature: float
+) -> Optional[Tuple[mx.array, mx.array]]:
+    """Fused exact Top-K + full-vocab safe ``logSumExp`` over native bf16/f16/f32 logits.
+
+    Returns ``(ids [rows, K] int32, logprobs [rows, K] float32)`` where
+    ``logprobs[r, j] = (logits[r, ids[r, j]] * inverse_temperature) - logSumExp(logits[r] * inverse_temperature)``.
+    """
+    import os
+
+    if os.environ.get("VMLX_DFLASH2_TOPK_LSE", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return None
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or logits.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or not (1 <= top_k <= 64)
+    ):
+        return None
+    V = int(logits.shape[-1])
+    rows = int(logits.size) // V if V > 0 else 0
+    k = int(top_k)
+    if rows < 1 or V <= k:
+        return None
+    if k <= 24:
+        n_blocks, max_e, s2_e = 256, 6, k
+    else:
+        n_blocks, max_e = 64, 16
+        s2_e = (n_blocks * k + 255) // 256
+    if V > n_blocks * 256 * max_e:
+        return None
+    l2 = logits.reshape(rows, V)
+    inv_t = mx.array([float(inverse_temperature)], dtype=mx.float32)
+    bvals, bidxs, bmax, bsum = _topk_lse_stage1_kernel()(
+        inputs=[l2, inv_t],
+        template=[("T", l2.dtype), ("TOPK", k), ("MAX_E", max_e)],
+        grid=(n_blocks * 256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[
+            (rows, n_blocks * k),
+            (rows, n_blocks * k),
+            (rows, n_blocks),
+            (rows, n_blocks),
+        ],
+        output_dtypes=[mx.float32, mx.uint32, mx.float32, mx.float32],
+    )
+    lps, idxs = _topk_lse_stage2_kernel()(
+        inputs=[bvals, bidxs, bmax, bsum],
+        template=[("TOPK", k), ("S2_E", s2_e)],
+        grid=(256, rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, k), (rows, k)],
+        output_dtypes=[mx.float32, mx.uint32],
+    )
+    return idxs.astype(mx.int32), lps
 
 
 # ---------------------------------------------------------------------------
