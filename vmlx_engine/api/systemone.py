@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Text request rendering and response formatting for hs-decide-1-flash."""
+"""Text request rendering and response formatting for System One."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ Question = Annotated[
 
 class SystemOneRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    model: Literal["hs-decide-1-flash"] = "hs-decide-1-flash"
+    model: str | None = Field(default=None, min_length=1)
     state: str | dict[str, JsonValue] | list[JsonValue]
     questions: dict[str, Question] = Field(min_length=1)
     assets: dict[str, JsonValue] | None = Field(default=None, max_length=0)

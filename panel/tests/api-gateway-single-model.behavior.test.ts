@@ -891,10 +891,10 @@ describe("ApiGateway single-model mode behavior", () => {
     expect(backend.bodies).toEqual([]);
   });
 
-  it("routes all three Hindsight aliases through one authenticated wake", async () => {
+  it("routes all three configured model aliases through one authenticated wake", async () => {
     backend = await startOpenAiStreamingBackend();
     const session = {
-      id: "hindsight",
+      id: "decision-session",
       modelPath: "/models/decision-weights",
       modelName: "decision-weights",
       host: "127.0.0.1",
@@ -902,9 +902,9 @@ describe("ApiGateway single-model mode behavior", () => {
       status: "standby",
       type: "local",
       config: JSON.stringify({
-        servedModelName: "hs-decide-1-flash",
+        servedModelName: "local-decision",
         apiKey: "test-key",
-        additionalArgs: '--systemone --hindsight-embedding "/models/embed weights" --hindsight-reranker /models/rank',
+        additionalArgs: '--systemone --session-embedding "/models/embed weights" --session-embedding-name=local-embed --session-reranker=/models/rank --session-reranker-name local-rank',
       }),
     };
     dbMock.getSetting.mockReturnValue(undefined);
@@ -935,20 +935,20 @@ describe("ApiGateway single-model mode behavior", () => {
     const models = await fetch(base + "/v1/models", { headers: { Authorization: "Bearer test-key" } });
     expect(models.status).toBe(200);
     expect((await models.json()).data.map((row: { id: string }) => row.id).sort())
-      .toEqual(["hs-decide-1-flash", "hs-embed-1", "hs-rerank-1"]);
-    expect(await post("/v1/embeddings", "hs-embed-1", false)).toBe(401);
-    expect(await post("/v1/embeddings", "hs-rerank-1")).toBe(404);
-    expect(await post("/v1/chat/completions", "hs-decide-1-flash")).toBe(404);
+      .toEqual(["local-decision", "local-embed", "local-rank"]);
+    expect(await post("/v1/embeddings", "local-embed", false)).toBe(401);
+    expect(await post("/v1/embeddings", "local-rank")).toBe(404);
+    expect(await post("/v1/chat/completions", "local-decision")).toBe(404);
     expect(sessionManagerMock.wakeSession).not.toHaveBeenCalled();
     expect(sessionManagerMock.startSession).not.toHaveBeenCalled();
     const routes = [
-      ["/v1/embeddings", "hs-embed-1"],
-      ["/v1/rerank", "hs-rerank-1"],
-      ["/v1/systemone", "hs-decide-1-flash"],
+      ["/v1/embeddings", "local-embed"],
+      ["/v1/rerank", "local-rank"],
+      ["/v1/systemone", "local-decision"],
     ];
     expect(await Promise.all(routes.map(([path, model]) => post(path, model))))
       .toEqual([200, 200, 200]);
-    expect(sessionManagerMock.wakeSession).toHaveBeenCalledExactlyOnceWith("hindsight");
+    expect(sessionManagerMock.wakeSession).toHaveBeenCalledExactlyOnceWith("decision-session");
     expect(sessionManagerMock.startSession).not.toHaveBeenCalled();
     expect(backend.paths.sort()).toEqual(routes.map(([path]) => path).sort());
     expect(backend.bodies.map((body) => body.model).sort()).toEqual(routes.map(([, model]) => model).sort());

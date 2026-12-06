@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct MLX inference for the hs-decide-1-flash System One protocol."""
+"""Direct MLX inference for the System One protocol."""
 
 from __future__ import annotations
 
@@ -15,10 +15,6 @@ from ..mlx_memory import clear_mlx_memory_cache
 
 logger = logging.getLogger(__name__)
 
-HINDSIGHT_EMBEDDING_MODEL = "hs-embed-1"
-HINDSIGHT_RERANK_MODEL = "hs-rerank-1"
-
-
 class DecisionEngine:
     """Load and score on the same MLX thread, like the direct generation engine."""
 
@@ -28,16 +24,22 @@ class DecisionEngine:
         tokenizer_path: Path,
         max_tokens: int,
         *,
+        model_name: str | None = None,
         embedding_path: Path | None = None,
+        embedding_name: str | None = None,
         reranker_path: Path | None = None,
+        reranker_name: str | None = None,
     ):
         self.model_path = model_path
+        self.model_name = model_name or model_path.name
         self.tokenizer_path = tokenizer_path
         self.max_tokens = max_tokens
         self._model: Any = None
         self._tokenizer: Any = None
         self.embedding_path = embedding_path
+        self.embedding_name = embedding_name
         self.reranker_path = reranker_path
+        self.reranker_name = reranker_name
         self._embedding = None
         self._reranker = None
         self._lock = asyncio.Lock()
@@ -105,7 +107,7 @@ class DecisionEngine:
             getattr(language_model, "args", None), "tie_word_embeddings", False
         ):
             raise ValueError(
-                "System One requires hs-decide MLX weights with tied embeddings"
+                "System One requires compatible MLX weights with tied embeddings"
             )
         tokenizer = AutoTokenizer.from_pretrained(
             self.tokenizer_path, local_files_only=True, trust_remote_code=False
@@ -190,7 +192,7 @@ class DecisionEngine:
             ]
             answers[name] = answer(request.questions[name], softmax(group_logits))
         return {
-            "model": request.model,
+            "model": self.model_name,
             "answers": answers,
             "usage": {"input_tokens": len(ids), "output_tokens": 0},
         }

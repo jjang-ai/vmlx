@@ -25,24 +25,6 @@ import { EventEmitter } from "events";
 import { extractGatewayModelFromBody } from "./gateway-body";
 import { splitAdditionalArgs } from "../shared/launchArgValues";
 
-const HINDSIGHT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
-  "/v1/embeddings": "hs-embed-1",
-  "/v1/rerank": "hs-rerank-1",
-  "/v1/systemone": "hs-decide-1-flash",
-});
-
-function hasHindsightBundle(config: { additionalArgs?: unknown }): boolean {
-  if (typeof config.additionalArgs !== "string") return false;
-  try {
-    const args = splitAdditionalArgs(config.additionalArgs);
-    return args.includes("--systemone") &&
-      ["--hindsight-embedding", "--hindsight-reranker"].every(flag =>
-        args.some(arg => arg === flag || arg.startsWith(`${flag}=`)),
-      );
-  } catch {
-    return false;
-  }
-}
 import {
   reasoningParserIsEnabled,
   resolveEffectiveReasoningParser,
@@ -54,6 +36,41 @@ import {
 import { SLOW_FAMILY_TIMEOUTS, resolveSlowFamilyTimeoutSeconds } from '../shared/slowFamilyTimeouts';
 import { normalizeDetectedFamilyName } from '../shared/detectedFamilyNames';
 import { resolveEffectiveModelFamily } from '../shared/dsv4Env';
+
+type SessionModelRoutes = ReadonlyMap<string, string>;
+
+function getDecisionSessionRoutes(
+  config: { additionalArgs?: unknown; servedModelName?: string },
+  modelName: string,
+): SessionModelRoutes | undefined {
+  if (typeof config.additionalArgs !== "string") return undefined;
+  let args: string[];
+  try {
+    args = splitAdditionalArgs(config.additionalArgs);
+  } catch {
+    return undefined;
+  }
+  const terminator = args.indexOf("--");
+  if (terminator !== -1) args = args.slice(0, terminator);
+  if (!args.includes("--systemone")) return undefined;
+
+  function value(flag: string): string | undefined {
+    let result: string | undefined;
+    for (const [index, arg] of args.entries()) {
+      if (arg === flag) result = args[index + 1];
+      else if (arg.startsWith(`${flag}=`)) result = arg.slice(flag.length + 1);
+    }
+    return result && !result.startsWith("--") ? result : undefined;
+  }
+
+  const routes = new Map<string, string>();
+  routes.set("/v1/systemone", config.servedModelName || modelName);
+  const embedding = value("--session-embedding-name");
+  const reranker = value("--session-reranker-name");
+  if (embedding && value("--session-embedding")) routes.set("/v1/embeddings", embedding);
+  if (reranker && value("--session-reranker")) routes.set("/v1/rerank", reranker);
+  return routes;
+}
 
 const DEFAULT_PORT = 8080;
 const JIT_TIMEOUT_MS = 120_000;
@@ -72,7 +89,7 @@ interface ResolvedSession {
   config?: string;
   servedModelName?: string;
   embeddingModel?: string;
-  hindsightBundle?: boolean;
+  decisionRoutes?: SessionModelRoutes;
 }
 
 type CacheIntent = "interactive" | "auxiliary" | "bypass";
@@ -1223,24 +1240,28 @@ export class ApiGateway extends EventEmitter {
       try {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
+      const modelName = s.modelName || s.modelPath.split("/").filter(Boolean).pop() || "";
       return {
         id: s.id,
         host: s.host === "0.0.0.0" ? "127.0.0.1" : s.host,
         port: s.port,
         status: s.status,
-        modelName: s.modelName || s.modelPath.split("/").pop() || "",
+        modelName,
         modelPath: s.modelPath,
         config: s.config,
         servedModelName: config.servedModelName || undefined,
         embeddingModel: config.embeddingModel || undefined,
-        hindsightBundle: hasHindsightBundle(config),
+        decisionRoutes: getDecisionSessionRoutes(config, s.modelPath.split("/").filter(Boolean).pop() || modelName),
       };
     });
-    if (path && Object.prototype.hasOwnProperty.call(HINDSIGHT_ROUTES, path) && modelName === HINDSIGHT_ROUTES[path]) {
-      const bundle = resolved.find((session) => session.hindsightBundle);
-      if (bundle) return bundle;
+    if (path && modelName) {
+      const exact = resolved.find((session) => session.decisionRoutes?.get(path) === modelName);
+      if (exact) return exact;
+      if (resolved.some((session) =>
+        session.decisionRoutes && Array.from(session.decisionRoutes.values()).includes(modelName),
+      )) return undefined;
     }
-    const candidates = resolved.filter((session) => !session.hindsightBundle);
+    const candidates = resolved.filter((session) => !session.decisionRoutes);
     if (!candidates.length) return undefined;
 
     // No model specified — prefer running session, then first available
@@ -1376,6 +1397,13 @@ export class ApiGateway extends EventEmitter {
       try {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
+      const decisionRoutes = getDecisionSessionRoutes(
+        config, s.modelPath.split("/").filter(Boolean).pop() || s.modelName || "unknown",
+      );
+      if (decisionRoutes) {
+        names.push(...decisionRoutes.values());
+        continue;
+      }
       names.push(
         config.servedModelName ||
           s.modelName ||
@@ -1869,8 +1897,11 @@ export class ApiGateway extends EventEmitter {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
 
-      if (hasHindsightBundle(config)) {
-        for (const id of Object.values(HINDSIGHT_ROUTES)) {
+      const decisionRoutes = getDecisionSessionRoutes(
+        config, s.modelPath.split("/").filter(Boolean).pop() || s.modelName || "unknown",
+      );
+      if (decisionRoutes) {
+        for (const id of decisionRoutes.values()) {
           if (seen.has(id)) continue;
           seen.add(id);
           models.push({ id, object: "model", created: Math.floor((s.createdAt || Date.now()) / 1000), owned_by: "vmlx-engine" });

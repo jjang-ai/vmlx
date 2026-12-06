@@ -7412,15 +7412,11 @@ async def track_request_time(request: Request, call_next):
     # Cancel endpoints should NOT trigger JIT wake or reset idle timer —
     # they are lightweight checks, not inference requests.
     is_cancel = "/cancel" in path
-    # The managed encoder handlers wake under the same lifecycle lock after
-    # validating the request, just like the System One handler.
-    decision_engine = getattr(app.state, "decision_engine", None)
-    managed_encoder = (
-        path == "/v1/embeddings" and getattr(decision_engine, "embedding_path", None) is not None
-    ) or (
-        path == "/v1/rerank" and getattr(decision_engine, "reranker_path", None) is not None
+    # Dedicated decision sessions validate these requests before waking.
+    decision_route = _model_type == "decision" and path in (
+        "/v1/systemone", "/v1/embeddings", "/v1/rerank",
     )
-    is_inference = not is_cancel and not managed_encoder and any(
+    is_inference = not is_cancel and not decision_route and any(
         path.startswith(p) for p in _inference_endpoints
     )
     # Update last request time for inference only — metadata queries shouldn't keep model awake
@@ -18471,7 +18467,7 @@ async def list_models() -> ModelsResponse:
         seen.add(resolved)
         # If served_model_name differs from actual, also list the actual name
         # so clients using either name can find the model
-        if _served_model_name and _model_name and _served_model_name != _model_name:
+        if _model_type != "decision" and _served_model_name and _model_name and _served_model_name != _model_name:
             if _model_name not in seen:
                 models.append(ModelInfo(id=_model_name))
                 seen.add(_model_name)
@@ -18484,12 +18480,11 @@ async def list_models() -> ModelsResponse:
             models.append(ModelInfo(id=_embedding_model_locked))
             seen.add(_embedding_model_locked)
     bundle = getattr(app.state, "decision_engine", None)
-    if getattr(bundle, "embedding_path", None) is not None:
-        from .engine.decision import HINDSIGHT_EMBEDDING_MODEL, HINDSIGHT_RERANK_MODEL
-
-        for alias in (HINDSIGHT_EMBEDDING_MODEL, HINDSIGHT_RERANK_MODEL):
-            if alias not in seen:
+    if _model_type == "decision" and bundle is not None:
+        for alias in (getattr(bundle, "embedding_name", None), getattr(bundle, "reranker_name", None)):
+            if alias and alias not in seen:
                 models.append(ModelInfo(id=alias))
+                seen.add(alias)
     return ModelsResponse(data=models)
 
 
@@ -19457,12 +19452,10 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
         # Resolve model name
         model_name = request.model
         bundle = getattr(app.state, "decision_engine", None)
-        managed = getattr(bundle, "embedding_path", None) is not None
-        if managed:
-            from .engine.decision import HINDSIGHT_EMBEDDING_MODEL
-
-            if model_name != HINDSIGHT_EMBEDDING_MODEL:
-                raise HTTPException(status_code=404, detail="Embedding model not found")
+        managed = _model_type == "decision"
+        embedding_name = getattr(bundle, "embedding_name", None)
+        if managed and (not embedding_name or model_name != embedding_name):
+            raise HTTPException(status_code=404, detail="Embedding model not found")
 
         # If an embedding model was pre-configured at startup, only allow that model
         if (
@@ -19638,12 +19631,10 @@ async def create_rerank(request: Request):
     return_documents = body.get("return_documents", False)
     model = body.get("model", "")
     bundle = getattr(request.app.state, "decision_engine", None)
-    managed = getattr(bundle, "reranker_path", None) is not None
-    if managed:
-        from .engine.decision import HINDSIGHT_RERANK_MODEL
-
-        if model != HINDSIGHT_RERANK_MODEL:
-            raise HTTPException(status_code=404, detail="Reranking model not found")
+    managed = _model_type == "decision"
+    reranker_name = getattr(bundle, "reranker_name", None)
+    if managed and (not reranker_name or model != reranker_name):
+        raise HTTPException(status_code=404, detail="Reranking model not found")
 
     if not query:
         raise HTTPException(status_code=400, detail="query is required")

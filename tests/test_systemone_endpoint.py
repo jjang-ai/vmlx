@@ -59,13 +59,14 @@ def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
 
     events = []
     result = {
-        "model": "hs-decide-1-flash",
+        "model": "custom-decision",
         "answers": {"q": {"type": "noul", "noul": 0.9}},
         "usage": {"input_tokens": 32, "output_tokens": 0},
     }
 
     class Engine:
-        def __init__(self, model_path, tokenizer_path, max_tokens):
+        def __init__(self, model_path, tokenizer_path, max_tokens, *, model_name, **kwargs):
+            self.model_name = model_name
             events.append((model_path.name, tokenizer_path.name, max_tokens))
 
         async def answer(self, request):
@@ -82,6 +83,7 @@ def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
     monkeypatch.setattr(decision, "DecisionEngine", Engine)
     monkeypatch.setattr(systemone, "proxy_systemone", unexpected_forward)
     monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_PATH", "weights")
+    monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_NAME", "custom-decision")
     monkeypatch.setenv("VMLX_SYSTEMONE_TOKENIZER_PATH", "tokenizer")
     monkeypatch.setenv("VMLX_SYSTEMONE_MAX_TOKENS", "128")
     monkeypatch.setenv("VMLX_SYSTEMONE_BACKEND_PORT", "12345")
@@ -107,6 +109,7 @@ def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
     from vmlx_engine import server
 
     class Engine:
+        model_name = "custom-decision"
         loaded = False
         loads = 0
 
@@ -161,7 +164,7 @@ def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
 
 
 @pytest.mark.parametrize("first_route", ["embedding", "rerank", "decision"])
-def test_hindsight_bundle_releases_and_reloads_all_models(
+def test_decision_session_releases_and_reloads_all_models(
     client, monkeypatch, tmp_path, first_route
 ):
     from threading import get_ident
@@ -211,15 +214,18 @@ def test_hindsight_bundle_releases_and_reloads_all_models(
         tmp_path,
         tmp_path,
         128,
+        model_name="custom-decision",
         embedding_path=tmp_path / "embed",
+        embedding_name="custom-embedding",
         reranker_path=tmp_path / "rank",
+        reranker_name="custom-reranker",
     )
     monkeypatch.setattr(engine, "_load", load_decision)
     monkeypatch.setattr(engine, "_score", lambda request: {"model": request.model})
     monkeypatch.setattr(embedding, "EmbeddingEngine", Embedder)
     monkeypatch.setattr(reranker, "Reranker", Reranker)
     monkeypatch.setattr(server, "_model_type", "decision")
-    monkeypatch.setattr(server, "_model_name", "hs-decide-1-flash")
+    monkeypatch.setattr(server, "_model_name", "custom-decision")
     monkeypatch.setattr(server, "_served_model_name", None)
     monkeypatch.setattr(server, "_wake_lock", None)
     monkeypatch.setattr(server, "_standby_state", None)
@@ -228,15 +234,15 @@ def test_hindsight_bundle_releases_and_reloads_all_models(
     monkeypatch.setattr(server.app, "state", State({"decision_engine": engine}))
 
     requests = {
-        "embedding": ("/v1/embeddings", {"model": "hs-embed-1", "input": ["label"]}),
+        "embedding": ("/v1/embeddings", {"model": "custom-embedding", "input": ["label"]}),
         "rerank": (
             "/v1/rerank",
-            {"model": "hs-rerank-1", "query": "label", "documents": ["label"]},
+            {"model": "custom-reranker", "query": "label", "documents": ["label"]},
         ),
         "decision": (
             "/v1/systemone",
             {
-                "model": "hs-decide-1-flash",
+                "model": "custom-decision",
                 "state": "label",
                 "questions": {"q": {"type": "noul"}},
             },
@@ -254,9 +260,9 @@ def test_hindsight_bundle_releases_and_reloads_all_models(
 
     with client:
         assert {row["id"] for row in client.get("/v1/models").json()["data"]} >= {
-            "hs-embed-1",
-            "hs-rerank-1",
-            "hs-decide-1-flash",
+            "custom-embedding",
+            "custom-reranker",
+            "custom-decision",
         }
         before = {route: run(route) for route in requests}
         assert before["embedding"]["data"][0]["embedding"] == [1.0, 0.0]
@@ -264,12 +270,8 @@ def test_hindsight_bundle_releases_and_reloads_all_models(
         assert client.post("/admin/deep-sleep").json() == {"status": "deep_sleep"}
         assert not engine.loaded
         assert engine._embedding is None and engine._reranker is None
-        assert (
-            client.post(
-                "/v1/rerank", json={**requests["rerank"][1], "model": "typo"}
-            ).status_code
-            == 404
-        )
+        for path, payload in requests.values():
+            assert client.post(path, json={**payload, "model": "typo"}).status_code == 404
         assert not engine.loaded
         assert run(first_route) == before[first_route]
         for route in requests.keys() - {first_route}:

@@ -1418,10 +1418,15 @@ def serve_command(args):
     from .server import RateLimiter, app, load_model
 
     logger = logging.getLogger(__name__)
-    if getattr(args, "hindsight_embedding", None) or getattr(args, "hindsight_reranker", None):
-        if not getattr(args, "systemone", False) or getattr(args, "embedding_model", None):
-            logger.error("Hindsight encoder flags require --systemone without --embedding-model")
-            sys.exit(2)
+    has_session_encoders = any(
+        getattr(args, flag, None) is not None
+        for flag in ("session_embedding", "session_embedding_name", "session_reranker", "session_reranker_name")
+    )
+    if has_session_encoders and (
+        not getattr(args, "systemone", False) or getattr(args, "embedding_model", None)
+    ):
+        logger.error("Session encoder flags require --systemone without --embedding-model")
+        sys.exit(2)
     _is_image = _is_image_serve_request(args)
     _is_lyber_dfly = False
 
@@ -3277,17 +3282,21 @@ def serve_command(args):
         model_path = Path(args.model).expanduser().resolve()
         try:
             app.state.decision_engine = new_decision_engine(
-                model_path, tokenizer_path=args.systemone_tokenizer,
-                embedding_path=args.hindsight_embedding,
-                reranker_path=args.hindsight_reranker,
+                model_path,
+                tokenizer_path=args.systemone_tokenizer,
+                model_name=args.served_model_name or Path(args.model).name or model_path.name,
+                embedding_path=args.session_embedding,
+                embedding_name=args.session_embedding_name,
+                reranker_path=args.session_reranker,
+                reranker_name=args.session_reranker_name,
             )
         except ValueError as exc:
             logger.error("Invalid System One configuration: %s", exc)
             sys.exit(1)
         server._model_type = "decision"
         server._model_path = str(model_path)
-        server._model_name = "hs-decide-1-flash"
-        server._served_model_name = args.served_model_name or server._model_name
+        server._model_name = model_path.name
+        server._served_model_name = app.state.decision_engine.model_name
     elif _is_image:
         _suppress_image_resource_tracker_warning()
         # Image model path — load via mflux, serve /v1/images/generations only
@@ -4106,14 +4115,16 @@ Examples:
     )
     serve_parser.add_argument(
         "--systemone", action="store_true",
-        help="Serve local hs-decide-1-flash weights as a System One decision session.",
+        help="Serve compatible local weights as a System One decision session.",
     )
     serve_parser.add_argument(
         "--systemone-tokenizer", default=None,
         help="Local tokenizer directory for a System One session; defaults to the model directory.",
     )
-    serve_parser.add_argument("--hindsight-embedding", help="Local hs-embed-1 weights for --systemone.")
-    serve_parser.add_argument("--hindsight-reranker", help="Local hs-rerank-1 weights for --systemone.")
+    serve_parser.add_argument("--session-embedding", help="Local embedding model directory for --systemone.")
+    serve_parser.add_argument("--session-embedding-name", help="Served name of the session embedding model.")
+    serve_parser.add_argument("--session-reranker", help="Local reranking model directory for --systemone.")
+    serve_parser.add_argument("--session-reranker-name", help="Served name of the session reranking model.")
     serve_parser.add_argument(
         "--image-quantize", type=int, default=None, choices=[3, 4, 5, 6, 8],
         help="Quantization bits for image models (mflux). "

@@ -183,21 +183,26 @@ See [Embeddings Guide](embeddings.md) for details.
 
 ### System One decisions
 
-The optional `POST /v1/systemone` engine route accepts text requests for `hs-decide-1-flash` with `choice`, `noul`, and `score` questions. To manage this model as a desktop session, select the MLX-converted weights, set the served model name to `hs-decide-1-flash`, and add `--systemone` to Additional Arguments. If the tokenizer lives in a separate directory, add `--systemone-tokenizer "/path/to/tokenizer"`. This session loads one decision model, releases it on deep sleep, and reloads it through the standard wake lifecycle. Point Hindsight at the desktop Gateway and use the configured served model name.
+The optional `POST /v1/systemone` route supports text `choice`, `noul`, and `score` questions with compatible MLX weights. In the desktop app, select those weights, set the served model name, and add `--systemone` to Additional Arguments. Use `--systemone-tokenizer "/path/to/tokenizer"` if the tokenizer is stored separately.
 
-To serve all three Hindsight models from one desktop session, also add `--hindsight-embedding "/path/to/hs-embed-1" --hindsight-reranker "/path/to/hs-rerank-1"` to Additional Arguments. Both directories are required. The Gateway advertises `hs-embed-1`, `hs-rerank-1`, and `hs-decide-1-flash` and routes each alias to its corresponding endpoint. Soft sleep retains weights. Deep sleep releases all three models, and the next inference request wakes the session. The encoders reload on their first use after a wake.
+A decision session can also host a local embedding or reranking model. Supply both a model directory and a served name for each optional encoder. For example:
 
-Configure Hindsight with the OpenAI embeddings provider at `<gateway>/v1`, the Cohere-compatible reranker at `<gateway>/v1/rerank`, and the `typesafe` decision provider at `<gateway>`. All three calls use the session’s API key when one is configured.
+```text
+--systemone --session-embedding "/path/to/embeddings" --session-embedding-name local-embed --session-reranker "/path/to/reranker" --session-reranker-name local-rank
+```
+
+The Gateway lists the configured aliases in `/v1/models`. Send each alias as the `model` field to its corresponding endpoint (`/v1/systemone`, `/v1/embeddings`, or `/v1/rerank`). The session's API key applies to all three endpoints. Soft sleep retains weights. Deep sleep releases the session's weights and the next inference request wakes it. Each configured encoder reloads on first use.
 
 For an engine hosted without a desktop session, set these variables to enable in-process inference.
 
 | Variable | Value |
 |----------|-------|
-| `VMLX_SYSTEMONE_MODEL_PATH` | Local directory containing MLX-converted `hs-decide-1-flash` weights with tied embeddings |
+| `VMLX_SYSTEMONE_MODEL_PATH` | Local directory containing compatible MLX weights with tied embeddings |
+| `VMLX_SYSTEMONE_MODEL_NAME` | Public model name. Defaults to the model directory name. |
 | `VMLX_SYSTEMONE_TOKENIZER_PATH` | Optional local directory for the original tokenizer. Defaults to the model directory. |
 | `VMLX_SYSTEMONE_MAX_TOKENS` | Prompt token limit. Defaults to 8192. The upper bound is 65536. |
 
-The engine loads the model on the first valid request. Prompts above the configured limit return HTTP 400 with `error_type: max_tokens_exceeded`. For a self-hosted Hindsight `typesafe` provider, use the engine URL without a `/v1` suffix.
+The engine loads the model on the first valid request. Prompts above the configured limit return HTTP 400 with `error_type: max_tokens_exceeded`.
 
 With the native model path unset, the route can forward to a System One runtime on the same machine. Set `VMLX_SYSTEMONE_BACKEND_PORT` to its loopback port and set `VMLX_SYSTEMONE_BACKEND_API_KEY` if the backend requires a bearer key. The route preserves the backend's JSON response and status. Without either backend configured, it returns HTTP 404.
 
