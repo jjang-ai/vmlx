@@ -2586,7 +2586,12 @@ def prewarm_enabled(model_type: Optional[str] = None) -> bool:
             return False
         if env_key == "VMLX_DFLASH2_PREWARM" and raw in ("1", "on", "true", "yes"):
             return True
-    return model_type in _PREWARM_FAMILIES
+    mt = str(model_type or "").strip().lower()
+    if mt in _PREWARM_FAMILIES:
+        return True
+    if mt.endswith("_text") and mt[:-5] in _PREWARM_FAMILIES:
+        return True
+    return False
 
 
 def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer: Any = None) -> Optional[dict]:

@@ -274,3 +274,46 @@ def test_lane_qmm_fused_dual_and_swiglu_parity_and_row_exact_guard():
     with row_exact_verify_scope(rows=4):
         assert fused_dual(x, q1, q2) is None
         assert fused_gate_up_swiglu(x, q1, q2) is None
+
+
+def test_prewarm_enabled_text_subtypes_and_native_mtp_prewarm():
+    from vmlx_engine.dflash2_runtime import prewarm_enabled
+    from vmlx_engine.spec_prewarm_guard import _WARMED_NATIVE_MTP_IDS, prewarm_native_mtp_model
+
+    assert prewarm_enabled("inkling2_loop_text") is True
+    assert prewarm_enabled("glm5_next_text") is True
+    assert prewarm_enabled("qwen4_exp_text") is True
+
+    class FakeMTPModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Linear(32, 32, bias=False)
+            self.calls: list[tuple[int, int]] = []
+            self.mtp_calls = 0
+
+        def make_cache(self):
+            return []
+
+        def make_mtp_cache(self):
+            return []
+
+        def __call__(self, ids, cache=None, return_hidden=False, n_confirmed=0):
+            s = int(ids.shape[1])
+            self.calls.append((s, int(n_confirmed)))
+            lg = mx.zeros((1, s, 64), dtype=mx.bfloat16)
+            h = mx.zeros((1, s, 32), dtype=mx.bfloat16)
+            return (lg, h) if return_hidden else lg
+
+        def mtp_forward(self, hidden, next_tokens, mtp_cache, return_hidden=False):
+            self.mtp_calls += 1
+            lg = mx.zeros((1, 1, 64), dtype=mx.bfloat16)
+            h = mx.zeros((1, 1, 32), dtype=mx.bfloat16)
+            return (lg, h) if return_hidden else lg
+
+    m = FakeMTPModel()
+    try:
+        assert prewarm_native_mtp_model(m) is True
+        assert m.calls == [(140, 0), (1, 0), (4, 1)]
+        assert m.mtp_calls == 3
+    finally:
+        _WARMED_NATIVE_MTP_IDS.discard(id(m))

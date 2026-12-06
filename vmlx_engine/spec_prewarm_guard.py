@@ -252,10 +252,115 @@ def get_or_create_q4_proposal_head(
         return None
 
 
+_WARMED_NATIVE_MTP_IDS: set[int] = set()
+
+
+def _extract_logits_hidden(out: Any) -> tuple[Any, Any]:
+    if isinstance(out, tuple) and len(out) >= 2:
+        return out[0], out[1]
+    logits = getattr(out, "logits", out)
+    hidden = getattr(out, "hidden_states", None)
+    return logits, hidden
+
+
+def prewarm_native_mtp_model(model: Any) -> bool:
+    """Zero-ramp load-time prewarm for Native MTP / LiLiCorr models (memory-gated, 0 B persistent KV).
+
+    Compiles 140-token prefill, S=1 AR, chained mtp_forward, and S=4 verify Metal PSOs
+    before Request #1 arrives, eliminating cold-start TTFT and early-cycle compile spikes.
+    """
+    for env_key in ("VMLX_NATIVE_MTP_PREWARM", "VMLX_SPEC_LOAD_WARMUP"):
+        if os.environ.get(env_key, "").strip().lower() in ("0", "off", "false", "no"):
+            return False
+    if os.environ.get("VMLINUX_NATIVE_MTP", "1").strip().lower() in ("0", "off", "false", "no"):
+        return False
+    if model is None:
+        return False
+    lm = getattr(model, "language_model", None) or model
+    if not (callable(getattr(lm, "mtp_forward", None)) and callable(getattr(lm, "make_mtp_cache", None))):
+        return False
+    lm_id = id(lm)
+    if lm_id in _WARMED_NATIVE_MTP_IDS:
+        return True
+
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    if not mem_ok:
+        logger.info(
+            "Native MTP prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
+        return False
+
+    import time
+
+    t0 = time.perf_counter()
+    cache = None
+    mtp_cache = None
+    try:
+        from mlx_lm.models.cache import make_prompt_cache
+
+        cache = lm.make_cache() if callable(getattr(lm, "make_cache", None)) else make_prompt_cache(lm)
+        mtp_cache = lm.make_mtp_cache()
+        prompt_ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
+
+        # 1. 140-token scratch prefill (compiles GDN/SDPA/MoE prefill PSOs)
+        lg_pf, _ = _extract_logits_hidden(
+            lm(mx.array([prompt_ids], dtype=mx.int32), cache=cache, return_hidden=True)
+        )
+        tok0 = int(mx.argmax(lg_pf[0, -1]).item())
+
+        # 2. S=1 AR step (compiles single-row decode + hidden capture PSOs)
+        lg1, h1 = _extract_logits_hidden(
+            lm(mx.array([[tok0]], dtype=mx.int32), cache=cache, return_hidden=True)
+        )
+        tok1 = int(mx.argmax(lg1[0, -1]).item())
+        mx.eval(h1)
+
+        # 3. Chained mtp_forward (compiles trunk->head and head->head draft PSOs)
+        toks = [tok1]
+        if h1 is not None:
+            h_cur = h1[:, -1:, :]
+            t_cur = mx.array([[tok1]], dtype=mx.int32)
+            for _ in range(3):
+                m_out = lm.mtp_forward(h_cur, t_cur, mtp_cache, return_hidden=True)
+                m_lg, m_h = _extract_logits_hidden(m_out)
+                nxt = int(mx.argmax(m_lg[0, -1]).item())
+                toks.append(nxt)
+                if m_h is None:
+                    break
+                h_cur = m_h[:, -1:, :]
+                t_cur = mx.array([[nxt]], dtype=mx.int32)
+
+        # 4. S=4 verify forward with n_confirmed=1 (compiles verify window + snapshot PSOs)
+        while len(toks) < 4:
+            toks.append(tok1)
+        lg_v, h_v = _extract_logits_hidden(
+            lm(mx.array([toks[:4]], dtype=mx.int32), cache=cache, return_hidden=True, n_confirmed=1)
+        )
+        mx.eval(lg_v)
+        if h_v is not None:
+            mx.eval(h_v)
+
+        _WARMED_NATIVE_MTP_IDS.add(lm_id)
+        logger.info(
+            "Native MTP load-time prewarm completed in %.2fs (140-tok prefill + S=1 AR + 3x mtp_forward + S=4 verify)",
+            time.perf_counter() - t0,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - advisory; first request still runs cleanly
+        logger.debug("Native MTP prewarm skipped: %s", exc)
+        return False
+    finally:
+        del cache, mtp_cache
+        mx.clear_cache()
+
+
 __all__ = [
     "get_or_create_q4_proposal_head",
     "model_resident_weight_bytes",
     "physical_memory_bytes",
     "preserve_dflash2_sensitive_predicate",
     "prewarm_memory_budget_ok",
+    "prewarm_native_mtp_model",
 ]

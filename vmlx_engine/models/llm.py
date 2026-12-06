@@ -534,7 +534,13 @@ class MLXLanguageModel:
             from ..speculative import get_draft_model, is_dflash2_enabled
 
             lm = getattr(self.model, "language_model", None) or self.model
-            if lm is None or not is_dflash2_enabled():
+            if lm is None:
+                return
+            if not is_dflash2_enabled():
+                if getattr(self.model, "_vmlx_dspark_runtime", None) is None:
+                    from ..spec_prewarm_guard import prewarm_native_mtp_model
+
+                    prewarm_native_mtp_model(self.model)
                 return
             model_type = (
                 getattr(lm, "model_type", None)

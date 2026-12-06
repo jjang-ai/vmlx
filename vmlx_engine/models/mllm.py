@@ -5044,8 +5044,12 @@ class MLXMultimodalLM:
                                 getattr(self, "processor", None), "tokenizer", None
                             )
                             prewarm_dflash2_target(self.model, _pw_draft, tokenizer=_pw_tok)
+                elif self._dspark is None:
+                    from ..spec_prewarm_guard import prewarm_native_mtp_model
+
+                    prewarm_native_mtp_model(self.model)
             except Exception as exc:  # noqa: BLE001 - advisory; first request still runs cleanly
-                logger.warning("DFlash2 prewarm skipped: %s", exc)
+                logger.warning("SpecDec load-time prewarm skipped: %s", exc)
             self._loaded = True
 
         from .mimo_v26_contract import read_mimo_v26_contract
