@@ -194,9 +194,46 @@ def apply() -> bool:
 
         Attention.__call__ = attention_call
         Attention._vmlx_original_call = original_attention
+
+        # Vectorized 128-bit BF16-read FP32-accum MoE router (eliminates -164 MB
+        # FP32 router weight copy & -164 MB/tok DRAM bandwidth on Nemotron-3.5-Bolt/Super)
+        # plus compiled relu2 activation.
+        MoEGate = getattr(nemotron_h, "MoEGate", None)
+        if MoEGate is not None and not hasattr(MoEGate, "_vmlx_original_call"):
+            orig_gate = MoEGate.__call__
+
+            def _bf16_gate_call(self, x):
+                from vmlx_engine.metal.nemotron_bf16_router import nemotron_bf16_route
+
+                w = getattr(self, "weight", None)
+                bias = getattr(self, "e_score_correction_bias", None)
+                top_k = int(getattr(self, "top_k", 0) or 0)
+                if (
+                    w is not None
+                    and bias is not None
+                    and top_k > 0
+                    and x.dtype == mx.bfloat16
+                    and w.dtype == mx.bfloat16
+                    and getattr(self, "n_group", 1) == 1
+                ):
+                    routed = nemotron_bf16_route(
+                        x,
+                        w,
+                        bias,
+                        top_k=top_k,
+                        norm_topk_prob=bool(getattr(self, "norm_topk_prob", True)),
+                        routed_scaling_factor=float(getattr(self, "routed_scaling_factor", 1.0)),
+                    )
+                    if routed is not None:
+                        return routed
+                return orig_gate(self, x)
+
+            MoEGate.__call__ = _bf16_gate_call
+            MoEGate._vmlx_original_call = orig_gate
+
         _patched = True
-        logger.info("Patched mlx_lm nemotron_h for native-MTP verify: Mamba-2 rollback points + row-exact "
-                    "conv/SSM, attention rows in pairs (inside row_exact_verify_scope only)")
+        logger.info("Patched mlx_lm nemotron_h for native-MTP verify + BF16 router: Mamba-2 rollback points + "
+                    "row-exact conv/SSM, attention rows in pairs, and 128-bit BF16-read router")
         return True
 
 

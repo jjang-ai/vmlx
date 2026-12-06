@@ -120,6 +120,7 @@ class AnthropicRequest(BaseModel):
     repetition_penalty: float | None = None
     cache_salt: str | None = None
     skip_prefix_cache: bool | None = None
+    cache_intent: str | None = None
     # vMLX extension: per-request video preprocessing controls, same names
     # and validation as the chat/responses dialects.
     image_token_budget: int | None = None
@@ -357,6 +358,7 @@ def to_chat_completion(req: AnthropicRequest) -> ChatCompletionRequest:
         repetition_penalty=req.repetition_penalty,
         cache_salt=req.cache_salt,
         skip_prefix_cache=req.skip_prefix_cache,
+        cache_intent=req.cache_intent,
         image_token_budget=req.image_token_budget,
         chat_template_kwargs=chat_template_kwargs,
         # Native effort is independent of the thinking token budget. Conflicts

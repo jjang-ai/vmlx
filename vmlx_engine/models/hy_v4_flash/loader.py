@@ -506,8 +506,17 @@ def load_hy_v4_flash(
     if engram_lookup_np is not None and config.engram_layer_ids:
         model.model.set_engram_hasher(HyV4EngramHasher(config, engram_lookup_np))
 
-    # 3. Auto-attach inline DFly2 drafter unless VMLX_DFLY2=0
-    if load_dfly2 and os.environ.get("VMLX_DFLY2", "1") != "0":
+    # 3. Auto-attach inline DFly2 drafter unless disabled or overridden by DFlash2
+    from ...speculative import get_draft_model as _hy4_get_draft, is_dflash2_enabled as _hy4_df2_enabled
+
+    _dfly_allowed = (
+        load_dfly2
+        and os.environ.get("VMLX_DFLY2", "1").strip().lower() not in {"0", "false", "off", "no"}
+        and os.environ.get("VMLX_DSPARK", "1").strip().lower() not in {"0", "false", "off", "no"}
+        and not _hy4_df2_enabled()
+        and _hy4_get_draft() is None
+    )
+    if _dfly_allowed:
         model._dfly_drafter = _load_inline_dfly2(root, weight_map, config, keep_exact_mxfp8=keep_exact_mxfp8)
 
     # 4. Auto-attach native BF16 Vision Tower (`vit.*`) when present in checkpoint

@@ -150,13 +150,21 @@ class Model(Qwen3VLModel):
         return out
 
     def mtp_forward(
-        self, hidden_states, next_token_ids, mtp_cache, return_hidden=False
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden=False,
+        return_logits=True,
+        last_logits_only=False,
     ):
         return self.language_model.mtp_forward(
             hidden_states,
             next_token_ids,
             mtp_cache,
             return_hidden=return_hidden,
+            return_logits=return_logits,
+            last_logits_only=last_logits_only,
         )
 
     def make_mtp_cache(self):

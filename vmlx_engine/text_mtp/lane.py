@@ -87,6 +87,8 @@ class LaneState:
     ar_fallback_reason: Optional[str] = None
     ar_step_ms: float = 0.0
     cycle_span_start: float = 0.0
+    consumer_wait_s: float = 0.0
+    last_exit_wall: float = 0.0
     recovery: Optional[NativeMTPRecovery] = None
     recovery_probe_started: float = 0.0
     adaptive_cycle_offset: int = 0
@@ -576,16 +578,31 @@ def _pop_and_emit(batch: Any, lane: LaneState) -> List[Any]:
     return emit_one(batch, token_id, logprobs, lane.stats)
 
 
+def _active_clock_now(lane: LaneState) -> float:
+    """Monotonic engine clock excluding host consumer wait.
+
+    Prevents HTTP/SSE/renderer backpressure between `lane_step()` calls from being
+    misattributed as GPU MTP latency and falsely tripping AR fallback.
+    """
+    return time.perf_counter() - float(getattr(lane, "consumer_wait_s", 0.0) or 0.0)
+
+
 def lane_step(batch: Any, lane: LaneState) -> List[Any]:
     """Return the next confirmed token, verifying a new chain when needed."""
-    if lane.queue:
+    enter_t = time.perf_counter()
+    if lane.last_exit_wall > 0.0:
+        lane.consumer_wait_s += max(0.0, enter_t - lane.last_exit_wall)
+    try:
+        if lane.queue:
+            return _pop_and_emit(batch, lane)
+        if lane.stats.cycles == 0 and lane.cycle_span_start <= 0.0:
+            lane.cycle_span_start = _active_clock_now(lane)
+        verify_and_redraft(batch, lane)
+        if not lane.queue:
+            raise LaneAbort("verify cycle produced no emit tokens")
         return _pop_and_emit(batch, lane)
-    if lane.stats.cycles == 0 and lane.cycle_span_start <= 0.0:
-        lane.cycle_span_start = time.perf_counter()
-    verify_and_redraft(batch, lane)
-    if not lane.queue:
-        raise LaneAbort("verify cycle produced no emit tokens")
-    return _pop_and_emit(batch, lane)
+    finally:
+        lane.last_exit_wall = time.perf_counter()
 
 
 # -- verify ------------------------------------------------------------------
@@ -680,6 +697,7 @@ def verify_and_redraft(batch: Any, lane: LaneState) -> None:
     stats.verify_main_forwards += 1
     stats.draft_tokens_proposed += drafts
     stats.draft_tokens_accepted += accepted
+    stats.ensure_depth_slots(drafts)
     for index in range(drafts):
         stats.drafted_by_depth[index] += 1
         if index < accepted:
@@ -730,8 +748,9 @@ def verify_and_redraft(batch: Any, lane: LaneState) -> None:
     confirmed = mx.array([last[0]], dtype=mx.uint32)
     lane.next_main = confirmed
     label = _label(batch)
-    if lane_policy.apply_safety_valve(label, lane) or lane_policy.apply_cost_gate(
-        label, lane, now=time.perf_counter()
+    now_active = _active_clock_now(lane)
+    if lane_policy.apply_safety_valve(label, lane, now=now_active) or lane_policy.apply_cost_gate(
+        label, lane, now=now_active
     ):
         # Leaving: no speculative work may outlive the decision. The backbone
         # sits on the verified frontier and the queue holds confirmed tokens.
@@ -740,9 +759,9 @@ def verify_and_redraft(batch: Any, lane: LaneState) -> None:
         return
     # The valve has first say; a neighbour probe must not reset its window.
     lane_policy.settle_cycle(
-        label, lane, completed_depth=drafts, accepted=accepted, now=time.perf_counter()
+        label, lane, completed_depth=drafts, accepted=accepted, now=now_active
     )
-    lane_policy.arm_cycle(lane, now=time.perf_counter())
+    lane_policy.arm_cycle(lane, now=now_active)
     history = histories[accepted] if processors is not None else None
     if glm_seam.aligned_head_history_enabled(batch):
         stats.mtp_head_cache_policy = "glm_aligned"

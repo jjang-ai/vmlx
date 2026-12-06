@@ -251,14 +251,22 @@ class LiLiCorrHead(nn.Module):
 
 
 def greedy_walk(start, pair, cand_ids):
-    """Left-to-right lattice walk (greedy): slot 0 by start score, slot s by pair[s-1][previous]."""
-    start, pair, cand = np.array(start), np.array(pair), np.array(cand_ids)
-    prev = int(np.argmax(start))
-    out = [int(cand[0, prev])]
-    for s in range(pair.shape[0]):
-        prev = int(np.argmax(pair[s, prev]))
-        out.append(int(cand[s + 1, prev]))
-    return out
+    """Left-to-right lattice walk (greedy) on GPU with a single scalar-list sync."""
+    # Precompute per-row argmax on GPU (shape: (S-1, K)) + slot-0 argmax so we transfer
+    # tiny int32 indices in one eval instead of converting 3 full score arrays to NumPy.
+    p0 = mx.argmax(start, axis=-1).astype(mx.int32)
+    next_idx = mx.argmax(pair, axis=-1).astype(mx.int32)  # (S-1, K)
+    cands = cand_ids.astype(mx.int32) if isinstance(cand_ids, mx.array) else mx.array(cand_ids, dtype=mx.int32)
+    # Walk on GPU for short chains (typically S<=8) to materialize only the final S token IDs!
+    prev = p0
+    picked = [cands[0, prev]]
+    n_steps = int(next_idx.shape[0])
+    for s in range(n_steps):
+        prev = next_idx[s, prev]
+        picked.append(cands[s + 1, prev])
+    path = mx.stack(picked, axis=0)
+    mx.eval(path)
+    return [int(t) for t in path.tolist()]
 
 
 class LiLiCorrDrafter(nn.Module):

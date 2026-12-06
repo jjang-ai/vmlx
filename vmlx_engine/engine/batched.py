@@ -1677,11 +1677,13 @@ class BatchedEngine(BaseEngine):
                 skip_turboquant=_skip_tq,
             )
             # Text-lane DSpark (MiniMax-M3 / M3.1 bundles that ship dspark/): attach the drafter runtime on this
-            # worker thread; the scheduler then decodes eligible requests with DSparkTextGenerator.
+            # worker thread unless a higher-priority DFlash2 drafter is active.
             try:
                 from ..dspark.runtime import attach_text_lane
+                from ..speculative import is_dflash2_enabled as _text_df2_enabled
 
-                attach_text_lane(loaded[0], self._model_name)
+                if not _text_df2_enabled():
+                    attach_text_lane(loaded[0], self._model_name)
             except Exception as _dspark_err:  # noqa: BLE001
                 logger.warning("DSpark text lane not attached: %s", _dspark_err)
             return loaded
@@ -1967,6 +1969,10 @@ class BatchedEngine(BaseEngine):
             tokens_without = self._encode_rendered_prompt(
                 enc, prompt_without_gen, add_special_tokens
             )
+            # Stash last tokenized pair on instance for immediate reuse by the caller's
+            # segment-boundary and request-admission steps on the same turn (eliminates
+            # 2-4x duplicate Jinja renders & full prompt tokenizations per turn!).
+            self._last_turn_prompt_tokens = (prompt_with_gen, tokens_with, len(tokens_without))
             gen_len = len(tokens_with) - len(tokens_without)
             if gen_len > 0:
                 logger.debug(f"Gen prompt len: {gen_len} tokens")
@@ -2154,6 +2160,7 @@ class BatchedEngine(BaseEngine):
         extra_template_kwargs: dict | None,
         num_videos: int = 0,
         num_audio: int = 0,
+        full_without_count: int | None = None,
     ) -> list[tuple[int, str]]:
         """Compute (token_offset, role) boundaries for the chat history.
 
@@ -2218,21 +2225,24 @@ class BatchedEngine(BaseEngine):
             prev_count = 0
             for i in candidate_indices:
                 try:
-                    rendered = self._apply_chat_template(
-                        messages[:i],
-                        tools if i == len(messages) else None,
-                        num_images=num_images if i == len(messages) else 0,
-                        num_videos=num_videos if i == len(messages) else 0,
-                        num_audio=num_audio if i == len(messages) else 0,
-                        enable_thinking=enable_thinking,
-                        extra_template_kwargs=extra_template_kwargs,
-                        skip_generation_prompt=True,
-                    )
-                    cur_count = len(
-                        self._encode_rendered_prompt(
-                            enc, rendered, self._chat_encode_add_special_tokens()
+                    if i == len(messages) and full_without_count is not None:
+                        cur_count = int(full_without_count)
+                    else:
+                        rendered = self._apply_chat_template(
+                            messages[:i],
+                            tools if i == len(messages) else None,
+                            num_images=num_images if i == len(messages) else 0,
+                            num_videos=num_videos if i == len(messages) else 0,
+                            num_audio=num_audio if i == len(messages) else 0,
+                            enable_thinking=enable_thinking,
+                            extra_template_kwargs=extra_template_kwargs,
+                            skip_generation_prompt=True,
                         )
-                    )
+                        cur_count = len(
+                            self._encode_rendered_prompt(
+                                enc, rendered, self._chat_encode_add_special_tokens()
+                            )
+                        )
                 except Exception:
                     # Re-rendering can fail for partial histories on some
                     # templates (e.g. assistant-prefix-only). Skip this
@@ -2831,6 +2841,7 @@ class BatchedEngine(BaseEngine):
                 _vmlx_tools_present=tools_present,
                 _vmlx_template_tools=kwargs.get("_vmlx_template_tools"),
                 _vmlx_tool_choice=kwargs.get("tool_choice"),
+                _pretokenized_prompt_ids=kwargs.get("_pretokenized_prompt_ids"),
             )
             # effective video settings recorded on the scheduler thread reach this request's warnings
             _drain_request_diagnostics(request_id)
@@ -2890,6 +2901,7 @@ class BatchedEngine(BaseEngine):
             top_logprobs=int(kwargs.get("top_logprobs", 0) or 0),
         )
 
+        _pretok_ids = kwargs.pop("_pretokenized_prompt_ids", None)
         _m3vl_extra = {}
         if _m3vl_pv is not None or _m3vl_pv_video is not None:
             if _m3vl_pv is not None:
@@ -2903,6 +2915,8 @@ class BatchedEngine(BaseEngine):
             _m3vl_extra["dsv41_vl_images"] = _dsv41vl_imgs
             _m3vl_extra["dsv41_vl_token_types"] = _dsv41vl_ttypes
             _m3vl_extra["prompt_token_ids"] = _dsv41vl_ids
+        if _pretok_ids is not None and "prompt_token_ids" not in _m3vl_extra and not images and not videos:
+            _m3vl_extra["prompt_token_ids"] = _pretok_ids
 
         output = await self._engine.generate(
             prompt=prompt,
@@ -3020,6 +3034,7 @@ class BatchedEngine(BaseEngine):
                 _vmlx_tools_present=tools_present,
                 _vmlx_template_tools=kwargs.get("_vmlx_template_tools"),
                 _vmlx_tool_choice=kwargs.get("tool_choice"),
+                _pretokenized_prompt_ids=kwargs.get("_pretokenized_prompt_ids"),
             )
 
             emitted_text = ""
@@ -3090,6 +3105,7 @@ class BatchedEngine(BaseEngine):
             top_logprobs=int(kwargs.get("top_logprobs", 0) or 0),
         )
 
+        _pretok_ids = kwargs.pop("_pretokenized_prompt_ids", None)
         _m3vl_extra = {}
         if _m3vl_pv is not None or _m3vl_pv_video is not None:
             if _m3vl_pv is not None:
@@ -3103,6 +3119,8 @@ class BatchedEngine(BaseEngine):
             _m3vl_extra["dsv41_vl_images"] = _dsv41vl_imgs
             _m3vl_extra["dsv41_vl_token_types"] = _dsv41vl_ttypes
             _m3vl_extra["prompt_token_ids"] = _dsv41vl_ids
+        if _pretok_ids is not None and "prompt_token_ids" not in _m3vl_extra and not images and not videos:
+            _m3vl_extra["prompt_token_ids"] = _pretok_ids
 
         request_id = await self._engine.add_request(
             prompt=prompt,
@@ -3259,6 +3277,9 @@ class BatchedEngine(BaseEngine):
         # stripping generation prompt tokens (e.g., <|im_start|>assistant\n<think>\n)
         # from the cache key. Works for both LLM and MLLM paths.
         gen_prompt_len = 0
+        _turn_full_without_count = None
+        _turn_tokens_with = None
+        self._last_turn_prompt_tokens = None
         cache_extra_keys = kwargs.get("_cache_extra_keys")
         if not skip_gen_prompt:
             gen_prompt_len, gen_prompt_cache_keys = self._compute_gen_prompt_cache_context(
@@ -3267,6 +3288,10 @@ class BatchedEngine(BaseEngine):
                 num_videos=len(all_videos),
                 num_audio=len(all_audio),
             )
+            _cached_turn = getattr(self, "_last_turn_prompt_tokens", None)
+            if _cached_turn is not None and _cached_turn[0] == prompt:
+                _turn_tokens_with = _cached_turn[1]
+                _turn_full_without_count = _cached_turn[2]
             cache_extra_keys = _merge_cache_extra_keys(
                 cache_extra_keys,
                 gen_prompt_cache_keys,
@@ -3285,11 +3310,19 @@ class BatchedEngine(BaseEngine):
             thinking_enabled, extra_tpl,
             num_videos=len(all_videos),
             num_audio=len(all_audio),
+            full_without_count=_turn_full_without_count,
         )
 
         # Append prompt suffix (e.g. Harmony analysis prefix for GPT-OSS)
         if prompt_suffix:
             prompt += prompt_suffix
+        elif (
+            _turn_tokens_with is not None
+            and not all_images
+            and not all_videos
+            and not all_audio
+        ):
+            kwargs["_pretokenized_prompt_ids"] = _turn_tokens_with
 
         # Pass message count for cache skip heuristic (Phase 2 optimization).
         # Single-turn API requests (1-2 messages: system+user) with short output
@@ -3489,6 +3522,9 @@ class BatchedEngine(BaseEngine):
         # stripping generation prompt tokens (e.g., <|im_start|>assistant\n<think>\n)
         # from the cache key. Works for both LLM and MLLM paths.
         gen_prompt_len = 0
+        _turn_full_without_count = None
+        _turn_tokens_with = None
+        self._last_turn_prompt_tokens = None
         cache_extra_keys = kwargs.get("_cache_extra_keys")
         if not skip_gen_prompt:
             gen_prompt_len, gen_prompt_cache_keys = self._compute_gen_prompt_cache_context(
@@ -3497,6 +3533,10 @@ class BatchedEngine(BaseEngine):
                 num_videos=len(all_videos),
                 num_audio=len(all_audio),
             )
+            _cached_turn = getattr(self, "_last_turn_prompt_tokens", None)
+            if _cached_turn is not None and _cached_turn[0] == prompt:
+                _turn_tokens_with = _cached_turn[1]
+                _turn_full_without_count = _cached_turn[2]
             cache_extra_keys = _merge_cache_extra_keys(
                 cache_extra_keys,
                 gen_prompt_cache_keys,
@@ -3512,11 +3552,19 @@ class BatchedEngine(BaseEngine):
             thinking_enabled, extra_tpl,
             num_videos=len(all_videos),
             num_audio=len(all_audio),
+            full_without_count=_turn_full_without_count,
         )
 
         # Append prompt suffix (e.g. Harmony analysis prefix for GPT-OSS)
         if prompt_suffix:
             prompt += prompt_suffix
+        elif (
+            _turn_tokens_with is not None
+            and not all_images
+            and not all_videos
+            and not all_audio
+        ):
+            kwargs["_pretokenized_prompt_ids"] = _turn_tokens_with
 
         # Pass message count for cache skip heuristic (Phase 2 optimization).
         kwargs["num_messages"] = len(messages)

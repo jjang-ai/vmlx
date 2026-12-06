@@ -762,6 +762,10 @@ def nax_available() -> bool:
     """Metal 4 tensor ops compile here and the matrix-unit kernel matches the fp32 kernel on a small case with a
     partial last block and causal rows inside it (checked once per process)."""
     global _NAX_OK
+    from vmlx_engine.chip_caps import has_nax
+
+    if not has_nax():
+        return False
     if _NAX_OK is None:
         try:
             if not _metal():

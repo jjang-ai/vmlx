@@ -67,31 +67,38 @@ class OmniSessionDiskStore:
             self.budget.account_finalized_write_locked(-removed)
 
     def save(self, signature, writer):
-        """Return only after native data, sidecar and directory are durable."""
+        """Return only after native data, sidecar and directory are durable.
+
+        Perform multi-GB file writing and fsync OUTSIDE the exclusive
+        mutation lock so concurrent cache readers and active sessions never
+        stall behind disk I/O; acquire the lock ONLY for the atomic rename,
+        directory fsync, and budget accounting.
+        """
         data, side = self.paths(signature)
         nonce = f"{self.budget.lease_id}.{uuid.uuid4().hex}"
         temp = data.with_name(f"{data.stem}.{nonce}.tmp.safetensors")
         temp_side = side.with_name(f"{side.stem}.{nonce}.tmp.json")
-        with self.budget.exclusive_mutation_guard() as locked:
-            if not locked:
-                raise OSError("native SSD publication lock unavailable")
-            for path in (data, side):
-                if path.is_symlink():
-                    raise OSError("native SSD record must not be a symlink")
-            self._prune_expired_locked()
-            before = sum(p.stat().st_size for p in (data, side) if p.is_file())
-            published = False
-            try:
-                writer(temp)
-                with temp.open("rb") as handle:
-                    os.fsync(handle.fileno())
-                with temp_side.open("x") as handle:
-                    json.dump({"schema": self.schema, "signature": signature}, handle)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                size = temp.stat().st_size + temp_side.stat().st_size
-                if self.max_size_bytes > 0 and size > self.max_size_bytes:
-                    raise OSError(f"native snapshot {size} bytes exceeds configured SSD cap {self.max_size_bytes}")
+        published = False
+        try:
+            writer(temp)
+            with temp.open("rb") as handle:
+                os.fsync(handle.fileno())
+            with temp_side.open("x") as handle:
+                json.dump({"schema": self.schema, "signature": signature}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            size = temp.stat().st_size + temp_side.stat().st_size
+            if self.max_size_bytes > 0 and size > self.max_size_bytes:
+                raise OSError(f"native snapshot {size} bytes exceeds configured SSD cap {self.max_size_bytes}")
+
+            with self.budget.exclusive_mutation_guard() as locked:
+                if not locked:
+                    raise OSError("native SSD publication lock unavailable")
+                for path in (data, side):
+                    if path.is_symlink():
+                        raise OSError("native SSD record must not be a symlink")
+                self._prune_expired_locked()
+                before = sum(p.stat().st_size for p in (data, side) if p.is_file())
                 os.replace(temp, data)
                 published = True
                 os.replace(temp_side, side)
@@ -101,15 +108,21 @@ class OmniSessionDiskStore:
                     raise OSError(result.error or "native snapshot could not fit the aggregate SSD budget")
                 self.last_path = data
                 return data
-            except Exception:
-                if published:
+        except Exception:
+            if published:
+                try:
+                    with self.budget.exclusive_mutation_guard() as locked:
+                        data.unlink(missing_ok=True)
+                        side.unlink(missing_ok=True)
+                        if locked:
+                            self.budget.account_finalized_write_locked(-1)
+                except Exception:
                     data.unlink(missing_ok=True)
                     side.unlink(missing_ok=True)
-                    self.budget.account_finalized_write_locked(-1)
-                raise
-            finally:
-                temp.unlink(missing_ok=True)
-                temp_side.unlink(missing_ok=True)
+            raise
+        finally:
+            temp.unlink(missing_ok=True)
+            temp_side.unlink(missing_ok=True)
 
     def load(self, signature, reader):
         """Read an exact causal snapshot under the pool eviction lock."""

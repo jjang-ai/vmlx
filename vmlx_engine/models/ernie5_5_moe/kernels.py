@@ -1022,37 +1022,35 @@ def ernie_hc_expand(sub: mx.array, residual: mx.array, post: mx.array, comb: mx.
 # ---------------------------------------------------------------------------
 _BF16_MATVEC_FP32_SRC = r"""
   // Single-dispatch 4-simdgroup in-TG Split-K over K (1 output row/TG -> 4,096 sgs for N=1024!).
+  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint row = threadgroup_position_in_grid.x;
   if (row >= uint(N)) return;
+  const uint nrows = uint(x_shape[0]);
 
-  threadgroup float sh[ROWS][4];
-  float acc[ROWS];
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) acc[t] = 0.0f;
+  threadgroup float sh[MAX_R][4];
+  float acc[MAX_R];
+  for (uint t = 0u; t < nrows; t++) acc[t] = 0.0f;
 
   const device bfloat16_t* wr = w + size_t(row) * uint(K);
   for (uint k = sgi * 256u + lane * 8u; k < uint(K); k += 1024u) {
     float4 w_lo = float4(*(const device vec<bfloat16_t, 4>*)(wr + k));
     float4 w_hi = float4(*(const device vec<bfloat16_t, 4>*)(wr + k + 4u));
-    #pragma unroll
-    for (uint t = 0; t < uint(ROWS); t++) {
+    for (uint t = 0u; t < nrows; t++) {
       const device X_T* xp = x + size_t(t) * uint(K) + k;
       float4 xv_lo = float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3]));
       float4 xv_hi = float4(float(xp[4]), float(xp[5]), float(xp[6]), float(xp[7]));
       acc[t] += dot(xv_lo, w_lo) + dot(xv_hi, w_hi);
     }
   }
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) {
+  for (uint t = 0u; t < nrows; t++) {
     float s = simd_sum(acc[t]);
     if (lane == 0u) sh[t][sgi] = s;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sgi == 0u && lane == 0u) {
-    #pragma unroll
-    for (uint t = 0; t < uint(ROWS); t++) {
+    for (uint t = 0u; t < nrows; t++) {
       out[size_t(t) * uint(N) + row] = sh[t][0] + sh[t][1] + sh[t][2] + sh[t][3];
     }
   }
@@ -1060,9 +1058,9 @@ _BF16_MATVEC_FP32_SRC = r"""
 
 
 @lru_cache(maxsize=32)
-def _bf16_matvec_fp32_kernel(xdt_name: str, rows: int, N: int, K: int):
+def _bf16_matvec_fp32_kernel(xdt_name: str, max_r: int, N: int, K: int):
     return mx.fast.metal_kernel(
-        name=f"ernie_bf16_mv4sk_f32_{xdt_name}_r{rows}_n{N}_k{K}",
+        name=f"ernie_bf16_mv4sk_f32_{xdt_name}_mr{max_r}_n{N}_k{K}",
         input_names=["x", "w"],
         output_names=["out"],
         source=_BF16_MATVEC_FP32_SRC,
@@ -1080,10 +1078,11 @@ def bf16_linear_fp32(x: mx.array, weight_bf16: mx.array) -> mx.array:
     if 1 <= T <= 15 and K % 1024 == 0 and weight_bf16.dtype == mx.bfloat16 and x2.dtype in (mx.bfloat16, mx.float16, mx.float32):
         xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
         if T <= 8:
-            kern = _bf16_matvec_fp32_kernel(xdt_name, T, N, K)
+            max_r = 1 if T == 1 else 8
+            kern = _bf16_matvec_fp32_kernel(xdt_name, max_r, N, K)
             out = kern(
                 inputs=[x2, weight_bf16],
-                template=[("X_T", x2.dtype), ("ROWS", T), ("N", N), ("K", K)],
+                template=[("X_T", x2.dtype), ("MAX_R", max_r), ("N", N), ("K", K)],
                 grid=(N * 128, 1, 1),
                 threadgroup=(128, 1, 1),
                 output_shapes=[(T, N)],
@@ -1101,16 +1100,17 @@ def bf16_linear_fp32(x: mx.array, weight_bf16: mx.array) -> mx.array:
 _MULTI_ROUTER_SRC = r"""
   // Single-dispatch 8-simdgroup in-TG Split-K over K=4096 (1 row/TG -> 512 TGs x 8 sg = 4,096 sgs!).
   // Each simdgroup handles 512 elements (16 elems/lane = 4x bfloat16_t4 coalesced loads!).
+  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint row = threadgroup_position_in_grid.x;
   if (row >= uint(N)) return;
+  const uint nrows = uint(x_shape[0]);
 
-  threadgroup float sh0[ROWS][8];
-  threadgroup float sh1[ROWS][8];
-  float a0[ROWS], a1[ROWS];
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
+  threadgroup float sh0[MAX_R][8];
+  threadgroup float sh1[MAX_R][8];
+  float a0[MAX_R], a1[MAX_R];
+  for (uint t = 0u; t < nrows; t++) { a0[t] = 0.0f; a1[t] = 0.0f; }
 
   const device bfloat16_t* w0r = w0 + size_t(row) * uint(K);
   const device bfloat16_t* w1r = w1 + size_t(row) * uint(K);
@@ -1124,8 +1124,7 @@ _MULTI_ROUTER_SRC = r"""
     float4 v1_1 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 4u));
     float4 v1_2 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 8u));
     float4 v1_3 = float4(*(const device vec<bfloat16_t, 4>*)(w1r + k + 12u));
-    #pragma unroll
-    for (uint t = 0; t < uint(ROWS); t++) {
+    for (uint t = 0u; t < nrows; t++) {
       const device X_T* xp = x + size_t(t) * uint(K) + k;
       float4 x0 = float4(float(xp[0]),  float(xp[1]),  float(xp[2]),  float(xp[3]));
       float4 x1 = float4(float(xp[4]),  float(xp[5]),  float(xp[6]),  float(xp[7]));
@@ -1135,8 +1134,7 @@ _MULTI_ROUTER_SRC = r"""
       a1[t] += dot(x0, v1_0) + dot(x1, v1_1) + dot(x2, v1_2) + dot(x3, v1_3);
     }
   }
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) {
+  for (uint t = 0u; t < nrows; t++) {
     float s0 = simd_sum(a0[t]);
     float s1 = simd_sum(a1[t]);
     if (lane == 0u) {
@@ -1146,8 +1144,7 @@ _MULTI_ROUTER_SRC = r"""
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sgi == 0u && lane == 0u) {
-    #pragma unroll
-    for (uint t = 0; t < uint(ROWS); t++) {
+    for (uint t = 0u; t < nrows; t++) {
       float t0 = sh0[t][0] + sh0[t][1] + sh0[t][2] + sh0[t][3]
                + sh0[t][4] + sh0[t][5] + sh0[t][6] + sh0[t][7];
       float t1 = sh1[t][0] + sh1[t][1] + sh1[t][2] + sh1[t][3]
@@ -1159,9 +1156,9 @@ _MULTI_ROUTER_SRC = r"""
 
 
 @lru_cache(maxsize=16)
-def _multi_router_kernel(xdt_name: str, rows: int, N: int, K: int):
+def _multi_router_kernel(xdt_name: str, max_r: int, N: int, K: int):
     return mx.fast.metal_kernel(
-        name=f"ernie_multi_router8sk_{xdt_name}_r{rows}_n{N}_k{K}",
+        name=f"ernie_multi_router8sk_{xdt_name}_mr{max_r}_n{N}_k{K}",
         input_names=["x", "w0", "w1"],
         output_names=["scores"],
         source=_MULTI_ROUTER_SRC,
@@ -1179,9 +1176,10 @@ def ernie_multi_router_scores(x: mx.array, w0: mx.array, w1: mx.array) -> mx.arr
     if 1 <= T <= 15 and K % 4096 == 0 and w0.dtype == mx.bfloat16 and w1.dtype == mx.bfloat16:
         if T <= 8:
             xdt_name = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x2.dtype]
-            out = _multi_router_kernel(xdt_name, T, N, K)(
+            max_r = 1 if T == 1 else 8
+            out = _multi_router_kernel(xdt_name, max_r, N, K)(
                 inputs=[x2, w0, w1],
-                template=[("X_T", x2.dtype), ("ROWS", T), ("N", N), ("K", K)],
+                template=[("X_T", x2.dtype), ("MAX_R", max_r), ("N", N), ("K", K)],
                 grid=(N * 256, 1, 1),
                 threadgroup=(256, 1, 1),
                 output_shapes=[(T, N)],
@@ -1412,10 +1410,10 @@ _LM_HEAD_MULTIMAX_SRC = r"""
   const uint lane = thread_index_in_simdgroup;
   const uint row0 = threadgroup_position_in_grid.x * 8u + sgi * 4u;
   if (row0 >= uint(N)) return;
+  const uint nrows = uint(x_shape[0]);
 
-  float acc[ROWS][4];
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) {
+  float acc[MAX_R][4];
+  for (uint t = 0u; t < nrows; t++) {
     acc[t][0] = 0.0f; acc[t][1] = 0.0f; acc[t][2] = 0.0f; acc[t][3] = 0.0f;
   }
 
@@ -1423,9 +1421,8 @@ _LM_HEAD_MULTIMAX_SRC = r"""
   const device bfloat16_t* wbase = w + size_t(row0) * uint(K);
 
   for (uint k = lane * 4u; k < uint(K); k += 128u) {
-    float4 xv[ROWS];
-    #pragma unroll
-    for (uint t = 0; t < uint(ROWS); t++) {
+    float4 xv[MAX_R];
+    for (uint t = 0u; t < nrows; t++) {
       const device float* xp = x + size_t(t) * uint(K) + k;
       xv[t] = *(const device float4*)xp;
     }
@@ -1433,8 +1430,7 @@ _LM_HEAD_MULTIMAX_SRC = r"""
     for (uint r = 0; r < 4u; r++) {
       if (r < r_valid) {
         float4 wv = float4(*(const device vec<bfloat16_t, 4>*)(wbase + size_t(r) * uint(K) + k));
-        #pragma unroll
-        for (uint t = 0; t < uint(ROWS); t++) {
+        for (uint t = 0u; t < nrows; t++) {
           acc[t][r] += dot(xv[t], wv);
         }
       }
@@ -1444,8 +1440,7 @@ _LM_HEAD_MULTIMAX_SRC = r"""
   const float r0 = ranges[0], r1 = ranges[1], r2 = ranges[2], r3 = ranges[3];
   const float t0 = ts[0], t1 = ts[1], t2 = ts[2], t3 = ts[3];
 
-  #pragma unroll
-  for (uint t = 0; t < uint(ROWS); t++) {
+  for (uint t = 0u; t < nrows; t++) {
     #pragma unroll
     for (uint r = 0; r < 4u; r++) {
       float v = simd_sum(acc[t][r]);
@@ -1465,9 +1460,9 @@ _LM_HEAD_MULTIMAX_SRC = r"""
 
 
 @lru_cache(maxsize=24)
-def _lm_head_multimax_kernel(rows: int, N: int, K: int, apply_multimax: bool):
+def _lm_head_multimax_kernel(max_r: int, N: int, K: int, apply_multimax: bool):
     return mx.fast.metal_kernel(
-        name=f"ernie_lmhead_mm_r{rows}_n{N}_k{K}_m{int(apply_multimax)}",
+        name=f"ernie_lmhead_mm_mr{max_r}_n{N}_k{K}_m{int(apply_multimax)}",
         input_names=["x", "w", "ranges", "ts"],
         output_names=["out"],
         source=_LM_HEAD_MULTIMAX_SRC,
@@ -1489,25 +1484,20 @@ def ernie_lm_head_forward(
     N = weight_bf16.shape[0]
     h32 = h.astype(mx.float32).reshape(-1, K)
     T = h32.shape[0]
-    if 1 <= T <= 15 and K % 128 == 0 and weight_bf16.dtype == mx.bfloat16:
-        if T <= 8:
-            kern = _lm_head_multimax_kernel(T, N, K, apply_multimax)
-            n_tg = (N + 7) // 8
-            out = kern(
-                inputs=[h32, weight_bf16, ranges, ts],
-                template=[("ROWS", T), ("N", N), ("K", K), ("APPLY_MULTIMAX", bool(apply_multimax))],
-                grid=(n_tg * 64, 1, 1),
-                threadgroup=(64, 1, 1),
-                output_shapes=[(T, N)],
-                output_dtypes=[mx.float32],
-            )[0]
-            return out.reshape(*lead, N)
-        parts = [
-            ernie_lm_head_forward(h32[i : i + 8], weight_bf16, ranges, ts, apply_multimax=apply_multimax)
-            for i in range(0, T, 8)
-        ]
-        return mx.concatenate(parts, axis=0).reshape(*lead, N)
-    # Fallback for T > 8 (e.g. if full prompt logits are ever requested)
+    if 1 <= T <= 8 and K % 128 == 0 and weight_bf16.dtype == mx.bfloat16:
+        max_r = 1 if T == 1 else 8
+        kern = _lm_head_multimax_kernel(max_r, N, K, apply_multimax)
+        n_tg = (N + 7) // 8
+        out = kern(
+            inputs=[h32, weight_bf16, ranges, ts],
+            template=[("MAX_R", max_r), ("N", N), ("K", K), ("APPLY_MULTIMAX", bool(apply_multimax))],
+            grid=(n_tg * 64, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(T, N)],
+            output_dtypes=[mx.float32],
+        )[0]
+        return out.reshape(*lead, N)
+    # T >= 9: single-pass BF16 NAX GEMM reads the 1.65 GB lm_head ONCE (vs 2x QMV = 3.30 GB) + MultiMax!
     logits = (h32.astype(mx.bfloat16) @ weight_bf16.T).astype(mx.float32)
     if apply_multimax:
         r, t = ranges, ts
@@ -2026,27 +2016,28 @@ def _e4m3_lut_header() -> str:
 _MXFP8_MULTI_GEMV_SRC = r"""
   // 4 simdgroups (128 threads) per TG, RPS output rows/sg, G groups along grid.y.
   // Each lane reads 8 E4M3 weights (uint2 = 8 bytes) + 1 UE8M0 scale byte per 256-elem step.
+  // Runtime nrows <= MAX_R eliminates per-T Metal PSO compile stalls across DSpark verify widths.
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint g = threadgroup_position_in_grid.y;
   const uint row0 = threadgroup_position_in_grid.x * (4u * uint(RPS)) + sgi * uint(RPS);
   if (row0 >= uint(N)) return;
+  const uint nrows = uint(x_shape[1]);
 
   const uint r_valid = metal::min(uint(RPS), uint(N) - row0);
   const uint KW = uint(K) >> 2;
   const uint NG = uint(K) >> 5;
   const uint lane_g = lane >> 2;
 
-  float acc[ROWS][RPS];
-  #pragma unroll
-  for (uint v = 0u; v < uint(ROWS); ++v) {
+  float acc[MAX_R][RPS];
+  for (uint v = 0u; v < nrows; ++v) {
     #pragma unroll
     for (uint r = 0u; r < uint(RPS); ++r) {
       acc[v][r] = 0.0f;
     }
   }
 
-  const device XT* x_g = x + size_t(g) * size_t(ROWS) * uint(K);
+  const device XT* x_g = x + size_t(g) * size_t(nrows) * uint(K);
   const device uint* w0 = w + (size_t(g) * uint(N) + row0) * KW;
   const device uchar* s0 = scales + (size_t(g) * uint(N) + row0) * NG;
 
@@ -2071,8 +2062,7 @@ _MXFP8_MULTI_GEMV_SRC = r"""
             E4M3_LUT[(p1 >> 8) & 0xFFu],
             E4M3_LUT[(p1 >> 16) & 0xFFu],
             E4M3_LUT[p1 >> 24]) * sc;
-        #pragma unroll
-        for (uint v = 0u; v < uint(ROWS); ++v) {
+        for (uint v = 0u; v < nrows; ++v) {
           const device XT* xp = x_g + size_t(v) * uint(K) + k_lane;
           float4 x_lo = float4(*(const device vec<XT, 4>*)(xp));
           float4 x_hi = float4(*(const device vec<XT, 4>*)(xp + 4u));
@@ -2082,13 +2072,12 @@ _MXFP8_MULTI_GEMV_SRC = r"""
     }
   }
 
-  #pragma unroll
-  for (uint v = 0u; v < uint(ROWS); ++v) {
+  for (uint v = 0u; v < nrows; ++v) {
     #pragma unroll
     for (uint r = 0u; r < uint(RPS); ++r) {
       float total = simd_sum(acc[v][r]);
       if (lane == 0u && r < r_valid) {
-        out[(size_t(g) * uint(ROWS) + v) * uint(N) + row0 + r] = OT(total);
+        out[(size_t(g) * size_t(nrows) + v) * uint(N) + row0 + r] = OT(total);
       }
     }
   }
@@ -2096,9 +2085,9 @@ _MXFP8_MULTI_GEMV_SRC = r"""
 
 
 @lru_cache(maxsize=64)
-def _mxfp8_multi_gemv_kernel(rows: int, rps: int, K: int, N: int, x_dn: str, o_dn: str):
+def _mxfp8_multi_gemv_kernel(max_r: int, rps: int, K: int, N: int, x_dn: str, o_dn: str):
     return mx.fast.metal_kernel(
-        name=f"ernie_mxfp8_mv_r{rows}_p{rps}_k{K}_n{N}_{x_dn}_{o_dn}",
+        name=f"ernie_mxfp8_mv_mr{max_r}_p{rps}_k{K}_n{N}_{x_dn}_{o_dn}",
         input_names=["x", "w", "scales"],
         output_names=["out"],
         header=_e4m3_lut_header(),
@@ -2151,15 +2140,16 @@ def ernie_mxfp8_multi_gemv(
         out_shape = (*lead, N)
 
     # Keep accumulator register footprint <= 16 floats/lane (RPS=1 for T=9..16, RPS=2 for T<=8).
+    max_r = 1 if T == 1 else (8 if T <= 8 else 16)
     rps = 2 if (T <= 8 and (G * N) >= 4096) else 1
     dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
     n_tg = (N + 4 * rps - 1) // (4 * rps)
-    y = _mxfp8_multi_gemv_kernel(T, rps, K, N, dn, dn)(
+    y = _mxfp8_multi_gemv_kernel(max_r, rps, K, N, dn, dn)(
         inputs=[x3, weight, scales],
         template=[
             ("XT", x.dtype),
             ("OT", x.dtype),
-            ("ROWS", T),
+            ("MAX_R", max_r),
             ("RPS", rps),
             ("K", K),
             ("N", N),

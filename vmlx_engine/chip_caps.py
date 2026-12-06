@@ -199,6 +199,10 @@ def get_chip_caps() -> ChipCapabilities:
     return _cached_caps(emulate_no_nax_enabled())
 
 
+# Compatibility alias used by kernel modules.
+detect_chip_capabilities = get_chip_caps
+
+
 def has_nax() -> bool:
     return get_chip_caps().has_nax
 
@@ -211,11 +215,93 @@ def clear_cache() -> None:
     _cached_caps.cache_clear()
 
 
+def _structural_expert_count_and_type(model) -> Tuple[int, str]:
+    """Read routed expert count and config.model_type structurally (never regex model names)."""
+    best_e = 0
+    mt = ""
+    candidates = []
+    for owner in (model, getattr(model, "language_model", None), getattr(model, "model", None)):
+        if owner is None:
+            continue
+        for attr in ("config", "args"):
+            obj = getattr(owner, attr, None)
+            if obj is not None:
+                candidates.append(obj)
+                tc = obj.get("text_config") if isinstance(obj, dict) else getattr(obj, "text_config", None)
+                if tc is not None:
+                    candidates.append(tc)
+                lc = obj.get("llm_config") if isinstance(obj, dict) else getattr(obj, "llm_config", None)
+                if lc is not None:
+                    candidates.append(lc)
+    for cfg in candidates:
+        get = (lambda k: cfg.get(k)) if isinstance(cfg, dict) else (lambda k: getattr(cfg, k, None))
+        if not mt:
+            raw_mt = get("model_type")
+            if raw_mt:
+                mt = str(raw_mt).strip().lower()
+        for key in ("num_experts", "n_routed_experts", "num_local_experts"):
+            val = get(key)
+            if isinstance(val, int) and val > best_e:
+                best_e = val
+        bcs = get("block_configs")
+        if isinstance(bcs, (list, tuple)):
+            for bc in bcs:
+                if isinstance(bc, dict):
+                    val = bc.get("n_routed_experts") or bc.get("num_experts")
+                    if isinstance(val, int) and val > best_e:
+                        best_e = val
+    return best_e, mt
+
+
+def recommended_prefill_step_size(
+    model,
+    configured_step: int,
+    free_ws_bytes: int | None = None,
+) -> int:
+    """Promote default 2048 prefill step to 4096 on 2-die Ultra GPUs for routed MoEs with ample headroom.
+
+    Halves MoE weight DRAM streaming and doubles NAX tile occupancy on M5/M4/M3/M2/M1 Ultra
+    without altering explicit non-default overrides or tight-RAM MacBooks.
+    Toggle off for A/B via ``VMLX_ULTRA_MOE_PREFILL_4K=0``.
+    """
+    step = int(configured_step or 2048)
+    if step != 2048:
+        return step
+    if os.environ.get("VMLX_ULTRA_MOE_PREFILL_4K", "1").strip().lower() in {"0", "false", "off", "no"}:
+        return step
+    caps = get_chip_caps()
+    if not caps.is_max_or_ultra:
+        return step
+    if free_ws_bytes is None:
+        try:
+            active = int((getattr(mx, "get_active_memory", None) or mx.metal.get_active_memory)())
+            max_ws = int(mx.device_info().get("max_recommended_working_set_size", 0))
+            free_ws_bytes = max(0, max_ws - active) if max_ws > 0 else 0
+        except Exception:
+            free_ws_bytes = 0
+    n_experts, mt = _structural_expert_count_and_type(model)
+    if mt == "kimi_k25":
+        return step
+    if caps.is_ultra:
+        # Ultra GPUs (2 dies): require >= 48 GiB free Metal working set, >= 32 routed experts.
+        if free_ws_bytes >= (48 << 30) and n_experts >= 32:
+            return 4096
+        return step
+    # High-memory Max GPUs (e.g. 96-128 GB M3/M4/M5 Max) running large-expert MoEs (E >= 256,
+    # such as 512-expert Qwen4/Flash-Next): 4K chunks halve full-expert-bank DRAM streaming
+    # and double per-expert NAX tile utilization while needing only ~1.2 GiB transient RAM.
+    if free_ws_bytes >= (24 << 30) and n_experts >= 256:
+        return 4096
+    return step
+
+
 __all__ = [
     "ChipCapabilities",
     "clear_cache",
+    "detect_chip_capabilities",
     "emulate_no_nax_enabled",
     "get_chip_caps",
     "has_hw_bf16_sgm",
     "has_nax",
+    "recommended_prefill_step_size",
 ]

@@ -74,7 +74,7 @@ def kda_substitution(a, *, enabled=None):
     if enabled is None:
         enabled = glm5_kda_substitution_requested()
     if (not enabled or _FAILED or a.ndim != 5 or a.shape[0] < 1
-            or a.shape[1] not in (32, 64)
+            or a.shape[1] < 1
             or a.shape[-2:] != (64, 64) or a.shape[2] < 1
             or a.dtype != mx.float32 or mx.default_device() != mx.gpu
             or not _compatible_runtime()):

@@ -8,7 +8,7 @@ import {
 } from '../shared/enginePatienceWindows'
 import { spawn, ChildProcess, execSync, execFileSync } from 'child_process'
 import { lookup } from 'dns'
-import { clipboard, powerSaveBlocker, dialog, BrowserWindow } from 'electron'
+import { clipboard, powerMonitor, powerSaveBlocker, dialog, BrowserWindow } from 'electron'
 import { t as tMain } from './i18n'
 import { stopProcessGracefully } from './gracefulProcessStop'
 import { EventEmitter } from 'events'
@@ -339,6 +339,16 @@ function applyFamilyStartupDefaults(config: Partial<ServerConfig>, modelPath?: s
     const detectedNativeMtp = (detected as any).nativeMtp
     if (detectedNativeMtp?.supported && (config as any).nativeMtpMode === undefined) {
       ;(config as any).nativeMtpMode = resolveNativeMtpStartupMode(
+        effectiveFamily, undefined, detectedNativeMtp.defaultMode,
+      )
+      changed = true
+    }
+    if (
+      detectedNativeMtp?.supported &&
+      detectedNativeMtp.adapter === 'nemotron_lilicorr' &&
+      (config as any).lilicorrMode === undefined
+    ) {
+      ;(config as any).lilicorrMode = resolveNativeMtpStartupMode(
         effectiveFamily, undefined, detectedNativeMtp.defaultMode,
       )
       changed = true
@@ -1596,9 +1606,23 @@ export class SessionManager extends EventEmitter {
   // tokens) can block the server's event loop for 30+ seconds.
   private static readonly MAX_FAIL_COUNT = 60
 
-  // ── System sleep prevention ──
+  // ── System sleep prevention & wake idle sweep ──
   /** Electron powerSaveBlocker ID (-1 = not active) */
   private powerBlockerId: number = -1
+  private powerMonitorAttached: boolean = false
+  private lastSystemSuspendAt: number | null = null
+  private readonly handleSystemSuspend = (): void => {
+    this.lastSystemSuspendAt = Date.now()
+    console.log('[POWER] System suspending — recording wall-clock timestamp for wake idle sweep')
+  }
+  private readonly handleSystemResume = (): void => {
+    const sleptSec = this.lastSystemSuspendAt
+      ? Math.max(0, Math.round((Date.now() - this.lastSystemSuspendAt) / 1000))
+      : 0
+    this.lastSystemSuspendAt = null
+    console.log(`[POWER] System resumed after ${sleptSec}s — running immediate idle sleep sweep`)
+    void this.checkIdleSessions('power_resume')
+  }
 
   // ── Idle / Sleep tracking ──
   /** Timestamp of last API request per session (for idle detection) */
@@ -3408,8 +3432,18 @@ export class SessionManager extends EventEmitter {
       console.log(`[SESSION] Model estimate: ~${modelGB} GB | RAM: ${availGB} GB free / ${totalGB} GB total (${usagePercent.toFixed(0)}% used)`)
       this.emit('session:log', { sessionId, data: `Model estimate: ~${modelGB} GB | RAM: ${availGB} GB free / ${totalGB} GB total\n` })
       if (launchEstimate.source === 'indexed-tensor-headers' || launchEstimate.source === 'full-file-fallback') {
+        const excludedParts: string[] = []
+        if (launchEstimate.fileBackedPleBytes > 0) {
+          excludedParts.push(`${formatGb(launchEstimate.fileBackedPleBytes)} GB file-backed PLE excluded`)
+        }
+        if (launchEstimate.fileBackedEngramBytes > 0) {
+          excludedParts.push(`${formatGb(launchEstimate.fileBackedEngramBytes)} GB file-backed Engram excluded`)
+        }
+        if (launchEstimate.proposalHeadReserveBytes > 0) {
+          excludedParts.push(`${formatGb(launchEstimate.proposalHeadReserveBytes)} GB proposal-head reserve`)
+        }
         const estimateDetail = launchEstimate.source === 'indexed-tensor-headers'
-          ? `indexed weight headers; ${formatGb(launchEstimate.fileBackedPleBytes)} GB file-backed PLE excluded; ${formatGb(launchEstimate.proposalHeadReserveBytes)} GB proposal-head reserve`
+          ? `indexed weight headers; ${excludedParts.join('; ') || 'full header accounting'}`
           : `conservative full-file fallback (${launchEstimate.reason || 'weight metadata unavailable'})`
         console.log(`[SESSION] Model estimate source: ${estimateDetail}`)
         this.emit('session:log', { sessionId, data: `Model estimate source: ${estimateDetail}\n` })
@@ -4510,6 +4544,12 @@ export class SessionManager extends EventEmitter {
   startGlobalMonitor(): void {
     if (this.monitorInterval) return
 
+    if (!this.powerMonitorAttached && powerMonitor && typeof powerMonitor.on === 'function') {
+      powerMonitor.on('suspend', this.handleSystemSuspend)
+      powerMonitor.on('resume', this.handleSystemResume)
+      this.powerMonitorAttached = true
+    }
+
     this.monitorInterval = setInterval(async () => {
       const sessions = db.getSessions()
 
@@ -4814,6 +4854,11 @@ export class SessionManager extends EventEmitter {
       clearInterval(this.monitorInterval)
       this.monitorInterval = null
     }
+    if (this.powerMonitorAttached && powerMonitor && typeof powerMonitor.removeListener === 'function') {
+      powerMonitor.removeListener('suspend', this.handleSystemSuspend)
+      powerMonitor.removeListener('resume', this.handleSystemResume)
+      this.powerMonitorAttached = false
+    }
     this.releasePowerBlocker()
   }
 
@@ -5108,12 +5153,13 @@ export class SessionManager extends EventEmitter {
     return this.withSingleModelTransition(() => runWake())
   }
 
-  /** Check idle sessions and trigger sleep transitions (called from monitor) */
-  private async checkIdleSessions(): Promise<void> {
+  /** Check idle sessions and trigger sleep transitions (called from monitor or macOS power resume). */
+  async checkIdleSessions(trigger: 'monitor' | 'power_resume' = 'monitor'): Promise<void> {
     if (!this.isAutoSleepEnabled()) return
 
     const sessions = db.getSessions()
     const now = Date.now()
+    const reasonTag = trigger === 'power_resume' ? 'idle_after_sleep' : 'idle_timeout'
 
     for (const session of sessions) {
       if (session.type === 'remote') continue
@@ -5143,18 +5189,18 @@ export class SessionManager extends EventEmitter {
       // later soft deadline, then deep-sleeps only on a subsequent monitor
       // tick.
       if (session.status === 'running' && hardMs > 0 && idleMs >= hardMs) {
-        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= hard ${Math.round(hardMs / 1000)}s → deep sleep`)
-        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min — entering deep sleep (timeout: ${Math.round(hardMs / 60000)}min)`)
+        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= hard ${Math.round(hardMs / 1000)}s (${reasonTag}) → deep sleep`)
+        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min (${reasonTag}) — entering deep sleep (timeout: ${Math.round(hardMs / 60000)}min)`)
         await this.deepSleep(session.id)
       } else if (session.status === 'running' && softMs > 0 && idleMs >= softMs) {
         // Running and idle past soft timeout → soft sleep
-        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= soft ${Math.round(softMs / 1000)}s → soft sleep`)
-        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min — entering soft sleep (timeout: ${Math.round(softMs / 60000)}min)`)
+        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= soft ${Math.round(softMs / 1000)}s (${reasonTag}) → soft sleep`)
+        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min (${reasonTag}) — entering soft sleep (timeout: ${Math.round(softMs / 60000)}min)`)
         await this.softSleep(session.id)
       } else if (session.status === 'standby' && session.standbyDepth === 'soft' && hardMs > 0 && idleMs >= hardMs) {
         // In soft sleep and idle past hard timeout → deep sleep
-        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= hard ${Math.round(hardMs / 1000)}s → deep sleep`)
-        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min — entering deep sleep (timeout: ${Math.round(hardMs / 60000)}min)`)
+        console.log(`[SLEEP] Session ${session.id.slice(0, 8)} idle ${Math.round(idleMs / 1000)}s >= hard ${Math.round(hardMs / 1000)}s (${reasonTag}) → deep sleep`)
+        this.pushLog(session.id, `[Sleep] Idle for ${Math.round(idleMs / 60000)}min (${reasonTag}) — entering deep sleep (timeout: ${Math.round(hardMs / 60000)}min)`)
         await this.deepSleep(session.id)
       }
     }
@@ -5863,26 +5909,20 @@ export class SessionManager extends EventEmitter {
     const nativeMtp = (detected as any).nativeMtp
     if (!dsv4Active && nativeMtp?.supported) {
       const mode = nativeMtpSessionChoice(config, nativeMtp.adapter)
-      if (compatibleExternalSpeculative) {
-        // An external drafter and the bundle's own MTP heads are two
-        // speculative decoders bidding for the same decode step. Shipping both
-        // is what made decode rates jump around on identical requests -- the
-        // same code prompt measured 31.6, 44.5 and 45.3 t/s back to back with
-        // a DFlash2 drafter and native MTP depth 3 both on the command line.
-        // The drafter is the explicit per-session choice, so it wins, and MTP
-        // is turned off LOUDLY rather than left to resolve its own depth from
-        // the bundle underneath it.
+      if (compatibleExternalSpeculative || dsparkActive) {
+        const winner = compatibleExternalSpeculative
+          ? `an external/DFlash2 speculative model (${externalSpeculativeModel})`
+          : `a bundled ${bundledDsparkMethod(config.modelPath) === 'dfly2' ? 'DFly2' : 'DSpark'} drafter (${bundledDsparkDrafter})`
         console.warn(
-          `[SESSION] Native MTP disabled because an external speculative ` +
-            `model is selected (${externalSpeculativeModel}). The two cannot ` +
-            `share a decode step.`,
+          `[SESSION] Native MTP disabled because ${winner} is active. ` +
+            `Priority order is DFlash2 > DFly2/DSpark/LiLiCorr > Native MTP.`,
         )
       }
       args.push(...buildNativeMtpLaunchArgs({
         supported: true,
         mode,
         modelDefaultMode: nativeMtp.defaultMode,
-        externalSpeculativeActive: compatibleExternalSpeculative,
+        externalSpeculativeActive: compatibleExternalSpeculative || dsparkActive,
       }))
     }
 
@@ -6161,7 +6201,14 @@ export class SessionManager extends EventEmitter {
   private async confirmSlowStop(label: string, signal: AbortSignal): Promise<'wait' | 'force'> {
     // macOS cannot abort an unparented message box: it blocks the event loop.
     const existing = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows().find(w => !w.isDestroyed())
-    const parent = existing || new BrowserWindow({ width: 480, height: 180, show: false, title: tMain('main.dialog.slowStopTitle') })
+    const parent = existing || new BrowserWindow({
+      width: 480,
+      height: 180,
+      show: false,
+      backgroundColor: '#1A1C1D',
+      transparent: false,
+      title: tMain('main.dialog.slowStopTitle'),
+    })
     if (!existing) parent.show()
     try {
       const result = await dialog.showMessageBox(parent, {

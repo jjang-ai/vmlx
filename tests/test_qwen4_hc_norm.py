@@ -53,17 +53,14 @@ def test_wrong_group_size():
     assert not hc.hc_combine_norm_eligible(*metadata(), eps=1e-6, group_size=1280)
 
 
-def test_disabled_and_outside_ar_never_construct_kernel(monkeypatch):
+def test_disabled_never_constructs_kernel(monkeypatch):
     def forbidden():
         pytest.fail("ineligible call constructed a kernel")
     monkeypatch.setattr(hc, "_kernel", forbidden)
     assert hc.hc_combine_norm(*metadata(), eps=1e-6, group_size=2560, enabled=False) is None
-    monkeypatch.setattr(hc, "affine_moe_ar_scope_active", lambda: False)
-    assert hc.hc_combine_norm(*metadata(), eps=1e-6, group_size=2560, enabled=True) is None
 
 
 def test_runtime_mismatch_never_constructs_kernel(monkeypatch):
-    monkeypatch.setattr(hc, "affine_moe_ar_scope_active", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(hc, "_compatible_runtime", lambda: False)
@@ -74,12 +71,11 @@ def test_runtime_mismatch_never_constructs_kernel(monkeypatch):
 
 
 def test_admitted_kernel_failure_is_not_replayed(monkeypatch):
-    monkeypatch.setattr(hc, "affine_moe_ar_scope_active", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(hc, "_compatible_runtime", lambda: True)
     monkeypatch.setattr(hc, "_epsilon", lambda _: object())
-    monkeypatch.setattr(hc, "_axis_size", lambda: object())
+    monkeypatch.setattr(hc, "_axis_size", lambda _g=2560: object())
     failure = RuntimeError("admitted kernel failure")
     calls = []
     def fail(**kwargs):
@@ -98,7 +94,7 @@ def test_decoder_hook_keeps_unqualified_paths_on_original_route():
     end = source.index("        r = self.mlp(x,", begin)
     hook = source[begin:end]
     for guard in ("profile_layer is None", "mask is None", "not self.training",
-                  "not n_confirmed", "not prefill_checkpoint_steps", "not last_token_only"):
+                  "not prefill_checkpoint_steps", "not last_token_only"):
         assert guard in hook
     assert "self.attn_hyper_connection.combine(hyper, r, inject)" in hook
     assert "self.mlp_hyper_connection(h)" in hook
@@ -137,19 +133,14 @@ def test_native_fp16_primitive_bit_parity(pattern):
         np.testing.assert_array_equal(np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16))
 
 
-@pytest.mark.parametrize("version,device,expected", [
-    ("0.32.2", "Apple M5 Max", True),
-    ("0.32.3", "Apple M5 Max", True),
-    ("0.32.5.dev20261101+360078a8", "Apple M5 Max", True),
-    ("0.32.5.dev20261101+360078a8", "Apple M4 Max", False),
-    ("0.32.4", "Apple M5 Max", False),
-    ("0.32.3", "Apple M5 Ultra", False),
-    ("0.32.3", "Apple M4 Max", False),
+@pytest.mark.parametrize("metal_ok,expected", [
+    (True, True),
+    (False, False),
 ])
-def test_qualified_runtime_policy(monkeypatch, version, device, expected):
+def test_qualified_runtime_policy(monkeypatch, metal_ok, expected):
     hc._compatible_runtime.cache_clear()
-    monkeypatch.setattr(hc.importlib.metadata, "version", lambda _: version)
-    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": device})
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: metal_ok)
     try:
         assert hc._compatible_runtime() is expected
     finally:

@@ -38,6 +38,91 @@ HEAD_RESIDENT_AR = bool(os.environ.get("VMLX_MTP_BYPASS"))
 
 _installed = False
 _SNAPSHOTS = "_vmlx_prompt_cache_snapshots"
+_PENDING_PREFIX = "_vmlx_mtp_pending_prefix"
+
+
+def _stash_pending_lane_on_extend(batch_obj: Any, active_lane: Any) -> None:
+    """Safely detach an MTP lane with a non-empty confirmed queue before B=1->B>=2 extend().
+
+    All tokens in ``queue[:-1]`` are already verified and committed in ``prompt_cache``;
+    ``queue[-1]`` is ``lane.next_main`` (verified, not yet fed into the backbone). We point
+    ``_next_tokens``/``_next_logprobs`` at ``queue[-1]``, stash ``queue[:-1]`` to emit first
+    on the next ``batch_next()`` call in exact token order, and park ``NativeMTPRecovery``
+    so MTP automatically resumes once concurrency drops back to B=1.
+    """
+    q = list(active_lane.queue)
+    uid = batch_obj.uids[0] if getattr(batch_obj, "uids", None) else None
+    if q and active_lane.next_main is not None:
+        last_tok_id, last_lp, _ = q[-1]
+        batch_obj._next_tokens = lane.as_token_ids(active_lane.next_main)
+        batch_obj._next_logprobs = [last_lp]
+        prefix = q[:-1]
+        if prefix and uid is not None:
+            pending = getattr(batch_obj, _PENDING_PREFIX, None)
+            if pending is None:
+                pending = {}
+                setattr(batch_obj, _PENDING_PREFIX, pending)
+            pending.setdefault(uid, []).extend(prefix)
+        active_lane.queue.clear()
+        if uid is not None and lane.parked_recovery(batch_obj) is None:
+            from ..native_mtp_ar_safety import NativeMTPRecovery
+
+            rec = NativeMTPRecovery(uid, active_lane.depth_ceiling, active_lane.adaptive_enabled)
+            rec.park(failed_probe=False)
+            setattr(batch_obj, lane.RECOVERY_ATTR, rec)
+    elif active_lane.next_main is not None:
+        batch_obj._next_tokens = lane.as_token_ids(active_lane.next_main)
+    lane.detach_lane(batch_obj)
+
+
+def _drain_pending_prefix(batch_obj: Any):
+    """Emit one stashed verified token per active slot before stock next() consumes _next_tokens."""
+    pending = getattr(batch_obj, _PENDING_PREFIX, None)
+    if not pending:
+        return None
+    uids = getattr(batch_obj, "uids", None) or []
+    Response = type(batch_obj).Response
+    responses = []
+    finished_slots = []
+    for slot_idx, uid in enumerate(uids):
+        items = pending.get(uid)
+        if not items:
+            continue
+        tok_id, lp, _ = items.pop(0)
+        if not items:
+            pending.pop(uid, None)
+        finish_reason = None
+        batch_obj.tokens[slot_idx].append(tok_id)
+        batch_obj._num_tokens[slot_idx] += 1
+        if batch_obj._num_tokens[slot_idx] >= batch_obj.max_tokens[slot_idx]:
+            finish_reason = "length"
+        batch_obj._matcher_states[slot_idx], match_sequence, current_state = (
+            batch_obj.state_machines[slot_idx].match(batch_obj._matcher_states[slot_idx], tok_id)
+        )
+        if match_sequence is not None and current_state is None:
+            finish_reason = "stop"
+        if finish_reason is not None:
+            # Drop any remaining stashed tokens past the stop/length boundary for this request.
+            pending.pop(uid, None)
+            finished_slots.append(slot_idx)
+        responses.append(
+            Response(
+                uid=uid,
+                token=tok_id,
+                logprobs=lp,
+                finish_reason=finish_reason,
+                current_state=current_state,
+                match_sequence=match_sequence,
+                prompt_cache=None,
+                all_tokens=list(batch_obj.tokens[slot_idx]) if finish_reason is not None else None,
+            )
+        )
+    if not pending:
+        batch_obj.__dict__.pop(_PENDING_PREFIX, None)
+    if finished_slots:
+        keep = [i for i in range(len(uids)) if i not in set(finished_slots)]
+        batch_obj.filter(keep)
+    return responses if responses else None
 
 
 def _attach_prompt_snapshots(batch: Any, responses):
@@ -154,6 +239,9 @@ def install_generation_hooks() -> bool:
             logger.warning("MTP post-init fallback: %s", exc)
 
     def batch_next(self, *args, **kwargs):
+        drained = _drain_pending_prefix(self)
+        if drained is not None:
+            return _attach_prompt_snapshots(self, drained)
         recovery = lane.parked_recovery(self)
         if recovery is not None:
             lane.maybe_resume_from_ar(self, recovery)
@@ -227,15 +315,12 @@ def install_generation_hooks() -> bool:
                     )
                     lane.hand_off_to_ar(self, host_lane, last_lp)
                 else:
-                    # Sync next_main into _next_tokens if queue is empty or log & detach safely
-                    if host_lane.next_main is not None and not host_lane.queue:
-                        self._next_tokens = lane.as_token_ids(host_lane.next_main)
                     logger.debug(
-                        "MTP batch_extend handoff deferred/detached (reason=%s, queue=%d)",
-                        why,
+                        "MTP batch_extend preserving %d queued verified tokens (reason=%s)",
                         len(host_lane.queue),
+                        why,
                     )
-                    lane.detach_lane(self)
+                    _stash_pending_lane_on_extend(self, host_lane)
             except Exception as exc:
                 logger.warning("MTP batch_extend AR handoff failed (%s); detaching lane", exc)
                 lane.detach_lane(self)
@@ -252,14 +337,19 @@ def install_generation_hooks() -> bool:
                     )
                     lane.hand_off_to_ar(batch, donor_lane, donor_lp)
                 else:
-                    if donor_lane.next_main is not None and not donor_lane.queue:
-                        batch._next_tokens = lane.as_token_ids(donor_lane.next_main)
-                    lane.detach_lane(batch)
+                    _stash_pending_lane_on_extend(batch, donor_lane)
             except Exception as exc:
                 logger.warning("MTP donor batch_extend AR handoff failed (%s); detaching", exc)
                 lane.detach_lane(batch)
             donor_lane = None
+        donor_pending = batch.__dict__.pop(_PENDING_PREFIX, None)
         result = stock["extend"](self, batch, *args, **kwargs)
+        if donor_pending:
+            host_pending = getattr(self, _PENDING_PREFIX, None)
+            if host_pending is None:
+                host_pending = {}
+                setattr(self, _PENDING_PREFIX, host_pending)
+            host_pending.update(donor_pending)
         if was_empty and donor_lane is not None and lane.lane_of(self) is None:
             setattr(self, lane.LANE_ATTR, donor_lane)
             lane.detach_lane(batch)

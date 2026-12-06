@@ -837,11 +837,15 @@ class DiskCacheManager:
                     return None
 
                 if is_tq_native:
-                    # TQ-native: decode compressed data → KVCache objects.
-                    # The caller's _recompress_to_tq() will convert back to
-                    # TurboQuantKVCache using the model's make_cache() template.
+                    # Hydrate directly into direct-mode TurboQuantKVCache
+                    # when direct Split-KV Flash-Decoding is enabled (zero decode->re-encode!).
+                    from .metal.turboquant_flash_attn import tq_flash_attn_enabled
                     from .tq_disk_store import deserialize_tq_cache
-                    cache = deserialize_tq_cache(raw_arrays, file_metadata)
+                    cache = deserialize_tq_cache(
+                        raw_arrays,
+                        file_metadata,
+                        direct_tq=tq_flash_attn_enabled(),
+                    )
                     is_tq_hit = True
                     self._last_fetch_tq_native = True
                     logger.info(
@@ -1401,14 +1405,22 @@ class DiskCacheManager:
                 "SELECT 1 FROM cache_entries WHERE token_hash = ?",
                 (token_hash,)
             ).fetchone()
-            if existing and payload_prefix_hash:
-                # Opportunistically migrate an exact-hit legacy row while the
-                # caller still has its prompt tokens in hand.
-                conn.execute(
-                    "UPDATE cache_entries SET payload_prefix_hash = ? "
-                    "WHERE token_hash = ? AND payload_prefix_hash IS NULL",
-                    (payload_prefix_hash, token_hash),
-                )
+            if existing:
+                now_ts = time.time()
+                if payload_prefix_hash:
+                    # Opportunistically migrate an exact-hit legacy row and refresh LRU access time.
+                    conn.execute(
+                        "UPDATE cache_entries "
+                        "SET last_accessed = ?, "
+                        "    payload_prefix_hash = COALESCE(payload_prefix_hash, ?) "
+                        "WHERE token_hash = ?",
+                        (now_ts, payload_prefix_hash, token_hash),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE cache_entries SET last_accessed = ? WHERE token_hash = ?",
+                        (now_ts, token_hash),
+                    )
                 conn.commit()
         finally:
             self._pool.put(conn)
@@ -1927,8 +1939,12 @@ class DiskCacheManager:
                 f"{file_size / 1024 / 1024:.1f}MB → {file_name}"
             )
 
-            # Evict if over size limit
-            self._evict_if_needed()
+            # Evict if over size limit, protecting the just-written entry
+            self.protect_hash(token_hash)
+            try:
+                self._evict_if_needed()
+            finally:
+                self.unprotect_hash(token_hash)
 
         except Exception as e:
             logger.warning(f"Failed to store disk cache: {e}")
@@ -1975,6 +1991,11 @@ class DiskCacheManager:
                 (token_hash,)
             ).fetchone()
             if existing:
+                conn.execute(
+                    "UPDATE cache_entries SET last_accessed = ? WHERE token_hash = ?",
+                    (time.time(), token_hash),
+                )
+                conn.commit()
                 # Already cached — clean up temp file
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -2041,8 +2062,12 @@ class DiskCacheManager:
                 f"(~26x smaller than float16)"
             )
 
-            # Evict if over size limit
-            self._evict_if_needed()
+            # Evict if over size limit, protecting the just-written entry
+            self.protect_hash(token_hash)
+            try:
+                self._evict_if_needed()
+            finally:
+                self.unprotect_hash(token_hash)
 
         except Exception as e:
             logger.warning(f"Failed to finalize TQ-native cache: {e}")

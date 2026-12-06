@@ -499,7 +499,13 @@ def _takes_sorted_prefill(mlp, rows: int) -> bool:
         from vmlx_engine.jangt import switch as SW
     except Exception:  # pragma: no cover - standalone import
         return False
-    return rows * int(mlp.top_k) >= SW.SORT_THRESHOLD and SW.nax_prefill()
+    steel_ok = (
+        not SW.nax_prefill()
+        and os.environ.get("JANGT_STEEL_PREFILL", "1") != "0"
+        and getattr(sw, "D", 0) % 32 == 0
+        and getattr(sw, "I", 0) % 32 == 0
+    )
+    return rows * int(mlp.top_k) >= SW.SORT_THRESHOLD and (SW.nax_prefill() or steel_ok)
 
 
 def _group_mlp(mlp, xns, hs):

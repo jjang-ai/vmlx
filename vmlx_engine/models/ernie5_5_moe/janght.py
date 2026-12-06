@@ -18,7 +18,7 @@ from mlx.utils import tree_flatten
 from vmlx_engine.jangh import kernels as jh_kernels
 from vmlx_engine.jangh.switch import TQSwitchLinear, rotate_rows as jh_rotate_rows
 from vmlx_engine.jangt import moe_kernels as jt_kernels
-from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt, gather_qmm_sorted_jt
+from vmlx_engine.jangt.prefill import gather_down_sorted_jt, gather_gate_up_sorted_jt, gather_qmm_sorted_jt
 from vmlx_engine.jangt.switch import JTSwitchLinear, nax_prefill
 
 from .config import ModelConfig
@@ -468,24 +468,37 @@ class ErnieSwitchGLU(nn.Module):
         use_nax = jh_kernels.nax_available()
         plan = jh_kernels.expert_tile_plan(s_routes, self.gate_proj.num_experts) if use_nax else None
 
-        # --- Gate + Up + SiTU (separate single-weight NAX tiles double occupancy on cold DRAM!) ---
+        # --- Gate + Up + SiTU (ONE fused NAX pass with TG-cached outliers & inline SiTU!) ---
         if self._gu_is_jt:
             U = self._jt_gu_bundle
             assert U is not None
             if self._jt_gu_fused_ok and self._jt_gu_layer_su is not None:
                 x_q, xr_f32 = round_e4m3_and_rot128(x2, self._jt_gu_layer_su)
                 xr_s = xr_f32.astype(mx.bfloat16)[tok_idx]
-                x_sorted = x_q[tok_idx] if U["gate"]["n_out"] > 0 else x_q
-                jt_gu_plan = None if (U["gate"]["n_out"] == 0 and routes.size >= 8192) else plan
-                g_out = self._jt_sorted_proj(xr_s, x_sorted, U["gate"], s_routes, plan=jt_gu_plan).astype(dtype)
-                u_out = self._jt_sorted_proj(xr_s, x_sorted, U["up"], s_routes, plan=jt_gu_plan).astype(dtype)
-                mid = fused_situ(u_out, g_out, self.beta, self.linear_beta)
+                act_caps = (self.beta, self.linear_beta)
+                if use_nax and U["gate"]["n_out"] > 0 and self._jt_gu_cols is not None:
+                    xo = x_q[:, self._jt_gu_cols].astype(mx.float32)[tok_idx]
+                    mid = gather_gate_up_sorted_jt(
+                        xr_s, xo, U["gate"], U["up"], s_routes, limit=0.0, plan=plan,
+                        act="inkling", alpha=act_caps,
+                    ).astype(dtype)
+                elif use_nax and U["gate"]["n_out"] == 0:
+                    mid = gather_qmm_sorted_jt(
+                        xr_s, U["gate"], s_routes, U["up"], limit=0.0, plan=plan,
+                        act="inkling", alpha=act_caps,
+                    ).astype(dtype)
+                else:
+                    x_sorted = x_q[tok_idx] if U["gate"]["n_out"] > 0 else x_q
+                    jt_gu_plan = None if (U["gate"]["n_out"] == 0 and routes.size >= 8192) else plan
+                    g_out = self._jt_sorted_proj(xr_s, x_sorted, U["gate"], s_routes, plan=jt_gu_plan).astype(dtype)
+                    u_out = self._jt_sorted_proj(xr_s, x_sorted, U["up"], s_routes, plan=jt_gu_plan).astype(dtype)
+                    mid = fused_situ(u_out, g_out, self.beta, self.linear_beta)
             else:
                 x_q = round_e4m3_per128(x2)
                 x_sorted = x_q[tok_idx]
-                xr_g = jt_kernels.rotate_rows(x_sorted, self._jt_g_signs, s_routes).astype(mx.bfloat16)
+                xr_g = jt_kernels.rotate_rows(x_sorted, self._jt_g_signs, s_routes, out_dtype=mx.bfloat16)
                 g_out = self._jt_sorted_proj(xr_g, x_sorted, U["gate"], s_routes, plan=plan).astype(dtype)
-                xr_u = xr_g if self._jt_gu_same_signs else jt_kernels.rotate_rows(x_sorted, self._jt_u_signs, s_routes).astype(mx.bfloat16)
+                xr_u = xr_g if self._jt_gu_same_signs else jt_kernels.rotate_rows(x_sorted, self._jt_u_signs, s_routes, out_dtype=mx.bfloat16)
                 u_out = self._jt_sorted_proj(xr_u, x_sorted, U["up"], s_routes, plan=plan).astype(dtype)
                 mid = fused_situ(u_out, g_out, self.beta, self.linear_beta)
         else:
@@ -507,12 +520,16 @@ class ErnieSwitchGLU(nn.Module):
                 )
             mid = fused_situ(u_out, g_out, self.beta, self.linear_beta).astype(dtype)
 
-        # --- Down (FUSED E4M3+ROT + EXPERT-ALIGNED NAX PREFILL!) ---
+        # --- Down (FUSED E4M3+ROT + TG-CACHED OUTLIER NAX PREFILL!) ---
         if self._dn_is_jt:
             Ud = self._jt_dn_bundle
             assert Ud is not None
             mid_q, hr_f32 = round_e4m3_and_rot128(mid, self._jt_dn_signs, s_routes)
-            dn_sorted = self._jt_sorted_proj(hr_f32.astype(mx.bfloat16), mid_q, Ud["down"], s_routes, plan=plan).astype(dtype)
+            hr_bf = hr_f32.astype(mx.bfloat16)
+            if use_nax and 0 < Ud["down"]["n_out"] <= 16 and hr_bf.shape[0] <= 131072:
+                dn_sorted = gather_down_sorted_jt(hr_bf, mid_q, Ud["down"], s_routes, plan=plan).astype(dtype)
+            else:
+                dn_sorted = self._jt_sorted_proj(hr_bf, mid_q, Ud["down"], s_routes, plan=plan).astype(dtype)
         else:
             dp = self.down_proj
             din = round_e4m3_and_h32(mid, dtype) if dp.rotated else round_e4m3_per128(mid)
@@ -583,10 +600,11 @@ class ErnieMXFP4SwitchGLU(nn.Module):
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
 
-        if T * top_k >= self.SORT_THRESHOLD:
+        sort_threshold = max(self.SORT_THRESHOLD, int(1.5 * self.num_experts))
+        if T * top_k >= sort_threshold:
             routes = idx_2d.reshape(-1)
             order = mx.argsort(routes)
-            inv = mx.argsort(order)
+            inv = jh_kernels.invert_permutation(order)
             s_routes = routes[order]
             tok_idx = order // top_k
 

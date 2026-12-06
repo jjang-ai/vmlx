@@ -343,6 +343,7 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
           setDetectedFp8WeightScheme((detected as any).fp8WeightScheme)
           setDetectedIsMultimodal(!!detected.isMultimodal)
           setDetectedForceTextOnly(!!detected.forceTextOnly)
+          setDetectedNativeMtp(detected.nativeMtp)
           setDetectedRuntimeModalities(Array.isArray(detected.runtimeModalities) ? detected.runtimeModalities : undefined)
         } else {
           setDetectedFamily(undefined)
@@ -355,6 +356,7 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
           setDetectedIsTurboQuant(false)
           setDetectedIsMultimodal(false)
           setDetectedForceTextOnly(false)
+          setDetectedNativeMtp(undefined)
           setDetectedRuntimeModalities(undefined)
         }
       } catch (_) {
@@ -369,6 +371,7 @@ export function ServerSettingsDrawer({ session, isRemote, onClose, onSessionUpda
         setDetectedIsTurboQuant(false)
         setDetectedIsMultimodal(false)
         setDetectedForceTextOnly(false)
+        setDetectedNativeMtp(undefined)
         setDetectedRuntimeModalities(undefined)
       }
       // Bundle generation defaults are independent of family/cache detection.

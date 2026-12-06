@@ -257,9 +257,17 @@ def _run(x, idx, w, experts, shared, limit: float, act: str = "silu", alpha: flo
 
 
 def _stock_row(x1, idx1, w1, experts, shared, limit: float, act: str = "silu", alpha: float = 0.0):
-    """The stock JANGT routed + mxfp8 shared path for ONE row (jang_tools.dsv41.model.Block.moe / _shared); the shared
-    expert's activation is (act, alpha, limit) (moe_kernels.act_mlx: silu = nn.silu's ops)."""
-    y = experts.routed(x1, idx1, w1).astype(mx.float32)
+    """The stock v3 JANGT routed + mxfp8 shared path for ONE row (even when fast_decode v4 is enabled for multi-row)."""
+    U = experts._unit()
+    h_r = MK.gather_gate_up_swiglu_v3(
+        MK.rotate_rows(x1, U["su_gu"]), x1, idx1, U,
+        out_dtype=mx.float32, limit=experts.limit, rot_out=False, slot_fastest=False,
+        act=experts.act, alpha=experts.alpha,
+    )
+    y = MK.gather_down_weighted_v3(
+        MK.rotate_rows(h_r, U["sv_dn"], idx1.reshape(-1)), h_r, idx1, w1, U,
+        slot_fastest=False,
+    ).astype(x1.dtype).astype(mx.float32)
     sg = shared.w1(x1).astype(mx.float32)
     su = shared.w3(x1).astype(mx.float32)
     if limit > 0:

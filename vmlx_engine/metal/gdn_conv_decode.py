@@ -38,38 +38,41 @@ def _kernel(channels: int, kernel_size: int, fuse_silu: bool):
     source = f"""
         uint channel = thread_position_in_grid.x;
         if (channel >= {channels}u) return;
+        uint b = threadgroup_position_in_grid.z;
 
         const uint S = (uint)STEPS;
         constexpr uint WIN = {win}u;
         constexpr uint K = {kernel_size}u;
+        const size_t st_base = (size_t)b * WIN * {channels}u + channel;
+        const size_t tok_base = (size_t)b * S * {channels}u + channel;
         float w[K];
         for (uint tap = 0u; tap < K; ++tap) {{
             w[tap] = (float)weight[(size_t)channel * K + tap];
         }}
         float hist[WIN];
         for (uint tap = 0u; tap < WIN; ++tap) {{
-            hist[tap] = (float)state[(size_t)tap * {channels}u + channel];
+            hist[tap] = (float)state[st_base + (size_t)tap * {channels}u];
         }}
         for (uint s = 0u; s < S; ++s) {{
-            float cur = (float)token[(size_t)s * {channels}u + channel];
+            float cur = (float)token[tok_base + (size_t)s * {channels}u];
             float acc = 0.0f;
             for (uint tap = 0u; tap < WIN; ++tap) {{
                 acc += hist[tap] * w[tap];
             }}
             acc += cur * w[WIN];
-            convolved[(size_t)s * {channels}u + channel] = {activation};
+            convolved[tok_base + (size_t)s * {channels}u] = {activation};
             for (uint tap = 0u; tap + 1u < WIN; ++tap) {{
                 hist[tap] = hist[tap + 1u];
             }}
             if (WIN > 0u) hist[WIN - 1u] = cur;
         }}
         for (uint tap = 0u; tap < WIN; ++tap) {{
-            next_state[(size_t)tap * {channels}u + channel] = (T)hist[tap];
+            next_state[st_base + (size_t)tap * {channels}u] = (T)hist[tap];
         }}
 """
     return mx.fast.metal_kernel(
         name=(
-            f"vmlx_qwen_gdn_conv_v2_k{kernel_size}_c{channels}_"
+            f"vmlx_qwen_gdn_conv_v3_k{kernel_size}_c{channels}_"
             f"{'silu' if fuse_silu else 'linear'}"
         ),
         input_names=["state", "token", "weight"],
@@ -88,15 +91,16 @@ def _gdn_conv_decode(
     enabled: bool,
     fuse_silu: bool,
 ) -> tuple[mx.array, mx.array] | None:
-    """Return ``(silu(conv), next_state)`` for B=1, S=1..16 decode/verify."""
+    """Return ``(silu(conv), next_state)`` for B >= 1, S=1..16 decode/verify."""
 
     if not enabled:
         return None
-    if qkv.ndim != 3 or int(qkv.shape[0]) != 1 or not (1 <= int(qkv.shape[1]) <= _MAX_ROWS):
+    if qkv.ndim != 3 or int(qkv.shape[0]) < 1 or not (1 <= int(qkv.shape[1]) <= _MAX_ROWS):
         return None
+    batch = int(qkv.shape[0])
     steps = int(qkv.shape[1])
     channels = int(qkv.shape[-1])
-    if state.ndim != 3 or tuple(state.shape[:1]) != (1,):
+    if state.ndim != 3 or int(state.shape[0]) != batch:
         return None
     kernel_size = int(state.shape[1]) + 1
     if kernel_size < 2 or int(state.shape[2]) != channels:
@@ -105,19 +109,447 @@ def _gdn_conv_decode(
         return None
     if qkv.dtype not in (mx.float16, mx.bfloat16):
         return None
-    if state.dtype != qkv.dtype or weight.dtype != qkv.dtype:
+    if state.dtype != qkv.dtype or weight.dtype not in (mx.float16, mx.bfloat16, mx.float32):
         return None
 
     next_state, convolved = _kernel(channels, kernel_size, fuse_silu)(
         inputs=[state, qkv, weight],
         template=[("T", qkv.dtype), ("STEPS", steps)],
-        grid=(channels, 1, 1),
+        grid=(channels, 1, batch),
         threadgroup=(min(256, channels), 1, 1),
         output_shapes=[tuple(state.shape), tuple(qkv.shape)],
         output_dtypes=[qkv.dtype, qkv.dtype],
     )
     activated = convolved if fuse_silu else convolved * mx.sigmoid(convolved)
     return activated, next_state
+
+
+# --------------------------------------------------------------------------- #
+# Universal Fused GDN Conv + SiLU + Split + QK-RMSNorm + Gate Prep
+# Works for BOTH BF16 & FP16, ANY (H_k, H_v, D=128), B >= 1, S = 1..16!
+# --------------------------------------------------------------------------- #
+@lru_cache(maxsize=64)
+def _gdn_conv_qknorm_kernel(num_k_heads: int, num_v_heads: int, head_dim: int, kernel_size: int):
+    win = kernel_size - 1
+    key_dim = num_k_heads * head_dim
+    channels = 2 * key_dim + num_v_heads * head_dim
+    total_heads = 2 * num_k_heads + num_v_heads
+    d_per_lane = head_dim // 32
+    source = f"""
+        const uint head = threadgroup_position_in_grid.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint b = threadgroup_position_in_grid.z;
+        if (head >= {total_heads}u) return;
+
+        const uint S = (uint)STEPS;
+        constexpr uint WIN = {win}u;
+        constexpr uint K = {kernel_size}u;
+        constexpr uint C = {channels}u;
+        constexpr uint D = {head_dim}u;
+        constexpr uint HK = {num_k_heads}u;
+        constexpr uint HV = {num_v_heads}u;
+        constexpr uint DPL = {d_per_lane}u;
+        const float eps_v = params[0];
+        const float q_scale = params[1];
+        const float k_scale = params[2];
+
+        const uint c_base = head * D + lane * DPL;
+        const size_t st_b = (size_t)b * WIN * C;
+        const size_t tok_b = (size_t)b * S * C;
+
+        float w[DPL][K];
+        float hist[DPL][WIN];
+        #pragma unroll
+        for (uint e = 0u; e < DPL; ++e) {{
+            uint c = c_base + e;
+            #pragma unroll
+            for (uint tap = 0u; tap < K; ++tap) {{
+                w[e][tap] = float(weight[(size_t)c * K + tap]);
+            }}
+            #pragma unroll
+            for (uint tap = 0u; tap < WIN; ++tap) {{
+                hist[e][tap] = float(state[st_b + (size_t)tap * C + c]);
+            }}
+        }}
+
+        for (uint s = 0u; s < S; ++s) {{
+            float vals[DPL];
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint e = 0u; e < DPL; ++e) {{
+                uint c = c_base + e;
+                float cur = float(token[tok_b + (size_t)s * C + c]);
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint tap = 0u; tap < WIN; ++tap) {{
+                    acc += hist[e][tap] * w[e][tap];
+                }}
+                acc += cur * w[e][WIN];
+                // Exact SiLU on cast-to-T conv output
+                float conv_t = float(T(acc));
+                float sig = 1.0f / (1.0f + metal::precise::exp(-conv_t));
+                float act = float(T(conv_t * sig));
+                vals[e] = act;
+                sq += act * act;
+                #pragma unroll
+                for (uint tap = 0u; tap + 1u < WIN; ++tap) {{
+                    hist[e][tap] = hist[e][tap + 1u];
+                }}
+                if (WIN > 0u) hist[e][WIN - 1u] = cur;
+            }}
+
+            if (head < 2u * HK) {{
+                float mean_sq = simd_sum(sq) / float(D);
+                float inv = metal::precise::rsqrt(mean_sq + eps_v);
+                float sc = (head < HK) ? q_scale : k_scale;
+                if (head < HK) {{
+                    size_t dst = (((size_t)b * S + s) * HK + head) * D + lane * DPL;
+                    #pragma unroll
+                    for (uint e = 0u; e < DPL; ++e) {{
+                        q_out[dst + e] = T(float(T(vals[e] * inv)) * sc);
+                    }}
+                }} else {{
+                    uint kh = head - HK;
+                    size_t dst = (((size_t)b * S + s) * HK + kh) * D + lane * DPL;
+                    #pragma unroll
+                    for (uint e = 0u; e < DPL; ++e) {{
+                        k_out[dst + e] = T(float(T(vals[e] * inv)) * sc);
+                    }}
+                }}
+            }} else {{
+                uint vh = head - 2u * HK;
+                size_t dst = (((size_t)b * S + s) * HV + vh) * D + lane * DPL;
+                #pragma unroll
+                for (uint e = 0u; e < DPL; ++e) {{
+                    v_out[dst + e] = T(vals[e]);
+                }}
+            }}
+        }}
+
+        #pragma unroll
+        for (uint e = 0u; e < DPL; ++e) {{
+            uint c = c_base + e;
+            #pragma unroll
+            for (uint tap = 0u; tap < WIN; ++tap) {{
+                next_state[st_b + (size_t)tap * C + c] = T(hist[e][tap]);
+            }}
+        }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_gdn_conv_silu_qknorm_hk{num_k_heads}_hv{num_v_heads}_d{head_dim}_k{kernel_size}",
+        input_names=["state", "token", "weight", "params"],
+        output_names=["q_out", "k_out", "v_out", "next_state"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_conv_silu_qknorm_decode(
+    qkv: mx.array,
+    state: mx.array,
+    weight: mx.array,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_dim: int,
+    norm_eps: float = 1e-6,
+    enabled: bool = True,
+) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
+    """Fuse conv1d + state shift + SiLU + split(q,k,v) + RMS QK-norm + scaling into 1 kernel.
+
+    Works for B >= 1, S = 1..16, FP16 and BF16, any head_dim divisible by 32 (e.g. 128).
+    Returns ``(q, k, v, next_conv_state)`` or ``None`` if ineligible.
+    """
+    if not enabled or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if qkv.ndim != 3 or int(qkv.shape[0]) < 1 or not (1 <= int(qkv.shape[1]) <= _MAX_ROWS):
+        return None
+    if head_dim < 32 or (head_dim % 32) != 0:
+        return None
+    batch, steps, channels = (int(x) for x in qkv.shape)
+    expected_c = (2 * num_k_heads + num_v_heads) * head_dim
+    if channels != expected_c or state.ndim != 3 or int(state.shape[0]) != batch or int(state.shape[2]) != channels:
+        return None
+    kernel_size = int(state.shape[1]) + 1
+    if kernel_size < 2 or tuple(weight.shape) != (channels, kernel_size, 1):
+        return None
+    if (
+        qkv.dtype not in (mx.float16, mx.bfloat16)
+        or state.dtype != qkv.dtype
+        or weight.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+    ):
+        return None
+
+    inv_scale = float(head_dim) ** -0.5
+    params = mx.array([float(norm_eps), inv_scale * inv_scale, inv_scale], dtype=mx.float32)
+    total_heads = 2 * num_k_heads + num_v_heads
+    q_out, k_out, v_out, next_state = _gdn_conv_qknorm_kernel(
+        num_k_heads, num_v_heads, head_dim, kernel_size
+    )(
+        inputs=[state, qkv, weight, params],
+        template=[("T", qkv.dtype), ("STEPS", steps)],
+        grid=(total_heads * 32, 1, batch),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (batch, steps, num_k_heads, head_dim),
+            (batch, steps, num_k_heads, head_dim),
+            (batch, steps, num_v_heads, head_dim),
+            tuple(state.shape),
+        ],
+        output_dtypes=[qkv.dtype, qkv.dtype, qkv.dtype, qkv.dtype],
+    )
+    return q_out, k_out, v_out, next_state
+
+
+@lru_cache(maxsize=4)
+def _gdn_fused_ba_g_kernel():
+    source = r"""
+        const uint HV = (uint)a_shape[2];
+        const uint total = (uint)(a_shape[0] * a_shape[1] * a_shape[2]);
+        const uint idx = thread_position_in_grid.x;
+        if (idx >= total) return;
+        const uint h = idx % HV;
+        float x = float(a[idx]) + float(dt_bias[h]);
+        float hi = metal::max(x, 0.0f);
+        float lo = metal::min(x, 0.0f);
+        float sp;
+        if (metal::isnan(x)) {
+            sp = metal::numeric_limits<float>::quiet_NaN();
+        } else if (lo == -INFINITY || hi == INFINITY) {
+            sp = hi;
+        } else {
+            sp = hi + metal::log(1.0f + metal::exp(lo - hi));
+        }
+        g_out[idx] = metal::precise::exp(-metal::precise::exp(float(A_log[h])) * sp);
+        float bv = float(b[idx]);
+        beta_out[idx] = T(1.0f / (1.0f + metal::precise::exp(-bv)));
+    """
+    return mx.fast.metal_kernel(
+        name="vmlx_gdn_fused_ba_g_v1",
+        input_names=["a", "b", "A_log", "dt_bias"],
+        output_names=["g_out", "beta_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_fused_ba_g(
+    a: mx.array,
+    b: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+) -> tuple[mx.array, mx.array] | None:
+    """Single-kernel GDN gate prep: ``g = exp(-exp(A_log)*softplus(a+dt_bias))``, ``beta = sigmoid(b)``."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if a.ndim != 3 or b.ndim != 3 or tuple(a.shape) != tuple(b.shape):
+        return None
+    if (
+        a.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+        or b.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+    ):
+        return None
+    hv = int(a.shape[2])
+    if tuple(A_log.shape) != (hv,) or tuple(dt_bias.shape) != (hv,):
+        return None
+    total = int(a.size)
+    if total <= 0:
+        return None
+    g_out, beta_out = _gdn_fused_ba_g_kernel()(
+        inputs=[a, b, A_log.astype(mx.float32), dt_bias.astype(mx.float32)],
+        template=[("T", b.dtype)],
+        grid=(total, 1, 1),
+        threadgroup=(min(256, max(32, total)), 1, 1),
+        output_shapes=[tuple(a.shape), tuple(b.shape)],
+        output_dtypes=[mx.float32, b.dtype],
+    )
+    return g_out, beta_out
+
+
+@lru_cache(maxsize=64)
+def _gdn_conv_qknorm_prefill_kernel(num_k_heads: int, num_v_heads: int, head_dim: int, kernel_size: int):
+    win = kernel_size - 1
+    key_dim = num_k_heads * head_dim
+    channels = 2 * key_dim + num_v_heads * head_dim
+    total_heads = 2 * num_k_heads + num_v_heads
+    d_per_lane = head_dim // 32
+    block_t = 16
+    source = f"""
+        const uint head = threadgroup_position_in_grid.x;
+        const uint t_blk = threadgroup_position_in_grid.y;
+        const uint b = threadgroup_position_in_grid.z;
+        const uint lane = thread_index_in_simdgroup;
+        if (head >= {total_heads}u) return;
+
+        const uint S = (uint)token_shape[1];
+        const uint s0 = t_blk * {block_t}u;
+        if (s0 >= S) return;
+        const uint s_end = min(S, s0 + {block_t}u);
+
+        constexpr uint WIN = {win}u;
+        constexpr uint K = {kernel_size}u;
+        constexpr uint C = {channels}u;
+        constexpr uint D = {head_dim}u;
+        constexpr uint HK = {num_k_heads}u;
+        constexpr uint HV = {num_v_heads}u;
+        constexpr uint DPL = {d_per_lane}u;
+        const float eps_v = params[0];
+        const float q_scale = params[1];
+        const float k_scale = params[2];
+
+        const uint c_base = head * D + lane * DPL;
+        const size_t st_b = (size_t)b * WIN * C;
+        const size_t tok_b = (size_t)b * (size_t)S * C;
+
+        float w[DPL][K];
+        float hist[DPL][WIN];
+        #pragma unroll
+        for (uint e = 0u; e < DPL; ++e) {{
+            uint c = c_base + e;
+            #pragma unroll
+            for (uint tap = 0u; tap < K; ++tap) {{
+                w[e][tap] = float(weight[(size_t)c * K + tap]);
+            }}
+            #pragma unroll
+            for (uint tap = 0u; tap < WIN; ++tap) {{
+                int src_pos = int(s0) - int(WIN) + int(tap);
+                if (src_pos < 0) {{
+                    hist[e][tap] = float(state[st_b + (size_t)(int(WIN) + src_pos) * C + c]);
+                }} else {{
+                    hist[e][tap] = float(token[tok_b + (size_t)src_pos * C + c]);
+                }}
+            }}
+        }}
+
+        for (uint s = s0; s < s_end; ++s) {{
+            float vals[DPL];
+            float sq = 0.0f;
+            #pragma unroll
+            for (uint e = 0u; e < DPL; ++e) {{
+                uint c = c_base + e;
+                float cur = float(token[tok_b + (size_t)s * C + c]);
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint tap = 0u; tap < WIN; ++tap) {{
+                    acc += hist[e][tap] * w[e][tap];
+                }}
+                acc += cur * w[e][WIN];
+                #pragma unroll
+                for (uint tap = 0u; tap + 1u < WIN; ++tap) {{
+                    hist[e][tap] = hist[e][tap + 1u];
+                }}
+                if (WIN > 0u) hist[e][WIN - 1u] = cur;
+                float sv = acc / (1.0f + metal::exp(-acc));
+                float vf = float(T(sv));
+                vals[e] = vf;
+                sq += vf * vf;
+            }}
+            if (head < HK) {{
+                float inv_rms = metal::precise::rsqrt(simd_sum(sq) / float(D) + eps_v);
+                size_t qb = ((size_t)b * S + s) * HK * D + (size_t)head * D + lane * DPL;
+                #pragma unroll
+                for (uint e = 0u; e < DPL; ++e) {{
+                    q_out[qb + e] = T(q_scale * float(T(vals[e] * inv_rms)));
+                }}
+            }} else if (head < 2u * HK) {{
+                float inv_rms = metal::precise::rsqrt(simd_sum(sq) / float(D) + eps_v);
+                uint kh = head - HK;
+                size_t kb = ((size_t)b * S + s) * HK * D + (size_t)kh * D + lane * DPL;
+                #pragma unroll
+                for (uint e = 0u; e < DPL; ++e) {{
+                    k_out[kb + e] = T(k_scale * float(T(vals[e] * inv_rms)));
+                }}
+            }} else {{
+                uint vh = head - 2u * HK;
+                size_t vb = ((size_t)b * S + s) * HV * D + (size_t)vh * D + lane * DPL;
+                #pragma unroll
+                for (uint e = 0u; e < DPL; ++e) {{
+                    v_out[vb + e] = T(vals[e]);
+                }}
+            }}
+        }}
+
+        if (s_end == S) {{
+            #pragma unroll
+            for (uint e = 0u; e < DPL; ++e) {{
+                uint c = c_base + e;
+                #pragma unroll
+                for (uint tap = 0u; tap < WIN; ++tap) {{
+                    next_state[st_b + (size_t)tap * C + c] = T(hist[e][tap]);
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"vmlx_gdn_conv_silu_qknorm_prefill_v1_hk{num_k_heads}_hv{num_v_heads}_d{head_dim}_k{kernel_size}",
+        input_names=["state", "token", "weight", "params"],
+        output_names=["q_out", "k_out", "v_out", "next_state"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_conv_silu_qknorm_prefill(
+    qkv: mx.array,
+    state: mx.array,
+    weight: mx.array,
+    *,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_dim: int = 128,
+    eps: float = 1e-6,
+    enabled: bool = True,
+) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
+    """Single-kernel prefill GDN Conv1d + SiLU + Split + Q/K RMSNorm + next_state for S > 16."""
+    if not enabled or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if os.environ.get("VMLX_GDN_PREFILL_CONV_QKNORM", "1").strip().lower() in {
+        "", "0", "false", "no", "off",
+    }:
+        return None
+    if qkv.ndim != 3 or state.ndim != 3:
+        return None
+    B, S, C = (int(v) for v in qkv.shape)
+    if B < 1 or S <= 16 or head_dim % 32 != 0:
+        return None
+    win = int(state.shape[1])
+    k_size = win + 1
+    expected_c = (2 * num_k_heads + num_v_heads) * head_dim
+    if C != expected_c or int(state.shape[0]) != B or int(state.shape[2]) != C:
+        return None
+    if S <= win:
+        return None
+    if tuple(weight.shape) != (C, k_size, 1):
+        return None
+    if (
+        qkv.dtype not in (mx.float16, mx.bfloat16)
+        or state.dtype != qkv.dtype
+        or weight.dtype not in (mx.float16, mx.bfloat16, mx.float32)
+    ):
+        return None
+    inv_scale = float(head_dim) ** -0.5
+    params = mx.array([float(eps), inv_scale * inv_scale, inv_scale], dtype=mx.float32)
+    total_heads = 2 * num_k_heads + num_v_heads
+    n_tblocks = (S + 15) // 16
+    q_out, k_out, v_out, next_state = _gdn_conv_qknorm_prefill_kernel(
+        num_k_heads, num_v_heads, head_dim, k_size
+    )(
+        inputs=[state, qkv, weight, params],
+        template=[("T", qkv.dtype)],
+        grid=(total_heads * 32, n_tblocks, B),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (B, S, num_k_heads, head_dim),
+            (B, S, num_k_heads, head_dim),
+            (B, S, num_v_heads, head_dim),
+            (B, win, C),
+        ],
+        output_dtypes=[qkv.dtype, qkv.dtype, qkv.dtype, qkv.dtype],
+    )
+    return q_out, k_out, v_out, next_state
 
 
 def qwen4_gdn_conv_decode(
@@ -175,6 +607,9 @@ def qwen35_gdn_conv_status() -> dict[str, object]:
 __all__ = [
     "fused_gdn_conv_requested",
     "fused_qwen35_gdn_conv_requested",
+    "gdn_conv_silu_qknorm_decode",
+    "gdn_conv_silu_qknorm_prefill",
+    "gdn_fused_ba_g",
     "qwen35_gdn_conv_decode",
     "qwen35_gdn_conv_status",
     "qwen4_gdn_conv_decode",

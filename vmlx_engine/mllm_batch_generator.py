@@ -1799,6 +1799,30 @@ def _infer_attention_heads_for_hybrid_oom_guard(
     return default
 
 
+def _batch_can_use_per_row_gpu_sampler(requests: List[Any], logits: mx.array) -> bool:
+    """Return True when heterogeneous batch rows can share one vectorized GPU sampling pass."""
+    if len(requests) < 2:
+        return False
+    from .metal.fast_gpu_sampler import supports_fast_gpu_general_sampler
+
+    if not supports_fast_gpu_general_sampler(int(logits.shape[-1]), logits.dtype):
+        return False
+    for req in requests:
+        if (
+            getattr(req, "seed", None) is not None
+            or getattr(req, "repetition_penalty", 1.0) not in (None, 1.0)
+            or getattr(req, "frequency_penalty", 0.0) not in (None, 0.0)
+            or getattr(req, "presence_penalty", 0.0) not in (None, 0.0)
+            or bool(getattr(req, "logit_bias", None))
+            or bool(getattr(req, "grammar", None))
+            or bool(getattr(req, "structured_outputs", None))
+            or float(getattr(req, "xtc_probability", 0.0) or 0.0) > 0.0
+            or getattr(req, "typical_p", None) not in (None, 0.0, 1.0)
+        ):
+            return False
+    return True
+
+
 def _batch_shares_sampler_params(requests: List[Any]) -> bool:
     """Return True when requests can share one request-scoped sampler call."""
     if not requests:
@@ -4600,7 +4624,9 @@ class MLLMNativeMTPStats:
     # Verify cycles spent at each draft depth (index = depth, 0 unused);
     # reported with the finish line so a receipt shows the ACTUAL depth
     # occupancy of a governed request rather than its configured depth.
-    cycles_by_depth: List[int] = field(default_factory=lambda: [0] * 8)
+    cycles_by_depth: List[int] = field(
+        default_factory=lambda: [0] * max(9, _native_mtp_stats_depth_slots() + 1)
+    )
     # Set by the generator at finish: configured (ceiling) depth, policy and
     # confirmed-output throughput over the request's own MTP span.
     configured_depth: int = 0
@@ -4825,7 +4851,11 @@ class MLLMNativeMTPState:
     # ceiling, not a one-way latch: workload phases can make a previously slow
     # depth profitable again, so the rolling wall-value controller may retry it
     # after a cooldown.
-    depth_ceiling: int = 3
+    depth_ceiling: int = field(default_factory=_native_mtp_stats_depth_slots)
+    # Cumulative time spent outside _next_native_mtp_token (SSE/detokenizer/client backpressure),
+    # subtracted from wall timestamps so slow consumers never falsely trip AR fallback.
+    consumer_wait_s: float = 0.0
+    last_emit_wall: float = 0.0
     adaptive_value: NativeMTPAdaptiveValueState = field(
         default_factory=NativeMTPAdaptiveValueState
     )
@@ -6653,6 +6683,7 @@ _native_mtp_windowed_ar_verdict = windowed_ar_verdict
 _NATIVE_MTP_REENTRY_FIRST_PROBE_TOKENS = 16
 _NATIVE_MTP_REENTRY_AR_WINDOW = 16
 _NATIVE_MTP_REENTRY_HYSTERESIS = 1.10
+_NATIVE_MTP_PROMOTE_HYSTERESIS = 1.02
 # Re-entry spacing doubles per failed/re-tripped probe up to 16 << 8 = 4,096
 # AR tokens; a re-entry that survived this many output tokens relaxes it.
 _NATIVE_MTP_REENTRY_MAX_BACKOFF = 8
@@ -7036,6 +7067,11 @@ def _native_mtp_calibration_drift(
     return (cur / anchor - 1.0) if cur > 0.0 else 0.0
 
 
+def _mllm_mtp_active_clock(state: Any) -> float:
+    """Active wall clock for MLLM Native MTP with consumer/SSE idle wait removed."""
+    return time.perf_counter() - float(getattr(state, "consumer_wait_s", 0.0) or 0.0)
+
+
 def _native_mtp_recent_ms_per_tok(state: MLLMNativeMTPState) -> float:
     ring = state.ar_safety.ring
     if len(ring) < 2:
@@ -7184,7 +7220,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             state.depth = depth_now + 1
             state.promote_probe = True
             state.promotion_accounting = (
-                time.perf_counter(), cycles + int(state.stats.accepted_tokens),
+                _mllm_mtp_active_clock(state), cycles + int(state.stats.accepted_tokens),
                 d1_cost, ar_baseline,
             )
             state.promotions += 1
@@ -7239,7 +7275,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             state.depth = depth_now - 1
             state.depth_probe = True
             state.depth_probe_accounting = (
-                time.perf_counter(), cycles + int(state.stats.accepted_tokens),
+                _mllm_mtp_active_clock(state), cycles + int(state.stats.accepted_tokens),
                 cfg_cost, ar_baseline,
             )
             state.depth_probes += 1
@@ -7265,7 +7301,8 @@ def _native_mtp_maybe_ar_safety_fallback(
         and _native_mtp_reentry_enabled()
     ):
         _emitted = cycles + int(state.stats.accepted_tokens)
-        _drift = _native_mtp_calibration_drift(state, depth_now, time.perf_counter(), cycles)
+        _active_now = _mllm_mtp_active_clock(state)
+        _drift = _native_mtp_calibration_drift(state, depth_now, _active_now, cycles)
         _since = _emitted - int(state.last_ar_measure_emitted)
         _interval = int(state.calibration_interval_tokens or _NATIVE_MTP_CALIBRATION_INTERVAL_TOKENS)
         _stale = _since >= _interval
@@ -7309,14 +7346,20 @@ def _native_mtp_maybe_ar_safety_fallback(
     else:
         baseline = ar_baseline
     any_probe = probing or promoting or depth_probing
+    _safety_now = _mllm_mtp_active_clock(state)
+    _probe_hysteresis = (
+        _NATIVE_MTP_PROMOTE_HYSTERESIS
+        if (promoting or depth_probing)
+        else _NATIVE_MTP_REENTRY_HYSTERESIS
+    )
     trip = ar_safety_step(
         state.ar_safety,
         cycles=cycles,
         emitted=cycles + int(state.stats.accepted_tokens),
-        now=time.perf_counter(),
+        now=_safety_now,
         seed_ar_ms=baseline,
         primed=primed,
-        margin=(1.0 / _NATIVE_MTP_REENTRY_HYSTERESIS) if any_probe else None,
+        margin=(1.0 / _probe_hysteresis) if any_probe else None,
         probe=any_probe,
         # The cycle-wall context scale exists to grow a SHORT-context seed
         # baseline; a measured AR (live context) or a measured D1 cost needs
@@ -7329,13 +7372,13 @@ def _native_mtp_maybe_ar_safety_fallback(
     if depth_probing:
         if trip is None and not window_full:
             return False
-        decision_now = time.perf_counter()
+        decision_now = _mllm_mtp_active_clock(state)
         start = state.depth_probe_accounting
         total = _native_mtp_adjacent_total_cost(state, start, now=decision_now)
         total_wins = (
             total is not None
             and baseline > 0.0
-            and total[2] <= min(baseline, total[3]) / _NATIVE_MTP_REENTRY_HYSTERESIS
+            and total[2] <= min(baseline, total[3]) / _NATIVE_MTP_PROMOTE_HYSTERESIS
         )
         keep = trip is None and window_full and total_wins
         state.depth_probe_accounting = None
@@ -7395,12 +7438,12 @@ def _native_mtp_maybe_ar_safety_fallback(
     if promoting:
         if trip is None and not window_full:
             return False
-        decision_now = time.perf_counter()
+        decision_now = _mllm_mtp_active_clock(state)
         total = _native_mtp_promotion_total_cost(state, now=decision_now)
         total_wins = (
             total is not None
             and baseline > 0.0
-            and total[2] <= min(baseline, total[3]) / _NATIVE_MTP_REENTRY_HYSTERESIS
+            and total[2] <= min(baseline, total[3]) / _NATIVE_MTP_PROMOTE_HYSTERESIS
         )
         if trip is None and window_full and total_wins:
             _native_mtp_log_promotion_accounting(
@@ -7458,7 +7501,7 @@ def _native_mtp_maybe_ar_safety_fallback(
     if probing:
         if trip is None and not window_full:
             return False
-        total = _native_mtp_reentry_total_cost(state, now=time.perf_counter())
+        total = _native_mtp_reentry_total_cost(state, now=_mllm_mtp_active_clock(state))
         total_wins = (
             total is not None
             and baseline > 0.0
@@ -7690,7 +7733,29 @@ def _native_mtp_maybe_adapt_depth(request_id: str, state: MLLMNativeMTPState) ->
 
     target = current
     accelerated_d3 = False
-    if target >= 3:
+    if target >= 4:
+        drafted_hi = int(state.stats.drafted_by_depth[target - 1]) if len(state.stats.drafted_by_depth) >= target else 0
+        rate_hi = _native_mtp_depth_rate(state.stats, target)
+        rate_prev = _native_mtp_depth_rate(state.stats, target - 1)
+        min_hi = _native_mtp_env_float(
+            0.65,
+            "VMLINUX_NATIVE_MTP_D3_MIN_ACCEPT",
+            "VMLX_NATIVE_MTP_D3_MIN_ACCEPT",
+        )
+        hi_min_sample = _restore_scale * _native_mtp_env_int(
+            48,
+            "VMLINUX_NATIVE_MTP_DEPTH_GATE_MIN_SAMPLE",
+            "VMLX_NATIVE_MTP_DEPTH_GATE_MIN_SAMPLE",
+            minimum=1,
+        )
+        joint_floor_hi = min_hi * (rate_prev if rate_prev else 1.0)
+        if (
+            drafted_hi >= max(warmup, hi_min_sample)
+            and rate_hi is not None
+            and rate_hi < joint_floor_hi
+        ):
+            target = current - 1
+    elif target == 3:
         drafted_d3 = int(state.stats.drafted_by_depth[2]) if len(state.stats.drafted_by_depth) > 2 else 0
         rate_d3 = _native_mtp_depth_rate(state.stats, 3)
         # Use only request-local proof that an eligible projection actually
@@ -9193,7 +9258,21 @@ class MLLMBatchGenerator:
 
         self.prefill_batch_size = prefill_batch_size
         self.completion_batch_size = max(completion_batch_size, prefill_batch_size)
-        self.prefill_step_size = prefill_step_size
+        try:
+            from .chip_caps import recommended_prefill_step_size
+
+            _rec_step = recommended_prefill_step_size(model, prefill_step_size)
+            if _rec_step != prefill_step_size:
+                logger.info(
+                    "Ultra GPU routed MoE with >=48 GiB free headroom — promoting "
+                    "default prefill_step_size %d -> %d (2x fewer MoE weight passes; "
+                    "VMLX_ULTRA_MOE_PREFILL_4K=0 to disable)",
+                    prefill_step_size,
+                    _rec_step,
+                )
+            self.prefill_step_size = _rec_step
+        except Exception:
+            self.prefill_step_size = prefill_step_size
 
         # Kimi K2.6 (kimi_k25) — 191 GB 2-bit MoE bundles need a much smaller
         # prefill chunk to stay under Metal's ~60 s command-buffer watchdog.
@@ -12588,31 +12667,65 @@ class MLLMBatchGenerator:
                         _t_head = max(0, _t_limit - _t_active)
                     except Exception:  # noqa: BLE001
                         _t_head = 0
-                    # Spend at most a QUARTER of live headroom on the score
-                    # buffer. The per-chunk valve projects the NEXT chunk by
-                    # the context ratio, so a step sized to just fit the
-                    # current context gets declined one chunk later — measured:
-                    # a 2048 step served 2015 tokens at 591.6 pp/s and then
-                    # 413'd an 8k prompt at chunk [2048:4096). Leaving room for
-                    # that forward projection is what keeps depth WORKING, and
-                    # a decline is worse than a smaller chunk.
-                    _t_budget = (
-                        int(_t_head / 4) if _t_head > 0 else None
-                    )
-                    _tight_text_prefill_step_size = max(
-                        _HYBRID_MIN_CHUNK,
-                        min(
-                            int(self.prefill_step_size),
-                            _TIGHT_PROJECTED_STEP_CAP,
-                            int(
-                                max_prefill_chunk_tokens(
-                                    _tight_heads,
-                                    _tight_ctx,
-                                    budget_bytes=_t_budget,
-                                )
+                    # Fused-SDPA / sparse-QSA / Mamba-2 / banded-SWA architectures
+                    # never materialize dense [chunk, ctx] score buffers on MLX >= 0.32.2.
+                    # When live headroom >= 16 GiB (e.g., 73 GB Qwen3.8-Flash-Next on
+                    # 128 GB M5 Max with 30+ GB free, or 100-195 GB bundles on 256 GB Ultra),
+                    # allow the configured prefill_step_size instead of capping at 1024
+                    # while keeping tight (< 16 GiB free) GLM-5.3 on 128 GB MacBooks protected.
+                    _fused_attn_types = {
+                        "qwen4_exp",
+                        "qwen4_exp_text",
+                        "qwen3_5",
+                        "qwen3_5_text",
+                        "qwen3_5_moe",
+                        "qwen3_5_moe_text",
+                        "nemotron_h",
+                        "nemotron_h_v2",
+                        "nemotron_h_puzzle",
+                        "bailing_moe",
+                        "bailing_moe_v2",
+                        "bailing_moe_v3_vl",
+                        "gemma4",
+                        "gemma4_text",
+                        "hy_v4_flash",
+                        "ernie5_5_moe",
+                        "minimax_m3",
+                    }
+                    _mt_chk = str(_hybrid_text_model_type or getattr(self, "_model_type", "") or "").lower()
+                    if (
+                        _mt_chk in _fused_attn_types
+                        and _t_head >= (16 << 30)
+                        and os.environ.get("VMLX_FUSED_PREFILL_FULL_STEP", "1").strip().lower()
+                        not in {"0", "false", "off", "no"}
+                    ):
+                        _tight_text_prefill_step_size = int(self.prefill_step_size)
+                    else:
+                        # Spend at most a QUARTER of live headroom on the score
+                        # buffer. The per-chunk valve projects the NEXT chunk by
+                        # the context ratio, so a step sized to just fit the
+                        # current context gets declined one chunk later — measured:
+                        # a 2048 step served 2015 tokens at 591.6 pp/s and then
+                        # 413'd an 8k prompt at chunk [2048:4096). Leaving room for
+                        # that forward projection is what keeps depth WORKING, and
+                        # a decline is worse than a smaller chunk.
+                        _t_budget = (
+                            int(_t_head / 4) if _t_head > 0 else None
+                        )
+                        _tight_text_prefill_step_size = max(
+                            _HYBRID_MIN_CHUNK,
+                            min(
+                                int(self.prefill_step_size),
+                                _TIGHT_PROJECTED_STEP_CAP,
+                                int(
+                                    max_prefill_chunk_tokens(
+                                        _tight_heads,
+                                        _tight_ctx,
+                                        budget_bytes=_t_budget,
+                                    )
+                                ),
                             ),
-                        ),
-                    )
+                        )
             except Exception:
                 _tight_text_prefill_step_size = min(int(self.prefill_step_size), 64)
             # 🚨 A SMALLER CHUNK DOES NOT REDUCE WEIGHT STREAMING — IT
@@ -13019,6 +13132,13 @@ class MLLMBatchGenerator:
                         if callable(getattr(_slot, "reserve", None)):
                             try:
                                 _slot.reserve(_reserve_rows)
+                                _reserved_sparse_slots += 1
+                            except Exception:  # noqa: BLE001
+                                pass
+                            continue
+                        if callable(getattr(_slot, "reserve_rows", None)):
+                            try:
+                                _slot.reserve_rows(_reserve_rows)
                                 _reserved_sparse_slots += 1
                             except Exception:  # noqa: BLE001
                                 pass
@@ -18548,19 +18668,39 @@ class MLLMBatchGenerator:
             request, "head", mx, inputs=(hidden_state, next_token),
             model_type=getattr(self, "_model_type", None),
         )
+        _want_last_only = (
+            getattr(hidden_state, "ndim", 0) >= 2 and int(hidden_state.shape[1]) > 1
+        )
         try:
-            mtp_output = self.language_model.mtp_forward(
-                hidden_state,
-                _native_mtp_ensure_uint32(next_token).reshape(1, -1),
-                mtp_cache,
-                return_hidden=return_hidden,
-            )
+            if _want_last_only:
+                mtp_output = self.language_model.mtp_forward(
+                    hidden_state,
+                    _native_mtp_ensure_uint32(next_token).reshape(1, -1),
+                    mtp_cache,
+                    return_hidden=return_hidden,
+                    last_logits_only=True,
+                )
+            else:
+                mtp_output = self.language_model.mtp_forward(
+                    hidden_state,
+                    _native_mtp_ensure_uint32(next_token).reshape(1, -1),
+                    mtp_cache,
+                    return_hidden=return_hidden,
+                )
         except TypeError:
-            mtp_output = self.language_model.mtp_forward(
-                hidden_state,
-                _native_mtp_ensure_uint32(next_token).reshape(1, -1),
-                mtp_cache,
-            )
+            try:
+                mtp_output = self.language_model.mtp_forward(
+                    hidden_state,
+                    _native_mtp_ensure_uint32(next_token).reshape(1, -1),
+                    mtp_cache,
+                    return_hidden=return_hidden,
+                )
+            except TypeError:
+                mtp_output = self.language_model.mtp_forward(
+                    hidden_state,
+                    _native_mtp_ensure_uint32(next_token).reshape(1, -1),
+                    mtp_cache,
+                )
         if isinstance(mtp_output, tuple):
             mtp_logits, mtp_hidden = mtp_output
         elif hasattr(mtp_output, "logits") and hasattr(mtp_output, "hidden_states"):
@@ -19004,9 +19144,19 @@ class MLLMBatchGenerator:
         # AR at any depth spent its first 25 cycles at D3 (36 ms/tok vs a
         # 30 ms AR step) before the first judgment, every turn.
         start_depth = depth
-        _last_tier = str(getattr(self, "_native_mtp_last_tier", "") or "")
+        _req_ceiling = _native_mtp_depth_ceiling_for_request(request)
+        _explicit_depth_pin = bool(
+            (os.environ.get("VMLINUX_NATIVE_MTP_DEPTH") or os.environ.get("VMLX_NATIVE_MTP_DEPTH") or "").strip()
+        )
+        _effective_ceiling = min(_req_ceiling, depth) if _explicit_depth_pin else _req_ceiling
+        _tier_map = getattr(self, "_native_mtp_last_tier_by_key", None)
+        _last_tier = (
+            str(_tier_map.get(request_profile_key, "") or "")
+            if isinstance(_tier_map, dict) and request_profile_key is not None
+            else str(getattr(self, "_native_mtp_last_tier", "") or "")
+        )
         if start_depth_override is not None:
-            start_depth = max(1, min(int(start_depth_override), depth))
+            start_depth = max(1, min(int(start_depth_override), max(depth, _effective_ceiling)))
         elif depth > 1 and _last_tier in ("AR", "D1") and _native_mtp_reentry_enabled():
             start_depth = 1
         drafts, draft_lps, draft_ids = self._draft_native_mtp_tokens(
@@ -19027,7 +19177,7 @@ class MLLMBatchGenerator:
             draft_lps=draft_lps,
             draft_ids=draft_ids,
             depth=start_depth,
-            depth_ceiling=_native_mtp_depth_ceiling_for_request(request),
+            depth_ceiling=_effective_ceiling,
             head_chain_pairs=max(0, len(drafts) - 1),
             ar_step_ms=_seed_ar_ms,
             cycle_span_start=time.perf_counter(),
@@ -19479,7 +19629,7 @@ class MLLMBatchGenerator:
         # miss.  The first cycle merely arms the interval; a depth transition
         # cannot contaminate either depth because the armed/completed depths
         # must agree.
-        _value_cycle_now = time.perf_counter()
+        _value_cycle_now = _mllm_mtp_active_clock(state)
         _native_mtp_finish_value_cycle(
             state,
             depth=depth,
@@ -19723,6 +19873,7 @@ class MLLMBatchGenerator:
             from mlx_lm.models.cache import KVCache
 
             _already_independent = len(batch.requests) > 1
+            _single_exiting = len(batch.requests) == 1
             kv_set = set(getattr(self, "_hybrid_kv_positions", None) or [])
             cloned_layers: List[Any] = []
             to_eval: List[Any] = []
@@ -19731,8 +19882,8 @@ class MLLMBatchGenerator:
                     off = int(getattr(layer, "offset", 0) or 0)
                     kv_copy = KVCache()
                     if layer.keys is not None and layer.values is not None and off > 0:
-                        if _already_independent and int(layer.keys.shape[2]) == off:
-                            # extract_cache already materialized an independent contiguous slice
+                        if (_already_independent or _single_exiting) and int(layer.keys.shape[2]) == off:
+                            # Already independent contiguous buffer or owned single-active turn exit
                             kv_copy.keys = layer.keys
                             kv_copy.values = layer.values
                         else:
@@ -19742,18 +19893,33 @@ class MLLMBatchGenerator:
                         to_eval.extend((kv_copy.keys, kv_copy.values))
                     cloned_layers.append(kv_copy)
                 elif getattr(layer, "is_fp8_kv", False):
-                    cloned_layers.append(layer.clone_full() if hasattr(layer, "clone_full") else deepcopy(layer))
+                    if _single_exiting:
+                        cloned_layers.append(layer)
+                    else:
+                        cloned_layers.append(layer.clone_full() if hasattr(layer, "clone_full") else deepcopy(layer))
                 elif idx_l not in kv_set and hasattr(layer, "cache") and isinstance(layer.cache, list):
                     from copy import copy as _shallow_copy
                     c_copy = _shallow_copy(layer)
-                    c_copy.cache = [
-                        mx.contiguous(a) if a is not None else None
-                        for a in layer.cache
-                    ]
+                    if _single_exiting:
+                        c_copy.cache = list(layer.cache)
+                    else:
+                        c_copy.cache = [
+                            mx.contiguous(a) if a is not None else None
+                            for a in layer.cache
+                        ]
                     for a in c_copy.cache:
                         if a is not None:
                             to_eval.append(a)
                     cloned_layers.append(c_copy)
+                elif type(layer).__name__ in {"RotatingKVCache", "QuantizedKVCache", "MiniMaxM3SparseCache", "TurboQuantKVCache"}:
+                    if _single_exiting:
+                        cloned_layers.append(layer)
+                    else:
+                        from .exact_boundary_memory_store import _clone_exact_layer
+                        cloned = _clone_exact_layer(layer)
+                        if cloned is None:
+                            return
+                        cloned_layers.append(cloned)
                 else:
                     return
             if to_eval:
@@ -20015,7 +20181,7 @@ class MLLMBatchGenerator:
 
         if (
             not parked_priming_enabled()
-            or str(getattr(self, "_model_type", "") or "").lower() not in {"qwen4_exp", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl"}
+            or str(getattr(self, "_model_type", "") or "").lower() not in {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vl"}
             or not _NATIVE_MTP_ALIGNED_HEAD_CACHE
             or not _native_mtp_reentry_enabled()
             or not state.mtp_cache
@@ -20153,6 +20319,9 @@ class MLLMBatchGenerator:
         cache: List[Any],
         state: MLLMNativeMTPState,
     ) -> Tuple[int, Any]:
+        _enter_wall = time.perf_counter()
+        if state.last_emit_wall > 0.0:
+            state.consumer_wait_s += max(0.0, _enter_wall - state.last_emit_wall)
         if not state.queue:
             self._run_native_mtp_verify_cycle(request, cache, state)
             if (
@@ -20179,6 +20348,7 @@ class MLLMBatchGenerator:
                 source,
                 token,
             )
+        state.last_emit_wall = time.perf_counter()
         return token, logprobs
 
     def _step(
@@ -20312,10 +20482,19 @@ class MLLMBatchGenerator:
                 for r in batch.requests
             )
             if _needs_pending_tok:
-                try:
-                    current_input_tokens = input_tokens[:, -1].tolist()
-                except Exception:
-                    current_input_tokens = []
+                # Prefer already-tracked CPU token IDs (output_tokens[-1]) to avoid forcing a
+                # synchronous GPU->CPU input_tokens[:, -1].tolist() stall on every decode step.
+                _cpu_tokens = [
+                    r.output_tokens[-1] if getattr(r, "output_tokens", None) else None
+                    for r in batch.requests
+                ]
+                if all(t is not None for t in _cpu_tokens):
+                    current_input_tokens = _cpu_tokens
+                else:
+                    try:
+                        current_input_tokens = input_tokens[:, -1].tolist()
+                    except Exception:
+                        current_input_tokens = []
                 for req, token_id in zip(batch.requests, current_input_tokens):
                     try:
                         req._sampler_current_input_token = int(token_id)
@@ -20326,6 +20505,16 @@ class MLLMBatchGenerator:
                 if _batch_shares_sampler_params(batch.requests):
                     shared_sampler = self._make_request_sampler(batch.requests[0])
                     sampled, _ = _sample_mllm_prefill_logits(logits, shared_sampler)
+                elif _batch_can_use_per_row_gpu_sampler(batch.requests, logits):
+                    from .metal.fast_gpu_sampler import fast_gpu_sample_general_per_row
+
+                    sampled = fast_gpu_sample_general_per_row(
+                        logits,
+                        temps=[float(getattr(r, "temperature", 0.0) or 0.0) for r in batch.requests],
+                        top_ps=[float(getattr(r, "top_p", 1.0) if getattr(r, "top_p", None) is not None else 1.0) for r in batch.requests],
+                        top_ks=[int(getattr(r, "top_k", 0) or 0) for r in batch.requests],
+                        min_ps=[float(getattr(r, "min_p", 0.0) or 0.0) for r in batch.requests],
+                    )
                 else:
                     tokens = []
                     for i, req in enumerate(batch.requests):
@@ -20423,8 +20612,16 @@ class MLLMBatchGenerator:
                 for req in batch.requests
             )
         ):
-            # Native MTP owns private per-row draft/verify state. Keep standard
-            # continuous-batch admission closed until this row finishes.
+            # When another concurrent request is waiting and continuous batching is
+            # configured (num_to_add > 0), request a clean boundary handoff from solo
+            # Native MTP to batched AR so waiting requests are not head-of-line blocked.
+            if num_to_add > 0 and self.unprocessed_requests:
+                for _req in batch.requests:
+                    _st = getattr(_req, "_native_mtp_state", None)
+                    if _st is not None and not _st.ar_fallback_pending:
+                        _st.ar_fallback_pending = True
+                        _st.ar_fallback_reason = "batch_admission_handoff"
+            # Hold admission only until the active solo speculative queue drains cleanly.
             num_to_add = 0
 
         # Process new prompts — fresh batch or extend into active one
@@ -20881,12 +21078,26 @@ class MLLMBatchGenerator:
                     else (2 * ar_safety_window_cycles() if finish_tier is not None else 0)
                 )
                 _ended_in = _native_mtp_finish_tier_label(mtp_state_for_finish, finish_tier)
+                _finish_pkey = (
+                    getattr(mtp_state_for_finish, "profile_key", None)
+                    if mtp_state_for_finish is not None
+                    else getattr(req, "_native_mtp_profile_key", None)
+                )
+                _tier_map = getattr(self, "_native_mtp_last_tier_by_key", None)
+                if _tier_map is None:
+                    _tier_map = {}
+                    self._native_mtp_last_tier_by_key = _tier_map
                 if not _native_mtp_should_record_last_tier(
                     _finished_before, _finish_cycles, ar_safety_window_cycles()
                 ):
                     self._native_mtp_last_tier = ""
+                    if _finish_pkey is not None:
+                        _tier_map[_finish_pkey] = ""
                 elif mtp_state_for_finish is not None or finish_tier is not None:
-                    self._native_mtp_last_tier = _ended_in.split("(")[0]
+                    _tier_val = _ended_in.split("(")[0]
+                    self._native_mtp_last_tier = _tier_val
+                    if _finish_pkey is not None:
+                        _tier_map[_finish_pkey] = _tier_val
                 if finish_tier is not None:
                     logger.info(
                         "MLLM MTP[%s] AR-tier summary: fallbacks=%d probes=%d "

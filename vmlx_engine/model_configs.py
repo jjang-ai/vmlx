@@ -208,7 +208,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="qwen3_5",
-            model_types=["qwen3_5"],
+            model_types=["qwen3_5", "qwen3_5_text"],
             cache_type="kv",
             eos_tokens=["<|im_end|>"],
             tool_parser="qwen",
@@ -1090,7 +1090,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="ling",
-            model_types=["bailing_hybrid", "bailing_moe_v2_5"],
+            model_types=["bailing_hybrid", "bailing_moe_v2_5", "bailing_moe", "bailing_moe_linear"],
             cache_type="hybrid",
             eos_tokens=["<|role_end|>", "<|endoftext|>"],
             tool_parser="deepseek",
@@ -1115,7 +1115,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="ling3_vl",
-            model_types=["bailing_moe_v3_vl"],
+            model_types=["bailing_moe_v3_vl", "ling3_vl"],
             cache_type="hybrid",
             is_mllm=True,
             eos_tokens=["<|role_end|>", "<|endoftext|>"],
@@ -1288,7 +1288,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="gemma4",
-            model_types=["gemma4"],
+            model_types=["gemma4", "gemma4_unified"],
             cache_type="kv",
             tool_parser="gemma4",
             reasoning_parser="gemma4",  # qwen3 parser is more robust with quantized models
@@ -1313,7 +1313,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="gemma4_text",
-            model_types=["gemma4_text"],
+            model_types=["gemma4_text", "gemma4_unified_text"],
             cache_type="kv",
             tool_parser="gemma4",
             reasoning_parser="gemma4",  # qwen3 parser is more robust with quantized models
@@ -1342,6 +1342,7 @@ def register_all(registry=None):
             tool_parser="atem",
             reasoning_parser="muse_glimmer",
             supports_thinking=True,
+            supported_reasoning_efforts=["low", "medium", "high", "xhigh"],
             eos_tokens=["<|end_of_text|>", "<|eot|>"],
             # <|eom|> ends one message with more to follow, so it must NOT be
             # an eos token; it is cleaned from surfaced text instead.
@@ -2016,7 +2017,7 @@ def register_all(registry=None):
     _register(
         ModelConfig(
             family_name="lyber_hy4",
-            model_types=["lyber_hy4_text"],
+            model_types=["lyber_hy4", "lyber_hy4_text"],
             cache_type="kv",
             eos_tokens=[
                 "<｜hy_end:opensource｜>",

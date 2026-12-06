@@ -1,7 +1,11 @@
 import { execFileSync } from 'child_process'
 import { readdirSync, readFileSync, statSync } from 'fs'
 import { join } from 'path'
-import { inspectQwen4ResidentWeights, type QwenResidencyOptions } from './qwenFileBackedResidency'
+import {
+  inspectEngramResidentWeights,
+  inspectQwen4ResidentWeights,
+  type QwenResidencyOptions,
+} from './qwenFileBackedResidency'
 
 /** Estimate local model file bytes recursively. Returns 0 if unknown. */
 export function estimateModelFileBytes(modelPath: string): number {
@@ -79,15 +83,31 @@ export function launchResidentProfileForModelType(modelType: string): LaunchResi
   if (type.startsWith('qwen4_exp') || type.startsWith('qwen4_moe')) {
     return { ratio: 1.0, admissionRatio: 1.0, streamsWeights: true }
   }
+  // Hy4 / Lyber-Hy4 disk-backed Engram bundles keep 100+ GiB of N-gram tables
+  // mmap'd on SSD (0 B GPU RAM). Header accounting below owns the discount.
+  if (type.startsWith('hy_v4') || type === 'hunyuan_v4_flash' || type === 'lyber_hy4') {
+    return { ratio: 1.0, admissionRatio: 1.0, streamsWeights: true }
+  }
   // Ordinary loads COPY weights into dirty Metal buffers, so file size IS the
   // residency. Nothing to discount.
   return { ratio: 1.0, admissionRatio: 1.0, streamsWeights: false }
 }
 
+function configDeclaresDiskEngram(config: Record<string, any> | null | undefined): boolean {
+  if (!config || typeof config !== 'object') return false
+  const tc = (config.text_config && typeof config.text_config === 'object') ? config.text_config : config
+  const rawIds = tc.engram_layer_ids ?? config.engram_layer_ids
+  return Array.isArray(rawIds) && rawIds.length > 0
+}
+
 export function launchResidentProfileForModel(modelPath: string): LaunchResidentProfile {
   try {
     const config = JSON.parse(readFileSync(join(modelPath, 'config.json'), 'utf8'))
-    return launchResidentProfileForModelType(String(config?.model_type || ''))
+    const profile = launchResidentProfileForModelType(String(config?.model_type || ''))
+    if (!profile.streamsWeights && configDeclaresDiskEngram(config)) {
+      return { ratio: 1.0, admissionRatio: 1.0, streamsWeights: true }
+    }
+    return profile
   } catch (_) {
     // An unreadable config.json means we cannot identify the family, so assume
     // the full-resident profile — the conservative choice for both numbers.
@@ -111,6 +131,7 @@ export interface ModelLaunchMemoryEstimate {
   streamsWeights: boolean
   source: 'indexed-tensor-headers' | 'family-file-ratio' | 'full-file-fallback'
   fileBackedPleBytes: number
+  fileBackedEngramBytes: number
   proposalHeadReserveBytes: number
   reason?: string
 }
@@ -122,15 +143,18 @@ export function estimateModelLaunchMemory(
 ): ModelLaunchMemoryEstimate {
   const profile = launchResidentProfileForModel(modelPath)
   let isQwen = false
+  let hasDiskEngram = false
   try {
-    const rawType = String(JSON.parse(readFileSync(join(modelPath, 'config.json'), 'utf8'))?.model_type || '')
-      .toLowerCase()
+    const config = JSON.parse(readFileSync(join(modelPath, 'config.json'), 'utf8'))
+    const rawType = String(config?.model_type || '').toLowerCase()
     isQwen = rawType.startsWith('qwen4_exp') || rawType.startsWith('qwen4_moe')
+    hasDiskEngram = configDeclaresDiskEngram(config) || rawType.startsWith('hy_v4') || rawType === 'hunyuan_v4_flash' || rawType === 'lyber_hy4'
   } catch (_) { /* Ordinary full-file fallback already owns unreadable config. */ }
   let expectedResidentBytes = Math.round(Math.max(0, modelFileBytes) * profile.ratio)
   let admissionWeightBytes = Math.round(Math.max(0, modelFileBytes) * profile.admissionRatio)
   let source: ModelLaunchMemoryEstimate['source'] = 'family-file-ratio'
   let fileBackedPleBytes = 0
+  let fileBackedEngramBytes = 0
   let proposalHeadReserveBytes = 0
   let reason: string | undefined
   if (isQwen && modelFileBytes > 0) {
@@ -146,13 +170,25 @@ export function estimateModelLaunchMemory(
       source = 'full-file-fallback'
       reason = inspected.reason
     }
+  } else if (hasDiskEngram && modelFileBytes > 0) {
+    const inspected = inspectEngramResidentWeights(modelPath)
+    if (inspected.source === 'indexed-tensor-headers') {
+      fileBackedEngramBytes = inspected.fileBackedEngramBytes
+      expectedResidentBytes = inspected.residentTensorBytes
+      admissionWeightBytes = inspected.residentTensorBytes
+      source = inspected.source
+      reason = 'disk-backed-engram-excluded'
+    } else {
+      source = 'full-file-fallback'
+      reason = inspected.reason
+    }
   }
   const cap = (bytes: number): number => totalBytes > 0 ? Math.min(bytes, totalBytes) : bytes
   return {
     expectedResidentBytes,
     launchResidentBytes: modelFileBytes > 0 ? cap(expectedResidentBytes + MODEL_LAUNCH_FIXED_OVERHEAD_BYTES) : 0,
     launchAdmissionBytes: modelFileBytes > 0 ? cap(admissionWeightBytes + MODEL_LAUNCH_FIXED_OVERHEAD_BYTES) : 0,
-    streamsWeights: profile.streamsWeights, source, fileBackedPleBytes, proposalHeadReserveBytes, reason,
+    streamsWeights: profile.streamsWeights, source, fileBackedPleBytes, fileBackedEngramBytes, proposalHeadReserveBytes, reason,
   }
 }
 

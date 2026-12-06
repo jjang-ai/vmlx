@@ -3011,11 +3011,15 @@ class MLLMScheduler:
         if _max_prompt_tokens > 0:
             request._max_prompt_tokens = _max_prompt_tokens
             if not images and not videos and not audio:
-                tokenizer = getattr(self.processor, "tokenizer", self.processor)
-                try:
-                    token_ids = tokenizer.encode(prompt, add_special_tokens=False)
-                except TypeError:
-                    token_ids = tokenizer.encode(prompt)
+                _pretok = kwargs.get("_pretokenized_prompt_ids")
+                if isinstance(_pretok, (list, tuple)):
+                    token_ids = _pretok
+                else:
+                    tokenizer = getattr(self.processor, "tokenizer", self.processor)
+                    try:
+                        token_ids = tokenizer.encode(prompt, add_special_tokens=False)
+                    except TypeError:
+                        token_ids = tokenizer.encode(prompt)
                 if len(token_ids) > _max_prompt_tokens:
                     raise PromptTooLongError(
                         len(token_ids),

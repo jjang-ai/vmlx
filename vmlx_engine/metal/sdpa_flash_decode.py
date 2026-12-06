@@ -34,7 +34,7 @@ from typing import Optional
 
 import mlx.core as mx
 
-MAX_ROWS = 16
+MAX_ROWS = 32
 TILE_KEYS = 8
 
 _SPLIT_PASS = r"""
@@ -54,14 +54,14 @@ _SPLIT_PASS = r"""
   constexpr int MY_CHUNKS = (K_CHUNKS + V_CHUNKS + THREADS - 1) / THREADS;
   constexpr int FRAGS = TILE / FRAG;
   typedef simdgroup_matrix<float, 8, 8> facc;
-  typedef simdgroup_matrix<T, 8, 8> fin;
+  typedef simdgroup_matrix<IN_T, 8, 8> fin;
   // The two fp32 elements of an 8x8 fragment held by this lane.
   auto elems = [](thread facc& m) -> thread vec<float, 2>& {
     return reinterpret_cast<thread vec<float, 2>&>(m.thread_elements());
   };
 
-  threadgroup T k_tile[TILE * K_PITCH];
-  threadgroup T v_tile[TILE * V_PITCH];
+  threadgroup IN_T k_tile[TILE * K_PITCH];
+  threadgroup IN_T v_tile[TILE * V_PITCH];
   threadgroup float half_scores[HALVES > 1 ? BANDS * 2 * FRAGS * 64 : 1];
 
   const int kv_head = threadgroup_position_in_grid.x;
@@ -132,7 +132,7 @@ _SPLIT_PASS = r"""
   int chunk_row[MY_CHUNKS];         // key row within the tile, TILE when this slot is unused
   const device T* chunk_src[MY_CHUNKS];  // the chunk's source in the current tile (advanced one tile per step)
   int64_t chunk_step[MY_CHUNKS];
-  threadgroup T* chunk_dst[MY_CHUNKS];
+  threadgroup IN_T* chunk_dst[MY_CHUNKS];
   bool chunk_is_k[MY_CHUNKS];
   _Pragma("clang loop unroll(full)")
   for (int j = 0; j < MY_CHUNKS; j++) {
@@ -162,14 +162,14 @@ _SPLIT_PASS = r"""
       const bool live = whole_tile || t0 + chunk_row[j] < key_end;
       const device T* src = chunk_src[j];
       chunk_src[j] += chunk_step[j];
-      if (wide_loads) {
+      if (WIDE_STAGE && wide_loads) {
         *reinterpret_cast<threadgroup vec<T, 8>*>(chunk_dst[j]) =
             live ? *reinterpret_cast<const device vec<T, 8>*>(src) : vec<T, 8>(0);
       } else {
         const int64_t el = chunk_is_k[j] ? k_el : v_el;
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 8; e++) {
-          chunk_dst[j][e] = live ? src[e * el] : T(0);
+          chunk_dst[j][e] = live ? static_cast<IN_T>(src[e * el]) : IN_T(0);
         }
       }
     }
@@ -442,13 +442,31 @@ def sdpa_flash(q, k, v, scale: float, mask, sinks, tile: int = TILE_KEYS) -> Opt
     if gqa < 1:
         return None
     gqa_pad = ((gqa + 7) // 8) * 8
-    bands = gqa_pad * L // 8
+    bands_per_row = gqa_pad // 8
     halves = 2 if L == 1 else 1     # one-row calls: two simdgroups per band (more threads per key tile)
-    if 32 * bands * halves > 1024:
+    max_rows_tg = 1024 // (32 * bands_per_row * halves)
+    if max_rows_tg < 1:
         return None
     causal = isinstance(mask, str)
     if causal and mask != "causal":
         return None
+    if L > max_rows_tg:
+        # Tile L across TG-sized row chunks (e.g. L=17..32 for GQA=10..16) with exact causal key bounds!
+        parts = []
+        for r0 in range(0, L, max_rows_tg):
+            r1 = min(L, r0 + max_rows_tg)
+            q_sub = q[:, :, r0:r1, :]
+            if causal:
+                k_end = S - (L - r1)
+                sub = sdpa_flash(q_sub, k[:, :, :k_end, :], v[:, :, :k_end, :], scale, "causal", sinks, tile=tile)
+            else:
+                m_sub = mask[:, :, r0:r1, :] if (isinstance(mask, mx.array) and mask.ndim == 4 and mask.shape[2] == L) else mask
+                sub = sdpa_flash(q_sub, k, v, scale, m_sub, sinks, tile=tile)
+            if sub is None:
+                return None
+            parts.append(sub)
+        return mx.concatenate(parts, axis=1)
+    bands = bands_per_row * L
     operand = _mask_operand(mask, B, L, S, dtype)
     if operand is None:
         return None
@@ -457,12 +475,20 @@ def sdpa_flash(q, k, v, scale: float, mask, sinks, tile: int = TILE_KEYS) -> Opt
         return None
     sinks_arr = _placeholder(dtype) if sinks is None else sinks.astype(dtype)
 
+    from ..chip_caps import has_hw_bf16_sgm
+
+    # Apple7/Apple8 (M1/M2) lack hardware BF16 simdgroup_matrix; stage K/V as float there.
+    in_dtype = mx.float32 if (dtype == mx.bfloat16 and not has_hw_bf16_sgm()) else dtype
+    wide_stage = in_dtype == dtype
+
     chunk = chunk_size(S)
     splits = -(-S // chunk)
     o_part, m_part, l_part = _split_kernel()(
         inputs=[q, k, v, _float_scalar(float(scale)), _int_scalar(int(chunk)), mask_arr, sinks_arr],
         template=[
             ("T", dtype),
+            ("IN_T", in_dtype),
+            ("WIDE_STAGE", bool(wide_stage)),
             ("QK_DIM", int(D)),
             ("V_DIM", int(Dv)),
             ("GQA", int(gqa)),

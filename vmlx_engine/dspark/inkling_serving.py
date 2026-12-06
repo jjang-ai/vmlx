@@ -38,7 +38,7 @@ class InklingServingPolicy(ARFallback):
     def next_is_ar(self):
         if (
             not self.probe and self.draft_rate is not None and self.ar_seconds is not None
-            and self.draft_rate * self.ar_seconds < 1.0 + self.margin
+            and self.draft_rate * self.ar_seconds < 1.0 / (1.0 + self.margin)
         ):
             self.ar_left = max(self.burst, self.ar_left)
         return super().next_is_ar()
@@ -48,6 +48,7 @@ class InklingServingPolicy(ARFallback):
         # compilation; warm it before counting it against AR throughput.
         if rows not in self.warmed_rows:
             self.warmed_rows.add(rows)
+            self.rounds += 1
             return
         self.record_draft(emitted, seconds, rows=rows)
         loses_to_ar = self.ar_seconds is not None and seconds > emitted * self.ar_seconds

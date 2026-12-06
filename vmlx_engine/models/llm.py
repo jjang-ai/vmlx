@@ -224,6 +224,15 @@ class MLXLanguageModel:
 
             self._install_dflash2_lane_matmul()
             self._prewarm_dflash2()
+            if model_config.family_name == "gemma4":
+                try:
+                    from ..metal.gemma4_megakernels import install_gemma4_megakernels
+
+                    _g4_counts = install_gemma4_megakernels(self.model)
+                    if sum(_g4_counts.values()) > 0:
+                        logger.info("Gemma-4 text megakernels installed: %s", _g4_counts)
+                except Exception as _g4_err:
+                    logger.debug("Gemma-4 text megakernel install skipped: %s", _g4_err)
             if model_config.family_name == "lyber_hy4":
                 from .lyber_hy4.runtime import attach_lyber_hy4_runtime
 

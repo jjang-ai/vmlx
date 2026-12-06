@@ -137,6 +137,34 @@ class ErnieToolParser(ToolParser):
             content=content or None,
         )
 
+    @classmethod
+    def _visible_prefix(cls, text: str) -> str:
+        """Return safe visible content outside ``<ernie:tool_call>...</ernie:tool_call>``."""
+        marker = "<ernie:tool_call>"
+        close_marker = "</ernie:tool_call>"
+        out: list[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            start = text.find(marker, pos)
+            if start < 0:
+                tail = text[pos:]
+                # Hold any trailing prefix of "<ernie:tool_call>" across chunk boundaries.
+                hold = 0
+                for k in range(min(len(marker) - 1, len(tail)), 0, -1):
+                    if tail.endswith(marker[:k]):
+                        hold = k
+                        break
+                out.append(tail[: len(tail) - hold] if hold else tail)
+                break
+            out.append(text[pos:start])
+            end = text.find(close_marker, start + len(marker))
+            if end < 0:
+                # Inside an unclosed tool-call block; hold until closing tag arrives.
+                break
+            pos = end + len(close_marker)
+        return "".join(out)
+
     def extract_tool_calls_streaming(
         self,
         previous_text: str,
@@ -147,28 +175,41 @@ class ErnieToolParser(ToolParser):
         delta_token_ids: Sequence[int] | None = None,
         request: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        if "<ernie:tool_call>" not in current_text:
-            # Hold trailing prefix of "<ernie:tool_call>" across chunk boundaries.
-            marker = "<ernie:tool_call>"
-            for k in range(min(len(marker) - 1, len(current_text)), 0, -1):
-                if current_text.endswith(marker[:k]):
-                    return None
-            return {"content": delta_text} if delta_text else None
-        if "</ernie:tool_call>" in current_text and "</ernie:tool_call>" not in previous_text:
-            parsed = self.extract_tool_calls(current_text, request)
-            if parsed.tools_called:
-                return {
-                    "tool_calls": [
-                        {
-                            "index": i,
-                            "id": tc["id"],
-                            "type": "function",
-                            "function": {
-                                "name": tc["name"],
-                                "arguments": tc["arguments"],
-                            },
-                        }
-                        for i, tc in enumerate(parsed.tool_calls)
-                    ]
-                }
-        return None
+        close_marker = "</ernie:tool_call>"
+        prev_closes = previous_text.count(close_marker)
+        curr_closes = current_text.count(close_marker)
+
+        prev_vis = self._visible_prefix(previous_text)
+        curr_vis = self._visible_prefix(current_text)
+        content_delta = curr_vis[len(prev_vis) :] if len(curr_vis) > len(prev_vis) else ""
+
+        new_tool_calls: list[dict[str, Any]] = []
+        if curr_closes > prev_closes:
+            prev_parsed = (
+                self.extract_tool_calls(previous_text, request).tool_calls
+                if prev_closes > 0
+                else []
+            )
+            curr_parsed = self.extract_tool_calls(current_text, request).tool_calls
+            start_idx = len(prev_parsed)
+            for i, tc in enumerate(curr_parsed[start_idx:], start=start_idx):
+                new_tool_calls.append(
+                    {
+                        "index": i,
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": tc["arguments"],
+                        },
+                    }
+                )
+
+        if not content_delta and not new_tool_calls:
+            return None
+        res: dict[str, Any] = {}
+        if content_delta:
+            res["content"] = content_delta
+        if new_tool_calls:
+            res["tool_calls"] = new_tool_calls
+        return res

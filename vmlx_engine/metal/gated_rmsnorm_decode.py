@@ -25,7 +25,7 @@ from typing import Any
 import mlx.core as mx
 
 
-_MAX_ROWS = 16
+_MAX_ROWS = 8192
 _KERNEL: Any | None = None
 _EPS_SCALARS: dict[float, mx.array] = {}
 _OBSERVED = False
@@ -39,25 +39,46 @@ _SOURCE = """
     uint tid = thread_position_in_grid.x;
     uint lane = thread_index_in_simdgroup;
     uint row = tid / 32u;
-    if (row >= uint(ROWS)) return;
+    uint total_rows = uint(x_shape[0]) * uint(x_shape[1]) * uint(x_shape[2]);
+    if (row >= total_rows) return;
 
     size_t base = (size_t)row * (size_t)D;
     float sumsq = 0.0f;
-    for (uint col = lane; col < uint(D); col += 32u) {
-        float value = float(x[base + col]);
-        sumsq += value * value;
-    }
-    sumsq = simd_sum(sumsq);
-    float inv_rms = metal::rsqrt(sumsq / float(D) + float(eps[0]));
+    if constexpr (D == 128) {
+        const size_t c = base + (size_t)lane * 4u;
+        float x0 = float(x[c + 0u]), x1 = float(x[c + 1u]), x2 = float(x[c + 2u]), x3 = float(x[c + 3u]);
+        sumsq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+        sumsq = simd_sum(sumsq);
+        float inv_rms = metal::rsqrt(sumsq / 128.0f + float(eps[0]));
+        const uint wbase = lane * 4u;
+        float g0 = float(gate[c + 0u]), g1 = float(gate[c + 1u]), g2 = float(gate[c + 2u]), g3 = float(gate[c + 3u]);
+        float m0 = metal::exp(-metal::abs(g0)), m1 = metal::exp(-metal::abs(g1));
+        float m2 = metal::exp(-metal::abs(g2)), m3 = metal::exp(-metal::abs(g3));
+        float s0 = g0 < 0.0f ? m0 / (1.0f + m0) : 1.0f / (1.0f + m0);
+        float s1 = g1 < 0.0f ? m1 / (1.0f + m1) : 1.0f / (1.0f + m1);
+        float s2 = g2 < 0.0f ? m2 / (1.0f + m2) : 1.0f / (1.0f + m2);
+        float s3 = g3 < 0.0f ? m3 / (1.0f + m3) : 1.0f / (1.0f + m3);
+        out[c + 0u] = T(x0 * inv_rms * float(weight[wbase + 0u]) * s0);
+        out[c + 1u] = T(x1 * inv_rms * float(weight[wbase + 1u]) * s1);
+        out[c + 2u] = T(x2 * inv_rms * float(weight[wbase + 2u]) * s2);
+        out[c + 3u] = T(x3 * inv_rms * float(weight[wbase + 3u]) * s3);
+    } else {
+        for (uint col = lane; col < uint(D); col += 32u) {
+            float value = float(x[base + col]);
+            sumsq += value * value;
+        }
+        sumsq = simd_sum(sumsq);
+        float inv_rms = metal::rsqrt(sumsq / float(D) + float(eps[0]));
 
-    for (uint col = lane; col < uint(D); col += 32u) {
-        float gate_value = float(gate[base + col]);
-        float magnitude = metal::exp(-metal::abs(gate_value));
-        float sigmoid = gate_value < 0.0f
-            ? magnitude / (1.0f + magnitude)
-            : 1.0f / (1.0f + magnitude);
-        float normalized = float(x[base + col]) * inv_rms * float(weight[col]);
-        out[base + col] = T(normalized * sigmoid);
+        for (uint col = lane; col < uint(D); col += 32u) {
+            float gate_value = float(gate[base + col]);
+            float magnitude = metal::exp(-metal::abs(gate_value));
+            float sigmoid = gate_value < 0.0f
+                ? magnitude / (1.0f + magnitude)
+                : 1.0f / (1.0f + magnitude);
+            float normalized = float(x[base + col]) * inv_rms * float(weight[col]);
+            out[base + col] = T(normalized * sigmoid);
+        }
     }
 """
 
@@ -73,7 +94,7 @@ def _kernel() -> Any:
     global _KERNEL
     if _KERNEL is None:
         _KERNEL = mx.fast.metal_kernel(
-            name="vmlx_sigmoid_gated_rmsnorm_small_rows",
+            name="vmlx_sigmoid_gated_rmsnorm_v2",
             input_names=["x", "gate", "weight", "eps"],
             output_names=["out"],
             header=_HEADER,
@@ -100,12 +121,12 @@ def sigmoid_gated_rmsnorm_small_rows(
     output_dtype: mx.Dtype | None = None,
     enabled: bool,
 ) -> mx.array | None:
-    """Return the fused epilogue, or ``None`` for the stock-path fallback."""
+    """Return the fused epilogue across decode, verify, and prefill rows."""
 
     if not enabled or x.ndim != 4 or gate.shape != x.shape:
         return None
     batch, rows, heads, dims = (int(value) for value in x.shape)
-    if batch != 1 or rows < 1 or rows > _MAX_ROWS or heads < 1 or dims < 1:
+    if batch < 1 or rows < 1 or rows > _MAX_ROWS or heads < 1 or dims < 1:
         return None
     if weight.ndim != 1 or int(weight.shape[0]) != dims:
         return None
@@ -116,12 +137,14 @@ def sigmoid_gated_rmsnorm_small_rows(
     if dtype not in supported:
         return None
 
-    flat_rows = rows * heads
+    flat_rows = batch * rows * heads
+    tg = 128 if flat_rows >= 4 else 32
+    grid_x = ((32 * flat_rows + tg - 1) // tg) * tg
     output = _kernel()(
         inputs=[x, gate, weight, _eps_scalar(float(eps))],
-        template=[("T", dtype), ("D", dims), ("ROWS", flat_rows)],
-        grid=(32 * flat_rows, 1, 1),
-        threadgroup=(32, 1, 1),
+        template=[("T", dtype), ("D", dims)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[tuple(x.shape)],
         output_dtypes=[dtype],
     )[0]

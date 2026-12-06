@@ -95,8 +95,9 @@ def _cb_header() -> str:
 # ------------------------------------------------------------------ prefill (NAX)
 _LOADER = r'''
 // v2 tile loader: identical byte walk to MLX QuantizedBlockLoader (bitstream packing); decode = scale[row]*level(q)
-// For 2-bit fp16/bf16, precomputes the 4 row-scaled levels in registers (bit-identical to per-element decode)
-// and unpacks via coalesced uint4/uint2/uint loads + pure register select + ushort4 threadgroup stores.
+// For 2/3/4-bit fp16/bf16, precomputes the anti-symmetric row-scaled levels in registers (bit-identical to per-element
+// decode) and unpacks via coalesced uint4/uint2/uint loads + pure register select/sign-XOR + ushort4 TG stores.
+// For 6/8-bit fp16/bf16, unpacks via coalesced uint32 loads + linear-level decode + ushort4 TG stores.
 template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size, short bits>
 struct TQBlockLoader {
   MLX_MTL_CONST short pack_factor = get_pack_factor<bits, 8>();
@@ -106,7 +107,7 @@ struct TQBlockLoader {
   MLX_MTL_CONST short NCB = 1 << bits;
   const int src_ld; const int tile_stride; const short thread_idx; const short bi; const short bj;
   threadgroup T* dst; const device uint8_t* src; float s_row;
-  ushort l0_, l1_, l2_, l3_;
+  ushort l0_, l1_, l2_, l3_, l4_, l5_, l6_, l7_;
   TQBlockLoader(const device uint8_t* src_, const device half* scales_, const int src_ld_,
                 threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id)
       : src_ld(src_ld_), tile_stride(BCOLS_PACKED * bytes_per_pack),
@@ -120,8 +121,24 @@ struct TQBlockLoader {
       l1_ = as_type<ushort>(T(s_row * tq_level<2>(1)));
       l2_ = as_type<ushort>(T(s_row * tq_level<2>(2)));
       l3_ = as_type<ushort>(T(s_row * tq_level<2>(3)));
+      l4_ = l5_ = l6_ = l7_ = 0u;
+    } else if constexpr (bits == 3 && sizeof(T) == 2) {
+      l0_ = as_type<ushort>(T(s_row * tq_level<3>(4)));
+      l1_ = as_type<ushort>(T(s_row * tq_level<3>(5)));
+      l2_ = as_type<ushort>(T(s_row * tq_level<3>(6)));
+      l3_ = as_type<ushort>(T(s_row * tq_level<3>(7)));
+      l4_ = l5_ = l6_ = l7_ = 0u;
+    } else if constexpr (bits == 4 && sizeof(T) == 2) {
+      l0_ = as_type<ushort>(T(s_row * tq_level<4>(8)));
+      l1_ = as_type<ushort>(T(s_row * tq_level<4>(9)));
+      l2_ = as_type<ushort>(T(s_row * tq_level<4>(10)));
+      l3_ = as_type<ushort>(T(s_row * tq_level<4>(11)));
+      l4_ = as_type<ushort>(T(s_row * tq_level<4>(12)));
+      l5_ = as_type<ushort>(T(s_row * tq_level<4>(13)));
+      l6_ = as_type<ushort>(T(s_row * tq_level<4>(14)));
+      l7_ = as_type<ushort>(T(s_row * tq_level<4>(15)));
     } else {
-      l0_ = l1_ = l2_ = l3_ = 0u;
+      l0_ = l1_ = l2_ = l3_ = l4_ = l5_ = l6_ = l7_ = 0u;
     }
   }
   METAL_FUNC ushort pick2_(uint c) const {
@@ -134,6 +151,63 @@ struct TQBlockLoader {
     d4[1] = ushort4(pick2_(v >> 8), pick2_(v >> 10), pick2_(v >> 12), pick2_(v >> 14));
     d4[2] = ushort4(pick2_(v >> 16), pick2_(v >> 18), pick2_(v >> 20), pick2_(v >> 22));
     d4[3] = ushort4(pick2_(v >> 24), pick2_(v >> 26), pick2_(v >> 28), pick2_(v >> 30));
+  }
+  METAL_FUNC ushort pick3_(uint q) const {
+    uint pos = q & 4u;
+    uint idx = pos ? (q & 3u) : ((~q) & 3u);
+    ushort lo = (idx & 1u) ? l1_ : l0_;
+    ushort hi = (idx & 1u) ? l3_ : l2_;
+    ushort v = (idx & 2u) ? hi : lo;
+    return pos ? v : (v ^ 0x8000u);
+  }
+  METAL_FUNC void unpack3_3words_(uint w0, uint w1, uint w2, threadgroup ushort4* d4) const {
+    d4[0] = ushort4(pick3_(w0), pick3_(w0 >> 3), pick3_(w0 >> 6), pick3_(w0 >> 9));
+    d4[1] = ushort4(pick3_(w0 >> 12), pick3_(w0 >> 15), pick3_(w0 >> 18), pick3_(w0 >> 21));
+    d4[2] = ushort4(pick3_(w0 >> 24), pick3_(w0 >> 27), pick3_((w0 >> 30) | (w1 << 2)), pick3_(w1 >> 1));
+    d4[3] = ushort4(pick3_(w1 >> 4), pick3_(w1 >> 7), pick3_(w1 >> 10), pick3_(w1 >> 13));
+    d4[4] = ushort4(pick3_(w1 >> 16), pick3_(w1 >> 19), pick3_(w1 >> 22), pick3_(w1 >> 25));
+    d4[5] = ushort4(pick3_(w1 >> 28), pick3_((w1 >> 31) | (w2 << 1)), pick3_(w2 >> 2), pick3_(w2 >> 5));
+    d4[6] = ushort4(pick3_(w2 >> 8), pick3_(w2 >> 11), pick3_(w2 >> 14), pick3_(w2 >> 17));
+    d4[7] = ushort4(pick3_(w2 >> 20), pick3_(w2 >> 23), pick3_(w2 >> 26), pick3_(w2 >> 29));
+  }
+  METAL_FUNC void unpack3_3shorts_(ushort s0, ushort s1, ushort s2, threadgroup ushort4* d4) const {
+    uint g0 = uint(s0) | ((uint(s1) & 0xffu) << 16);
+    uint g1 = (uint(s1) >> 8) | (uint(s2) << 8);
+    d4[0] = ushort4(pick3_(g0), pick3_(g0 >> 3), pick3_(g0 >> 6), pick3_(g0 >> 9));
+    d4[1] = ushort4(pick3_(g0 >> 12), pick3_(g0 >> 15), pick3_(g0 >> 18), pick3_(g0 >> 21));
+    d4[2] = ushort4(pick3_(g1), pick3_(g1 >> 3), pick3_(g1 >> 6), pick3_(g1 >> 9));
+    d4[3] = ushort4(pick3_(g1 >> 12), pick3_(g1 >> 15), pick3_(g1 >> 18), pick3_(g1 >> 21));
+  }
+  METAL_FUNC ushort dec4_(uint q) const {
+    uint pos = q & 8u;
+    uint idx = pos ? (q & 7u) : ((~q) & 7u);
+    ushort a = (idx & 1u) ? l1_ : l0_;
+    ushort b = (idx & 1u) ? l3_ : l2_;
+    ushort c = (idx & 1u) ? l5_ : l4_;
+    ushort d = (idx & 1u) ? l7_ : l6_;
+    ushort lo = (idx & 2u) ? b : a;
+    ushort hi = (idx & 2u) ? d : c;
+    ushort v = (idx & 4u) ? hi : lo;
+    return pos ? v : (v ^ 0x8000u);
+  }
+  METAL_FUNC void unpack4_word_(uint v, threadgroup ushort4* d4) const {
+    d4[0] = ushort4(dec4_(v), dec4_(v >> 4), dec4_(v >> 8), dec4_(v >> 12));
+    d4[1] = ushort4(dec4_(v >> 16), dec4_(v >> 20), dec4_(v >> 24), dec4_(v >> 28));
+  }
+  METAL_FUNC ushort dec6_(uint q) const {
+    return as_type<ushort>(T(s_row * tq_level<6>(q & 63u)));
+  }
+  METAL_FUNC void unpack6_3words_(uint w0, uint w1, uint w2, threadgroup ushort4* d4) const {
+    d4[0] = ushort4(dec6_(w0), dec6_(w0 >> 6), dec6_(w0 >> 12), dec6_(w0 >> 18));
+    d4[1] = ushort4(dec6_(w0 >> 24), dec6_((w0 >> 30) | (w1 << 2)), dec6_(w1 >> 4), dec6_(w1 >> 10));
+    d4[2] = ushort4(dec6_(w1 >> 16), dec6_(w1 >> 22), dec6_((w1 >> 28) | (w2 << 4)), dec6_(w2 >> 2));
+    d4[3] = ushort4(dec6_(w2 >> 8), dec6_(w2 >> 14), dec6_(w2 >> 20), dec6_(w2 >> 26));
+  }
+  METAL_FUNC ushort dec8_(uint q) const {
+    return as_type<ushort>(T(s_row * tq_level<8>(q & 255u)));
+  }
+  METAL_FUNC void unpack8_word_(uint v, threadgroup ushort4* d4) const {
+    d4[0] = ushort4(dec8_(v), dec8_(v >> 8), dec8_(v >> 16), dec8_(v >> 24));
   }
   METAL_FUNC void decode_(short i) const {
     uint v = src[i * bytes_per_pack];
@@ -159,6 +233,67 @@ struct TQBlockLoader {
       uint pk = *(const device uint*)src;
       threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
       unpack2_word_(pk, d4);
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack3_3words_(p32[0], p32[1], p32[2], d4);
+      unpack3_3words_(p32[3], p32[4], p32[5], d4 + 8);
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack3_3words_(p32[0], p32[1], p32[2], d4);
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 2 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 2 == 0)) {
+      const device ushort* p16 = reinterpret_cast<const device ushort*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack3_3shorts_(p16[0], p16[1], p16[2], d4);
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      uint4 pk = *(const device uint4*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack4_word_(pk.x, d4);
+      unpack4_word_(pk.y, d4 + 2);
+      unpack4_word_(pk.z, d4 + 4);
+      unpack4_word_(pk.w, d4 + 6);
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      uint2 pk = *(const device uint2*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack4_word_(pk.x, d4);
+      unpack4_word_(pk.y, d4 + 2);
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      uint pk = *(const device uint*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack4_word_(pk, d4);
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack6_3words_(p32[0], p32[1], p32[2], d4);
+      unpack6_3words_(p32[3], p32[4], p32[5], d4 + 4);
+      unpack6_3words_(p32[6], p32[7], p32[8], d4 + 8);
+      unpack6_3words_(p32[9], p32[10], p32[11], d4 + 12);
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack6_3words_(p32[0], p32[1], p32[2], d4);
+      unpack6_3words_(p32[3], p32[4], p32[5], d4 + 4);
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack6_3words_(p32[0], p32[1], p32[2], d4);
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      uint4 pk = *(const device uint4*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack8_word_(pk.x, d4);
+      unpack8_word_(pk.y, d4 + 1);
+      unpack8_word_(pk.z, d4 + 2);
+      unpack8_word_(pk.w, d4 + 3);
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      uint2 pk = *(const device uint2*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack8_word_(pk.x, d4);
+      unpack8_word_(pk.y, d4 + 1);
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      uint pk = *(const device uint*)src;
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(dst);
+      unpack8_word_(pk, d4);
     } else {
       for (short i = 0; i < n_reads; i++) decode_(i);
     }
@@ -204,7 +339,8 @@ METAL_FUNC float tq_act(float g, float u, float lim) {
   return (g / (1.0f + metal::fast::exp(-g))) * u;
 }
 // FUSED=false: y = x W^T for one weight.  FUSED=true: y = act(x Wg^T, x Wu^T).
-template <typename T, int bits, bool FUSED, bool EXPERT_ALIGNED = false, bool H32 = false>
+template <typename T, int bits, bool FUSED, bool EXPERT_ALIGNED = false, bool H32 = false,
+          int BM_ = 64, int BN_ = 64, int WM_ = 4, int WN_ = 1>
 METAL_FUNC void tq_gather_qmm_nax(
     const device T* x, const device uint32_t* wg, const device half* sg, const device uint32_t* wu, const device half* su,
     const device uint32_t* indices, device T* y, const int M, const int N, const int K, const float lim,
@@ -212,7 +348,7 @@ METAL_FUNC void tq_gather_qmm_nax(
     const device int* expert_offsets = nullptr, const device int* tile_offsets = nullptr, const int E = 0, const float h32_scale = 0.0f) {
   static_assert(!H32 || (FUSED && EXPERT_ALIGNED && (metal::is_same<T, bfloat16_t>::value || metal::is_same<T, half>::value)),
                 "H32 requires FP16/BF16 fused expert tiles");
-  constexpr int BM = 64, BK = 64, BN = 64, WM = 2, WN = 2;
+  constexpr int BM = BM_, BK = 64, BN = BN_, WM = WM_, WN = WN_;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -308,8 +444,9 @@ METAL_FUNC void tq_gather_qmm_nax(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint linear = simd_group_id * 32 + simd_lane_id;
-      const uint hrow = linear / 2;
-      const uint hcol = (linear % 2) * 32;
+      constexpr uint hblocks = BN / 32;
+      const uint hrow = linear / hblocks;
+      const uint hcol = (linear % hblocks) * 32;
       // Invalid rows do not read scratch. Every lane still joins both barriers.
       if (hrow < uint(tgp_bm)) {
         float v[32];
@@ -381,36 +518,40 @@ def _nax_kernel(bits: int, fused: bool, tname: str, act: str = "silu", alpha=0.0
   threadgroup {tname} Wu[{'64' if fused else '1'} * BK_padded];
   tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Wg, Wu,
-      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
     return mx.fast.metal_kernel(
-        name=f"jangtq2i_qmm_nax_b{bits}_{'fused' if fused else 'single'}_{tname}{tag}",
+        name=f"jangtq2i_qmm_nax41s_b{bits}_{'fused' if fused else 'single'}_{tname}{tag}",
         input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"],
         output_names=["y"], header=_nax_header(act if fused else "silu", alpha if fused else 0.0), source=src)
 
 
 @functools.lru_cache(maxsize=None)
-def _expert_nax_kernel(bits: int, fused: bool, tname: str, h32: bool = False, act: str = "silu", alpha=0.0):
+def _expert_nax_kernel(bits: int, fused: bool, tname: str, h32: bool = False, act: str = "silu", alpha=0.0,
+                       bm: int = 64, bn: int = 64, wm: int = 4, wn: int = 1):
     _, tag = _act_metal_and_tag(act, alpha) if fused else ("", "")
+    tile_tag = "" if (bm, bn, wm, wn) == (64, 64, 4, 1) else f"_t{bm}x{bn}_{wm}x{wn}"
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[64 * BK_padded];
-  threadgroup {tname} Wu[{'64' if fused else '1'} * BK_padded];
-  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}, true, {'true' if h32 else 'false'}>(
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
+  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}, true, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Wg, Wu,
-      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
+      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
       expert_offsets, tile_offsets, meta[3]{", scale[0]" if h32 else ""});
 '''
     return mx.fast.metal_kernel(
-        name=f"jangh_expert_qmm_nax_b{bits}_{fused}_{tname}" + ("_h32" if h32 else "") + tag,
+        name=f"jangh_expert_qmm_nax41s_b{bits}_{fused}_{tname}{tile_tag}" + ("_h32" if h32 else "") + tag,
         input_names=["x", "wg", "sg", "wu", "su", "indices", "expert_offsets", "tile_offsets", "meta", "lim"] + (["scale"] if h32 else []),
         output_names=["y"], header=_nax_header(act if fused else "silu", alpha if fused else 0.0), source=src)
 
 
-def expert_tile_plan(idx_sorted, experts):
+def expert_tile_plan(idx_sorted, experts, *, bm: int = BM):
     """GPU-only offsets shared by gate/up and down; no host synchronization."""
     starts = mx.searchsorted(idx_sorted, mx.arange(experts + 1, dtype=mx.uint32)).astype(mx.int32)
-    counts = (starts[1:] - starts[:-1] + BM - 1) // BM
+    counts = (starts[1:] - starts[:-1] + bm - 1) // bm
     tiles = mx.concatenate([mx.zeros((1,), dtype=mx.int32), mx.cumsum(counts).astype(mx.int32)])
     return starts, tiles
 
@@ -421,7 +562,8 @@ def _h32_scale():
 
 
 def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=None, scales_u=None, limit=0.0,
-                             rotate_output=False, act: str = "silu", alpha=0.0):
+                             rotate_output=False, act: str = "silu", alpha=0.0,
+                             bm: int = BM, bn: int = BN, wm: int = 4, wn: int = 1):
     """Internal NAX route, admitted only for qualified geometry by the switch."""
     M, width = x.shape
     experts, columns = packed.shape[:2]
@@ -431,7 +573,7 @@ def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=Non
         expected_packed = (experts, columns, width * bits // 32)
         if not (fused and scales_u is not None and bits in (2, 3, 4)
                 and x.dtype in (mx.bfloat16, mx.float16)
-                and width % 64 == 0 and columns % 64 == 0 and M >= 1
+                and width % 64 == 0 and columns % bn == 0 and bn % 32 == 0 and M >= 1
                 and packed.shape == packed_u.shape == expected_packed
                 and packed.dtype == packed_u.dtype == mx.uint32
                 and scales.shape == scales_u.shape == (experts, columns)
@@ -446,12 +588,18 @@ def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=Non
         alpha = MK.act_param(act, alpha)
     else:
         act, alpha = "silu", 0.0
-    return _expert_nax_kernel(bits, fused, _TNAME[x.dtype], rotate_output, act, alpha)(
+    # MLX places inputs with < 8 elements into `constant` address space; pad starts/tiles when E < 7 (e.g. dense E=1).
+    if int(starts.size) < 8:
+        starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
+    if int(tiles.size) < 8:
+        tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
+    tg = wm * wn * 32
+    return _expert_nax_kernel(bits, fused, _TNAME[x.dtype], rotate_output, act, alpha, bm, bn, wm, wn)(
         inputs=[x, packed, scales, packed_u if fused else packed, scales_u if fused else scales,
                 idx, starts, tiles, mx.array([M, columns, width, experts], dtype=mx.int32),
                 _consts(float(limit), dtype=mx.float32)] + ([_h32_scale()] if rotate_output else []),
-        grid=(((columns + BN - 1) // BN) * 128, (M + BM - 1) // BM + experts, 1),
-        threadgroup=(128, 1, 1), output_shapes=[(M, columns)], output_dtypes=[x.dtype])[0]
+        grid=(((M + bm - 1) // bm + experts) * tg, (columns + bn - 1) // bn, 1),
+        threadgroup=(tg, 1, 1), output_shapes=[(M, columns)], output_dtypes=[x.dtype])[0]
 
 
 # ------------------------------------------------------------------ prefill fallback (no NAX: M1-M4, macOS < 26.2)
@@ -498,10 +646,10 @@ METAL_FUNC void tq_gather_gate_up_steel(
     const device uint32_t* wu, const device half* su,
     const device uint32_t* indices, device T* y,
     const int M, const int N, const int K, const float lim,
-    threadgroup T* Xs, threadgroup T* Ws,
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
     uint3 tid, uint simd_group_id, uint simd_lane_id) {
-  // Fused M1-M4 Metal 3 Steel gate+up+SiLU: reads x ONCE into Xs, accumulates gate and up
-  // in parallel register BlockMMA tiles, and fuses SiLU(g)*u (+ optional clamp) before writing y ONCE.
+  // Fused M1-M4 Metal 3 Steel gate+up+SiLU with 2 weight TG buffers (Wg + Wu = 5.1 KB):
+  // reads x ONCE into Xs, loads Wg & Wu before ONE barrier -> cuts barriers in half (4 -> 2 per K-step!).
   constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
@@ -526,26 +674,28 @@ METAL_FUNC void tq_gather_gate_up_steel(
     thread mma_t mma_g(simd_group_id, simd_lane_id);
     thread mma_t mma_u(simd_group_id, simd_lane_id);
     thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
-    thread loader_w_t loader_wg(wgl + index * stride_w, sg + size_t(index) * N + y_col, K, Ws, simd_group_id, simd_lane_id);
-    thread loader_w_t loader_wu(wul + index * stride_w, su + size_t(index) * N + y_col, K, Ws, simd_group_id, simd_lane_id);
+    thread loader_w_t loader_wg(wgl + index * stride_w, sg + size_t(index) * N + y_col, K, Wg, simd_group_id, simd_lane_id);
+    thread loader_w_t loader_wu(wul + index * stride_w, su + size_t(index) * N + y_col, K, Wu, simd_group_id, simd_lane_id);
     for (int k = 0; k < K_it; k++) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (aligned) {
         loader_x.load_unsafe();
         loader_wg.load_unsafe();
+        loader_wu.load_unsafe();
       } else {
         if (tgp_bm == BM) loader_x.load_unsafe();
         else loader_x.load_safe(short2(BK, tgp_bm));
-        if (tgp_bn == BN) loader_wg.load_unsafe();
-        else loader_wg.load_safe(short2(BK, tgp_bn));
+        if (tgp_bn == BN) {
+          loader_wg.load_unsafe();
+          loader_wu.load_unsafe();
+        } else {
+          loader_wg.load_safe(short2(BK, tgp_bn));
+          loader_wu.load_safe(short2(BK, tgp_bn));
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_g.mma(Xs, Ws);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (aligned || tgp_bn == BN) loader_wu.load_unsafe();
-      else loader_wu.load_safe(short2(BK, tgp_bn));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_u.mma(Xs, Ws);
+      mma_g.mma(Xs, Wg);
+      mma_u.mma(Xs, Wu);
       loader_x.next();
       loader_wg.next();
       loader_wu.next();
@@ -589,17 +739,19 @@ METAL_FUNC void tq_dense_qmm_steel_splitk(
   const int y_row = tid.y * BM; const int y_col = tid.x * BN;
   const short tgp_bm = short(min(BM, M - y_row));
   const short tgp_bn = short(min(BN, N - y_col));
-  auto wl = (const device uint8_t*)wg + size_t(y_col) * K_w + size_t(it0) * (BK * bytes_per_pack / pack_factor);
-  x += size_t(y_row) * K + size_t(it0) * BK;
   device float* y = yp + size_t(tid.z) * size_t(M) * size_t(N) + size_t(y_row) * N + y_col;
   thread mma_t mma_op(simd_group_id, simd_lane_id);
-  thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
-  thread loader_w_t loader_w(wl, sg + y_col, K, Ws, simd_group_id, simd_lane_id);
   const int n_it = max(0, it1 - it0);
-  if (tgp_bm == BM && tgp_bn == BN) gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, n_it);
-  else if (tgp_bn == BN) gemm_loop_unaligned<false, true, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
-  else if (tgp_bm == BM) gemm_loop_unaligned<true, false, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
-  else gemm_loop_unaligned<false, false, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
+  if (n_it > 0) {
+    auto wl = (const device uint8_t*)wg + size_t(y_col) * K_w + size_t(it0) * (BK * bytes_per_pack / pack_factor);
+    x += size_t(y_row) * K + size_t(it0) * BK;
+    thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
+    thread loader_w_t loader_w(wl, sg + y_col, K, Ws, simd_group_id, simd_lane_id);
+    if (tgp_bm == BM && tgp_bn == BN) gemm_loop_aligned(Xs, Ws, mma_op, loader_x, loader_w, n_it);
+    else if (tgp_bn == BN) gemm_loop_unaligned<false, true, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
+    else if (tgp_bm == BM) gemm_loop_unaligned<true, false, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
+    else gemm_loop_unaligned<false, false, true>(Xs, Ws, mma_op, loader_x, loader_w, n_it, tgp_bm, tgp_bn, (short)BK);
+  }
   if (tgp_bm == BM && tgp_bn == BN) mma_op.store_result(y, N);
   else mma_op.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));
 }
@@ -631,11 +783,12 @@ def _steel_gate_up_kernel(bits: int, tname: str):
     src = f'''
   constexpr int BK_padded = (32 + 16 / sizeof({tname}));
   threadgroup {tname} Xs[16 * BK_padded];
-  threadgroup {tname} Ws[32 * BK_padded];
-  tq_gather_gate_up_steel<{tname}, {bits}>(x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Xs, Ws,
+  threadgroup {tname} Wg[32 * BK_padded];
+  threadgroup {tname} Wu[32 * BK_padded];
+  tq_gather_gate_up_steel<{tname}, {bits}>(x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Xs, Wg, Wu,
       threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
-    return mx.fast.metal_kernel(name=f"jangtq2_qmm_gu_steel_b{bits}_{tname}",
+    return mx.fast.metal_kernel(name=f"jangtq2_qmm_gu_steel2b_b{bits}_{tname}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"], output_names=["y"],
                                 header=_steel_header(), source=src)
 
@@ -733,7 +886,7 @@ def gather_qmm_sorted(x, packed, scales, cb_unused, idx_sorted, bits, *, packed_
     k = _nax_kernel(bits, fused, _TNAME[x.dtype], act, alpha)
     return k(inputs=[x, packed, scales, packed_u if fused else packed, scales_u if fused else scales, idx,
                      mx.array([M, N, K], dtype=mx.int32), _consts(float(limit), dtype=mx.float32)],
-             grid=(((N + BN - 1) // BN) * WM * WN * 32, (M + BM - 1) // BM, 1), threadgroup=(WM * WN * 32, 1, 1),
+             grid=(((M + BM - 1) // BM) * 128, (N + BN - 1) // BN, 1), threadgroup=(128, 1, 1),
              output_shapes=[(M, N)], output_dtypes=[x.dtype])[0]
 
 
@@ -749,7 +902,7 @@ METAL_FUNC void tq_dense_qmm_nax_splitk(
     const device T* x, const device uint32_t* wg, const device half* sg, device float* yp,
     const int M, const int N, const int K, const int SPLITK,
     threadgroup T* Wg, uint3 tid, uint simd_group_id, uint simd_lane_id) {
-  constexpr int BM = BM_, BK = 64, BN = 64, WM = BM_ == 64 ? 2 : 1, WN = 2;
+  constexpr int BM = BM_, BK = 64, BN = 64, WM = BM_ == 64 ? 4 : 1, WN = BM_ == 64 ? 1 : 2;
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -829,42 +982,73 @@ def splitk_enabled() -> bool:
 
 
 def splitk_eligible(rows: int, k: int, n: int, dtype) -> bool:
-    return (SPLITK_MIN_ROWS <= rows <= SPLITK_MAX_ROWS and k % BK == 0 and n % BN == 0
-            and dtype in (mx.bfloat16, mx.float16) and splitk_enabled() and nax_available())
+    if not (SPLITK_MIN_ROWS <= rows <= SPLITK_MAX_ROWS and dtype in (mx.bfloat16, mx.float16) and splitk_enabled()):
+        return False
+    if nax_available():
+        return k % BK == 0 and n % BN == 0
+    return k % 32 == 0 and n % 32 == 0 and (k // 32) >= 16
 
 
 def gather_qmm_dense(x, packed, scales, cb_unused, idx, bits):
     """One-bank projection of a small row window: the split-K tile (NAX or Metal 3 Steel) when eligible, else gather_qmm_sorted."""
     M, K = x.shape
     N = packed.shape[1]
-    if packed.shape[0] == 1 and splitk_eligible(M, K, N, x.dtype):
+    if packed.shape[0] == 1 and nax_available() and splitk_eligible(M, K, N, x.dtype):
         bm = 16 if M <= 16 else 64
         split = splitk_slices(K, N)
-        threads = (1 if bm == 16 else 2) * WN * 32
+        threads = (4 if bm == 64 else 2) * 32
         partial = _splitk_kernel(bits, _TNAME[x.dtype], bm)(
-            inputs=[x, packed, scales, mx.array([M, N, K, split], dtype=mx.int32)],
+            inputs=[x, packed, scales, _consts(M, N, K, split, dtype=mx.int32)],
             grid=(N // BN * threads, (M + bm - 1) // bm, split), threadgroup=(threads, 1, 1),
             output_shapes=[(split, M, N)], output_dtypes=[mx.float32])[0]
         return (partial[0] if split == 1 else partial.sum(axis=0)).astype(x.dtype)
     if (
         packed.shape[0] == 1
         and not nax_available()
-        and splitk_enabled()
-        and SPLITK_MIN_ROWS <= M <= SPLITK_MAX_ROWS
-        and K % 32 == 0
-        and N % 32 == 0
-        and x.dtype in (mx.bfloat16, mx.float16)
+        and splitk_eligible(M, K, N, x.dtype)
     ):
         tiles, steps, split = (N + 31) // 32, K // 32, 1
         while split < 16 and tiles * split < 1024 and steps // (split * 2) >= 8:
             split *= 2
         if split > 1:
             partial = _steel_splitk_kernel(bits, _TNAME[x.dtype])(
-                inputs=[x, packed, scales, mx.array([M, N, K, split], dtype=mx.int32)],
+                inputs=[x, packed, scales, _consts(M, N, K, split, dtype=mx.int32)],
                 grid=(tiles * 64, (M + 15) // 16, split), threadgroup=(64, 1, 1),
                 output_shapes=[(split, M, N)], output_dtypes=[mx.float32])[0]
             return partial.sum(axis=0).astype(x.dtype)
     return gather_qmm_sorted(x, packed, scales, cb_unused, idx, bits)
+
+
+@functools.lru_cache(maxsize=4)
+def _invert_perm_kernel():
+    src = """
+    uint i = thread_position_in_grid.x;
+    if (i < n_buf[0]) inv[order[i]] = i;
+    """
+    return mx.fast.metal_kernel(
+        name="jangh_invert_perm_u32",
+        input_names=["order", "n_buf"],
+        output_names=["inv"],
+        source=src,
+    )
+
+
+def invert_permutation(order: mx.array) -> mx.array:
+    """O(N) 1-dispatch GPU inverse permutation: inv[order[i]] = i (replaces O(N log N) mx.argsort(order))."""
+    if not isinstance(order, mx.array):
+        return mx.argsort(order)
+    n = int(order.size)
+    if n == 0:
+        return mx.zeros((0,), dtype=mx.uint32)
+    ord_u = order.reshape(-1).astype(mx.uint32)
+    tg = 256
+    return _invert_perm_kernel()(
+        inputs=[ord_u, _consts(n, dtype=mx.uint32)],
+        grid=(((n + tg - 1) // tg) * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(n,)],
+        output_dtypes=[mx.uint32],
+    )[0]
 
 
 # ------------------------------------------------------------------ activation rotation (one pass)
@@ -932,14 +1116,25 @@ def _qdot(bits: int, wr: str, acc: str) -> str:
         {{ {UNROLL} for (uint j = 0; j < {nw}u; j++) {{ uint ww = {wr}[j];
             {UNROLL} for (uint t = 0; t < {per}u; t++)
               {acc} = fma(xt[j * {per}u + t], tq_level<{bits}>((ww >> ({bits}u * t)) & {mask}u), {acc}); }} }}'''
-    if bits == 6:                   # 12 bytes = 3 words = 16 values; values may straddle words -> 64-bit window
+    if bits == 6:                   # 12 bytes = 3 words = 16 values; pure 32-bit bit shifts (no 64-bit ulong emulation)
         return f'''
         {{ uint w0 = {wr}[0], w1 = {wr}[1], w2 = {wr}[2];
-          ulong lo = ulong(w0) | (ulong(w1) << 32); ulong hi = ulong(w1) | (ulong(w2) << 32);
-          {UNROLL} for (uint t = 0; t < 16u; t++) {{
-            uint bp = 6u * t;
-            uint q = bp < 32u ? uint((lo >> bp) & {mask}ul) : uint((hi >> (bp - 32u)) & {mask}ul);
-            {acc} = fma(xt[t], tq_level<6>(q), {acc}); }} }}'''
+          {acc} = fma(xt[0],  tq_level<6>(w0 & 63u), {acc});
+          {acc} = fma(xt[1],  tq_level<6>((w0 >> 6u) & 63u), {acc});
+          {acc} = fma(xt[2],  tq_level<6>((w0 >> 12u) & 63u), {acc});
+          {acc} = fma(xt[3],  tq_level<6>((w0 >> 18u) & 63u), {acc});
+          {acc} = fma(xt[4],  tq_level<6>((w0 >> 24u) & 63u), {acc});
+          {acc} = fma(xt[5],  tq_level<6>(((w0 >> 30u) | (w1 << 2u)) & 63u), {acc});
+          {acc} = fma(xt[6],  tq_level<6>((w1 >> 4u) & 63u), {acc});
+          {acc} = fma(xt[7],  tq_level<6>((w1 >> 10u) & 63u), {acc});
+          {acc} = fma(xt[8],  tq_level<6>((w1 >> 16u) & 63u), {acc});
+          {acc} = fma(xt[9],  tq_level<6>((w1 >> 22u) & 63u), {acc});
+          {acc} = fma(xt[10], tq_level<6>(((w1 >> 28u) | (w2 << 4u)) & 63u), {acc});
+          {acc} = fma(xt[11], tq_level<6>((w2 >> 2u) & 63u), {acc});
+          {acc} = fma(xt[12], tq_level<6>((w2 >> 8u) & 63u), {acc});
+          {acc} = fma(xt[13], tq_level<6>((w2 >> 14u) & 63u), {acc});
+          {acc} = fma(xt[14], tq_level<6>((w2 >> 20u) & 63u), {acc});
+          {acc} = fma(xt[15], tq_level<6>((w2 >> 26u) & 63u), {acc}); }}'''
     # 3-bit: 6 bytes = 3 ushorts = two 24-bit groups of 8 values
     return f'''
         {{ uint s0 = {wr}[0], s1 = {wr}[1], s2 = {wr}[2];
@@ -1220,7 +1415,7 @@ def _rows_chunk_dot(bits: int, mr: int, xch: int, had: str) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def _rows_kernel(bits: int, mr: int, rpsm: int, xch: int, xname: str, guarded: bool, rotate: bool):
+def _rows_kernel(bits: int, mr: int, rpsm: int, xch: int, xname: str, guarded: bool, rotate: bool, oname: str = "float"):
     if bits not in ROWS_KERNEL_BITS or VPT % xch or (rotate and xch != VPT):
         raise ValueError("jangtq2 rows kernel: unsupported bits / chunk / rotation combination")
     nw = bits // 2
@@ -1235,9 +1430,10 @@ def _rows_kernel(bits: int, mr: int, rpsm: int, xch: int, xname: str, guarded: b
     xadv = " ".join(f"xp{m} += {BLOCK}u;" for m in range(mr))
     guard = "if (row0 + r >= N || !active) continue;" if guarded else ""
     active = f"bool active = (k0 + lane * {VPT}u) < K;" if guarded else "const bool active = true;"
+    cast_store = "s * float(sg[(size_t)e * N + row0 + r])" if oname == "float" else f"static_cast<{oname}>(s * float(sg[(size_t)e * N + row0 + r]))"
     store = "\n".join(f'''
       {{ float s = simd_sum(accg{m}[r]);
-        if (lane == 0 && row0 + r < N) out[(size_t){m} * N + row0 + r] = s * float(sg[(size_t)e * N + row0 + r]); }}'''
+        if (lane == 0 && row0 + r < N) out[(size_t){m} * N + row0 + r] = {cast_store}; }}'''
                       for m in range(mr))
     src = f'''
     uint K = meta[0], N = meta[1];
@@ -1267,8 +1463,9 @@ def _rows_kernel(bits: int, mr: int, rpsm: int, xch: int, xname: str, guarded: b
 {store}
     }}
 '''
+    otag = "" if oname == "float" else f"_o{oname}"
     return mx.fast.metal_kernel(
-        name=f"jangtq2t_qmv_rows_m{mr}_r{rpsm}_c{xch}_b{bits}_{xname}_{'gd' if guarded else 'al'}{'_h32' if rotate else ''}",
+        name=f"jangtq2t_qmv_rows_m{mr}_r{rpsm}_c{xch}_b{bits}_{xname}{otag}_{'gd' if guarded else 'al'}{'_h32' if rotate else ''}",
         input_names=["x", "wg", "sg", "idx", "meta"], output_names=["out"], header=_cb_header(), source=src)
 
 
@@ -1277,8 +1474,8 @@ def rows_kernel_supports(bits: int) -> bool:
 
 
 def gather_qmv_rows(x, packed, scales, idx, bits, *, rotate: bool = False, rows_per_simdgroup: int | None = None,
-                    chunk: int | None = None, rows_per_launch: int = ROWS_MAX_LAUNCH):
-    """Dense decode over M rows that share each weight read: x (M, K) -> float32 (M, N) of expert idx[0].
+                    chunk: int | None = None, rows_per_launch: int = ROWS_MAX_LAUNCH, out_dtype=mx.float32):
+    """Dense decode over M rows that share each weight read: x (M, K) -> out_dtype (M, N) of expert idx[0].
     rotate: apply the v2 Hadamard-32 in the kernel (1-row calls); multi-row callers pass rows already rotated by
     h32_rows(x, float32).  Every row's bits equal gather_qmv(x_per_dispatch=True)'s."""
     M, Kd = x.shape
@@ -1291,15 +1488,142 @@ def gather_qmv_rows(x, packed, scales, idx, bits, *, rotate: bool = False, rows_
         chunk = VPT if (M == 1 or rotate) else 8
     guarded = not (Kd % BLOCK == 0 and N % (NSG * rows_per_simdgroup) == 0)
     tiles = (N + NSG * rows_per_simdgroup - 1) // (NSG * rows_per_simdgroup)
+    oname = _TNAME[out_dtype]
     outs = []
     for m0 in range(0, M, rows_per_launch):
         mr = min(rows_per_launch, M - m0)
-        k = _rows_kernel(bits, mr, rows_per_simdgroup, chunk, _TNAME[x.dtype], guarded, rotate)
+        k = _rows_kernel(bits, mr, rows_per_simdgroup, chunk, _TNAME[x.dtype], guarded, rotate, oname)
         outs.append(k(inputs=[x[m0:m0 + mr] if M > mr else x, packed, scales, idx.astype(mx.uint32).reshape(-1),
                              _consts(Kd, N, dtype=mx.uint32)],
                       grid=(NSG * 32, tiles, 1), threadgroup=(NSG * 32, 1, 1),
-                      output_shapes=[(mr, N)], output_dtypes=[mx.float32])[0])
+                      output_shapes=[(mr, N)], output_dtypes=[out_dtype])[0])
     return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
+
+
+@functools.lru_cache(maxsize=None)
+def _rows_gate_up_silu_kernel(bits: int, mr: int, rpsm: int, xname: str, oname: str, guarded: bool, rotate: bool):
+    """Fused dense JANGH Gate+Up+SiLU for M=1..4 (reads x ONCE, streams gate then up sequentially
+    with zero dual-weight register bloat, eliminates up_proj, swiglu, duplicate H32, and both [M, I] HBM tensors!)."""
+    nw = bits // 2
+    psz = _ptype(bits)[1]
+    had = "\n".join(_HAD32.replace("xt[", f"xt{m}[") for m in range(mr)) if rotate else ""
+    acc_decl = " ".join(f"float accg{m}[{rpsm}], accu{m}[{rpsm}];" for m in range(mr))
+    acc_zero = " ".join(f"accg{m}[r] = 0.0f; accu{m}[r] = 0.0f;" for m in range(mr))
+    xt_decl = " ".join(f"float xt{m}[{VPT}];" for m in range(mr))
+    a_decl = " ".join(f"float a{m} = 0.0f;" for m in range(mr))
+    ag_fold = " ".join(f"accg{m}[r] += a{m};" for m in range(mr))
+    au_fold = " ".join(f"accu{m}[r] += a{m};" for m in range(mr))
+    xptr = "\n    ".join(f"auto xp{m} = x + (size_t){m} * K + lane * {VPT}u;" for m in range(mr))
+    xadv = " ".join(f"xp{m} += {BLOCK}u;" for m in range(mr))
+    guard = "if (row0 + r >= N || !active) continue;" if guarded else ""
+    active = f"bool active = (k0 + lane * {VPT}u) < K;" if guarded else "const bool active = true;"
+    # Reuse xt0..xt{mr-1} loaded once per K-block across BOTH gate and up rows!
+    if xname == "float" and not rotate:
+        xload = "\n        ".join(
+            f"{{ const device float4* x4 = (const device float4*)xp{m};"
+            f" float4 v0 = x4[0], v1 = x4[1], v2 = x4[2], v3 = x4[3];"
+            f" xt{m}[0]=v0.x; xt{m}[1]=v0.y; xt{m}[2]=v0.z; xt{m}[3]=v0.w;"
+            f" xt{m}[4]=v1.x; xt{m}[5]=v1.y; xt{m}[6]=v1.z; xt{m}[7]=v1.w;"
+            f" xt{m}[8]=v2.x; xt{m}[9]=v2.y; xt{m}[10]=v2.z; xt{m}[11]=v2.w;"
+            f" xt{m}[12]=v3.x; xt{m}[13]=v3.y; xt{m}[14]=v3.z; xt{m}[15]=v3.w; }}"
+            for m in range(mr)
+        )
+    else:
+        xload = "\n        ".join(
+            f"{UNROLL} for (uint j = 0; j < {VPT}u; j++) xt{m}[j] = float(xp{m}[j]);"
+            for m in range(mr)
+        )
+    # Inline weight decode + dot over pre-loaded xt0..xt{mr-1}
+    mask = (1 << bits) - 1
+    dot_lines = ["float lv;"]
+    for k_i in range(VPT):
+        bit_off = k_i * bits
+        word_i = bit_off // 32
+        shift_i = bit_off % 32
+        if shift_i + bits <= 32:
+            ex = f"(ww[{word_i}] >> {shift_i}u) & {mask}u" if shift_i else f"ww[{word_i}] & {mask}u"
+        else:
+            ex = f"((ww[{word_i}] >> {shift_i}u) | (ww[{word_i + 1}] << {32 - shift_i}u)) & {mask}u"
+        dot_lines.append(f"lv = tq_level<{bits}>({ex});")
+        for m in range(mr):
+            dot_lines.append(f"a{m} = fma(xt{m}[{k_i}], lv, a{m});")
+    dot_src = " ".join(dot_lines)
+    store_lines = []
+    for m in range(mr):
+        store_lines.append(f"""
+      {{ float gv = simd_sum(accg{m}[r]) * float(sg[row0 + r]);
+         float uv = simd_sum(accu{m}[r]) * float(su[row0 + r]);
+         if (lane == 0 && row0 + r < N) {{
+           if (lim[0] > 0.0f) {{ gv = metal::min(gv, lim[0]); uv = metal::clamp(uv, -lim[0], lim[0]); }}
+           float act = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
+           out[(size_t){m} * N + row0 + r] = static_cast<{oname}>(act);
+         }} }}""")
+    src = f"""
+    uint K = meta[0], N = meta[1];
+    const uint RB = K * {bits}u / 8u;
+    const uint LB = {2 * bits}u;
+    uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    uint row0 = threadgroup_position_in_grid.y * {NSG * rpsm}u + sgi * {rpsm}u;
+    const device uint32_t* wgp = wg + (size_t)row0 * (RB / {psz}u) + lane * (LB / {psz}u);
+    const device uint32_t* wup = wu + (size_t)row0 * (RB / {psz}u) + lane * (LB / {psz}u);
+    {xptr}
+    {acc_decl} {xt_decl}
+    {UNROLL} for (uint r = 0; r < {rpsm}u; r++) {{ {acc_zero} }}
+    for (uint k0 = 0; k0 < K; k0 += {BLOCK}u) {{
+      {active}
+      if (active) {{
+        {xload}
+        {had}
+      }}
+      {UNROLL} for (uint r = 0; r < {rpsm}u; r++) {{
+        {guard}
+        const device uint32_t* wr = wgp + r * (RB / {psz}u);
+        uint ww[{nw}];
+        {UNROLL} for (uint j = 0; j < {nw}u; j++) ww[j] = wr[j];
+        {a_decl}
+        {{ {dot_src} }}
+        {ag_fold}
+      }}
+      {UNROLL} for (uint r = 0; r < {rpsm}u; r++) {{
+        {guard}
+        const device uint32_t* wr = wup + r * (RB / {psz}u);
+        uint ww[{nw}];
+        {UNROLL} for (uint j = 0; j < {nw}u; j++) ww[j] = wr[j];
+        {a_decl}
+        {{ {dot_src} }}
+        {au_fold}
+      }}
+      wgp += {BLOCK * bits // 8 // psz}u; wup += {BLOCK * bits // 8 // psz}u; {xadv}
+    }}
+    {UNROLL} for (uint r = 0; r < {rpsm}u; r++) {{
+{"".join(store_lines)}
+    }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"jangh_dense_gu_silu_m{mr}_r{rpsm}_b{bits}_{xname}_o{oname}_{'gd' if guarded else 'al'}{'_h32' if rotate else ''}",
+        input_names=["x", "wg", "sg", "wu", "su", "meta", "lim"],
+        output_names=["out"],
+        header=_cb_header(),
+        source=src,
+    )
+
+
+def gather_qmv_gate_up_silu_rows(x, wg, sg, wu, su, bits: int, *, rotate: bool = False, limit: float = 0.0,
+                                 out_dtype=mx.bfloat16):
+    """Fused dense JANGH Gate+Up+SiLU for M=1..4 (single-bank experts, E=1)."""
+    M, Kd = int(x.shape[0]), int(x.shape[1])
+    N = int(wg.shape[1])
+    rpsm = 4 if M == 1 else 2
+    guarded = not (Kd % BLOCK == 0 and N % (NSG * rpsm) == 0)
+    tiles = (N + NSG * rpsm - 1) // (NSG * rpsm)
+    k = _rows_gate_up_silu_kernel(bits, M, rpsm, _TNAME[x.dtype], _TNAME[out_dtype], guarded, rotate)
+    return k(
+        inputs=[x, wg, sg, wu, su, _consts(Kd, N, dtype=mx.uint32), mx.array([float(limit)], dtype=mx.float32)],
+        grid=(NSG * 32, tiles, 1),
+        threadgroup=(NSG * 32, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[out_dtype],
+    )[0]
 
 
 _H32_LAST = threading.local()

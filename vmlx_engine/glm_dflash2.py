@@ -169,12 +169,32 @@ def _prefill(target: GLMDFlashTarget, prompt: mx.array, cache, step: int, hidden
     chunks, start, logits = [], 0, None
     from vmlx_engine.utils.generation_cancellation import raise_if_generation_cancelled
 
+    # Tight-RAM MacBooks (e.g., 100 GB GLM-5.3-Flash on 128 GB unified memory):
+    # cap chunk step to 1024 when free GPU working set is < 16 GiB so transient
+    # prefill activations stay under ~5.5 GiB instead of pushing 11+ GiB into macOS swap.
+    # Conversely, on 2-die Ultra GPUs with >= 48 GiB free headroom, promote default
+    # 2048 -> 4096 to halve 256-expert weight DRAM streaming.
+    eff_step = int(step)
+    if mx.metal.is_available():
+        try:
+            _ws_info = mx.device_info(mx.gpu) if hasattr(mx, "device_info") else mx.metal.device_info()
+            _max_ws = int(_ws_info.get("max_recommended_working_set_size", 0) or 0)
+            _free_ws = max(0, _max_ws - int(mx.get_active_memory()))
+            if eff_step > 1024 and _max_ws > 0 and _free_ws < 16 * (1024 ** 3):
+                eff_step = 1024
+            elif eff_step == 2048 and _max_ws > 0:
+                from vmlx_engine.chip_caps import recommended_prefill_step_size
+
+                eff_step = recommended_prefill_step_size(target.lm, eff_step, _free_ws)
+        except Exception:
+            pass
+
     while start < prompt.size:
         raise_if_generation_cancelled()          # cooperative cancel at each prefill chunk (SimpleEngine scope)
         rem = prompt.size - start
         # Hidden capture must not change recurrent prefill geometry: the AR
         # control needs the same single-token tail as speculative generation.
-        end = start + (1 if rem == 1 else min(step, rem - 1))
+        end = start + (1 if rem == 1 else min(eff_step, rem - 1))
         logits = target.forward(prompt[None, start:end], cache, verify=False, taps=taps, last_row=True,
                                 inputs_embeds=None if embeds is None else embeds[:, start:end])
         if taps:
@@ -1124,8 +1144,16 @@ class AdaptiveSpec:
                 # stored outlier would steer every later request toward AR (as _BlockChooser's warm set)
                 warm.add(b)
                 return
-        if not after_ar or b not in self.t_round:
-            self.t_round[b] = dt if b not in self.t_round else 0.7 * self.t_round[b] + 0.3 * dt
+        if after_ar:
+            return
+        prev = self.t_round.get(b)
+        streaks = self._costs.setdefault("round_outlier_streak", {})
+        if prev is not None and self.ar_outlier_ratio > 0 and dt > self.ar_outlier_ratio * prev:
+            streaks[b] = streaks.get(b, 0) + 1
+            if streaks[b] < 2:
+                return
+        streaks[b] = 0
+        self.t_round[b] = dt if prev is None else 0.7 * prev + 0.3 * dt
 
     def update_ar(self, dt_per_token: float, tokens: int) -> None:
         self.ar_since_probe += tokens
@@ -1191,7 +1219,10 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
     elif _ctx_win is not None and int(_ctx_win) > 1:
         hidden_limit = int(_ctx_win) - 1
     else:
-        hidden_limit = None
+        # Cap full-attention drafter context at 4096 tokens by default (preventing
+        # quadratic drafter attention slowdown on 16K-128K prompts; override with 0 for unlimited).
+        _default_win = int(os.environ.get("VMLX_DFLASH2_DRAFT_CTX_WINDOW", "4096") or 0)
+        hidden_limit = (_default_win - 1) if _default_win > 1 else None
     t0 = time.perf_counter()
     lookup_ids = [int(t) for t in (key_ids if key_ids is not None else prompt_ids)]
     if len(lookup_ids) != len(prompt_ids):
@@ -1222,6 +1253,18 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
         # restores the last boundary before the divergence instead of starting cold. KDA recurrent state cannot be
         # truncated, so only stored boundaries are restorable.
         every = PREFIX_SNAPSHOT_EVERY if prefix_store is not None else 0
+        if (
+            every == 2048
+            and "VMLX_GLM_DFLASH2_PREFIX_EVERY" not in os.environ
+            and prefill_step == 2048
+        ):
+            try:
+                from vmlx_engine.chip_caps import recommended_prefill_step_size
+
+                if recommended_prefill_step_size(target.lm, prefill_step) >= 4096:
+                    every = 4096
+            except Exception:
+                pass
         pos, hidden = reused, (snap.hidden if reused else None)
         embeds = None
         if media is not None and reused < media_end:
@@ -1270,8 +1313,14 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
         yield [tokens[-1]], 0
         if tokens[-1] in eos:
             return
-        # Rule 0: trained block_size is a starting scale, never a hard ceiling; allow AdaptiveSpec to explore up to 2x (<=16).
-        bmax_adaptive = bs0 if block_size is not None else max(bs0, min(2 * bs0, 16))
+        # Diagnostic pin (VMLX_DFLASH2_BLOCK) overrides adaptive width selection.
+        _env_blk = os.environ.get("VMLX_DFLASH2_BLOCK", "").strip()
+        if _env_blk.isdigit() and int(_env_blk) >= 2:
+            block_size = int(_env_blk)
+            bs0 = block_size
+            adaptive = False
+        # Rule 0: trained block_size is a starting scale, never a hard ceiling; allow AdaptiveSpec to explore up to 2x.
+        bmax_adaptive = bs0 if block_size is not None else max(bs0, 2 * bs0)
         policy = AdaptiveSpec(bmax_adaptive, costs=adaptive_costs(target, bmax_adaptive)) if adaptive else None
 
         def sample_row(lg, hist):
@@ -1366,7 +1415,20 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
                 t_tok = mx.argmax(logits, axis=-1); mx.async_eval(t_tok, hidden)
             dl_ = d_tok[0].tolist()
             if temperature > 0:
-                accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob, d_idx)
+                from vmlx_engine.metal.dflash2_gpu_accept import (
+                    gpu_accept_enabled,
+                    verify_chain_sampled_with_draft_probs_fast,
+                )
+
+                if (
+                    gpu_accept_enabled()
+                    and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+                ):
+                    accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
+                        dl_, t_prob, d_prob, d_idx
+                    )
+                else:
+                    accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob, d_idx)
             else:
                 tl_ = t_tok[0].tolist()
                 accepted = next((i for i in range(len(dl_)) if dl_[i] != tl_[i]), len(dl_))

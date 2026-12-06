@@ -224,7 +224,8 @@ DFLASH2_DRAFT_BITS_BY_TARGET = {
 }
 
 
-DFLASH2_DRAFT_LANE_TARGETS = frozenset({"ricursive"})
+# NOTE: glm5_next is explicitly excluded — LaneQMM on glm5_next target corrupts generation past index_topk.
+DFLASH2_DRAFT_LANE_TARGETS = frozenset({"ricursive", "qwen3_5", "qwen3_5_vl", "qwen3_5_moe"})
 
 
 def draft_lane_enabled(target_type: str | None) -> bool:

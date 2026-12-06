@@ -421,7 +421,8 @@ registerFamily('deepseek', { cacheType: 'kv', toolParser: 'deepseek', reasoningP
 registerFamily('gpt-oss', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'openai_gptoss', enableAutoToolChoice: true, description: 'GPT-OSS (Harmony reasoning)', priority: 3 })
 registerFamily('glm47-flash', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'openai_gptoss', enableAutoToolChoice: true, description: 'GLM-4.7 Flash (reasoning)', priority: 3 })
 registerFamily('glm5', { cacheType: 'kv', toolParser: 'deepseek', reasoningParser: 'deepseek_r1', enableAutoToolChoice: true, description: 'GLM-5.1 / GLM MoE DSA', priority: 5 })
-registerFamily('glm47', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'deepseek_r1', enableAutoToolChoice: true, description: 'GLM-Z1 (deepseek_r1 reasoning)', priority: 5 })
+registerFamily('glm_z1', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'openai_gptoss', enableAutoToolChoice: true, description: 'GLM-Z1 (Harmony channel reasoning)', priority: 4 })
+registerFamily('glm47', { cacheType: 'kv', toolParser: 'glm47', reasoningParser: 'deepseek_r1', enableAutoToolChoice: true, description: 'GLM-4.7 / GLM-Z1 (deepseek_r1 reasoning)', priority: 5 })
 registerFamily('glm4', { cacheType: 'kv', toolParser: 'glm47', enableAutoToolChoice: true, description: 'GLM-4 (tools only)', priority: 20 })
 
 // Gemma
@@ -644,7 +645,9 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'qwen3_5_moe_text': 'qwen3.5-moe', // Qwen3.6-35B-A3B inner text_config model_type
   'qwen4_moe': 'qwen4-moe',
   'qwen4_moe_text': 'qwen4-moe',
+  'qwen4_moe_vl': 'qwen4-moe',
   'qwen4_exp': 'qwen4-exp',
+  'qwen4_exp_vl': 'qwen4-exp',
   'glm5_next': 'glm5-next',
   'glm5_next_text': 'glm5-next',
   'qwen4_exp_text': 'qwen4-exp',
@@ -1261,6 +1264,7 @@ function configuredNativeMtpLayers(parsedConfig: any, jangCfg: any): { layers: n
   const candidates = [
     [jangCfg?.runtime?.mtp_layers, 'jang_config.runtime.mtp_layers'],
     [jangCfg?.mtp?.num_layers, 'jang_config.mtp.num_layers'],
+    [jangCfg?.mtp?.num_hidden_layers, 'jang_config.mtp.num_hidden_layers'],
     [jangCfg?.mtp_layers, 'jang_config.mtp_layers'],
     [parsedConfig?.num_nextn_predict_layers, 'config.num_nextn_predict_layers'],
     [parsedConfig?.mtp_num_hidden_layers, 'config.mtp_num_hidden_layers'],
@@ -1277,7 +1281,7 @@ function configuredNativeMtpLayers(parsedConfig: any, jangCfg: any): { layers: n
 function coerceNativeMtpDepth(raw: unknown): number | undefined {
   const value = Number(raw)
   if (!Number.isFinite(value)) return undefined
-  return Math.max(1, Math.min(3, Math.round(value)))
+  return Math.max(1, Math.min(8, Math.round(value)))
 }
 
 /**
@@ -1336,7 +1340,7 @@ function validatedFlatNativeMtpDepth(tuning: any): number | undefined {
         speed: positiveFiniteNumber(rawSpeed),
       }))
       .filter((row): row is { depth: number; speed: number } =>
-        Number.isInteger(row.depth) && row.depth >= 1 && row.depth <= 3 && row.speed !== undefined,
+        Number.isInteger(row.depth) && row.depth >= 1 && row.depth <= 8 && row.speed !== undefined,
       )
     const selected = speeds.find(row => row.depth === depth)
     if (!selected || speeds.length === 0) return undefined
@@ -1490,8 +1494,10 @@ function detectNativeMtpCapability(
     'qwen3_8_vl',
     'qwen4_exp',
     'qwen4_exp_text',
+    'qwen4_exp_vl',
     'qwen4_moe',
     'qwen4_moe_text',
+    'qwen4_moe_vl',
     'hy_v3',
     'dots3_note',
     'glm5_next',
@@ -1506,7 +1512,9 @@ function detectNativeMtpCapability(
     jangCfg?.architecture,
   ].map(value => String(value || '').toLowerCase())
   const nemotronImageOnly = isNemotronImageOnlyArtifact(parsedConfig, modelPath)
-  if (!nemotronImageOnly && !modelTypes.some(value => supportedFamilies.has(value))) return undefined
+  const nemotronTextOnly = (modelTypes.includes('nemotron_h') || modelTypes.includes('nemotron_h_text'))
+    && !existsSync(join(modelPath, 'config_omni.json'))
+  if (!nemotronImageOnly && !nemotronTextOnly && !modelTypes.some(value => supportedFamilies.has(value))) return undefined
   const hy3 = modelTypes.includes('hy_v3')
   const glm5Next = modelTypes.includes('glm5_next') || modelTypes.includes('glm5_next_text')
   const bailingMoeV3Vl = modelTypes.includes('bailing_moe_v3_vl') || modelTypes.includes('ling3_vl')
@@ -1522,31 +1530,41 @@ function detectNativeMtpCapability(
 
   const declaredDrafts = declaredNativeMtpDrafts(jangCfg)
   const configuredMtp = configuredNativeMtpLayers(parsedConfig, jangCfg)
-  // Bolt has no native mtp.* head. Its separately bundled LiLiCorr drafter
-  // implements the same adaptive verifier contract, but remains opt-in.
-  if (nemotronImageOnly && configuredMtp.layers <= 0) {
+  // Priority: LiLiCorr > Native MTP. Detect bundled LiLiCorr structurally
+  // (sharded index OR single-shard model.safetensors, any positive block_size)
+  // and enable it by default on first session creation.
+  if (nemotronImageOnly || nemotronTextOnly) {
     try {
       const dir = join(modelPath, 'lilicorr')
       const draft = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'))
-      const index = JSON.parse(readFileSync(join(dir, 'model.safetensors.index.json'), 'utf8'))
-      const shards = [...new Set(Object.values(index.weight_map || {}))]
+      const blockSize = Number(draft.block_size)
+      let weightsValid = false
+      const indexPath = join(dir, 'model.safetensors.index.json')
+      if (existsSync(indexPath)) {
+        const index = JSON.parse(readFileSync(indexPath, 'utf8'))
+        const shards = [...new Set(Object.values(index.weight_map || {}))]
+        weightsValid =
+          shards.length > 0 &&
+          shards.every(shard => typeof shard === 'string' && basename(shard) === shard &&
+            shard.endsWith('.safetensors') && existsSync(join(dir, shard)))
+      } else if (existsSync(join(dir, 'model.safetensors'))) {
+        weightsValid = true
+      }
       if (
         draft.architectures?.includes('LiLiCorrDraftModel') &&
         draft.dflash_config?.lilicorr_enabled === true &&
-        draft.block_size === 8 &&
-        shards.length > 0 &&
-        shards.every(shard => typeof shard === 'string' && basename(shard) === shard &&
-          shard.endsWith('.safetensors') && existsSync(join(dir, shard)))
+        Number.isFinite(blockSize) && blockSize >= 2 &&
+        weightsValid
       ) {
         return {
           supported: true,
           adapter: 'nemotron_lilicorr',
-          depth: 3,
-          depthSource: 'runtime-default',
+          depth: Math.max(1, Math.min(8, Math.floor(blockSize) - 1)),
+          depthSource: 'lilicorr-bundled',
           runtimeScope: 'text+vl',
           nativeCacheType: 'hybrid_ssm_v1',
           requiresDeterministicSampling: false,
-          defaultMode: 'off',
+          defaultMode: 'auto',
         }
       }
     } catch {
@@ -2237,7 +2255,7 @@ function bundleReadsEnableThinking(modelPath: string, modelType: string): boolea
   if ((modelType === 'ergo' || modelType === 'openpangu_v2') && templateText.includes('thinking')) {
     return true
   }
-  if ((modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash' || modelType === 'hy_v3')
+  if ((modelType === 'lyber_hy4' || modelType === 'lyber_hy4_text' || modelType === 'hy_v4_flash' || modelType === 'hy_v3')
       && templateText.includes('reasoning_effort') && templateText.includes('no_think')) {
     return true
   }
@@ -2390,7 +2408,7 @@ export function detectModelConfigFromDir(modelPath: string): DetectedConfig {
         if (modelType === 'glm4') {
           const tplText = readBundleChatTemplateText(modelPath) ?? ''
           if (tplText.includes('<|channel|>') || tplText.includes('<|start|>assistant<|channel|>')) {
-            familyName = 'glm47'
+            familyName = 'glm_z1'
           }
         }
         if (modelType === 'gemma2' && configDeclaresMedia(parsed)) {

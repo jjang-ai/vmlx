@@ -42,6 +42,7 @@ function ownedLaunchArgs(tree: ts.SourceFile, config: Record<string, unknown>, d
     mode: nativeMtpSessionChoice(config as any),
     nativeMtpSessionChoice,
     compatibleExternalSpeculative: false,
+    dsparkActive: false,
   })
   return buildNativeMtpLaunchArgs(input)
 }

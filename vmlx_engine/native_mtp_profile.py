@@ -107,7 +107,7 @@ class NativeMTPProfileStore:
         key: ProfileKey,
         *,
         configured_depth: int,
-        capability_ceiling: int = 3,
+        capability_ceiling: Optional[int] = None,
         tuning_validated: bool = False,
         unseen_start_depth: Optional[int] = None,
         unseen_start_source: str = "measured_family_cold_start",
@@ -133,7 +133,8 @@ class NativeMTPProfileStore:
 
         now = _time.monotonic() if now is None else float(now)
         configured = max(1, min(native_mtp_max_depth(), int(configured_depth or 1)))
-        ceiling = max(1, min(native_mtp_max_depth(), int(capability_ceiling or 1)))
+        raw_cap = native_mtp_max_depth() if capability_ceiling is None else int(capability_ceiling or 1)
+        ceiling = max(1, min(native_mtp_max_depth(), raw_cap))
         with self._lock:
             profile = self._profiles.get(key)
             if profile is not None and profile.learned_depth is not None:
@@ -231,13 +232,17 @@ class NativeMTPProfileStore:
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            return {
-                "|".join((
+            out: Dict[str, Any] = {}
+            for key, profile in self._profiles.items():
+                parts = [
                     key[0],
                     "restored" if key[1] else "cold",
                     key[2],
                     "tools" if key[3] else "notools",
-                )): {
+                ]
+                if len(key) > 4 and key[4] and key[4] != "pp0":
+                    parts.append(str(key[4]))
+                out["|".join(parts)] = {
                     "learned_depth": profile.learned_depth,
                     "requests_observed": profile.requests_observed,
                     "last_finish_reason": profile.last_finish_reason,
@@ -245,5 +250,4 @@ class NativeMTPProfileStore:
                     "last_values_tok_s": dict(profile.last_values_tok_s),
                     "last_ar_baseline_tps": profile.last_ar_baseline_tps,
                 }
-                for key, profile in self._profiles.items()
-            }
+            return out

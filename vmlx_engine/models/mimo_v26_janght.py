@@ -366,10 +366,12 @@ def build_mimo_v26_janght_model(bundle: str | Path):
     n = install_jangt(model, {"jangt": cfg["jangt"], "quantization": q})
     if n != n_moe:
         raise ValueError(f"MiMo JANGHT: installed {n} routed stacks, the config has {n_moe} MoE layers")
-    # fused routed combine in the sorted prefill (jangt/switch.py, metal/moe_combine.py): MiMo proven, opt-in per model
-    from vmlx_engine.jangt.switch import enable_fused_combine
+    # fused routed combine in the sorted prefill (jangt/switch.py, metal/moe_combine.py)
+    # + v4 fast JANGT decode (pack_rows1 + down4c) for AR & DFlash2 verify
+    from vmlx_engine.jangt.switch import enable_fast_decode_default, enable_fused_combine
 
     enable_fused_combine(model)
+    enable_fast_decode_default(model)
     moe_cls = _moe_class()
     attn_cls = _attention_class()
     for layer in model.model.layers:

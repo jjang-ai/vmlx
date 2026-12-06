@@ -25,10 +25,18 @@ _SRC = r"""
     const uint r = uint(inv[t * K + j]);
     const float wj = w[t * K + j];
     const device InT* row = y_s + size_t(r) * D + c;
-    acc += wj * float4(float(row[0]), float(row[1]), float(row[2]), float(row[3]));
+    if constexpr (sizeof(InT) == 4) {
+      acc = fma(float4(wj), *(const device float4*)row, acc);
+    } else {
+      acc = fma(float4(wj), float4(float(row[0]), float(row[1]), float(row[2]), float(row[3])), acc);
+    }
   }
   device OutT* o = out + size_t(t) * D + c;
-  o[0] = OutT(acc.x); o[1] = OutT(acc.y); o[2] = OutT(acc.z); o[3] = OutT(acc.w);
+  if constexpr (sizeof(OutT) == 4) {
+    *(device float4*)o = acc;
+  } else {
+    o[0] = OutT(acc.x); o[1] = OutT(acc.y); o[2] = OutT(acc.z); o[3] = OutT(acc.w);
+  }
 """
 
 

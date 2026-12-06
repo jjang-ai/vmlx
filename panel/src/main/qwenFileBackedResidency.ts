@@ -14,6 +14,23 @@ const TYPE_BYTES: Record<string, number> = {
 // Hash buffers, PLE projections and other layers remain resident.
 const PLE_TABLE = /(?:^|\.)layers\.1\.ple\.(?:ple_embedding\.)?ngram_embedding\.(shard_|shards\.)(\d+)\.(weight|scales|biases)$/
 
+// Disk-backed Engram embedding table contract owned by hy_v4_flash/loader.py
+// (layers.<z>.engram_layer.multi_head_embedding.embedding.{weight,weight_scale,scales,biases}).
+// Stays read-only mmap'd on NVMe SSD (0 bytes wired GPU RAM).
+const ENGRAM_TABLE = /(?:^|\.)layers\.(\d+)\.engram_layer\.multi_head_embedding\.embedding\.(weight|weight_scale|scales|biases)$/
+
+export interface EngramResidentWeights {
+  source: 'indexed-tensor-headers'
+  residentTensorBytes: number
+  fileBackedEngramBytes: number
+  engramLayerCount: number
+}
+
+export type EngramResidentInspection = EngramResidentWeights | {
+  source: 'unavailable'
+  reason: string
+}
+
 interface TensorHeader {
   dtype: string
   shape: number[]
@@ -174,6 +191,80 @@ export function inspectQwen4ResidentWeights(modelPath: string, options: QwenResi
     const proposalHeadReserveBytes = proposalReserve(tensors, config, options)
     return { source: 'indexed-tensor-headers', residentTensorBytes, fileBackedPleBytes,
       proposalHeadReserveBytes, proposalHeadSource: proposalHeadReserveBytes > 0 ? 'conservative-q4-reserve' : 'disabled' }
+  } catch (error) {
+    return { source: 'unavailable', reason: error instanceof Error ? error.message : 'metadata inspection failed' }
+  }
+}
+
+/** Bounded index/header inspection for disk-backed Engram bundles (e.g. Hy4-flash / Hy4). */
+export function inspectEngramResidentWeights(modelPath: string): EngramResidentInspection {
+  try {
+    const root = realpathSync(modelPath)
+    const config = readObject(join(root, 'config.json'), MAX_HEADER_BYTES)
+    const tc = (config.text_config && typeof config.text_config === 'object') ? config.text_config : config
+    const rawIds = tc.engram_layer_ids ?? config.engram_layer_ids
+    const declaredIds = Array.isArray(rawIds)
+      ? rawIds.map((x: any) => Number(x)).filter((x: number) => Number.isSafeInteger(x) && x >= 0)
+      : []
+    const indexPath = join(root, 'model.safetensors.index.json')
+    const indexBefore = statSync(indexPath, { bigint: true })
+    const index = readObject(indexPath, MAX_HEADER_BYTES)
+    const map = index.weight_map
+    if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.keys(map).length ||
+        Object.values(map).some(name => typeof name !== 'string' || !name.endsWith('.safetensors'))) {
+      throw new Error('missing or invalid weight index')
+    }
+    const names = [...new Set(Object.values(map) as string[])]
+    if (names.length > MAX_SHARDS) throw new Error('shard count limit')
+    const tensors = new Map<string, TensorHeader>()
+    const tensorFiles = new Map<string, string>()
+    const budget = { bytes: indexBefore.size <= BigInt(MAX_METADATA_BYTES) ? Number(indexBefore.size) : MAX_METADATA_BYTES }
+    for (const name of names) {
+      for (const [key, info] of Object.entries(readHeader(containedFile(root, name), budget))) {
+        if (tensors.has(key)) throw new Error('duplicate indexed tensor')
+        tensors.set(key, info)
+        tensorFiles.set(key, name)
+      }
+    }
+    for (const [key, name] of Object.entries(map)) {
+      if (tensorFiles.get(key) !== name) throw new Error('weight index/header mismatch')
+    }
+    let residentTensorBytes = 0
+    let fileBackedEngramBytes = 0
+    const matchedLayers = new Set<number>()
+    for (const [key, info] of tensors) {
+      const bytes = info.data_offsets[1] - info.data_offsets[0]
+      const match = key.match(ENGRAM_TABLE)
+      if (match) {
+        fileBackedEngramBytes = checkedAdd(fileBackedEngramBytes, bytes)
+        if (match[2] === 'weight') {
+          matchedLayers.add(Number(match[1]))
+        }
+      } else {
+        residentTensorBytes = checkedAdd(residentTensorBytes, bytes)
+      }
+    }
+    if (fileBackedEngramBytes <= 0 || matchedLayers.size === 0) {
+      throw new Error('no file-backed Engram tables found in headers')
+    }
+    if (declaredIds.length > 0) {
+      // Hy4 configs declare 1-based layer IDs (e.g. [2, 12, 22, 32] -> layers 1, 11, 21, 31),
+      // while some future bundles may use 0-based IDs. Require every declared ID to match.
+      const allMatched = declaredIds.every(lid => matchedLayers.has(lid - 1) || matchedLayers.has(lid))
+      if (!allMatched) {
+        throw new Error('incomplete file-backed Engram table set')
+      }
+    }
+    const indexAfter = statSync(indexPath, { bigint: true })
+    if (indexBefore.size !== indexAfter.size || indexBefore.mtimeNs !== indexAfter.mtimeNs || indexBefore.ctimeNs !== indexAfter.ctimeNs) {
+      throw new Error('index changed during inspection')
+    }
+    return {
+      source: 'indexed-tensor-headers',
+      residentTensorBytes,
+      fileBackedEngramBytes,
+      engramLayerCount: matchedLayers.size,
+    }
   } catch (error) {
     return { source: 'unavailable', reason: error instanceof Error ? error.message : 'metadata inspection failed' }
   }

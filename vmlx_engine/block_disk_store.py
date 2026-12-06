@@ -573,7 +573,9 @@ _BLOCK_META_KEY = "__vmlx_block_meta__"
 # minimax_m3 = the MiniMax-M3 / Qwen3.8 Flash-Next QSA sparse layer: keys, values and idx_keys are all 4-D with the
 # token axis at dim 2 and reconstruct concatenates them exactly so (a member without idx_keys keeps them per member,
 # which makes the span read fall back per block).
-_GROUP_ELIGIBLE_TAGS = frozenset({"kv", "cache_list", "rotating_kv_pending", "skip", "minimax_m3"})
+_GROUP_ELIGIBLE_TAGS = frozenset(
+    {"kv", "cache_list", "rotating_kv_pending", "skip", "minimax_m3", "fp8_kv", "quantized_kv"}
+)
 _GROUP_EXCLUDED_KEY_PARTS = ("_scales", "_zeros", "_data", "turboquant", "tq_", "dsv4", "zaya",
                              "cumulative", "_offset", "_max_size", "_keep", "no_state")
 

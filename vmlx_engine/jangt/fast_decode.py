@@ -799,20 +799,21 @@ def gen_dn4(kin: int, N: int, K, L: int, n_out: int, W: int, hdt: str, O: int = 
 
 
 @functools.lru_cache(maxsize=None)
-def _combine4(N: int, kslots: int):
+def _combine4(N: int, kslots: int, odt: str = "float"):
     src = f"""
     uint n = thread_position_in_grid.x, t = thread_position_in_grid.y;
     if (n >= {N}u) return;
     float acc = 0.0f;
     for (uint sl = 0; sl < {kslots}u; sl++) {{ uint ts = t * {kslots}u + sl; acc = fma(float(rw[ts]), ysl[(size_t)ts * {N}u + n], acc); }}
-    out[(size_t)t * {N}u + n] = acc;
+    out[(size_t)t * {N}u + n] = {odt}(acc);
     """
-    return mx.fast.metal_kernel(name=f"jtf4_comb_n{N}_s{kslots}", input_names=["ysl", "rw"], output_names=["out"],
+    return mx.fast.metal_kernel(name=f"jtf4_comb_n{N}_s{kslots}_{odt}", input_names=["ysl", "rw"], output_names=["out"],
                                 source=src)
 
 
-def down4(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar", combine=True):
-    """(T, D) f32 router-weighted down projection (per-slot kernel + slot-ordered combine)."""
+def down4(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar", combine=True,
+          out_dtype=mx.float32):
+    """(T, D) out_dtype router-weighted down projection (per-slot kernel + slot-ordered combine)."""
     xq, xinv, st = packed
     T, k = idx.shape
     kin = h.shape[1]
@@ -828,8 +829,13 @@ def down4(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, KSPLIT: int = 1, wloa
     if not combine:
         return ysl
     tg = min(256, N)
-    return _combine4(N, k)(inputs=[ysl, rw.reshape(-1).astype(mx.float32)], grid=(((N + tg - 1) // tg) * tg, T, 1),
-                           threadgroup=(tg, 1, 1), output_shapes=[(T, N)], output_dtypes=[mx.float32])[0]
+    return _combine4(N, k, _ODT[out_dtype])(
+        inputs=[ysl, rw.reshape(-1).astype(mx.float32)],
+        grid=(((N + tg - 1) // tg) * tg, T, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(T, N)],
+        output_dtypes=[out_dtype],
+    )[0]
 
 
 # ------------------------------------------------------------------------------------------------ one-launch pack
@@ -914,7 +920,7 @@ def pack_rows1(x, s, sidx=None, guard: bool = True):
 # ------------------------------------------------------------------------------------------------ down, slot-combined in-kernel
 @functools.lru_cache(maxsize=None)
 def gen_dn4c(kin: int, N: int, K, L: int, n_out: int, W: int, hdt: str, O: int = 4, NOG: int = 2, KS: int = 4,
-             wload: str = "scalar"):
+             wload: str = "scalar", odt: str = "float"):
     """Down projection + router-weighted combine in ONE launch: threadgroup = NOG output-row simdgroups x KS slot
     simdgroups for ONE row t; each simdgroup decodes its slot's expert for O output rows; the slot results meet in
     threadgroup memory and are combined in slot order (acc = 0, fma(w, y, acc))."""
@@ -951,27 +957,27 @@ def gen_dn4c(kin: int, N: int, K, L: int, n_out: int, W: int, hdt: str, O: int =
     if (sl == 0u && lane < {O}u) {{
       float acc = 0.0f;
       for (uint q = 0; q < {KS}u; q++) acc = fma(float(rw[t * {KS}u + q]), ysl[(q * {NOG}u + og) * {O}u + lane], acc);
-      out[(size_t)t * {N}u + row0 + lane] = acc;
+      out[(size_t)t * {N}u + row0 + lane] = {odt}(acc);
     }}
     """
     ins = ["xq", "xinv", "st", "h", "idx", "rw", "wd", "sd"] + (["ocol", "wout"] if n_out else [])
-    name = f"jtf4c_dn_k{kin}_n{N}_K{MK._kname(K)}_o{n_out}_w{W}_{hdt}_O{O}_G{NOG}_s{KS}_{wload}"
+    name = f"jtf4c_dn_k{kin}_n{N}_K{MK._kname(K)}_o{n_out}_w{W}_{hdt}_{odt}_O{O}_G{NOG}_s{KS}_{wload}"
     return mx.fast.metal_kernel(name=name, input_names=ins, output_names=["out"], source=src)
 
 
-def down4c(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, wload: str = "scalar"):
+def down4c(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, wload: str = "scalar", out_dtype=mx.float32):
     xq, xinv, st = packed
     T, k = idx.shape
     kin = h.shape[1]
     N = U["down"]["scale"].shape[1]
     n_out = U["down"]["n_out"]
     W = int(U["down"]["packed"].shape[-1])
-    kern = gen_dn4c(kin, N, U["K_dn"], U["L"], n_out, W, MK._dt(h), O, NOG, k, wload)
+    kern = gen_dn4c(kin, N, U["K_dn"], U["L"], n_out, W, MK._dt(h), O, NOG, k, wload, _ODT[out_dtype])
     ins = [xq, xinv, st, h, idx.reshape(-1).astype(mx.uint32), rw.reshape(-1).astype(mx.float32), U["down"]["packed"],
            U["down"]["scale"]] + ([U["down"]["ocol"], U["down"]["wout"]] if n_out else [])
     tpg = 32 * NOG * k
     return kern(inputs=ins, grid=(tpg, T, N // (NOG * O)), threadgroup=(tpg, 1, 1), output_shapes=[(T, N)],
-                output_dtypes=[mx.float32])[0]
+                output_dtypes=[out_dtype])[0]
 
 
 # ------------------------------------------------------------------------------------------------ grouped (k rows)
@@ -1121,7 +1127,7 @@ def gate_up4g(packed, x, idx, U, out_dtype=mx.float32, limit: float = 0.0, act: 
                 threadgroup=(32 * NOG, 1, 1), output_shapes=[(T * k, N)], output_dtypes=[out_dtype])[0]
 
 
-def down4g(packed, h, idx, rw, U, O: int = 2, NOG: int = 4, RP: int = 4, wload: str = "scalar"):
+def down4g(packed, h, idx, rw, U, O: int = 2, NOG: int = 4, RP: int = 4, wload: str = "scalar", out_dtype=mx.float32):
     xq, xinv, st = packed
     T, k = idx.shape
     kin = h.shape[1]
@@ -1135,8 +1141,13 @@ def down4g(packed, h, idx, rw, U, O: int = 2, NOG: int = 4, RP: int = 4, wload: 
     ysl = kern(inputs=ins, template=[("NS", T * k)], grid=(32 * NOG, T * k, N // (NOG * O)),
                threadgroup=(32 * NOG, 1, 1), output_shapes=[(T * k, N)], output_dtypes=[mx.float32])[0]
     tg = min(256, N)
-    return _combine4(N, k)(inputs=[ysl, rw.reshape(-1).astype(mx.float32)], grid=(((N + tg - 1) // tg) * tg, T, 1),
-                           threadgroup=(tg, 1, 1), output_shapes=[(T, N)], output_dtypes=[mx.float32])[0]
+    return _combine4(N, k, _ODT[out_dtype])(
+        inputs=[ysl, rw.reshape(-1).astype(mx.float32)],
+        grid=(((N + tg - 1) // tg) * tg, T, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(T, N)],
+        output_dtypes=[out_dtype],
+    )[0]
 
 
 # =================================================================================================== production path
@@ -1161,6 +1172,16 @@ def supported_gate_up(U, D: int, I: int) -> bool:
     )
 
 
+def supported_down(U, D: int, I: int) -> bool:
+    """Down JANGT with input width in 128-value Hadamard blocks."""
+    return (
+        U.get("down") is not None
+        and I % 128 == 0
+        and (I + 511) // 512 <= 64
+        and D % (DN_CFG["NOG"] * DN_CFG["O"]) == 0
+    )
+
+
 def supported(U, D: int, I: int) -> bool:
     """Both groups JANGT with input widths in 128-value Hadamard blocks (unlocks M3.1, Allosaurus I=640, Flash-Next I=640, Ling I=768, Inkling D=2304/I=1152)."""
     return (
@@ -1176,7 +1197,7 @@ def supported(U, D: int, I: int) -> bool:
 
 
 def _grouped_verify_enabled() -> bool:
-    # Opt-in only (Wave 4 Section 8.4): on 2-3 bit trellis/codebook experts, the 2-launch
+    # Opt-in only: on 2-3 bit trellis/codebook experts, the 2-launch
     # inline-H128 fast_decode path beats 5-launch grouped verify by 1.7-4.9 ms at S=8..16.
     return os.environ.get("VMLX_JANGT_FAST_GROUPED", "0").strip().lower() in {
         "1", "true", "yes", "on"
@@ -1192,21 +1213,27 @@ def routed_gate_up(x2, idx2, U, limit, act, alpha):
                     alpha=alpha, **GU_CFG)
 
 
-def routed_down(h, idx2, w2, U):
-    """(T, D) f32 router-weighted down projection of every row."""
+def routed_down(h, idx2, w2, U, out_dtype=mx.float32):
+    """(T, D) out_dtype router-weighted down projection of every row."""
     packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
     T, k = int(idx2.shape[0]), int(idx2.shape[1])
     if _grouped_verify_enabled() and T >= 2 and U["down"]["scale"].shape[1] % 8 == 0:
-        return down4g(packed, h, idx2, w2, U)
+        return down4g(packed, h, idx2, w2, U, out_dtype=out_dtype)
     # In-kernel slot combine (down4c) saves 1 launch + (T*k, D) fp32 DRAM round-trip.
     # Safe whenever threadgroup size 32 * NOG * k <= 1024 (k <= 16 for NOG=2).
     if T <= 16 and (32 * DN_CFG["NOG"] * k) <= 1024:
-        return down4c(packed, h, idx2, w2, U, **DN_CFG)
-    return down4(packed, h, idx2, w2, U, KSPLIT=1, **DN_CFG)
+        return down4c(packed, h, idx2, w2, U, out_dtype=out_dtype, **DN_CFG)
+    return down4(packed, h, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype, **DN_CFG)
 
 
-def routed_fast(x2, idx2, w2, U, limit, act, alpha):
-    """The routed block of JTMixedSwitchGLU.routed for decode / verify rows: (T, D) f32."""
+def routed_fast(x2, idx2, w2, U, limit, act, alpha, out_dtype=mx.float32):
+    """The routed block of JTMixedSwitchGLU.routed for decode / verify rows: (T, D) out_dtype."""
     STATS["calls"] += 1
     STATS["rows"] += int(x2.shape[0])
-    return routed_down(routed_gate_up(x2, idx2, U, limit, act, alpha), idx2, w2, U)
+    return routed_down(
+        routed_gate_up(x2, idx2, U, limit, act, alpha),
+        idx2,
+        w2,
+        U,
+        out_dtype=out_dtype,
+    )

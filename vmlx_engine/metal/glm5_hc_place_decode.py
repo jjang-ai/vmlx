@@ -53,11 +53,12 @@ def _kernel(streams: int, hidden: int, rows: int):
         output[index] = T(placed + float(T(mixed)));
 """
     return mx.fast.metal_kernel(
-        name=f"vmlx_glm5_hc_place_h{streams}_d{hidden}",
+        name=f"vmlx_glm5_hc_place_h{streams}_d{hidden}_r{rows}",
         input_names=["post", "comb", "block_out", "residual"],
         output_names=["output"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=source,
+        ensure_row_contiguous=True,
     )
 
 
@@ -75,7 +76,7 @@ def glm5_hc_place_decode(
     if not enabled or residual.ndim != 4:
         return None
     batch, rows, streams, hidden = (int(value) for value in residual.shape)
-    if batch != 1 or not 1 <= rows <= 4 or streams != 4 or hidden <= 0:
+    if batch != 1 or not 1 <= rows <= 16 or streams != 4 or hidden <= 0:
         return None
     if rows > 1:
         if verify_enabled is None:

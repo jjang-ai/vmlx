@@ -238,6 +238,29 @@ def make_sampler(
             top_k=top_k,
         )
 
+    # General two-stage GPU sampler for top_p / min_p / large top_k
+    # (replaces 9-dispatch full-vocab argsort+cumsum+put_along chain on GPU).
+    if temp > 0.0 and (
+        (0.0 < float(top_p or 0.0) < 1.0)
+        or (0.0 < float(min_p or 0.0) < 1.0)
+        or (int(top_k or 0) > 0)
+    ):
+        return _stamp_sampling_contract(
+            _SamplerWrapper(
+                _make_general_fast_sampler(
+                    temp=float(temp),
+                    top_p=float(top_p if top_p is not None else 1.0),
+                    min_p=float(min_p or 0.0),
+                    top_k=int(top_k or 0),
+                ),
+                accepts_logits=True,
+            ),
+            temp=temp,
+            top_p=top_p,
+            min_p=min_p,
+            top_k=top_k,
+        )
+
     return _stamp_sampling_contract(
         _mlx_make_sampler(temp=temp, top_p=top_p, min_p=min_p, top_k=top_k),
         temp=temp,
@@ -516,5 +539,37 @@ def _make_fast_temp_sampler(*, temp: float) -> Callable[[mx.array], mx.array]:
         if supports_fast_gpu_temp_sampler(vocab_size, logits.dtype):
             return fast_gpu_sample_temp(logits, temp=temp)
         return mx.random.categorical(logits * (1.0 / temp))
+
+    return _sample
+
+
+def _make_general_fast_sampler(
+    *, temp: float, top_p: float = 1.0, min_p: float = 0.0, top_k: int = 0
+) -> Callable[[mx.array], mx.array]:
+    """Two-stage GPU sampler for general top_p / min_p / top_k with MLX fallback."""
+    from .metal.fast_gpu_sampler import (
+        fast_gpu_sample_general,
+        supports_fast_gpu_general_sampler,
+    )
+
+    _fallback = None
+
+    def _sample(logits: mx.array) -> mx.array:
+        nonlocal _fallback
+        vocab_size = int(logits.shape[-1])
+        if supports_fast_gpu_general_sampler(vocab_size, logits.dtype):
+            return fast_gpu_sample_general(
+                logits,
+                temp=temp,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+            )
+        if _fallback is None:
+            _fallback = _mlx_make_sampler(
+                temp=temp, top_p=top_p, min_p=min_p, top_k=top_k
+            )
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        return _fallback(logprobs)
 
     return _sample

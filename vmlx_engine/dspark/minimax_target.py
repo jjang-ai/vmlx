@@ -435,9 +435,16 @@ class MiniMaxM3DSparkTarget:
         switch = block.switch_mlp
         pairs = int(inds.size)
         if getattr(switch, "is_jangt", False):
+            import os
             from ..jangt.switch import SORT_THRESHOLD, nax_prefill
 
-            return pairs < SORT_THRESHOLD or not nax_prefill()
+            steel_ok = (
+                not nax_prefill()
+                and os.environ.get("JANGT_STEEL_PREFILL", "1") != "0"
+                and getattr(switch, "D", 0) % 32 == 0
+                and getattr(switch, "I", 0) % 32 == 0
+            )
+            return pairs < SORT_THRESHOLD or (not nax_prefill() and not steel_ok)
         from mlx_lm.models.switch_layers import SwitchGLU
 
         cls = type(switch)

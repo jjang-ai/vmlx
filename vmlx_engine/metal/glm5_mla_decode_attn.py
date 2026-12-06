@@ -23,8 +23,23 @@ SPLIT = 128
 _OBSERVED = 0
 
 
-def _split() -> int:
-    return int(os.environ.get("VMLX_GLM5_MLA_SPLIT", str(SPLIT)))
+def _split(n_rows: int = 0, n_heads: int = 64, n_q: int = 1) -> int:
+    raw = os.environ.get("VMLX_GLM5_MLA_SPLIT")
+    if raw is not None and raw.strip():
+        return max(16, int(raw))
+    if n_rows <= 0:
+        return SPLIT
+    from vmlx_engine.chip_caps import get_chip_caps
+
+    caps = get_chip_caps()
+    head_groups = max(1, ((n_heads + 7) // 8) * max(1, n_q))
+    want_splits = caps.scale_splits(head_groups, min_splits=1, max_splits=64, sg_per_tg=8)
+    # Round split row count to power-of-2 bucket in {32, 64, 128, 256} for tiny PSO cache.
+    ideal_rows = max(32, (n_rows + want_splits - 1) // max(1, want_splits))
+    for bucket in (32, 64, 128, 256):
+        if ideal_rows <= bucket:
+            return bucket
+    return 256
 
 
 def mla_decode_attn_requested() -> bool:
@@ -37,12 +52,17 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     k_per = k_rank // 32
     v_per = v_rank // 32
     same_kv = (k_rank == v_rank) and (not multi_q)
-    row = "(uint)indices[r]" if indexed else "r"
-    if indexed:
+    if indexed and multi_q:
+        row = "(uint)indices[(size_t)q_row * n_rows + r]"
+        ok = "(valid[(size_t)q_row * n_rows + r] && (int)indices[(size_t)q_row * n_rows + r] <= (past_len + (int)q_row))"
+    elif indexed:
+        row = "(uint)indices[r]"
         ok = "(valid[r] && (int)indices[r] <= q_pos[0])"
     elif multi_q:
+        row = "r"
         ok = "((int)r <= (past_len + (int)q_row))"
     else:
+        row = "r"
         ok = "true"
     v_load = (
         f"for (uint j = 0; j < {v_per}u; ++j) acc[j] = acc[j] * c + p * kv[j];"
@@ -86,9 +106,12 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     for (uint j = 0; j < {v_per}u; ++j) pacc[o * {v_rank}u + lane * {v_per}u + j] = acc[j];
     if (lane == 0u) {{ pm[o] = m; pl[o] = l; }}
 """
-    in_names = ["q", "latent"] + ([] if k_rank == v_rank else ["v_latent"]) + ["sc", "meta"] + (["indices", "valid", "q_pos"] if indexed else [])
+    in_names = ["q", "latent"] + ([] if k_rank == v_rank else ["v_latent"]) + ["sc", "meta"] + (
+        (["indices", "valid"] if multi_q else ["indices", "valid", "q_pos"]) if indexed else []
+    )
+    tag = "idx_mq" if (indexed and multi_q) else ("idx" if indexed else ("mq" if multi_q else "dense"))
     return mx.fast.metal_kernel(
-        name=f"vmlx_glm5_mla_decode_partial_kr{k_rank}_vr{v_rank}_s{split_rows}_{'idx' if indexed else ('mq' if multi_q else 'dense')}",
+        name=f"vmlx_glm5_mla_decode_partial_kr{k_rank}_vr{v_rank}_s{split_rows}_{tag}",
         input_names=in_names,
         output_names=["pm", "pl", "pacc"], header="#include <metal_stdlib>\nusing namespace metal;\n", source=src)
 
@@ -136,13 +159,13 @@ def glm5_mla_decode_attn(
     if q_eff.ndim != 4 or q_eff.shape[0] != 1 or latent.ndim != 4 or latent.shape[:2] != (1, 1):
         return None
     H, T_q, K_R = int(q_eff.shape[1]), int(q_eff.shape[2]), int(q_eff.shape[3])
-    if not (1 <= T_q <= 16):
-        return None
-    if T_q > 1 and past_len is None:
+    if not (1 <= T_q <= 32):
         return None
     indexed = indices is not None
-    if indexed and T_q != 1:
+    if T_q > 1 and past_len is None and q_pos is None:
         return None
+    if T_q > 1 and past_len is None:
+        past_len = int(q_pos)
     v_src = latent if v_latent is None else v_latent
     if v_src.ndim != 4 or v_src.shape[:2] != (1, 1) or v_src.shape[2] != latent.shape[2]:
         return None
@@ -164,7 +187,7 @@ def glm5_mla_decode_attn(
     multi_q = T_q > 1
     if multi_q and past_len is None:
         past_len = n - T_q
-    sr = _split()
+    sr = _split(n, H, T_q)
     splits = (n + sr - 1) // sr
     meta = mx.array([H, n, splits, int(past_len or 0), T_q], dtype=mx.int32)
     q_in = q_eff.transpose(0, 2, 1, 3).reshape(T_q * H, K_R) if multi_q else q_eff.reshape(H, K_R)
@@ -173,9 +196,14 @@ def glm5_mla_decode_attn(
         inputs.append(v_src.reshape(-1, V_R))
     inputs += [mx.array([scale], mx.float32), meta]
     if indexed:
-        if valid is None or q_pos is None or indices.size != n:
-            return None
-        inputs += [indices.reshape(n).astype(mx.int32), valid.reshape(n).astype(mx.bool_), mx.array([int(q_pos)], mx.int32)]
+        if multi_q:
+            if valid is None or indices.size != T_q * n or valid.size != T_q * n:
+                return None
+            inputs += [indices.reshape(T_q * n).astype(mx.int32), valid.reshape(T_q * n).astype(mx.bool_)]
+        else:
+            if valid is None or q_pos is None or indices.size != n:
+                return None
+            inputs += [indices.reshape(n).astype(mx.int32), valid.reshape(n).astype(mx.bool_), mx.array([int(q_pos)], mx.int32)]
     p_shapes = [(T_q, splits, H), (T_q, splits, H), (T_q, splits, H, V_R)] if multi_q else [(splits, H), (splits, H), (splits, H, V_R)]
     pm, pl, pacc = _partial(K_R, V_R, indexed, sr, multi_q)(
         inputs=inputs, template=[("T", q_eff.dtype)], grid=(splits * 256, (H + 7) // 8, T_q), threadgroup=(256, 1, 1),

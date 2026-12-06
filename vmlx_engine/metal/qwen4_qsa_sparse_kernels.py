@@ -404,10 +404,116 @@ def sparse_scores(q: mx.array, k: mx.array, ids: mx.array, q_offset: int,
     )[0]
 
 
+_ONLINE_METAL3 = r"""
+  // Pure Metal 3 sparse online attention fallback for M1-M4 (no NAX MPP required):
+  // 1 simdgroup (32 lanes) per (query_head, row); each lane holds 8 dims of D=256 in registers.
+  // Visits ONLY the <= 512 selected 4-token blocks + <= 3 causal tail tokens (<= 2051 keys total
+  // instead of 16K-128K dense keys!).
+  const uint lane = thread_index_in_simdgroup;
+  const uint qh = threadgroup_position_in_grid.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint rows = (uint)q_shape[2];
+  if (qh >= 24u || row >= rows) return;
+
+  const uint kv = qh / 12u;
+  const uint context = (uint)k_shape[2];
+  const uint pos = (uint)q_offset + row;
+  const uint n_complete = (pos + 1u) / 4u;
+  const uint n_sel = metal::min(512u, n_complete);
+  const uint tail_start = n_complete * 4u;
+  const float sc = scale;
+
+  // Strided access matching MLX's K/V logical slice views
+  const size_t q_off = (size_t)qh * q_strides[1] + (size_t)row * q_strides[2] + lane * 8u;
+  const size_t k_head = (size_t)kv * k_strides[1];
+  const size_t v_head = (size_t)kv * v_strides[1];
+  const size_t k_s2 = (size_t)k_strides[2];
+  const size_t v_s2 = (size_t)v_strides[2];
+  const device uint* row_ids = ids + (size_t)row * 512u;
+
+  float q_reg[8];
+  float o_acc[8];
+  #pragma unroll
+  for (uint e = 0u; e < 8u; ++e) {
+    q_reg[e] = float(q[q_off + e]);
+    o_acc[e] = 0.0f;
+  }
+  float m_val = -INFINITY;
+  float l_val = 0.0f;
+
+  // 1. Selected 4-token blocks
+  for (uint bi = 0u; bi < n_sel; ++bi) {
+    const uint t0 = row_ids[bi] * 4u;
+    for (uint dt = 0u; dt < 4u; ++dt) {
+      const uint t = t0 + dt;
+      if (t > pos || t >= context) continue;
+      const device T* kp = k + k_head + (size_t)t * k_s2 + lane * 8u;
+      const device T* vp = v + v_head + (size_t)t * v_s2 + lane * 8u;
+      float dot = 0.0f;
+      #pragma unroll
+      for (uint e = 0u; e < 8u; ++e) dot = fma(q_reg[e], float(kp[e]), dot);
+      dot = simd_sum(dot) * sc;
+      float m_new = metal::max(m_val, dot);
+      float alpha = (m_val == -INFINITY) ? 0.0f : metal::precise::exp(m_val - m_new);
+      float pv = metal::precise::exp(dot - m_new);
+      l_val = l_val * alpha + pv;
+      m_val = m_new;
+      #pragma unroll
+      for (uint e = 0u; e < 8u; ++e) o_acc[e] = fma(pv, float(vp[e]), o_acc[e] * alpha);
+    }
+  }
+
+  // 2. Causal incomplete tail [tail_start .. pos]
+  for (uint t = tail_start; t <= pos && t < context; ++t) {
+    const device T* kp = k + k_head + (size_t)t * k_s2 + lane * 8u;
+    const device T* vp = v + v_head + (size_t)t * v_s2 + lane * 8u;
+    float dot = 0.0f;
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) dot = fma(q_reg[e], float(kp[e]), dot);
+    dot = simd_sum(dot) * sc;
+    float m_new = metal::max(m_val, dot);
+    float alpha = (m_val == -INFINITY) ? 0.0f : metal::precise::exp(m_val - m_new);
+    float pv = metal::precise::exp(dot - m_new);
+    l_val = l_val * alpha + pv;
+    m_val = m_new;
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) o_acc[e] = fma(pv, float(vp[e]), o_acc[e] * alpha);
+  }
+
+  const float inv = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+  device T* dst = out + ((size_t)qh * rows + row) * 256u + lane * 8u;
+  #pragma unroll
+  for (uint e = 0u; e < 8u; ++e) {
+    dst[e] = static_cast<T>(o_acc[e] * inv);
+  }
+"""
+
+
+@cache
+def _online_metal3_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_qsa_sparse_online_m3",
+        input_names=["q", "k", "v", "ids", "scale", "q_offset"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_ONLINE_METAL3,
+        ensure_row_contiguous=False,
+    )
+
+
 def sparse_online_attention(q: mx.array, k: mx.array, v: mx.array, ids: mx.array,
                             q_offset: int, scale: float) -> mx.array:
-    """Fused sparse attention ``[1, 24, S, 256]`` with an online softmax."""
+    """Fused sparse attention ``[1, 24, S, 256]`` with an online softmax (NAX on M5, Metal 3 on M1-M4)."""
     rows = int(q.shape[2])
+    if not matrix_units_available():
+        return _online_metal3_kernel()(
+            inputs=[q, k, v, ids, float(scale), int(q_offset)],
+            template=[("T", q.dtype)],
+            grid=(32 * QUERY_HEADS, rows, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(1, QUERY_HEADS, rows, HEAD_DIM)],
+            output_dtypes=[q.dtype],
+        )[0]
     return _online_kernel()(
         inputs=[q, k, v, ids, float(scale), int(q_offset)],
         template=[("T", q.dtype), ("NSG", ONLINE_SIMDGROUPS)],

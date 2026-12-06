@@ -303,7 +303,13 @@ class JTMixedSwitchGLU(nn.Module):
         if self.dn_fmt == "native":
             return self._native_down_weighted(h, idx2, w2, out_dtype)
         if self.dn_fmt == "jangt":
+            from vmlx_engine.jangt import fast_decode as FD
+
             U = self._unit()
+            if FD.enabled(self) and FD.supported_down(U, self.D, self.I):
+                out_dt = out_dtype if out_dtype in FD._ODT else mx.float32
+                y = FD.routed_down(h, idx2, w2, U, out_dtype=out_dt)
+                return y if y.dtype == out_dtype else y.astype(out_dtype)
             return MK.gather_down_weighted_v3(MK.rotate_rows(h, U["sv_dn"], idx2.reshape(-1)), h, idx2, w2, U,
                                               slot_fastest=idx2.shape[0] > 1).astype(out_dtype)
         from vmlx_engine.jangh import kernels as K
@@ -327,18 +333,21 @@ class JTMixedSwitchGLU(nn.Module):
         if (
             use_nax
             and 0 < P["n_out"] <= 16
-            and xs_rot.shape[0] <= 32768
+            and xs_rot.shape[0] <= 131072
             and FUSED_DN_PREFILL
             and os.environ.get("JANGT_FUSED_DN_PREFILL", "1") != "0"
         ):
             from vmlx_engine.jangt.prefill import gather_down_sorted_jt
-            return gather_down_sorted_jt(xs_rot.astype(mx.bfloat16), xs_raw, P, idx_s, plan=plan).astype(mx.float32)
+            xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
+            return gather_down_sorted_jt(xr_bf, xs_raw, P, idx_s, plan=plan).astype(mx.float32)
         if use_nax:
             from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt
-            y = gather_qmm_sorted_jt(xs_rot.astype(mx.bfloat16), P, idx_s, plan=plan).astype(mx.float32)
+            xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
+            y = gather_qmm_sorted_jt(xr_bf, P, idx_s, plan=plan).astype(mx.float32)
         else:
             from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel
-            y = gather_qmm_sorted_jt_steel(xs_rot.astype(mx.bfloat16), P, idx_s).astype(mx.float32)
+            xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
+            y = gather_qmm_sorted_jt_steel(xr_bf, P, idx_s).astype(mx.float32)
         if P["n_out"]:
             # fp32 widening per call (exact; transient, (E, n_out, N) per layer) instead of a resident fp32 transposed
             # copy of every layer's wout: those copies kept Naive 0.66 GiB above its weights.
@@ -367,19 +376,19 @@ class JTMixedSwitchGLU(nn.Module):
             u = self.up_proj(xs, idx_s, sorted_indices=True)[:, 0, :].astype(mx.float32)
             h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
         elif self.gu_fmt == "jangt":
-            U = self._unit(); xr = MK.rotate_rows(x2, U["su_gu"])
+            U = self._unit(); xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)
             ro = (use_nax and plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
             if use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
                 # one NAX pass: both weight tiles + outlier columns in the epilogue (jangt/prefill.py)
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt
                 xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
-                h_s = gather_gate_up_sorted_jt(xr.astype(mx.bfloat16)[tok], xo, U["gate"], U["up"], idx_s, limit=self.limit,
+                h_s = gather_gate_up_sorted_jt(xr[tok], xo, U["gate"], U["up"], idx_s, limit=self.limit,
                                                plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
                 h_rot = ro
             elif use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt      # no outliers: plain fused SwiGLU pass
-                h_s = gather_qmm_sorted_jt(xr.astype(mx.bfloat16)[tok], U["gate"], idx_s, U["up"], limit=self.limit,
+                h_s = gather_qmm_sorted_jt(xr[tok], U["gate"], idx_s, U["up"], limit=self.limit,
                                            plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha)
                 h_rot = ro
             else:
@@ -414,7 +423,7 @@ class JTMixedSwitchGLU(nn.Module):
             y_s = self.down_proj(h_s.astype(x2.dtype)[:, None, :], idx_s, sorted_indices=True)[:, 0, :]
         elif self.dn_fmt == "jangt":
             U = self._unit()
-            y_s = self._jt_mm(MK.rotate_rows(h_s, U["sv_dn"], idx_s), h_s, idx_s, U["down"], plan)
+            y_s = self._jt_mm(MK.rotate_rows(h_s, U["sv_dn"], idx_s, out_dtype=mx.bfloat16), h_s, idx_s, U["down"], plan)
         else:
             from vmlx_engine.jangh import kernels as K
             d = self.down_proj
@@ -423,10 +432,10 @@ class JTMixedSwitchGLU(nn.Module):
                 y_s = K.gather_qmm_expert_sorted(hr, d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan)
             else:
                 y_s = K.gather_qmm_sorted(hr, d.tq2_packed, d.tq2_scales, d._cb, idx_s, d.bits)
-        if getattr(self, "_fused_combine", False) and os.environ.get("JANGT_FUSED_COMBINE", "1") != "0":
-            # opt-in per model (MiMo-V2.6 JANGHT sets it at build): one kernel gathers each token's k rows through the
-            # inverse permutation, weights and sums them in fp32 (metal/moe_combine.py): 2.9 -> 0.68 ms per 2048-token
-            # MiMo layer, rel 1e-7 vs the batched matmul below. Other JANGT models keep the batched matmul.
+        if getattr(self, "_fused_combine", True) and os.environ.get("JANGT_FUSED_COMBINE", "1") != "0":
+            # One kernel gathers each token's k rows through the inverse permutation, weights and sums them in fp32
+            # (metal/moe_combine.py): eliminates the (T*k, D) unsort gather + fp32 copy across ALL JANGT/JANGH models
+            # (2.1-2.9 -> 0.68 ms/layer at T=2048, rel 1e-7 vs BMM_COMBINE).
             from vmlx_engine.metal.moe_combine import sorted_combine
             y = sorted_combine(y_s, order, w2, mx.float32)
             if y is not None:
@@ -460,8 +469,13 @@ class JTMixedSwitchGLU(nn.Module):
                     # VMLX_JANGT_FAST (default on only for units a MiniMax-M3 load marked; =0 / =1 force it for every
                     # model): the v4 decode kernels (packed rows, folded code statistics) for decode steps AND verify
                     # rows alike -- row-invariant, not bit-identical to v3 (jangt/fast_decode.py)
-                    y = FD.routed_fast(x2, idx2, w2, U, self.limit, self.act, self.alpha)
-                    return y.astype(x.dtype).reshape(*lead, self.D)
+                    # Emit caller dtype (bf16/fp16) directly from down4c/_combine4,
+                    # saving 40-64 .astype kernel launches & DRAM round-trips per step.
+                    out_dt = x.dtype if x.dtype in FD._ODT else mx.float32
+                    y = FD.routed_fast(x2, idx2, w2, U, self.limit, self.act, self.alpha, out_dtype=out_dt)
+                    if y.dtype != x.dtype:
+                        y = y.astype(x.dtype)
+                    return y.reshape(*lead, self.D)
             if x2.shape[0] > 1 and self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
                 from vmlx_engine.jangt import grouped_decode as GD
 

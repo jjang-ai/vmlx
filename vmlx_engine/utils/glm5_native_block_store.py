@@ -6,6 +6,7 @@ This adapter is qualified independently before serving-path adoption.
 """
 import hashlib
 import json
+import os
 import threading
 from collections import OrderedDict
 
@@ -42,8 +43,7 @@ def _block_hash(block, parent):
         else:
             header, raw = item
             h.update(header)
-            for start in range(0, raw.size, 1024 * 1024):
-                h.update(np.array(raw[start:start + 1024 * 1024]))
+            h.update(memoryview(np.asarray(raw)))
     return h.digest()
 
 
@@ -93,6 +93,37 @@ class Glm5NativeBlockStore:
         self._closed = False
         self._invalid_blocks = set()
         self._published_references = OrderedDict()
+        # Verified (digest, parent) -> file stat identity (dev, ino, size, mtime_ns)
+        # Skips redundant GPU->CPU SHA-256 on unchanged local SSD payloads while still
+        # catching any replaced/tampered file (new inode/size/mtime) fail-closed.
+        self._verified_block_stats: OrderedDict[tuple[bytes, bytes | None], tuple[int, int, int, int]] = OrderedDict()
+
+    def _block_stat_identity(self, digest: bytes) -> tuple[int, int, int, int] | None:
+        hash_to_path = getattr(self.blocks, "_hash_to_path", None)
+        if not callable(hash_to_path):
+            return None
+        try:
+            st = os.stat(hash_to_path(digest.hex()))
+            return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+        except OSError:
+            return None
+
+    def _note_verified_block(self, digest: bytes, parent: bytes | None) -> None:
+        stat_id = self._block_stat_identity(digest)
+        if stat_id is None:
+            return
+        k = (digest, parent)
+        self._verified_block_stats[k] = stat_id
+        self._verified_block_stats.move_to_end(k)
+        while len(self._verified_block_stats) > 4096:
+            self._verified_block_stats.popitem(last=False)
+
+    def _is_verified_block_unchanged(self, digest: bytes, parent: bytes | None) -> bool:
+        expected = self._verified_block_stats.get((digest, parent))
+        if expected is None:
+            return False
+        current = self._block_stat_identity(digest)
+        return current is not None and current == expected
 
     def __getattr__(self, name):
         return getattr(self.checkpoints, name)
@@ -149,6 +180,10 @@ class Glm5NativeBlockStore:
         if self.blocks.wait_for_blocks(hashes, timeout=30.0) != set(hashes):
             return False
         self._invalid_blocks.difference_update(hashes)
+        prev_h = None
+        for h_digest in hashes:
+            self._note_verified_block(h_digest, prev_h)
+            prev_h = h_digest
         descriptor = {
             "schema": SCHEMA, "offset": boundary.offset,
             "metadata": boundary.metadata, "pooled": boundary.pooled,
@@ -218,9 +253,11 @@ class Glm5NativeBlockStore:
                             return None
                         arrays.append(tuple(entry[1]))
                 fragment = NativeSequenceBlock(start, end, tuple(arrays))
-                if _block_hash(fragment, parent) != digest:
-                    self._invalid_blocks.add(digest)
-                    return None
+                if not self._is_verified_block_unchanged(digest, parent):
+                    if _block_hash(fragment, parent) != digest:
+                        self._invalid_blocks.add(digest)
+                        return None
+                    self._note_verified_block(digest, parent)
                 fragments.append(fragment)
                 parent = digest
             return restore_native_sequence(boundary, fragments), True
@@ -228,7 +265,32 @@ class Glm5NativeBlockStore:
             return None
 
     def has_complete(self, key):
-        return self.fetch(key) is not None
+        """Lightweight existence check: validates manifest & block presence without full GPU load."""
+        record = self.checkpoints.fetch(key)
+        if not record or not record[1]:
+            return False
+        try:
+            packets = record[0]
+            raw = packets[0].cache[0]
+            if raw.dtype != mx.uint8 or raw.ndim != 1 or raw.size > 4 * 1024 * 1024:
+                return False
+            descriptor = json.loads(np.asarray(raw).tobytes())
+            if descriptor.get("schema") != SCHEMA:
+                return False
+            metadata = descriptor["metadata"]
+            pooled = descriptor["pooled"]
+            if len(metadata) != len(pooled):
+                return False
+            expected_packets = 1 + sum(1 for pool in pooled if pool is None)
+            if len(packets) != expected_packets:
+                return False
+            for _start, _end, key_hex in descriptor["blocks"]:
+                digest = bytes.fromhex(key_hex)
+                if len(digest) != 32 or not self.blocks.has_block(digest):
+                    return False
+            return True
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return False
 
     def wait_for_write(self, key, timeout=5.0):
         if not self.checkpoints.wait_for_write(key, timeout):
@@ -255,6 +317,7 @@ class Glm5NativeBlockStore:
             self.blocks.clear()
             self._invalid_blocks.clear()
             self._published_references.clear()
+            self._verified_block_stats.clear()
 
     def stats(self):
         result = self.checkpoints.stats()

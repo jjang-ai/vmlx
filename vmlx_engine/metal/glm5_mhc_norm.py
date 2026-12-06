@@ -325,6 +325,57 @@ def try_glm5_hc_norm(streams, hc, norm):
     return result
 
 
+def try_glm5_hc_norm_verify(streams, hc, norm):
+    """Multi-row verify/decode mHC + weighted RMS fusion (2 <= rows <= 16, or rows == 1 outside AR scope).
+
+    Keeps `eligible()` and `try_glm5_hc_norm()` strictly untouched for single-row AR contracts.
+    """
+    if (os.environ.get("VMLX_GLM5_MHC_WEIGHTED_RMS", "1") != "1"
+            or not hc._fused_decode or mx.default_device() != mx.gpu
+            or not mx.metal.is_available() or not _compatible_runtime()):
+        return None
+    if streams.ndim != 4:
+        return None
+    B, T, H, D = (int(d) for d in streams.shape)
+    rows = B * T
+    if not (
+        1 <= rows <= 16
+        and H == 4
+        and D == 4096
+        and hc.hc_fn.shape == (24, 16384)
+        and hc.hc_base.shape == (24,)
+        and hc.hc_scale.shape == (3,)
+        and norm.weight.shape == (4096,)
+        and streams.dtype == hc.hc_fn.dtype == norm.weight.dtype == mx.bfloat16
+        and hc.hc_base.dtype == hc.hc_scale.dtype
+        and hc.hc_base.dtype in (mx.float32, mx.bfloat16)
+        and hc.iters == 20
+    ):
+        return None
+    v3 = glm5_mhc_v3_requested()
+    pt = 1024 if v3 else 128
+    flat_streams = streams.reshape(1, rows, H, D) if B > 1 else streams
+    mix = _projection_kernel()(
+        inputs=[flat_streams, hc.hc_fn, _scalar(float(hc.rms_eps))],
+        template=[("FEATURES", 16384), ("MIX_SIZE", 24), ("ROWS", rows),
+                  ("PROJECTION_THREADS", pt), ("PROJECTION_SIMDGROUPS", pt // 32)],
+        grid=(pt * 24 * rows, 1, 1), threadgroup=(pt, 1, 1),
+        output_shapes=[(rows, 24)], output_dtypes=[mx.float32],
+    )[0]
+    post, comb, normalized = _kernel(False, v3)(
+        inputs=[flat_streams, mix, hc.hc_base, hc.hc_scale, _scalar(float(hc.eps)),
+                norm.weight, _scalar(float(norm.eps)), _scalar(4096.0)],
+        template=[("T", mx.bfloat16), ("H", 4), ("D", 4096), ("ROWS", rows),
+                  ("MIX_SIZE", 24), ("ITERS", 20), ("EPILOGUE_THREADS", 1024)],
+        grid=(1024 * rows, 1, 1), threadgroup=(1024, 1, 1),
+        output_shapes=[(B, T, 4), (B, T, 4, 4), (B, T, 4096)],
+        output_dtypes=[mx.float32, mx.float32, mx.bfloat16],
+    )
+    global _CALLS
+    _CALLS += 1
+    return (post, comb, normalized)
+
+
 def glm5_mhc_norm_status():
     # Requested is policy, not installation or completed GPU execution.
     return {"graph_calls": _CALLS,

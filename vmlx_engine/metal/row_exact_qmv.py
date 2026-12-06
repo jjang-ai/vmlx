@@ -39,14 +39,21 @@ _ADMITTED: dict[tuple, str | None] = {}
 STATS = {"calls": 0, "admitted": 0, "rejected": 0}
 
 
-# Families where exactness is NOT the default. Measured 2026-10-04 on the dense
-# Qwen3.8-27B (JANG_4D, served, novel prompts, AR-bracketed): row-exact verify
-# cost Adaptive 15-20 % (prose 31.6 vs 37.4 tok/s stock, code 37.9 vs 47.3);
-# MLX's single-row qmv_fast is bandwidth-bound there, so replaying its per-row
-# arithmetic for 3-4 verify rows costs 1.3-1.6x the stock multi-row kernel. On
-# the MoE Flash-Next family the experts dominate and exactness was ~free
-# (JANGH4 prose +1.4 %, code -3.9 %).
-_DENSE_SPEED_FIRST = frozenset({"qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3_6_text"})
+# Families where speed-first multi-row verification is the default (M=1 exact
+# reduction order adds 1.37x-1.78x verify overhead on dense Qwen3.5/3.8 and
+# Qwen3.8-Flash-Next JANGH4: 16.8->22.9ms at S=1, 25.0->39.0ms at S=4,
+# 26.9->47.7ms at S=5 on M5 Max). Speculative verification remains lossless;
+# set VMLX_ROW_EXACT_VERIFY_QMV=1 whenever byte-exact M=1 AR replay is needed.
+_DENSE_SPEED_FIRST = frozenset({
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_6",
+    "qwen3_6_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+})
 _ACTIVE_FAMILY = {"value": None}
 
 

@@ -67,10 +67,10 @@ _MLX_DTYPES = {
     "I64": mx.int64,
 }
 
-_PARALLEL_READ_MAX_ROWS = 65536
+_PARALLEL_READ_MAX_ROWS = 262144
 _PARALLEL_READ_MAX_WORKERS = 16
-_PREFETCH_MAX_ROWS = 32768
-_PREFETCH_MAX_PACKED_BYTES = 64 * 1024 * 1024
+_PREFETCH_MAX_ROWS = 131072
+_PREFETCH_MAX_PACKED_BYTES = 128 * 1024 * 1024
 _READ_ADVICE_MAX_ROWS = 512
 logger = logging.getLogger(__name__)
 
@@ -95,11 +95,19 @@ def _host_ple_gather_requested() -> bool:
     return value not in {"", "0", "false", "off", "no"}
 
 
-def _read_parallel_shards(pool, shards, local_rows, selections, **read_kwargs):
-    """Read shards in <= 16 batched worker chunks via pread (zero vm_map lock contention,
-    up to 16 concurrent NVMe I/O queues on cold SSD reads)."""
+def _read_parallel_shards(
+    pool,
+    shards,
+    local_rows,
+    selections,
+    *,
+    use_pread: bool = True,
+    max_workers: int = _PARALLEL_READ_MAX_WORKERS,
+    **read_kwargs,
+):
+    """Read shards in batched worker chunks via pread (cold SSD) or mmap (warm RAM)."""
     n_sel = len(selections)
-    n_workers = min(_PARALLEL_READ_MAX_WORKERS, n_sel)
+    n_workers = min(max_workers, n_sel)
     chunk_size = (n_sel + n_workers - 1) // n_workers
 
     def _run_chunk(chunk):
@@ -107,7 +115,7 @@ def _read_parallel_shards(pool, shards, local_rows, selections, **read_kwargs):
         for shard_index, selected in chunk:
             local_out[shard_index] = shards[shard_index].read_rows(
                 local_rows[selected],
-                use_pread=True,
+                use_pread=use_pread,
                 **read_kwargs,
             )
         return local_out
@@ -392,7 +400,7 @@ class SafetensorsRowReader:
         self.random_access_advised = _advise_random_access(self.mm)
 
     def rows(
-        self, indices: np.ndarray, *, preserve_bits: bool = False
+        self, indices: np.ndarray, *, preserve_bits: bool = False, already_unique: bool = False
     ) -> np.ndarray:
         """Gather rows from the mmap; each distinct row is copied once.
 
@@ -401,7 +409,7 @@ class SafetensorsRowReader:
         unique rows, this path copied every duplicate."""
         indices = np.asarray(indices)
         flat = indices.reshape(-1)
-        if flat.size > 1:
+        if not already_unique and flat.size > 1:
             unique, inverse = np.unique(flat, return_inverse=True)
             if unique.size < flat.size:
                 values = np.asarray(self.mm[unique])[inverse].reshape(
@@ -417,9 +425,9 @@ class SafetensorsRowReader:
         return np.asarray(values)
 
     def rows_pread(
-        self, indices: np.ndarray, *, preserve_bits: bool = False
+        self, indices: np.ndarray, *, preserve_bits: bool = False, already_unique: bool = False
     ) -> np.ndarray:
-        """Read selected rows without faulting the process-wide mmap."""
+        """Read selected rows via 64 KiB coalesced pread without faulting the process-wide mmap."""
 
         if self._pread_file is None:
             raise RuntimeError("PLE pread source is unavailable")
@@ -427,19 +435,47 @@ class SafetensorsRowReader:
         flat = indices.reshape(-1)
         if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= self.shape[0]):
             raise IndexError("PLE row is outside the tensor")
-        unique, inverse = np.unique(flat, return_inverse=True)
-        host = np.empty((unique.size, *self.shape[1:]), dtype=_DTYPES[self.dtype_tag])
-        for position, row in enumerate(unique):
-            raw = self._pread_file.read(
-                self.row_bytes,
-                self.data_offset + int(row) * self.row_bytes,
-            )
-            host[position] = np.frombuffer(
-                raw,
-                dtype=_DTYPES[self.dtype_tag],
-                count=int(np.prod(self.shape[1:], dtype=np.int64)),
-            ).reshape(self.shape[1:])
-        values = host[inverse].reshape(*indices.shape, *self.shape[1:])
+        if already_unique:
+            unique = flat
+            inverse = None
+        else:
+            unique, inverse = np.unique(flat, return_inverse=True)
+        dt = _DTYPES[self.dtype_tag]
+        row_elems = int(np.prod(self.shape[1:], dtype=np.int64))
+        row_bytes = self.row_bytes
+        host = np.empty((unique.size, *self.shape[1:]), dtype=dt)
+        n_uniq = int(unique.size)
+        if n_uniq > 0:
+            # Coalesce nearby sorted rows within a 64 KiB window into a single os.pread syscall
+            # (cuts syscall + NVMe command count dramatically on dense/clustered prefill lookups).
+            max_coalesce_bytes = 65536
+            i = 0
+            while i < n_uniq:
+                start_row = int(unique[i])
+                start_off = self.data_offset + start_row * row_bytes
+                j = i + 1
+                end_off = start_off + row_bytes
+                while j < n_uniq:
+                    next_off = self.data_offset + int(unique[j]) * row_bytes
+                    if next_off < start_off or (next_off + row_bytes - start_off) > max_coalesce_bytes:
+                        break
+                    end_off = next_off + row_bytes
+                    j += 1
+                raw = self._pread_file.read(end_off - start_off, start_off)
+                if j == i + 1:
+                    host[i] = np.frombuffer(raw, dtype=dt, count=row_elems).reshape(self.shape[1:])
+                else:
+                    mv = memoryview(raw)
+                    for k in range(i, j):
+                        rel = (self.data_offset + int(unique[k]) * row_bytes) - start_off
+                        host[k] = np.frombuffer(
+                            mv[rel : rel + row_bytes], dtype=dt, count=row_elems
+                        ).reshape(self.shape[1:])
+                i = j
+        if inverse is not None:
+            values = host[inverse].reshape(*indices.shape, *self.shape[1:])
+        else:
+            values = host.reshape(*indices.shape, *self.shape[1:])
         if self.dtype_tag == "BF16" and not preserve_bits:
             raw = np.asarray(values, dtype=np.uint16)
             return (raw.astype(np.uint32) << 16).view(np.float32)
@@ -556,9 +592,14 @@ class _AffineShard:
         *,
         use_pread: bool = False,
         preserve_bits: bool = False,
+        already_unique: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         read = "rows_pread" if use_pread else "rows"
-        kwargs = {"preserve_bits": True} if preserve_bits else {}
+        kwargs: dict[str, object] = {}
+        if preserve_bits:
+            kwargs["preserve_bits"] = True
+        if already_unique:
+            kwargs["already_unique"] = True
         return tuple(
             getattr(reader, read)(rows, **kwargs)
             for reader in (self.weight, self.scales, self.biases)
@@ -1018,29 +1059,39 @@ class FileBackedQuantizedNGramTable:
             groups.setdefault(signature, []).append((shard_id, selected))
 
         pool = getattr(self, "_read_pool", None)
-        # Adaptive warm-mmap vs cold-parallel-pread:
-        # On warm OS page cache, single-thread mmap is ~0.2 ms (zero syscalls, zero thread-pool
-        # or vm_map lock overhead). Whenever a serial mmap read exceeds 4.0 ms (cold external/NVMe
-        # page faults) or for large prefill batches (> 512 unique rows), switch to 8-chunk parallel
-        # pread for the next 8 reads, then re-probe fast mmap.
+        # Parallel C NumPy mmap vs cold-decode pread:
+        # For large prefill gathers (> 128 unique rows, e.g. 32K-65K rows across 128
+        # shards), Python-loop rows_pread issues 100K+ individual os.pread syscalls
+        # under the GIL (~2,230 ms EVEN ON WARM PAGE CACHE vs 3.04 ms for parallel
+        # C NumPy mmap — a 733x slowdown!). Pure C NumPy mmap fancy-indexing releases
+        # the GIL and faults cold NVMe pages concurrently across 16 workers in C
+        # (and copies warm RAM pages in ~3 ms across 4 workers). Reserve rows_pread
+        # strictly for explicit use_pread/force_parallel or small cold decode bursts
+        # (<= 128 unique rows).
         force_parallel = os.environ.get("VMLX_QWEN4_PLE_PARALLEL_FORCE", "0").strip().lower() in {
             "1", "true", "yes", "on"
         }
+        warm_meta = getattr(self, "page_cache_warm", None)
+        warm_done = (
+            isinstance(warm_meta, dict)
+            and not warm_meta.get("running", False)
+            and int(warm_meta.get("bytes", 0) or 0) > 0
+        )
         cold_budget = int(getattr(self, "_ple_cold_pread_budget", 0))
-        want_parallel = (
-            force_parallel
-            or unique_rows.size > 512
-            or cold_budget > 0
+        small_cold_pread = (
+            unique_rows.size <= 128
+            and (cold_budget > 0 and not warm_done)
         )
-        parallel = (
-            pool is not None and len(selections) > 1
+        want_pread = bool(force_parallel or use_pread or small_cold_pread)
+        use_pool = (
+            pool is not None
+            and len(selections) > 1
             and unique_rows.size <= _PARALLEL_READ_MAX_ROWS
-            and want_parallel
         )
-        if parallel and cold_budget > 0:
+        if small_cold_pread and cold_budget > 0:
             self._ple_cold_pread_budget = cold_budget - 1
         advisor = getattr(self, "_read_advisor", None)
-        if (advisor is not None and not parallel and not use_pread
+        if (advisor is not None and not want_pread
                 and unique_rows.size <= _READ_ADVICE_MAX_ROWS):
             report = advisor.advise(
                 (reader, local_rows[selected])
@@ -1066,21 +1117,37 @@ class FileBackedQuantizedNGramTable:
                     totals["hinted_bytes"], totals["fallbacks"],
                     _READ_ADVICE_MAX_ROWS,
                 )
-        host_batches = {}
         t_io0 = time.perf_counter()
-        if parallel:
-            host_batches = _read_parallel_shards(
-                pool, self.shards, local_rows, selections, preserve_bits=True
-            )
+        if use_pool:
+            if unique_rows.size > 128:
+                # Prefill: 4 workers on warm RAM (zero contention, ~3 ms) or 16
+                # workers on cold SSD (concurrent C-level mmap page faults).
+                workers = 4 if warm_done else _PARALLEL_READ_MAX_WORKERS
+                host_batches = _read_parallel_shards(
+                    pool, self.shards, local_rows, selections,
+                    use_pread=bool(force_parallel or use_pread),
+                    max_workers=workers,
+                    preserve_bits=True, already_unique=True,
+                )
+            else:
+                host_batches = _read_parallel_shards(
+                    pool, self.shards, local_rows, selections,
+                    use_pread=want_pread,
+                    max_workers=_PARALLEL_READ_MAX_WORKERS,
+                    preserve_bits=True, already_unique=True,
+                )
+                if not want_pread and not warm_done and (time.perf_counter() - t_io0) >= 0.004:
+                    self._ple_cold_pread_budget = 4
         else:
             host_batches = {
                 shard_id: self.shards[shard_id].read_rows(
-                    local_rows[selected], use_pread=use_pread, preserve_bits=True
+                    local_rows[selected],
+                    use_pread=want_pread,
+                    preserve_bits=True,
+                    already_unique=True,
                 )
                 for shard_id, selected in selections
             }
-            if pool is not None and len(selections) > 1 and (time.perf_counter() - t_io0) >= 0.015:
-                self._ple_cold_pread_budget = 4
         if profile is not None:
             profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
                 time.perf_counter() - started
@@ -1189,16 +1256,20 @@ class FileBackedQuantizedNGramTable:
         def run():
             import time as _time
             started = _time.perf_counter()
-            yielded = 0.0
             chunk = 8 << 20
-            buf = bytearray(chunk)
-            view = memoryview(buf)
-            done = 0
-            for path, ranges in spans.items():
+            items = list(spans.items())
+            n_workers = min(4, max(1, len(items)))
+
+            def _warm_file(item: tuple[str, list[tuple[int, int]]]) -> tuple[int, float]:
+                path, ranges = item
+                buf = bytearray(chunk)
+                view = memoryview(buf)
+                local_done = 0
+                local_yielded = 0.0
                 try:
                     fd = os.open(path, os.O_RDONLY)
                 except OSError:
-                    continue
+                    return 0, 0.0
                 try:
                     for offset, nbytes in sorted(ranges):
                         end = offset + nbytes
@@ -1206,16 +1277,25 @@ class FileBackedQuantizedNGramTable:
                             if yield_on:
                                 while _foreground_busy(yield_s):
                                     _time.sleep(0.02)
-                                    yielded += 0.02
+                                    local_yielded += 0.02
                             want = min(chunk, end - offset)
                             got = os.preadv(fd, [view[:want]], offset) if hasattr(os, "preadv") \
                                 else len(os.pread(fd, want, offset))
                             if got <= 0:
                                 break
                             offset += got
-                            done += got
+                            local_done += got
                 finally:
                     os.close(fd)
+                return local_done, local_yielded
+
+            if n_workers == 1:
+                done, yielded = _warm_file(items[0])
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="vmlx-ple-warm") as wp:
+                    results = list(wp.map(_warm_file, items))
+                done = sum(r[0] for r in results)
+                yielded = max((r[1] for r in results), default=0.0)
             secs = _time.perf_counter() - started
             self.page_cache_warm = {"bytes": done, "seconds": round(secs, 2), "yielded_s": round(yielded, 2)}
             logger.info(

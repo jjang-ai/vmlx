@@ -1027,16 +1027,8 @@ class MemoryAwarePrefixCache:
                 def _copy_m3_slice(value):
                     try:
                         import mlx.core as mx
-                        import numpy as np
 
-                        orig_dtype = getattr(value, "dtype", None)
-                        if orig_dtype == mx.bfloat16:
-                            copied = mx.array(np.array(value.astype(mx.float32))).astype(
-                                mx.bfloat16
-                            )
-                        else:
-                            copied = mx.array(np.array(value))
-                        return copied
+                        return mx.contiguous(value) if isinstance(value, mx.array) else value
                     except Exception:
                         return value
 
@@ -1202,10 +1194,6 @@ class MemoryAwarePrefixCache:
         ``psutil.virtual_memory().available`` dip while real footprint is safe.
         """
         now = time.monotonic()
-        if now - self._last_pressure_check < _PRESSURE_CHECK_INTERVAL:
-            return
-        self._last_pressure_check = now
-
         try:
             from .utils.memory_limits import (
                 compute_phys_footprint_pressure_overage_bytes,
@@ -1220,6 +1208,7 @@ class MemoryAwarePrefixCache:
             phys_fp, phys_mem = None, None
 
         if phys_fp is not None and phys_mem is not None and phys_mem > 0:
+            self._last_pressure_check = now
             limit_frac = get_phys_footprint_limit_fraction(0.90)
             overage = compute_phys_footprint_pressure_overage_bytes(
                 phys_fp, phys_mem, limit_fraction=limit_frac
@@ -1249,6 +1238,10 @@ class MemoryAwarePrefixCache:
                 self._max_memory = self._base_memory_limit
                 self._stats.max_memory_bytes = self._max_memory
             return
+
+        if now - self._last_pressure_check < _PRESSURE_CHECK_INTERVAL:
+            return
+        self._last_pressure_check = now
 
         try:
             import psutil
@@ -1559,6 +1552,8 @@ class MemoryAwarePrefixCache:
             # Type upgrades go assistant → user → system; never downgrade.
             if tokens_key in self._entries:
                 old = self._entries[tokens_key]
+                old.touch()
+                self._protected_key = tokens_key
                 self._entries.move_to_end(tokens_key)
                 old_priority = _CACHE_TYPE_PRIORITY.index(old.cache_type)
                 new_priority = _CACHE_TYPE_PRIORITY.index(norm_type)
@@ -1582,17 +1577,41 @@ class MemoryAwarePrefixCache:
             # Create entry and estimate memory
             entry = _CacheEntry.create(tokens, cache, cache_type=norm_type)
 
-            # Check if single entry exceeds limit (95% of total cache budget)
-            _max_entry_bytes = int(self._max_memory * 0.95)
-            if entry.memory_bytes > _max_entry_bytes:
+            # Check if single entry exceeds budget:
+            # - If user set an explicit max_memory_mb ceiling, allow up to 100% of _max_memory
+            #   after shedding older LRU entries (never drop a post-tool-call tip at 95% if it fits!).
+            # - If budget was auto-derived (max_memory_mb is None), also allow keeping the single
+            #   newest tip when live phys_footprint is safely below 90% physical RAM.
+            _explicit_cap = getattr(self._config, "max_memory_mb", None) is not None
+            _effective_single_limit = self._max_memory
+            if not _explicit_cap and entry.memory_bytes > _effective_single_limit:
+                try:
+                    from .utils.memory_limits import (
+                        get_phys_footprint_limit_fraction,
+                        get_physical_memory_bytes,
+                        get_process_phys_footprint_bytes,
+                    )
+
+                    _fp = get_process_phys_footprint_bytes()
+                    _pm = get_physical_memory_bytes()
+                    if _fp is not None and _pm is not None and _pm > 0:
+                        _limit_bytes = int(_pm * get_phys_footprint_limit_fraction(0.90))
+                        # Headroom after freeing all older entries in this cache
+                        _projected = max(0, _fp - self._current_memory) + entry.memory_bytes
+                        if _projected <= _limit_bytes:
+                            _effective_single_limit = max(_effective_single_limit, entry.memory_bytes)
+                except Exception:
+                    pass
+            if entry.memory_bytes > _effective_single_limit:
                 logger.info(
                     f"Cache entry too large: "
                     f"{entry.memory_bytes / _BYTES_PER_MB:.1f}MB "
-                    f"(limit {_max_entry_bytes / _BYTES_PER_MB:.0f}MB) - skipping"
+                    f"(limit {_effective_single_limit / _BYTES_PER_MB:.0f}MB) - skipping"
                 )
                 return False
 
-            # Evict until we have room — pop lowest-priority bucket first.
+            # Evict oldest LRU entries until we have room (shed all older entries if needed
+            # so a brand-new post-tool-call tip always wins over stale history).
             evicted_any = False
             while (
                 self._current_memory + entry.memory_bytes > self._max_memory

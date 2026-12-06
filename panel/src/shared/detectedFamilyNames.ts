@@ -58,6 +58,7 @@ const ENGINE_FAMILY_TO_REGISTRY: Readonly<Record<string, string>> = Object.freez
   hy_v3: 'hy3',
   hy_v4_flash: 'hy4-flash',
   lyber_hy4: 'lyber-hy4',
+  lyber_hy4_text: 'lyber-hy4',
   ergo: 'ergo',
   minicpm_v4_7: 'minicpm-v4.7',
   muse_glimmer: 'muse-glimmer',

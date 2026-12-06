@@ -226,6 +226,7 @@ function createWindow(): void {
     width: 1400,
     height: 900,
     backgroundColor: '#1A1C1D',
+    transparent: false,
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -266,6 +267,8 @@ function createWindow(): void {
         width: 500,
         height: 400,
         title: tMain('main.window.downloads'),
+        backgroundColor: '#1A1C1D',
+        transparent: false,
         parent: mainWindow || undefined,
         minimizable: true,
         maximizable: false,

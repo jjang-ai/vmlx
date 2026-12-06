@@ -1061,7 +1061,7 @@
       "useBundledDfly2TextLaneTooltip": "模型包含内联 DFly2 草稿模块时默认开启；没有则普通解码。模型会精确验证每个草稿 token（文本与图像均支持）。连续批处理和缓存设置保持原样。关闭 = 普通解码。",
       "useBundledDflash2": "使用内置的 DFlash2 草稿模型（{{name}}）",
       "useBundledDflash2Tooltip": "模型包包含 DFlash2 草稿模型时默认开启。下方填写的草稿模型优先。关闭后使用模型包自带的原生 MTP（自适应/AR）。",
-      "nativeMtpOffForDrafter": "选择 DFlash2 草稿模型时原生 MTP 关闭（两者不能共享同一解码步骤）。清空草稿模型或关闭内置草稿模型即可恢复自适应 MTP。",
+      "nativeMtpOffForDrafter": "{{drafter}} 启用时原生 MTP 已关闭（优先级：DFlash2 > DFly2 / DSpark / LiLiCorr > 原生 MTP）。关闭 {{drafter}} 即可恢复自适应 MTP。",
       "dflash2AdaptiveBlockNote": "DFlash2 自适应选择验证宽度。初始草稿宽度设置不适用。",
       "dfly2FastVerify": "快速 DFly2 验证",
       "dfly2FastVerifyTooltip": "同时验证多个草稿 token，可提高吞吐量但可能改变贪婪解码输出。保持关闭可使用逐行精确目标验证。",
@@ -1081,7 +1081,13 @@
       "fp8KvCompatComposite": "注意：自定义压缩/稀疏注意力架构（DeepSeek-V4、MiniMax-M3、Lyber-HY4 / Hy4-flash、GLM-5.3、ERNIE-5.5、openPangu、ZAYA 及 TurboQuant）会自动保留各自原生的压缩缓存格式。",
       "fp8KvDisabledTurboQuant": "此模型包使用校准 TurboQuant KV 压缩；原生 FP8 KV 缓存将自动绕过。",
       "fp8KvDisabledComposite": "此架构使用自定义压缩/稀疏注意力缓存（MLA/MSA/CSA/CCA），将自动保留其原生缓存格式。",
-      "fp8WeightsDetectedNote": "已从 config.json / safetensors 文件头检测到原生 {{scheme}} 权重元数据（直接加载，无需展开为 BF16）。"
+      "fp8WeightsDetectedNote": "已从 config.json / safetensors 文件头检测到原生 {{scheme}} 权重元数据（直接加载，无需展开为 BF16）。",
+      "bundledDsparkActive": "此模型包包含 DSpark 草稿模型（{{name}}），已默认启用并支持自适应验证宽度。可在推测解码中关闭。",
+      "bundledDsparkAvailable": "此模型包包含 DSpark 草稿模型（{{name}}），当前未启用。可在推测解码中启用。",
+      "lilicorrTopActive": "此模型包包含 LiLiCorr 草稿模型，已默认启用并支持自适应验证深度。可在推测解码中调整。",
+      "lilicorrTopAvailable": "此模型包包含 LiLiCorr 草稿模型，当前已关闭。可在推测解码中启用。",
+      "nativeMtpTopActive": "已检测到内置原生 MTP 并默认启用（自适应深度）。可在推测解码中调整。",
+      "nativeMtpTopAvailable": "已检测到内置原生 MTP（当前已关闭）。可在推测解码中启用自适应 MTP。"
     },
     "create": {
       "title": "创建会话",

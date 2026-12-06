@@ -101,10 +101,16 @@ class Model(nn.Module):
             alias_runtime_quant_keys, projection_contract, validate_format,
         )
 
+        from .config import TextConfig, VisionConfig
+
+        if isinstance(config.text_config, dict):
+            config.text_config = TextConfig.from_dict(config.text_config)
+        if isinstance(config.vision_config, dict):
+            config.vision_config = VisionConfig.from_dict(config.vision_config)
         tq_config = {
             "jangtq": config.jangtq,
             "quantization": config.quantization,
-            "text_config": {"swiglu_limit": config.text_config.swiglu_limit},
+            "text_config": {"swiglu_limit": getattr(config.text_config, "swiglu_limit", 7.0)},
         }
         # JANGT bundles carry a jangtq block too (codebooks of their JANGH groups) but their routed stacks follow the
         # JANGT contract: never validate them as all-JANGH.

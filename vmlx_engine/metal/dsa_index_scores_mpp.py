@@ -130,6 +130,10 @@ def available() -> bool:
     """Metal 4 tensor ops compile here and this kernel matches an fp32 reference (checked once per process),
     including clamped row/column tails."""
     global _AVAILABLE
+    from ..chip_caps import has_nax
+
+    if not has_nax():
+        return False
     if _AVAILABLE is None:
         try:
             if mx.default_device() != mx.gpu or not mx.metal.is_available():
@@ -183,9 +187,11 @@ def dsa_pool_index_scores_mpp(q: mx.array, pool_keys: mx.array, head_w: mx.array
 
 
 # ---------------------------------------------------------------------------
-# L == 1 Decode MPP kernel: runs Q[H, D] @ K[TK, D]^T directly on the M5 matrix
-# units with ZERO query padding (tiles H x TK instead of 16-padded-queries x TK)!
-# Eliminates the [1, H, 1, S] intermediate completely and runs at ~500 GB/s DRAM!
+# L = 1..16 Decode / Verify MPP kernel: runs Q[L, H, D] @ K[TK, D]^T directly
+# on the M5 matrix units, reading each K[TK, D] tile ONCE from DRAM and reusing
+# it across ALL L verify queries and H heads!
+# Eliminates the [1, H, L, S] intermediate completely and cuts verify K DRAM
+# reads by Lx (e.g. 6x-16x for DSpark/DFlash2/MTP verify!).
 # ---------------------------------------------------------------------------
 _DECODE_MPP_SOURCE = r"""
   const int S = int(k_shape[1]);
@@ -193,8 +199,8 @@ _DECODE_MPP_SOURCE = r"""
   const uint tid = thread_position_in_threadgroup.x;
   const float sc = scale[0];
 
-  threadgroup float w_sh[H];
-  if (tid < uint(H)) w_sh[tid] = float(w[tid]);
+  threadgroup float w_sh[LQ * H];
+  for (uint i = tid; i < uint(LQ * H); i += 128u) w_sh[i] = float(w[i]);
   threadgroup float tile[TH * TK];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -205,43 +211,45 @@ _DECODE_MPP_SOURCE = r"""
       (device elem_t*)k + (size_t)c0 * D, dextents<int32_t, 2>(D, TK));
   auto b = tK.slice<D, TK>(0, 0);
 
-  float my_sum = 0.0f;
-  for (int h0 = 0; h0 < H; h0 += TH) {
-    tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
-        (device elem_t*)q + (size_t)h0 * D, dextents<int32_t, 2>(D, TH));
-    auto a = tQ.slice<D, TH>(0, 0);
-    auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
-    op.run(a, b, P);
-    #pragma unroll
-    for (uint16_t i = 0; i < P.get_capacity(); ++i) {
-      if (P.is_valid_element(i)) {
-        const auto idx = P.get_multidimensional_index(i);
-        const float s = HAS_SCALE ? P[i] * sc : P[i];
-        tile[idx[1] * TK + idx[0]] = metal::max(s, 0.0f) * w_sh[h0 + idx[1]];
+  for (int l = 0; l < LQ; ++l) {
+    float my_sum = 0.0f;
+    for (int h0 = 0; h0 < H; h0 += TH) {
+      tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
+          (device elem_t*)q + (size_t)(l * H + h0) * D, dextents<int32_t, 2>(D, TH));
+      auto a = tQ.slice<D, TH>(0, 0);
+      auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+      op.run(a, b, P);
+      #pragma unroll
+      for (uint16_t i = 0; i < P.get_capacity(); ++i) {
+        if (P.is_valid_element(i)) {
+          const auto idx = P.get_multidimensional_index(i);
+          const float s = HAS_SCALE ? P[i] * sc : P[i];
+          tile[idx[1] * TK + idx[0]] = metal::max(s, 0.0f) * w_sh[l * H + h0 + idx[1]];
+        }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // 128 threads each own 1 key column (TK == 128)
+      for (int h = 0; h < TH; ++h) {
+        my_sum += tile[h * TK + tid];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // 128 threads each own 1 key column (TK == 128)
-    for (int h = 0; h < TH; ++h) {
-      my_sum += tile[h * TK + tid];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[(size_t)l * S + c0 + tid] = my_sum;
   }
-  out[c0 + tid] = my_sum;
 """
 
 _DECODE_COMPILED: dict = {}
 
 
-def _decode_mpp_kernel(elem: str, H: int, D: int, TH: int, has_scale: bool):
-    key = (elem, H, D, TH, has_scale)
+def _decode_mpp_kernel(elem: str, L: int, H: int, D: int, TH: int, has_scale: bool):
+    key = (elem, L, H, D, TH, has_scale)
     run = _DECODE_COMPILED.get(key)
     if run is None:
         consts = (
             f"  using elem_t = {elem};\n"
             + "".join(
                 f"  constexpr int {n} = {int(v)};\n"
-                for n, v in (("H", H), ("D", D), ("TH", TH), ("TK", 128), ("NSG", 4), ("HAS_SCALE", int(has_scale)))
+                for n, v in (("LQ", L), ("H", H), ("D", D), ("TH", TH), ("TK", 128), ("NSG", 4), ("HAS_SCALE", int(has_scale)))
             )
         )
         source = consts + _DECODE_MPP_SOURCE
@@ -261,27 +269,40 @@ def dsa_decode_index_scores_mpp(
     *,
     enabled: bool = True,
 ):
-    """L == 1 zero-padding M5 MPP decode indexer: q (1, 1, H, D), k (1, S, D), w (1, 1, H) -> (1, 1, S) fp32."""
+    """L = 1..16 zero-padding M5 MPP decode/verify indexer: q (1, L, H, D), k (1, S, D), w (1, L, H) -> (1, L, S) fp32."""
     if not enabled or not mpp_index_requested():
         return None
     if q.ndim != 4 or pool_keys.ndim != 3 or head_w.ndim != 3:
         return None
     B, L, H, D = (int(d) for d in q.shape)
-    if B != 1 or L != 1 or pool_keys.shape[0] != 1 or int(pool_keys.shape[2]) != D or tuple(head_w.shape) != (1, 1, H):
+    if B != 1 or not (1 <= L <= 16) or pool_keys.shape[0] != 1 or int(pool_keys.shape[2]) != D or tuple(head_w.shape) != (1, L, H):
         return None
     S = int(pool_keys.shape[1])
     if q.dtype not in _ELEM or pool_keys.dtype != q.dtype or head_w.dtype not in (mx.float32, mx.bfloat16, mx.float16):
         return None
-    if D % 32 or D > 512 or H < 16 or H % 16 != 0 or H > 256 or S < 128 or not float(scale) > 0.0:
+    if D % 32 or D > 512 or H < 16 or H % 16 != 0 or H > 256 or S < 1 or not float(scale) > 0.0:
+        return None
+    # Keep w_sh[L*H] <= 8 KB (plus tile[32*128]=16 KB <= 24 KB TG SRAM)
+    if L * H > 2048:
         return None
     if not available():
         return None
     TH = 32 if (H % 32 == 0) else 16
-    run = _decode_mpp_kernel(_ELEM[q.dtype], H, D, TH, float(scale) != 1.0)
+    if S < 128:
+        kk = mx.pad(pool_keys, [(0, 0), (0, 128 - S), (0, 0)])
+        run = _decode_mpp_kernel(_ELEM[q.dtype], L, H, D, TH, float(scale) != 1.0)
+        return run(
+            inputs=[q, kk, head_w, mx.array([float(scale)], dtype=mx.float32)],
+            grid=(128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, L, 128)],
+            output_dtypes=[mx.float32],
+        )[0][:, :, :S]
+    run = _decode_mpp_kernel(_ELEM[q.dtype], L, H, D, TH, float(scale) != 1.0)
     return run(
         inputs=[q, pool_keys, head_w, mx.array([float(scale)], dtype=mx.float32)],
         grid=(-(-S // 128) * 128, 1, 1),
         threadgroup=(128, 1, 1),
-        output_shapes=[(1, 1, S)],
+        output_shapes=[(1, L, S)],
         output_dtypes=[mx.float32],
     )[0]

@@ -22,6 +22,7 @@ from vmlx_engine.native_mtp_prompt_priming import (
 )
 from vmlx_engine.metal.gdn_conv_decode import (
     fused_qwen35_gdn_conv_requested,
+    gdn_conv_silu_qknorm_prefill,
     qwen35_gdn_conv_decode,
 )
 from vmlx_engine.metal.qwen35_gdn_gate_terms import (
@@ -315,6 +316,7 @@ def apply() -> bool:
         if qmoe_cfg is not None:
             _patch_text_config(qmoe_cfg)
         _register_moe_mtp_classes(qmoe_lang, qlang)
+        _patch_mlp_hadamard_group(qmoe_lang)
         _patch_moe_decoder_layer(qmoe_lang)
         _patch_moe_language_model(qmoe_lang)
         _patch_moe_outer_model(qmoe_vl)
@@ -655,20 +657,28 @@ def _patch_attention_text_rope(qlang: Any) -> None:
 
 
 def _patch_mlp_hadamard_group(qlang: Any) -> None:
-    cls = getattr(qlang, "Qwen3_5MLP", None)
-    if cls is None or "_vmlx_hadamard_mlp_patched" in cls.__dict__:
-        return
-    original_call = cls.__call__
+    for cls_name in ("Qwen3_5MLP", "Qwen3_5MoeMLP"):
+        cls = getattr(qlang, cls_name, None)
+        if cls is None or "_vmlx_hadamard_mlp_patched" in cls.__dict__:
+            continue
+        original_call = cls.__call__
 
-    def __call__(self, x):
-        group = getattr(self, "_vmlx_hadamard_gate_up_group", None)
-        if group is not None:
-            gate, up = group(x)
-            return self.down_proj(qlang.swiglu(gate, up))
-        return original_call(self, x)
+        def _make_call(orig):
+            def __call__(self, x):
+                gp = self.gate_proj
+                if hasattr(gp, "fused_mlp") and getattr(gp, "is_jangtq2_dense", False):
+                    fused = gp.fused_mlp(gp, self.up_proj, self.down_proj, x)
+                    if fused is not None:
+                        return fused
+                group = getattr(self, "_vmlx_hadamard_gate_up_group", None)
+                if group is not None:
+                    gate, up = group(x)
+                    return self.down_proj(qlang.swiglu(gate, up))
+                return orig(self, x)
+            return __call__
 
-    cls.__call__ = __call__
-    cls._vmlx_hadamard_mlp_patched = True
+        cls.__call__ = _make_call(original_call)
+        cls._vmlx_hadamard_mlp_patched = True
 
 
 def _qk_norm_eps(module: Any, head_dim: int) -> float:
@@ -700,44 +710,66 @@ def _patch_gated_delta_net(qlang: Any) -> None:
         lengths=None,
     ):
         batch_size, seq_len = qkv_chunk.shape[:2]
-        fused_conv = None
         fused_enabled = getattr(self, "_fused_gdn_conv", None)
         if fused_enabled is None:
             fused_enabled = fused_qwen35_gdn_conv_requested()
-        if lengths is None and fused_enabled and not self.training:
-            fused_conv = qwen35_gdn_conv_decode(
+        norm_eps = _qk_norm_eps(self, self.head_k_dim)
+        fused_prefill = None
+        if (
+            seq_len > 16
+            and lengths is None
+            and fused_enabled
+            and not self.training
+            and self.head_k_dim == self.head_v_dim
+            and self.conv_kernel_size == 4
+        ):
+            fused_prefill = gdn_conv_silu_qknorm_prefill(
                 qkv_chunk,
                 conv_state,
                 self.conv1d.weight,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_dim=self.head_k_dim,
+                eps=norm_eps,
                 enabled=True,
             )
-        if fused_conv is not None:
-            conv_out, new_conv_state = fused_conv
+        if fused_prefill is not None:
+            q, k, v, new_conv_state = fused_prefill
         else:
-            conv_input = mx.concatenate([conv_state, qkv_chunk], axis=1)
-            keep = self.conv_kernel_size - 1
-            if lengths is not None:
-                ends = mx.clip(lengths, 0, seq_len)
-                positions = (ends[:, None] + mx.arange(keep))[..., None]
-                new_conv_state = mx.take_along_axis(
-                    conv_input, positions, axis=1
+            fused_conv = None
+            if lengths is None and fused_enabled and not self.training:
+                fused_conv = qwen35_gdn_conv_decode(
+                    qkv_chunk,
+                    conv_state,
+                    self.conv1d.weight,
+                    enabled=True,
                 )
+            if fused_conv is not None:
+                conv_out, new_conv_state = fused_conv
             else:
-                new_conv_state = mx.contiguous(conv_input[:, -keep:])
-            conv_out = nn.silu(self.conv1d(conv_input))
+                conv_input = mx.concatenate([conv_state, qkv_chunk], axis=1)
+                keep = self.conv_kernel_size - 1
+                if lengths is not None:
+                    ends = mx.clip(lengths, 0, seq_len)
+                    positions = (ends[:, None] + mx.arange(keep))[..., None]
+                    new_conv_state = mx.take_along_axis(
+                        conv_input, positions, axis=1
+                    )
+                else:
+                    new_conv_state = mx.contiguous(conv_input[:, -keep:])
+                conv_out = nn.silu(self.conv1d(conv_input))
 
-        q, k, v = [
-            t.reshape(batch_size, seq_len, heads, dim)
-            for t, heads, dim in zip(
-                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
-                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
-                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
-            )
-        ]
-        inv_scale = k.shape[-1] ** -0.5
-        norm_eps = _qk_norm_eps(self, k.shape[-1])
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, norm_eps)
-        k = inv_scale * mx.fast.rms_norm(k, None, norm_eps)
+            q, k, v = [
+                t.reshape(batch_size, seq_len, heads, dim)
+                for t, heads, dim in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
+            inv_scale = k.shape[-1] ** -0.5
+            q = (inv_scale**2) * mx.fast.rms_norm(q, None, norm_eps)
+            k = inv_scale * mx.fast.rms_norm(k, None, norm_eps)
 
         fused_gates = getattr(self, "_fused_gdn_gates", None)
         if fused_gates is None:
@@ -802,12 +834,14 @@ def _patch_gated_delta_net(qlang: Any) -> None:
             conv_state = cache[0]
             if conv_state.shape[0] != batch_size:
                 conv_state = None
+            elif conv_state.dtype != qkv.dtype:
+                conv_state = conv_state.astype(qkv.dtype)
         else:
             conv_state = None
         if conv_state is None:
             conv_state = mx.zeros(
                 (batch_size, self.conv_kernel_size - 1, self.conv_dim),
-                dtype=inputs.dtype,
+                dtype=qkv.dtype,
             )
 
         ssm_state = cache[1] if cache else None

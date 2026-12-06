@@ -228,7 +228,10 @@ def store(entry: dict, parent: Optional[dict] = None) -> Future:
     st = _store()
     entry.setdefault("draft_delta", True)      # the drafter context is append-only and token-aligned: SSD delta
     ssd_only = SSD is not None and ssd_only_ram_release_enabled()
-    if not ssd_only:
+    # Mid-prefill chunk views must always spill to SSD when an SSD tier is configured
+    # so holding them in RAM never triggers MLX copy-on-write full-KV copies on next append.
+    early_chunk_spill = SSD is not None and entry.get("kind") == "chunk"
+    if not ssd_only and not early_chunk_spill:
         st.put(entry)
     if SSD is None:
         receipt = Future()
@@ -241,7 +244,7 @@ def store(entry: dict, parent: Optional[dict] = None) -> Future:
     try:
         receipt = SSD.put(entry)
         entry.pop("ssd_parent", None)
-        if ssd_only:
+        if ssd_only or early_chunk_spill:
             refused = receipt.done() and not (receipt.result() or {}).get("durable")
             if refused:
                 st.put(entry)

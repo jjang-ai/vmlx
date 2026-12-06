@@ -5007,7 +5007,12 @@ class MLXMultimodalLM:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("DFlash2 lane matmul not installed: %s", exc)
             try:
-                self._dspark = _load_dspark_runtime(self.model, resolved_name)
+                from ..speculative import get_draft_model as _get_dflash_draft, is_dflash2_enabled as _is_df2_enabled
+
+                if _is_df2_enabled() or _get_dflash_draft() is not None:
+                    self._dspark = None
+                else:
+                    self._dspark = _load_dspark_runtime(self.model, resolved_name)
                 if self._dspark is not None:
                     from ..dspark import session as _dspark_session
 
@@ -6861,9 +6866,11 @@ class MLXMultimodalLM:
                     logger.debug(f"Image slot count check failed: {_e}")
 
         # MiniCPM video arrives as native clips (processor videos= path): DSpark plans it like images.
+        # Priority: DFlash2 strictly outranks DSpark when both are present.
+        from ..speculative import is_dflash2_enabled as _chat_df2_enabled
         _dspark_media = None
         _dspark_videos = native_video_clips or []
-        if self._dspark_eligible(all_images, [] if _dspark_videos else videos, all_audio, temperature, kwargs) and (
+        if not _chat_df2_enabled() and self._dspark_eligible(all_images, [] if _dspark_videos else videos, all_audio, temperature, kwargs) and (
             not (all_images or _dspark_videos)
             or (_dspark_media := self._dspark_media_plan(formatted_prompt, all_images, kwargs, _dspark_videos)) is not None
         ):
@@ -7491,6 +7498,7 @@ class MLXMultimodalLM:
                 target, drafter, prompt_ids, int(max_tokens), eos,
                 prefill_step=step, sampler=sampler, max_draft=runtime["max_draft"],
                 fixed_width=runtime.get("fixed_width"),
+                grow_draft_ladder=bool(runtime.get("grow_draft_ladder", False)),
                 cost_per_row=runtime["cost_per_row"], stats=stats,
                 # AR steps when drafting measures slower (low-acceptance text); VMLX_DSPARK_AR_FALLBACK=0 = A/B off.
                 ar_fallback=ar_policy,
@@ -7941,24 +7949,7 @@ class MLXMultimodalLM:
             )
             return
 
-        # MiniCPM video arrives as native clips (processor videos= path): DSpark plans it like images.
-        _dspark_media = None
-        _dspark_videos = native_video_clips or []
-        if self._dspark_eligible(all_images, [] if _dspark_videos else videos, all_audio, temperature, kwargs) and (
-            not (all_images or _dspark_videos)
-            or (_dspark_media := self._dspark_media_plan(formatted_prompt, all_images, kwargs, _dspark_videos)) is not None
-        ):
-            yield from self._stream_dspark(formatted_prompt, max_tokens, temperature, kwargs, media=_dspark_media)
-            return
-
-        # The server's SimpleEngine uses stream_chat(), not stream_generate().
-        # Route DFlash2 requests here before mlx-vlm constructs its ordinary
-        # prompt cache and generator. Image/video requests (video arrives as
-        # frames in all_images) are PREFILLED through the VLM -- vision tower,
-        # merged input embeddings, M-RoPE positions -- and then decoded by
-        # DFlash2: the drafter only ever proposes text tokens and conditions on
-        # the target's hidden states, so it never needs to see pixels. Audio
-        # and VLMs without M-RoPE prefill support keep the native VLM path.
+        # Priority: DFlash2 strictly outranks DSpark/DFly2 when both are present.
         _df2_media = None
         _df2_route = False
         if not all_audio:
@@ -7980,6 +7971,17 @@ class MLXMultimodalLM:
                     # refuses native video tokens/pixels (native VLM path).
                     _df2_media = self._dflash2_media_plan(formatted_prompt, all_images, kwargs)
                     _df2_route = _df2_media is not None
+        if not _df2_route:
+            # MiniCPM video arrives as native clips (processor videos= path): DSpark plans it like images.
+            _dspark_media = None
+            _dspark_videos = native_video_clips or []
+            if self._dspark_eligible(all_images, [] if _dspark_videos else videos, all_audio, temperature, kwargs) and (
+                not (all_images or _dspark_videos)
+                or (_dspark_media := self._dspark_media_plan(formatted_prompt, all_images, kwargs, _dspark_videos)) is not None
+            ):
+                yield from self._stream_dspark(formatted_prompt, max_tokens, temperature, kwargs, media=_dspark_media)
+                return
+
         if _df2_route:
             from ..dflash2_runtime import stream_dflash2_generate
 

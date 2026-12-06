@@ -287,6 +287,14 @@ def _head_at_offset(cache: list[Any], offset: int) -> bool:
     return bool(entries) and all(_read_offset(entry) == offset for entry in entries)
 
 
+def _mtp_prime_call(host: Any, hidden: Any, tokens: Any, mtp_cache: Any) -> None:
+    """Advance MTP head caches without computing/materializing full-vocab logits when supported."""
+    try:
+        host.mtp_forward(hidden, tokens, mtp_cache, return_logits=False)
+    except TypeError:
+        host.mtp_forward(hidden, tokens, mtp_cache)
+
+
 def park_after_confirmed(
     host: Any,
     *,
@@ -320,7 +328,7 @@ def park_after_confirmed(
     try:
         # No proposal sampling or logits evaluation: only confirmed cache
         # state is needed. Target/verifier cache objects are never written.
-        host.mtp_forward(confirmed_hidden, confirmed_tokens, mtp_cache)
+        _mtp_prime_call(host, confirmed_hidden, confirmed_tokens, mtp_cache)
         if not _head_at_offset(mtp_cache, offset):
             _record(host, "park_commit_offset_mismatch", expected_offset=offset)
             return False
@@ -353,7 +361,7 @@ def _flush_parked(host: Any, ctx: _PrimeContext) -> None:
     # head shape: native projection/rotary arithmetic can depend on row count
     # and therefore change persisted QSA state. Work stays at this fold seam.
     for hidden, tokens in ctx.pending_pairs:
-        host.mtp_forward(hidden, tokens, ctx.mtp_cache)
+        _mtp_prime_call(host, hidden, tokens, ctx.mtp_cache)
         ctx.folded += int(tokens.shape[1])
         if not _head_at_offset(ctx.mtp_cache, ctx.folded):
             raise ValueError("parked MTP fold did not advance every head layer")
@@ -634,9 +642,8 @@ def capture_prefill(host: Any, inputs: Any, expanded_hidden: Any, cache: Any) ->
         )
         pair_tokens = inputs
 
-    # The logits tail is intentionally left lazy and discarded.  The head
-    # cache writes are materialized below, which is the only state we need.
-    host.mtp_forward(pair_hidden, pair_tokens, ctx.mtp_cache)
+    # Skip full-vocab logits projection during prefill priming (only head KV/QSA state is needed).
+    _mtp_prime_call(host, pair_hidden, pair_tokens, ctx.mtp_cache)
     pairs = int(pair_tokens.shape[1])
     ctx.folded += pairs
     ctx.folded_this_request += pairs
@@ -657,7 +664,12 @@ def capture_prefill(host: Any, inputs: Any, expanded_hidden: Any, cache: Any) ->
                 arrays.append(value)
             elif isinstance(value, (list, tuple)):
                 arrays.extend(item for item in value if isinstance(item, mx.array))
-    mx.async_eval(*arrays)
+    # Synchronously materialize MTP cache state across multi-chunk prefills (>= 2048 tokens)
+    # so discarded lazy logits graphs from earlier chunks cannot accumulate into multi-GB spikes.
+    if ctx.folded_this_request >= 2048:
+        mx.eval(*arrays)
+    else:
+        mx.async_eval(*arrays)
 
 
 def _publish_boundary(ctx: _PrimeContext) -> None:
@@ -726,7 +738,8 @@ def take_primed(host: Any, backbone_cache: Any, main_token: Any) -> Optional[tup
     try:
         if ctx.parked:
             _flush_parked(host, ctx)
-        host.mtp_forward(
+        _mtp_prime_call(
+            host,
             ctx.pending_hidden,
             main_token.reshape(1, 1),
             ctx.mtp_cache,

@@ -22,9 +22,11 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 | Hy4-flash (`hy_v4_flash`) | 220B (MXFP4 / FP8 / BF16) | Text + Vision (`vit`), Disk-backed NVMe Engram (`0 GiB` GPU RAM), IndexPool DSA/SWA MLA, inline Adaptive DFly2, 1M context |
 | Lyber HY4 (`lyber_hy4_text`) | JANGHT / MXFP8 / FP8 | Packed JANGHT MLA + LightningIndexer, single-pass bit-exact Adaptive `DFly2`, zero-RAM `_OnDemandTokenProjection`, RAM/SSD tool-turn delta chains |
 | Wide FP8 / Mixed Precision | 0.5B to 600B+ | `[128,128]` block FP8 (M5 NAX `#5017`), OCP MXFP8, per-channel/row/tensor FP8, `FP8+MXFP4`, `FP8+NVFP4`, `MXFP8+affine`, and Native E4M3FN `Fp8KVCache` |
-| Bonsai 2.5 (`qwen3_5`) | 27B | 1.75-bit / Ternary JANG + Adaptive Native MTP |
+| Bonsai 2.5 (`qwen3_5`) | 27B | 1.75-bit / Ternary JANG + mixed-dtype fused GDN + Adaptive Native MTP |
 | Holo4 (`qwen3_5` / `qwen3_5_moe`) | 27B, 35B-A3B | JANG / JANGH2 (text + vision) |
 | Inkling 2 (`inkling2_loop`) | Mini | JANGH2 / JANGHT / NVFP4 + looping architecture + auto-detected bundled DFlash2 / DSpark |
+| Qwen3.8-Flash-Next / Allosaurus (`qwen4_exp`) | 125B-A6B / Flash-Next | JANGH4 / JANGHT / Affine + NVMe-backed PLE + Adaptive Native MTP |
+| Nemotron-3.5 Bolt (`nemotron_h`) | 74B-A9B | JANGH2 + fused Mamba-2 + default-ON Adaptive LiLiCorr |
 
 ### Recommended Models
 
@@ -75,13 +77,19 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 
 ## Model Detection
 
-vmlx-engine auto-detects model capabilities by name patterns:
+vmlx-engine and MLX Studio auto-detect model families, modalities, parsers, sampling defaults, and speculative drafters structurally from bundle files (`config.json`, `jang_config.json`, `generation_config.json`, `tokenizer_config.json`, `chat_template.jinja`, and safetensors headers/indices) rather than model-name regexes.
+
+### Speculative Decoding Auto-Detection & Priority
+When a bundle ships or exposes compatible speculative weights, adaptive speculative decoding is detected automatically, shown in both New Session Creation and Server Settings, and enabled by default on first session creation using strict priority:
+
+1. **`DFlash2`** (bundled `dflash2/` / `dflash/` / `speculator/` or explicit compatible external drafter)
+2. **`DFly2` / `DSpark` / `LiLiCorr`** (bundled `dfly2/`, `dspark/`, or `lilicorr/`)
+3. **`Native MTP`** (in-model multi-token prediction layers verified in safetensors metadata)
+
+Draft depths and verification widths remain adaptive at runtime rather than fixed to a hard ceiling.
 
 ### Multimodal Detection
-- Contains "VL", "Vision", "vision"
-- Contains "llava", "idefics", "paligemma"
-- Contains "pixtral", "molmo", "deepseek-vl"
-- Contains "MedGemma", "Gemma-3" (vision variants)
+- Structural `vision_config`, `audio_config`, `video_processor_config.json`, processor configs, and vision/audio tensor keys in safetensors headers/indices.
 
 ### Reasoning Parser Auto-Detection (`--reasoning-parser auto`)
 | Model Family / Bundle Metadata | Parser |

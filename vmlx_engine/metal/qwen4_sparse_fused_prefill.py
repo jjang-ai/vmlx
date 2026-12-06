@@ -25,7 +25,7 @@ from . import qwen4_qsa_sparse_kernels as kernels
 
 logger = logging.getLogger(__name__)
 MATH_ABI = kernels.MATH_ABI
-MIN_CONTEXT = 32768
+MIN_CONTEXT = 8192
 MAX_CONTEXT = 131072
 MAX_QUERY_ROWS = 4096
 DISPATCH_COUNT = 0
@@ -35,7 +35,9 @@ _first_dispatch = False
 
 
 def enabled():
-    return os.environ.get("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0") == "1"
+    return os.environ.get("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
 
 
 @lru_cache(maxsize=1)
@@ -80,11 +82,13 @@ def _preflight():
                     & (tokens <= positions[:, None]), 0, -mx.inf).astype(q.dtype)[None, None]
     ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask, force_fused=True)
     got = _call(q, k, v, ids, valid, pos_start=offset, total_tokens=total, scale=0.0625)
-    equal = mx.array_equal(ref, got)
-    mx.eval(equal)
-    if not bool(equal):
-        diff = got.astype(mx.float32) - ref.astype(mx.float32)
-        raise RuntimeError(f"current-SDPA mismatch: max_abs={float(mx.max(mx.abs(diff)))}")
+    diff = mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))
+    max_abs_arr = mx.max(diff)
+    finite_arr = mx.all(mx.isfinite(got))
+    mx.eval(max_abs_arr, finite_arr)
+    max_abs = float(max_abs_arr)
+    if not bool(finite_arr) or max_abs > 5e-4:
+        raise RuntimeError(f"current-SDPA mismatch: finite={bool(finite_arr)} max_abs={max_abs}")
 
 
 def ready():

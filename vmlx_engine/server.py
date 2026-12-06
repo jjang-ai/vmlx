@@ -4400,6 +4400,23 @@ def _request_header_value(request: Any, name: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _apply_cache_intent_header(request_obj, fastapi_request: Request | None) -> None:
+    """Propagate ``x-vmlx-cache-intent`` HTTP header onto request_obj when unset."""
+    if request_obj is None or fastapi_request is None:
+        return
+    if getattr(request_obj, "cache_intent", None) is not None:
+        return
+    headers = getattr(fastapi_request, "headers", None)
+    if headers is None:
+        return
+    raw = headers.get("x-vmlx-cache-intent")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            setattr(request_obj, "cache_intent", raw.strip().lower())
+        except Exception:
+            pass
+
+
 def _compute_bypass_prefix_cache(request_obj) -> bool:
     """Read request-level cache bypass flag.
 
@@ -4423,6 +4440,9 @@ def _compute_bypass_prefix_cache(request_obj) -> bool:
     if request_obj is None:
         return False
     if getattr(request_obj, "skip_prefix_cache", None) is True:
+        return True
+    intent = getattr(request_obj, "cache_intent", None)
+    if isinstance(intent, str) and intent.strip().lower() in ("auxiliary", "bypass"):
         return True
     salt = getattr(request_obj, "cache_salt", None)
     if isinstance(salt, str) and salt:
@@ -15249,29 +15269,40 @@ async def health():
         else None,
     )
 
-    # Include speculative decoding status
+    # Include speculative decoding status (priority: DFlash2 > DFly2 / DSpark > Native MTP)
     spec_info = None
+    _dflash2_spec_active = False
     try:
-        from .speculative import get_spec_stats
+        from .speculative import get_spec_stats, is_dflash2_enabled
 
         spec_info = get_spec_stats()
+        _dflash2_spec_active = bool(
+            is_dflash2_enabled()
+            or (
+                isinstance(spec_info, dict)
+                and isinstance(spec_info.get("speculative_decoding"), dict)
+                and spec_info["speculative_decoding"].get("enabled")
+            )
+        )
     except ImportError:
         pass
 
-    dspark_info = _loaded_dspark_health_status(_engine)
-    if dspark_info is not None:
-        spec_info = {"speculative_decoding": dspark_info}
-    else:
-        _text_dspark_info = _text_lane_dspark_health_status(_engine)
-        if _text_dspark_info is not None:
-            spec_info = {"speculative_decoding": _text_dspark_info}
+    dspark_info = None
+    if not _dflash2_spec_active:
+        dspark_info = _loaded_dspark_health_status(_engine)
+        if dspark_info is not None:
+            spec_info = {"speculative_decoding": dspark_info}
         else:
-            _native_dspark_info = (
-                _native_dsv41_dspark_health_status(_engine)
-                or _native_inkling_dspark_health_status(_engine)
-            )
-            if _native_dspark_info is not None:
-                spec_info = {"speculative_decoding": _native_dspark_info}
+            _text_dspark_info = _text_lane_dspark_health_status(_engine)
+            if _text_dspark_info is not None:
+                spec_info = {"speculative_decoding": _text_dspark_info}
+            else:
+                _native_dspark_info = (
+                    _native_dsv41_dspark_health_status(_engine)
+                    or _native_inkling_dspark_health_status(_engine)
+                )
+                if _native_dspark_info is not None:
+                    spec_info = {"speculative_decoding": _native_dspark_info}
 
     if _model_type == "image":
         result = {
@@ -18675,6 +18706,7 @@ async def create_anthropic_message(
     # Resolve model name
     resolved_name = _resolve_model_name()
     chat_req.model = resolved_name
+    _apply_cache_intent_header(chat_req, fastapi_request)
     _log_multimodal_request_shape(
         "/v1/messages",
         _model_path or _model_name or chat_req.model,
@@ -19777,6 +19809,7 @@ async def ollama_chat(fastapi_request: Request):
     from .api.models import ChatCompletionRequest, StreamOptions
 
     chat_req = validate_ollama_request(ChatCompletionRequest, openai_req)
+    _apply_cache_intent_header(chat_req, fastapi_request)
     # Force usage accounting so the Ollama done-line carries eval_count /
     # prompt_eval_count / tok-s (the streaming path otherwise reports 0).
     chat_req.stream_options = StreamOptions(include_usage=True)
@@ -20315,6 +20348,7 @@ async def ollama_generate(fastapi_request: Request):
         from .api.models import ChatCompletionRequest
 
         chat_req = validate_ollama_request(ChatCompletionRequest, openai_chat_req)
+        _apply_cache_intent_header(chat_req, fastapi_request)
         _ollama_gen_max_prompt_tokens = _effective_max_prompt_tokens(chat_req)
         if not is_streaming:
             _ollama_started_ns = time.perf_counter_ns()
@@ -20423,6 +20457,7 @@ async def ollama_generate(fastapi_request: Request):
     if not is_streaming:
         openai_req["stream"] = False
         comp_req = validate_ollama_request(CompletionRequest, openai_req)
+        _apply_cache_intent_header(comp_req, fastapi_request)
         prompts = [comp_req.prompt] if isinstance(comp_req.prompt, str) else comp_req.prompt
         _ollama_raw_max_prompt_tokens = _effective_max_prompt_tokens(comp_req)
         # create_completion takes only the CompletionRequest — no
@@ -21759,8 +21794,12 @@ async def list_voices(model: str = "kokoro"):
         Depends(check_metal_working_set_pressure),  # mlxstudio#78
     ],
 )
-async def create_completion(request: CompletionRequest):
+async def create_completion(
+    request: CompletionRequest,
+    fastapi_request: Request = None,  # type: ignore[assignment]
+):
     """Create a text completion."""
+    _apply_cache_intent_header(request, fastapi_request)
     engine = get_engine()
     _reject_unsupported_logprobs_request(
         endpoint="Completions",
@@ -22093,6 +22132,7 @@ async def create_chat_completion(
     ```
     """
     _attach_tool_choice_fulfilled_marker(request, fastapi_request)
+    _apply_cache_intent_header(request, fastapi_request)
     _log_inbound_request_fields("chat.completions", request)
     # Model name validation: accept served name, actual name, or any name (permissive)
     resolved_name = _resolve_model_name()
@@ -24067,7 +24107,7 @@ def _structured_output_json_retry_instruction(
         )
         if schema:
             lines.append("JSON Schema:")
-            lines.append(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+            lines.append(json.dumps(schema, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -25711,6 +25751,7 @@ async def create_response(
     ```
     """
     _attach_tool_choice_fulfilled_marker(request, fastapi_request)
+    _apply_cache_intent_header(request, fastapi_request)
     # The vMLX app talks to THIS endpoint, not /v1/chat/completions -- the Chat
     # Settings panel shows its API URL as /v1/responses. Logging only the chat
     # endpoint left every UI request invisible.
@@ -26332,6 +26373,7 @@ async def create_response(
                 chat_template_kwargs=_ct_kwargs,
                 skip_prefix_cache=request.skip_prefix_cache,
                 cache_salt=request.cache_salt,
+                cache_intent=request.cache_intent,
                 tools=all_tools or None,
                 tool_choice=_tool_choice,
                 response_format=_response_text_format,

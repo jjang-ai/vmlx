@@ -162,6 +162,29 @@ def install_kv_growth_patch() -> bool:
         QuantizedKVCache.reserve_rows = _qkv_reserve_rows  # type: ignore[attr-defined]
         QuantizedKVCache.update_and_fetch = _qkv_update_and_fetch  # type: ignore[method-assign]
 
+    # Symbolic "causal" mask on append-only QuantizedKVCache & TurboQuantKVCache
+    # (prevents multi-GB [chunk, N] Bool mask allocations at long context & unlocks QKV Flash-Decode L=2..16).
+    def _patch_symbolic_causal_mask(cls) -> None:
+        orig_mm = getattr(cls, "make_mask", None)
+        if orig_mm is None or getattr(orig_mm, "_vmlx_symbolic_causal", False):
+            return
+
+        def _symbolic_make_mask(self, N: int, window_size=None, return_array: bool = False):
+            if int(N) > 1 and window_size is None and not return_array:
+                return "causal"
+            return orig_mm(self, N, window_size=window_size, return_array=return_array)
+
+        _symbolic_make_mask._vmlx_symbolic_causal = True  # type: ignore[attr-defined]
+        cls.make_mask = _symbolic_make_mask  # type: ignore[method-assign]
+
+    _patch_symbolic_causal_mask(QuantizedKVCache)
+    try:
+        from jang_tools.turboquant.cache import TurboQuantKVCache
+        _patch_symbolic_causal_mask(TurboQuantKVCache)
+        _patch_turboquant_direct_and_ram_leak(TurboQuantKVCache)
+    except Exception as exc:
+        logger.debug("TurboQuantKVCache runtime patch skipped: %s", exc)
+
     try:
         from mlx_lm.models.cache import BatchKVCache
 
@@ -210,8 +233,353 @@ def install_kv_growth_patch() -> bool:
     return True
 
 
+def _patch_turboquant_direct_and_ram_leak(cls) -> None:
+    """Runtime upgrade on ``TurboQuantKVCache`` (idempotent):
+
+    1. Fixes the 2.2x RAM leak in stock ``compress()`` where dead ``_decoded_k_buffer``/
+       ``_decoded_v_buffer`` remained resident alongside ``_joined_k``/``_joined_v``.
+    2. Enables direct-compressed Split-KV Flash-Decoding (``VMLX_TQ_FLASH_ATTN=1``):
+       ``compress()`` keeps ONLY packed ``_compressed_keys``/``_compressed_values`` plus
+       tiny exact float ``_tq_sink_k/v`` and geometric-growth ``_tq_win_k/v`` (~5-6x less
+       KV RAM, zero persistent FP16 decoded copy, zero decode->re-encode on warm SSD hit).
+    3. Adds geometric growth + ``reserve_rows()`` to pre-compress & post-compress float
+       buffers, and preserves 100% lazy compatibility with ``_get_full_cache()``, ``state``,
+       ``trim()``, ``filter()``, ``extract()``, ``extend()``, and ``nbytes``.
+    """
+    if getattr(cls, "_vmlx_tq_wave9e_patched", False):
+        return
+
+    from ..metal.turboquant_flash_attn import (
+        attend as _tq_direct_attend,
+        supports_cache_geometry as _tq_supports_geom,
+        tq_flash_attn_enabled as _tq_direct_enabled,
+    )
+    from jang_tools.turboquant.pipeline import (
+        decode_keys as _decode_keys,
+        decode_values as _decode_values,
+        encode_keys as _encode_keys,
+        encode_values as _encode_values,
+    )
+
+    orig_update = cls.update_and_fetch
+    orig_get_full = cls._get_full_cache
+    orig_materialize = cls._materialize_float_buffers
+
+    def _tq_reserve_rows(self, total_rows: int) -> None:
+        want = int(total_rows or 0)
+        cur = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
+        if want > cur:
+            self._vmlx_reserved_rows = want
+
+    def _tq_materialize(self):
+        if getattr(self, "_vmlx_tq_direct_active", False):
+            full_k, full_v = self._get_full_cache()
+            if full_k is None or full_v is None:
+                return None, None
+            self.keys = full_k
+            self.values = full_v
+            self._compressed_keys = None
+            self._compressed_values = None
+            self._compressed_tokens = 0
+            self._decoded_k_buffer = None
+            self._decoded_v_buffer = None
+            self._joined_k = None
+            self._joined_v = None
+            self._tq_sink_k = None
+            self._tq_sink_v = None
+            self._tq_win_k = None
+            self._tq_win_v = None
+            self._tq_win_len = 0
+            self._vmlx_tq_direct_active = False
+            return self.keys, self.values
+        return orig_materialize(self)
+
+    def _tq_get_full_cache(self):
+        if getattr(self, "_vmlx_tq_direct_active", False):
+            # On-demand decode ONLY if a caller explicitly asks for float state
+            # (e.g. batch merge, state export, or fallback attention).
+            self._ensure_encoders()
+            ck = self._compressed_keys
+            cv = self._compressed_values
+            parts_k = []
+            parts_v = []
+            sk = getattr(self, "_tq_sink_k", None)
+            sv = getattr(self, "_tq_sink_v", None)
+            if sk is not None and sv is not None and int(sk.shape[2]) > 0:
+                parts_k.append(sk)
+                parts_v.append(sv)
+            if ck is not None and cv is not None:
+                dk = _decode_keys(ck, self._key_encoder)
+                dv = _decode_values(cv, self._value_encoder)
+                kdt = getattr(self, "_vmlx_tq_key_dtype", None)
+                vdt = getattr(self, "_vmlx_tq_value_dtype", None)
+                if kdt is not None and dk.dtype != kdt:
+                    dk = dk.astype(kdt)
+                if vdt is not None and dv.dtype != vdt:
+                    dv = dv.astype(vdt)
+                parts_k.append(dk)
+                parts_v.append(dv)
+            wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+            wk = getattr(self, "_tq_win_k", None)
+            wv = getattr(self, "_tq_win_v", None)
+            if wlen > 0 and wk is not None and wv is not None:
+                parts_k.append(wk[..., :wlen, :])
+                parts_v.append(wv[..., :wlen, :])
+            if not parts_k:
+                return None, None
+            if len(parts_k) == 1:
+                return parts_k[0], parts_v[0]
+            return mx.concatenate(parts_k, axis=2), mx.concatenate(parts_v, axis=2)
+        return orig_get_full(self)
+
+    def _tq_compress(self, n_tokens=None):
+        if self.offset == 0 or self.keys is None:
+            return
+        self._ensure_encoders()
+        n = n_tokens if n_tokens is not None else self.offset
+        n = min(int(n), int(self.offset))
+        sink = min(int(self.sink_tokens), n)
+        if n <= sink:
+            return
+
+        k_region = self.keys[..., sink:n, :]
+        v_region = self.values[..., sink:n, :]
+        self._vmlx_tq_key_dtype = k_region.dtype
+        self._vmlx_tq_value_dtype = v_region.dtype
+
+        # Fused single-pass Metal 3 quantization (2-step for keys with simd_ballot QJL)
+        # replacing ~150 unfused ops in stock jang_tools.turboquant.pipeline.
+        from ..metal.tq_fused_encoder import encode_keys_fused, encode_values_fused
+
+        ck = encode_keys_fused(k_region, self._key_encoder)
+        cv = encode_values_fused(v_region, self._value_encoder)
+        self._compressed_keys = ck
+        self._compressed_values = cv
+        self._compressed_tokens = n
+
+        use_direct = (
+            _tq_direct_enabled()
+            and not self._is_batched
+            and _tq_supports_geom(self.key_dim, self.value_dim, ck.index_bits, cv.index_bits)
+        )
+        if use_direct:
+            # Direct compressed mode: zero persistent FP16 decoded copy (~5-6x less KV RAM).
+            # Detached GPU copy (+ zeros_like) guarantees sink slices never retain a shared_ptr
+            # to the full parent FP16 KV buffer (+2.49 GB leak prevented).
+            if sink > 0:
+                sk_raw = self.keys[..., :sink, :]
+                sv_raw = self.values[..., :sink, :]
+                self._tq_sink_k = sk_raw + mx.zeros((1,), dtype=sk_raw.dtype)
+                self._tq_sink_v = sv_raw + mx.zeros((1,), dtype=sv_raw.dtype)
+                mx.eval(self._tq_sink_k, self._tq_sink_v)
+            else:
+                self._tq_sink_k = None
+                self._tq_sink_v = None
+            remaining = int(self.offset) - n
+            if remaining > 0:
+                B, n_kv_heads = int(k_region.shape[0]), int(k_region.shape[1])
+                cap = _next_capacity(0, remaining, self.step, 0)
+                wk = mx.zeros((B, n_kv_heads, cap, self.key_dim), self._vmlx_tq_key_dtype)
+                wv = mx.zeros((B, n_kv_heads, cap, self.value_dim), self._vmlx_tq_value_dtype)
+                wk[..., :remaining, :] = self.keys[..., n : self.offset, :]
+                wv[..., :remaining, :] = self.values[..., n : self.offset, :]
+                self._tq_win_k = wk
+                self._tq_win_v = wv
+                self._tq_win_len = remaining
+            else:
+                self._tq_win_k = None
+                self._tq_win_v = None
+                self._tq_win_len = 0
+            self._decoded_k_buffer = None
+            self._decoded_v_buffer = None
+            self._joined_k = None
+            self._joined_v = None
+            self.keys = None
+            self.values = None
+            self._vmlx_tq_direct_active = True
+            return
+
+        # Legacy fallback path with RAM-leak fix: free _decoded_*_buffer immediately
+        # after copying into _joined_k/_joined_v (cuts 2.2x RAM leak down to 1.2x).
+        decoded_k = _decode_keys(ck, self._key_encoder)
+        decoded_v = _decode_values(cv, self._value_encoder)
+        if decoded_k.dtype != self._vmlx_tq_key_dtype:
+            decoded_k = decoded_k.astype(self._vmlx_tq_key_dtype)
+        if decoded_v.dtype != self._vmlx_tq_value_dtype:
+            decoded_v = decoded_v.astype(self._vmlx_tq_value_dtype)
+
+        remaining = int(self.offset) - n
+        B, n_kv_heads = int(decoded_k.shape[0]), int(decoded_k.shape[1])
+        total = int(self.offset)
+        cap = _next_capacity(0, total, self.step, int(getattr(self, "_vmlx_reserved_rows", 0) or 0))
+        jk = mx.zeros((B, n_kv_heads, cap, self.key_dim), self._vmlx_tq_key_dtype)
+        jv = mx.zeros((B, n_kv_heads, cap, self.value_dim), self._vmlx_tq_value_dtype)
+        if sink > 0:
+            jk[..., :sink, :] = self.keys[..., :sink, :]
+            jv[..., :sink, :] = self.values[..., :sink, :]
+        jk[..., sink:n, :] = decoded_k
+        jv[..., sink:n, :] = decoded_v
+        if remaining > 0:
+            jk[..., n:total, :] = self.keys[..., n:total, :]
+            jv[..., n:total, :] = self.values[..., n:total, :]
+        self._joined_k = jk
+        self._joined_v = jv
+        self._decoded_k_buffer = None
+        self._decoded_v_buffer = None
+        self.keys = None
+        self.values = None
+        self._vmlx_tq_direct_active = False
+
+    def _tq_update_and_fetch(self, keys: mx.array, values: mx.array):
+        if self._vmlx_tq_key_dtype is None:
+            self._vmlx_tq_key_dtype = keys.dtype
+        if self._vmlx_tq_value_dtype is None:
+            self._vmlx_tq_value_dtype = values.dtype
+        if self._is_batched:
+            return orig_update(self, keys, values)
+
+        if getattr(self, "_vmlx_tq_direct_active", False):
+            # Append new tokens to compact float window with geometric growth.
+            num_new = int(keys.shape[2])
+            wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+            need = wlen + num_new
+            wk = getattr(self, "_tq_win_k", None)
+            wv = getattr(self, "_tq_win_v", None)
+            if wk is None or need > int(wk.shape[2]):
+                B, n_kv_heads = int(keys.shape[0]), int(keys.shape[1])
+                if wk is not None:
+                    if wlen != int(wk.shape[2]):
+                        wk = wk[..., :wlen, :]
+                        wv = wv[..., :wlen, :]
+                    new_cap = _next_capacity(wlen, need, self.step, 0)
+                    add = new_cap - wlen
+                    wk = mx.concatenate([wk, mx.zeros((B, n_kv_heads, add, self.key_dim), keys.dtype)], axis=2)
+                    wv = mx.concatenate([wv, mx.zeros((B, n_kv_heads, add, self.value_dim), values.dtype)], axis=2)
+                else:
+                    init_cap = _next_capacity(0, need, self.step, 0)
+                    wk = mx.zeros((B, n_kv_heads, init_cap, self.key_dim), keys.dtype)
+                    wv = mx.zeros((B, n_kv_heads, init_cap, self.value_dim), values.dtype)
+                self._tq_win_k = wk
+                self._tq_win_v = wv
+            self._tq_win_k[..., wlen:need, :] = keys
+            self._tq_win_v[..., wlen:need, :] = values
+            self._tq_win_len = need
+            self.offset = int(self.offset) + num_new
+            # Return window slice; hooked SDPA uses direct_attend() directly over compressed + window!
+            return self._tq_win_k[..., :need, :], self._tq_win_v[..., :need, :]
+
+        if self._compressed_tokens > 0 and self._joined_k is not None:
+            # Legacy post-compress path without requiring dead _decoded_*_buffer!
+            num_new = int(keys.shape[2])
+            prev = int(self.offset)
+            need = prev + num_new
+            if need > int(self._joined_k.shape[2]):
+                B, n_kv_heads = int(self._joined_k.shape[0]), int(self._joined_k.shape[1])
+                if prev != int(self._joined_k.shape[2]):
+                    self._joined_k = self._joined_k[..., :prev, :]
+                    self._joined_v = self._joined_v[..., :prev, :]
+                new_cap = _next_capacity(prev, need, self.step, int(getattr(self, "_vmlx_reserved_rows", 0) or 0))
+                add = new_cap - prev
+                self._joined_k = mx.concatenate([self._joined_k, mx.zeros((B, n_kv_heads, add, self.key_dim), keys.dtype)], axis=2)
+                self._joined_v = mx.concatenate([self._joined_v, mx.zeros((B, n_kv_heads, add, self.value_dim), values.dtype)], axis=2)
+            self._joined_k[..., prev:need, :] = keys
+            self._joined_v[..., prev:need, :] = values
+            self.offset = need
+            return self._joined_k[..., :need, :], self._joined_v[..., :need, :]
+
+        # Pre-compress path with geometric growth + reserve_rows.
+        prev = int(self.offset)
+        num_new = int(keys.shape[2])
+        need = prev + num_new
+        if self.keys is None or need > int(self.keys.shape[2]):
+            B, n_kv_heads, _, k_head_dim = keys.shape
+            v_head_dim = values.shape[3]
+            reserved = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
+            if self.keys is not None:
+                if prev != int(self.keys.shape[2]):
+                    self.keys = self.keys[..., :prev, :]
+                    self.values = self.values[..., :prev, :]
+                new_cap = _next_capacity(prev, need, self.step, reserved)
+                add = new_cap - prev
+                self.keys = mx.concatenate([self.keys, mx.zeros((B, n_kv_heads, add, k_head_dim), keys.dtype)], axis=2)
+                self.values = mx.concatenate([self.values, mx.zeros((B, n_kv_heads, add, v_head_dim), values.dtype)], axis=2)
+            else:
+                init_cap = _next_capacity(0, need, self.step, reserved)
+                self.keys = mx.zeros((B, n_kv_heads, init_cap, k_head_dim), keys.dtype)
+                self.values = mx.zeros((B, n_kv_heads, init_cap, v_head_dim), values.dtype)
+
+        self.offset = need
+        self.keys[..., prev:need, :] = keys
+        self.values[..., prev:need, :] = values
+        if self.compress_after > 0 and self.offset > self.compress_after:
+            self.compress(self.compress_after)
+            if getattr(self, "_vmlx_tq_direct_active", False):
+                wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+                if wlen > 0 and self._tq_win_k is not None:
+                    return self._tq_win_k[..., :wlen, :], self._tq_win_v[..., :wlen, :]
+                return keys, values
+            return self._get_full_cache()
+        return self.keys[..., :need, :], self.values[..., :need, :]
+
+    def _tq_method_direct_attend(self, queries: mx.array, *, scale: float, mask=None):
+        if not getattr(self, "_vmlx_tq_direct_active", False):
+            return None
+        ck = self._compressed_keys
+        cv = self._compressed_values
+        if ck is None or cv is None:
+            return None
+        if not _tq_supports_geom(self.key_dim, self.value_dim, ck.index_bits, cv.index_bits):
+            return None
+        if int(queries.shape[-1]) != int(self.key_dim):
+            return None
+        self._ensure_encoders()
+        wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+        return _tq_direct_attend(
+            queries,
+            ck,
+            cv,
+            self._key_encoder,
+            self._value_encoder,
+            sink_keys=getattr(self, "_tq_sink_k", None),
+            sink_values=getattr(self, "_tq_sink_v", None),
+            window_keys=getattr(self, "_tq_win_k", None) if wlen > 0 else None,
+            window_values=getattr(self, "_tq_win_v", None) if wlen > 0 else None,
+            window_length=wlen,
+            scale=float(scale),
+            mask=mask,
+        )
+
+    orig_trim = getattr(cls, "trim", None)
+
+    def _tq_trim(self, n: int) -> int:
+        if getattr(self, "_vmlx_tq_direct_active", False):
+            n_req = min(int(n), int(self.offset))
+            wlen = int(getattr(self, "_tq_win_len", 0) or 0)
+            if n_req <= wlen:
+                # O(1) fast trim inside the float window — zero decompression!
+                self._tq_win_len = wlen - n_req
+                self.offset = int(self.offset) - n_req
+                return n_req
+            # Trimming into compressed prefix: materialize once then trim.
+            self._materialize_float_buffers()
+        if orig_trim is not None:
+            return orig_trim(self, n)
+        n = min(int(n), int(self.offset))
+        self.offset -= n
+        return n
+
+    cls.reserve_rows = _tq_reserve_rows  # type: ignore[attr-defined]
+    cls.compress = _tq_compress  # type: ignore[method-assign]
+    cls.update_and_fetch = _tq_update_and_fetch  # type: ignore[method-assign]
+    cls._get_full_cache = _tq_get_full_cache  # type: ignore[method-assign]
+    cls._materialize_float_buffers = _tq_materialize  # type: ignore[method-assign]
+    cls.direct_attend = _tq_method_direct_attend  # type: ignore[attr-defined]
+    cls.trim = _tq_trim  # type: ignore[method-assign]
+    cls._vmlx_tq_wave9e_patched = True  # type: ignore[attr-defined]
+
+
 def install_kv_runtime_speedups() -> bool:
-    """Install geometric KV growth + Q4/Q8 Split-KV Flash-Decoding hooks."""
+    """Install geometric KV growth + Q4/Q8 Split-KV + Direct TurboQuant Flash-Decoding hooks."""
     ok_growth = install_kv_growth_patch()
     ok_qflash = False
     try:
@@ -220,7 +588,14 @@ def install_kv_runtime_speedups() -> bool:
         ok_qflash = install_quantized_flash_decode_hook()
     except Exception as exc:
         logger.debug("quantized_flash_decode hook skipped: %s", exc)
-    return ok_growth or ok_qflash
+    ok_tqflash = False
+    try:
+        from ..metal.turboquant_flash_attn import install_turboquant_flash_attn_hook
+
+        ok_tqflash = install_turboquant_flash_attn_hook()
+    except Exception as exc:
+        logger.debug("turboquant_flash_attn hook skipped: %s", exc)
+    return ok_growth or ok_qflash or ok_tqflash
 
 
 __all__ = [

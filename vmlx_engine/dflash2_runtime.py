@@ -193,7 +193,18 @@ def jangh_dense_lane_enabled() -> bool:
 # Model families whose dense JANGH verify takes the fast routing without any env var.
 # Unlocking qwen3_5 / qwen3_5_moe lets all 336 TQLinear projections on Qwen3.8-27B-JANGH2
 # take Split-K NAX gather_qmm_dense instead of scalar row_exact_verify at S=6..16.
-DENSE_SPEED_FIRST_FAMILIES = frozenset({"ricursive", "qwen3_5", "qwen3_5_moe"})
+DENSE_SPEED_FIRST_FAMILIES = frozenset({
+    "ricursive",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_vl",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "qwen3_6",
+    "qwen3_6_text",
+    "qwen3_8",
+    "qwen3_8_text",
+})
 
 
 def verify_scope_enabled(model_type: str | None = None) -> bool:
@@ -1797,7 +1808,11 @@ def _stream_generate_resumable(
                     prompt_arr.size, prompt_tps, n, tic,
                 )
                 resp.drafted = 0
+                _y0 = time.perf_counter()
                 yield resp
+                _yw = time.perf_counter() - _y0
+                if ar_pipe is not None and _yw > 0.0:
+                    ar_pipe = (ar_pipe[0], ar_pipe[1], ar_pipe[2] + _yw)
                 continue
             # Lock verify width to chooser.width (never shrink on the final tail cycle
             # to a random one-off width like 4/6/13 that triggers a ~150-300ms cold Metal
@@ -2006,7 +2021,11 @@ def _stream_generate_resumable(
                 tic,
             )
             resp.drafted = bs - 1
+            _y0 = time.perf_counter()
             yield resp
+            _yw = time.perf_counter() - _y0
+            if pending_draft_t0 is not None and _yw > 0.0:
+                pending_draft_t0 += _yw
 
         detokenizer.finalize()
         _checkpoint()
@@ -2315,22 +2334,32 @@ class _BlockChooser:
                 self.catchup_ms.append(round((seconds - self.cost[width]) * 1000.0))
         else:
             # Guard against cold Metal PSO compile spikes (e.g. first call at a new context
-            # tier or kernel specialization) poisoning width_ms permanently.
+            # tier or kernel specialization) poisoning width_ms permanently, while confirming
+            # genuinely slow widths on the second consecutive high sample.
             c = self.cost.get(width)
+            streaks = self.cost.setdefault("outlier_streak", {})
             if c is None:
                 known = [(w, self.cost[w]) for w in self.widths if w in self.cost]
                 if known:
                     ow, oc = min(known, key=lambda kv: abs(kv[0] - width))
                     expected_c = oc * (width + 4.0) / (ow + 4.0)
-                    if seconds <= 2.2 * expected_c:
+                    if seconds <= 2.2 * expected_c or streaks.get(width, 0) >= 1:
                         self.cost[width] = seconds
+                        streaks[width] = 0
+                    else:
+                        streaks[width] = streaks.get(width, 0) + 1
                 else:
                     self.cost[width] = seconds
+                    streaks[width] = 0
             elif seconds < c:
                 # Fast-heal downward if an earlier sample was slightly elevated
                 self.cost[width] = c + 0.5 * (seconds - c)
-            elif seconds <= 2.0 * c:
+                streaks[width] = 0
+            elif seconds <= 2.0 * c or streaks.get(width, 0) >= 1:
                 self.cost[width] = c + self.cost_alpha * (seconds - c)
+                streaks[width] = 0
+            else:
+                streaks[width] = streaks.get(width, 0) + 1
         self.cycles += 1
         self._last_timed[width] = self.cycles
         if len(self.widths) == 1:
@@ -2363,11 +2392,12 @@ class _BlockChooser:
         top = self.expected_tokens(best) / self._cost_of(best)
         due = []
         for w in self.widths:
-            if w == best or w not in self.cost:
+            if w == best:
                 continue
+            est_c = self.cost.get(w, self._cost_of(w))
             waited = decode_s - last.setdefault(w, decode_s)
-            need = self.cost[w] / self.retime_budget
-            if self.expected_tokens(w) / self.cost[w] < 0.5 * top:
+            need = est_c / self.retime_budget
+            if w in self.cost and self.expected_tokens(w) / est_c < 0.5 * top:
                 need *= 4.0
             if waited >= need:
                 due.append((last[w], w))

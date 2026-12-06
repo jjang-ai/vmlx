@@ -92,16 +92,18 @@ def resolve_depth(batch: Any, *, adaptive_ceiling: bool = False) -> Tuple[int, s
         from vmlx_engine.native_mtp import native_mtp_effective_depth, native_mtp_max_depth
 
         depth, source = native_mtp_effective_depth(None)
+        max_d = max(1, int(native_mtp_max_depth()))
         if (
             adaptive_ceiling
             and adaptive_enabled()
             and not _explicit_env_source(source)
             and source != "resolution_error"
         ):
-            depth = native_mtp_max_depth()
+            depth = max_d
     except Exception:
         depth, source = 1, "resolution_error"
-    depth = max(1, min(3, int(depth or 1)))
+        max_d = 3
+    depth = max(1, min(max_d, int(depth or 1)))
     if depth == 1:
         return 1, source
     for layer in batch.prompt_cache:
@@ -195,7 +197,7 @@ def _park(lane: Any, reason: str, *, mtp_ms: Any, ar_ms: Any, ratio: Any = None)
     lane.stats.fallback_ar_step_ms = ar_ms
 
 
-def apply_safety_valve(label: str, lane: Any) -> bool:
+def apply_safety_valve(label: str, lane: Any, *, now: Optional[float] = None) -> bool:
     """AR safety valve for every depth policy (fixed D1-D3 included).
 
     A fixed depth says how much to speculate, never "keep losing to AR". A trip
@@ -218,11 +220,12 @@ def apply_safety_valve(label: str, lane: Any) -> bool:
     measured = lane.recovery is not None and lane.recovery.ar_ms > 0.0
     if lane.recovery is not None:
         stats.recovery = lane.recovery.snapshot()
+    ts_now = time.perf_counter() if now is None else float(now)
     trip = ar_safety_step(
         lane.ar_safety,
         cycles=cycles,
         emitted=cycles + int(stats.draft_tokens_accepted),
-        now=time.perf_counter(),
+        now=ts_now,
         seed_ar_ms=float(lane.ar_step_ms or 0.0),
         primed=str(stats.prompt_prime_source or "unprimed") != "unprimed",
         probe=reentry_probe or neighbour_probe,
@@ -232,7 +235,7 @@ def apply_safety_valve(label: str, lane: Any) -> bool:
     )
     if reentry_probe and trip is None and cycles >= 12:
         confirmed = 2 + cycles + int(stats.draft_tokens_accepted)
-        per_token = (time.perf_counter() - lane.recovery_probe_started) * 1000 / confirmed
+        per_token = (ts_now - lane.recovery_probe_started) * 1000 / confirmed
         if per_token <= lane.ar_step_ms * 0.9:
             lane.recovery_probe_started = 0.0
             logger.info(

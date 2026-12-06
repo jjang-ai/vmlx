@@ -565,14 +565,14 @@ export function buildCommandPreview(
     }
   }
 
-  // Native in-model MTP mirrors sessions.ts, including adopted sampling policy.
+  // Native in-model MTP mirrors sessions.ts, including priority DFlash2 > DFly2/DSpark > Native MTP.
   const nativeMtp = detected?.nativeMtp
   if (!dsv4Active && nativeMtp?.supported) {
     parts.push(...buildNativeMtpLaunchArgs({
       supported: true,
       mode: nativeMtpSessionChoice(config, nativeMtp.adapter),
       modelDefaultMode: nativeMtp.defaultMode,
-      externalSpeculativeActive: compatibleExternalSpeculative,
+      externalSpeculativeActive: compatibleExternalSpeculative || dsparkActive,
     }))
   }
 

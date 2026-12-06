@@ -1,6 +1,6 @@
 """Public-API CoreML / Apple Neural Engine (ANE) Hybrid Island for vMLX.
 
-Implements the Wave 5 public-API CoreML ANE hybrid execution island using ONLY
+Implements a public-API CoreML ANE hybrid execution island using ONLY
 public macOS ``CoreML.framework`` APIs (``MLModel``, ``MLModelConfiguration``,
 ``MLComputeUnitsCPUAndNeuralEngine``, ``MLComputePlan``, ``MLMultiArray``) via
 a minimal lazily compiled Objective-C C-ABI bridge (zero external Python deps,
@@ -35,9 +35,10 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -416,6 +417,59 @@ def build_swiglu_shared_expert_mlpackage(
     )
 
 
+def build_linear_mlpackage(
+    pkg_dir: Path,
+    *,
+    weight: np.ndarray,
+    seq_len: int,
+) -> Path:
+    """Build an ANE-native NCHW FP16 1x1-conv linear projection MLPackage.
+
+    Shapes:
+      - ``weight``: ``[N_out, K_in]``
+      - input: ``[1, K_in, 1, seq_len]`` FP16
+      - output: ``[1, N_out, 1, seq_len]`` FP16
+    """
+    N_out, K_in = int(weight.shape[0]), int(weight.shape[1])
+    validate_ane_tensor_shape(seq_len, K_in)
+    if N_out <= 0 or (N_out % 16) != 0:
+        raise ValueError(f"ANE linear island requires N_out % 16 == 0, got {N_out}")
+
+    blob = _WeightBlobWriter()
+    blob_path = "@model_path/weights/weight.bin"
+    off_w = blob.add_fp16(weight.reshape(N_out, K_in, 1, 1))
+    ops = [
+        _mil_const_immediate("c_strides", _MIL_INT32, (2,), [1, 1]),
+        _mil_const_immediate("c_pad_type", _MIL_STR, (), ["valid"]),
+        _mil_const_immediate("c_pad", _MIL_INT32, (4,), [0, 0, 0, 0]),
+        _mil_const_immediate("c_dilations", _MIL_INT32, (2,), [1, 1]),
+        _mil_const_immediate("c_groups", _MIL_INT32, (), [1]),
+        _mil_const_blob("w_lin", _MIL_FP16, (N_out, K_in, 1, 1), blob_path, off_w),
+        _mil_op(
+            "conv",
+            {
+                "x": ["x"],
+                "weight": ["w_lin"],
+                "strides": ["c_strides"],
+                "pad_type": ["c_pad_type"],
+                "pad": ["c_pad"],
+                "dilations": ["c_dilations"],
+                "groups": ["c_groups"],
+            },
+            [("y", _MIL_FP16, (1, N_out, 1, seq_len))],
+        ),
+    ]
+    return _build_mlpackage(
+        pkg_dir,
+        input_name="x",
+        input_shape=(1, K_in, 1, seq_len),
+        output_name="y",
+        output_shape=(1, N_out, 1, seq_len),
+        ops=ops,
+        blob_bytes=blob.serialize(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python ctypes bridge to Apple platform CoreML.framework + libobjc
 # (Zero compiled dylibs, 100% compatible with hardened-runtime signed macOS apps!)
@@ -643,6 +697,52 @@ class ANEPlacementReport:
         return self.ane_ops > 0 and self.gpu_ops == 0
 
 
+def _read_ma_strides(st: dict[str, Any], ma_obj: int) -> tuple[int, ...]:
+    """Read NSArray<NSNumber*> MLMultiArray.strides (in elements) to handle IOSurface row padding."""
+    strides_ns = st["msg0"](ma_obj, st["sel"](b"strides"))
+    if not strides_ns:
+        return ()
+    count = int(st["msg_u64_0"](strides_ns, st["sel"](b"count")))
+    obj_at = st["sel"](b"objectAtIndex:")
+    val_sel = st["sel"](b"longLongValue")
+    out: list[int] = []
+    for i in range(count):
+        num = st["msg_u64_1"](strides_ns, obj_at, i)
+        out.append(int(st["msg_u64_0"](num, val_sel)))
+    return tuple(out)
+
+
+def _copy_in_nchw_fp16(dst_ptr: int, dst_stride_c: int, src_nchw: np.ndarray) -> None:
+    """Copy [1, C, 1, S] FP16 into CoreML MLMultiArray respecting padded channel stride."""
+    c_dim = int(src_nchw.shape[1])
+    s_dim = int(src_nchw.shape[3])
+    if dst_stride_c == s_dim:
+        ctypes.memmove(dst_ptr, src_nchw.ctypes.data, c_dim * s_dim * 2)
+        return
+    # IOSurface-backed MLMultiArray pads channel stride (e.g. 64-byte aligned): copy row-by-row
+    dst_view = np.ctypeslib.as_array(
+        (ctypes.c_uint16 * (c_dim * dst_stride_c)).from_address(dst_ptr)
+    ).reshape(c_dim, dst_stride_c)
+    src_2d = src_nchw.view(np.uint16).reshape(c_dim, s_dim)
+    dst_view[:, :s_dim] = src_2d
+
+
+def _copy_out_nchw_fp16(src_ptr: int, src_stride_c: int, out_buf: np.ndarray) -> None:
+    """Copy CoreML MLMultiArray [1, C, 1, S] FP16 into contiguous out_buf respecting padded stride."""
+    c_dim = int(out_buf.shape[1])
+    s_dim = int(out_buf.shape[3])
+    if src_stride_c == s_dim:
+        ctypes.memmove(out_buf.ctypes.data, src_ptr, c_dim * s_dim * 2)
+        return
+    src_view = np.ctypeslib.as_array(
+        (ctypes.c_uint16 * (c_dim * src_stride_c)).from_address(src_ptr)
+    ).reshape(c_dim, src_stride_c)
+    out_buf.view(np.uint16).reshape(c_dim, s_dim)[:] = src_view[:, :s_dim]
+
+
+_ANE_ASYNC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vmlx-ane-exec")
+
+
 class CoreMLANESharedExpertIsland:
     """Public-API CoreML ANE execution island for MoE ``shared_expert`` SwiGLU (+ optional sigmoid gate)."""
 
@@ -748,6 +848,8 @@ class CoreMLANESharedExpertIsland:
                 raise RuntimeError(f"MLMultiArray alloc failed: {_ns_error_str(st, err3)}")
             self._in_arr = int(in_arr)
             self._in_ptr = int(st["msg0"](self._in_arr, st["sel"](b"dataPointer")))
+            in_strides = _read_ma_strides(st, self._in_arr)
+            self._in_stride_c = int(in_strides[1]) if len(in_strides) >= 2 else self.seq_len
             fv = st["msg1"](
                 st["cls"](b"MLFeatureValue"),
                 st["sel"](b"featureValueWithMultiArray:"),
@@ -782,7 +884,7 @@ class CoreMLANESharedExpertIsland:
         st = self._st
         pool = st["objc"].objc_autoreleasePoolPush()
         try:
-            ctypes.memmove(self._in_ptr, x_arr.ctypes.data, self._in_nbytes)
+            _copy_in_nchw_fp16(self._in_ptr, self._in_stride_c, x_arr)
             err = ctypes.c_void_p(0)
             res = st["msg2"](
                 self._model,
@@ -795,10 +897,42 @@ class CoreMLANESharedExpertIsland:
             fv = st["msg1"](res, st["sel"](b"featureValueForName:"), self._out_key)
             out_ma = st["msg0"](fv, st["sel"](b"multiArrayValue"))
             out_ptr = int(st["msg0"](out_ma, st["sel"](b"dataPointer")))
-            ctypes.memmove(self._out_buf.ctypes.data, out_ptr, self._in_nbytes)
+            out_strides = _read_ma_strides(st, out_ma)
+            out_stride_c = int(out_strides[1]) if len(out_strides) >= 2 else self.seq_len
+            _copy_out_nchw_fp16(out_ptr, out_stride_c, self._out_buf)
             return self._out_buf.copy()
         finally:
             st["objc"].objc_autoreleasePoolPop(pool)
+
+    def submit_async(self, x_nchw: np.ndarray) -> Future:
+        """Launch ANE execution asynchronously on the dedicated ANE worker to overlap Metal GPU."""
+        return _ANE_ASYNC_POOL.submit(self.run_nchw_fp16, x_nchw)
+
+    def run_mlx_async(self, x_sh_mlx: Any) -> Future:
+        """GPU-transpose ``[S, H]`` -> ``[1, H, 1, S]`` FP16 on MLX, then dispatch async on ANE."""
+        import mlx.core as mx
+
+        x_nchw_mx = mx.contiguous(x_sh_mlx.astype(mx.float16).T).reshape(1, self.hidden_size, 1, self.seq_len)
+        mx.eval(x_nchw_mx)
+        x_np = np.asarray(x_nchw_mx, dtype=np.float16)
+        return self.submit_async(x_np)
+
+    def validate_parity(
+        self,
+        ref_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        min_cosine: float = 0.999,
+        seed: int = 42,
+    ) -> float:
+        """Verify ANE output matches Metal/FP32 reference above ``min_cosine`` fail-closed."""
+        rng = np.random.default_rng(seed)
+        x = (rng.standard_normal((self.seq_len, self.hidden_size)) * 0.25).astype(np.float16)
+        y_ane = self.run_seq_fp16(x)
+        y_ref = ref_fn(x)
+        cos = cosine_similarity(y_ane, y_ref)
+        if not math.isfinite(cos) or cos < min_cosine:
+            raise RuntimeError(f"ANE island parity check failed: cosine={cos:.6f} < {min_cosine}")
+        return cos
 
     def run_seq_fp16(self, x_sh: np.ndarray) -> np.ndarray:
         """Convenience wrapper for ``[S, H]`` -> ``[S, H]`` FP16."""
@@ -807,6 +941,168 @@ class CoreMLANESharedExpertIsland:
         )
         y_nchw = self.run_nchw_fp16(x_nchw)
         return np.ascontiguousarray(y_nchw.reshape(self.hidden_size, self.seq_len).T)
+
+    def close(self) -> None:
+        st = getattr(self, "_st", None)
+        if st is not None:
+            rel = st["sel"](b"release")
+            for attr in ("_in_provider", "_in_arr", "_out_key", "_model"):
+                obj = getattr(self, attr, 0)
+                if obj:
+                    st["msg_void0"](obj, rel)
+                    setattr(self, attr, 0)
+            if getattr(self, "_compiled_url", 0):
+                fm = st["msg0"](st["cls"](b"NSFileManager"), st["sel"](b"defaultManager"))
+                st["msg2"](fm, st["sel"](b"removeItemAtURL:error:"), self._compiled_url, 0)
+                st["msg_void0"](self._compiled_url, rel)
+                self._compiled_url = 0
+        if getattr(self, "_tmpdir", None):
+            shutil.rmtree(self._tmpdir, ignore_errors=True)
+            self._tmpdir = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class CoreMLANELinearIsland:
+    """Public-API CoreML ANE 1x1-conv Linear projection island (``[S, K] -> [S, N]``)."""
+
+    def __init__(
+        self,
+        *,
+        weight: np.ndarray,
+        seq_len: int,
+        require_ane_exclusive: bool = True,
+    ) -> None:
+        self.out_features = int(weight.shape[0])
+        self.in_features = int(weight.shape[1])
+        self.seq_len = int(seq_len)
+        validate_ane_tensor_shape(self.seq_len, self.in_features)
+        self._st = _get_objc()
+        self._tmpdir = Path(tempfile.mkdtemp(prefix="vmlx_ane_lin_"))
+        self._model = 0
+        self._compiled_url = 0
+        self._in_arr = 0
+        self._in_provider = 0
+        self._out_key = 0
+        self._in_ptr = 0
+        self._in_stride_c = self.seq_len
+
+        pkg_dir = build_linear_mlpackage(
+            self._tmpdir / "linear.mlpackage",
+            weight=weight,
+            seq_len=self.seq_len,
+        )
+        st = self._st
+        pool = st["objc"].objc_autoreleasePoolPush()
+        try:
+            src_url = st["msg1"](
+                st["cls"](b"NSURL"),
+                st["sel"](b"fileURLWithPath:"),
+                _ns_str(st, str(pkg_dir)),
+            )
+            err = ctypes.c_void_p(0)
+            compiled_url = st["msg2"](
+                st["cls"](b"MLModel"),
+                st["sel"](b"compileModelAtURL:error:"),
+                src_url,
+                ctypes.byref(err),
+            )
+            if not compiled_url or err.value:
+                raise RuntimeError(f"MLModel.compileModelAtURL failed: {_ns_error_str(st, err)}")
+            self._compiled_url = int(st["msg0"](compiled_url, st["sel"](b"retain")))
+
+            cfg = st["msg0"](
+                st["msg0"](st["cls"](b"MLModelConfiguration"), st["sel"](b"alloc")),
+                st["sel"](b"init"),
+            )
+            st["msg_void_i64"](cfg, st["sel"](b"setComputeUnits:"), _ML_COMPUTE_UNITS_CPU_AND_NE)
+            ane, gpu, cpu, tot = _query_compute_plan(st, self._compiled_url, cfg)
+            self.placement = ANEPlacementReport(ane_ops=ane, gpu_ops=gpu, cpu_ops=cpu, total_ops=tot)
+            if require_ane_exclusive and not self.placement.ane_exclusive:
+                st["msg_void0"](cfg, st["sel"](b"release"))
+                raise RuntimeError(f"CoreML MLComputePlan rejected ANE-exclusive placement: {self.placement}")
+
+            err2 = ctypes.c_void_p(0)
+            model = st["msg3"](
+                st["cls"](b"MLModel"),
+                st["sel"](b"modelWithContentsOfURL:configuration:error:"),
+                self._compiled_url,
+                cfg,
+                ctypes.byref(err2),
+            )
+            st["msg_void0"](cfg, st["sel"](b"release"))
+            if not model or err2.value:
+                raise RuntimeError(f"MLModel load failed: {_ns_error_str(st, err2)}")
+            self._model = int(st["msg0"](model, st["sel"](b"retain")))
+
+            shape_ns = _ns_array(
+                st,
+                [_ns_num_i64(st, 1), _ns_num_i64(st, self.in_features), _ns_num_i64(st, 1), _ns_num_i64(st, self.seq_len)],
+            )
+            err3 = ctypes.c_void_p(0)
+            in_arr = st["msg_arr2_err"](
+                st["msg0"](st["cls"](b"MLMultiArray"), st["sel"](b"alloc")),
+                st["sel"](b"initWithShape:dataType:error:"),
+                shape_ns,
+                _ML_MULTIARRAY_FP16,
+                ctypes.byref(err3),
+            )
+            if not in_arr or err3.value:
+                raise RuntimeError(f"MLMultiArray alloc failed: {_ns_error_str(st, err3)}")
+            self._in_arr = int(in_arr)
+            self._in_ptr = int(st["msg0"](self._in_arr, st["sel"](b"dataPointer")))
+            in_strides = _read_ma_strides(st, self._in_arr)
+            self._in_stride_c = int(in_strides[1]) if len(in_strides) >= 2 else self.seq_len
+            fv = st["msg1"](st["cls"](b"MLFeatureValue"), st["sel"](b"featureValueWithMultiArray:"), self._in_arr)
+            in_dict = _ns_dict_one(st, _ns_str(st, "x"), fv)
+            err4 = ctypes.c_void_p(0)
+            prov = st["msg2"](
+                st["msg0"](st["cls"](b"MLDictionaryFeatureProvider"), st["sel"](b"alloc")),
+                st["sel"](b"initWithDictionary:error:"),
+                in_dict,
+                ctypes.byref(err4),
+            )
+            if not prov or err4.value:
+                raise RuntimeError(f"MLDictionaryFeatureProvider failed: {_ns_error_str(st, err4)}")
+            self._in_provider = int(prov)
+            self._out_key = int(st["msg0"](_ns_str(st, "y"), st["sel"](b"retain")))
+        except Exception:
+            self.close()
+            raise
+        finally:
+            st["objc"].objc_autoreleasePoolPop(pool)
+        self._out_buf = np.empty((1, self.out_features, 1, self.seq_len), dtype=np.float16)
+
+    def run_nchw_fp16(self, x_nchw: np.ndarray) -> np.ndarray:
+        x_arr = np.ascontiguousarray(x_nchw, dtype=np.float16)
+        if x_arr.shape != (1, self.in_features, 1, self.seq_len):
+            raise ValueError(f"Expected (1, {self.in_features}, 1, {self.seq_len}), got {x_arr.shape}")
+        st = self._st
+        pool = st["objc"].objc_autoreleasePoolPush()
+        try:
+            _copy_in_nchw_fp16(self._in_ptr, self._in_stride_c, x_arr)
+            err = ctypes.c_void_p(0)
+            res = st["msg2"](self._model, st["sel"](b"predictionFromFeatures:error:"), self._in_provider, ctypes.byref(err))
+            if not res or err.value:
+                raise RuntimeError(f"ANE prediction failed: {_ns_error_str(st, err)}")
+            fv = st["msg1"](res, st["sel"](b"featureValueForName:"), self._out_key)
+            out_ma = st["msg0"](fv, st["sel"](b"multiArrayValue"))
+            out_ptr = int(st["msg0"](out_ma, st["sel"](b"dataPointer")))
+            out_strides = _read_ma_strides(st, out_ma)
+            out_stride_c = int(out_strides[1]) if len(out_strides) >= 2 else self.seq_len
+            _copy_out_nchw_fp16(out_ptr, out_stride_c, self._out_buf)
+            return self._out_buf.copy()
+        finally:
+            st["objc"].objc_autoreleasePoolPop(pool)
+
+    def run_seq_fp16(self, x_sk: np.ndarray) -> np.ndarray:
+        x_nchw = np.ascontiguousarray(x_sk.T, dtype=np.float16).reshape(1, self.in_features, 1, self.seq_len)
+        y_nchw = self.run_nchw_fp16(x_nchw)
+        return np.ascontiguousarray(y_nchw.reshape(self.out_features, self.seq_len).T)
+
+    def submit_async(self, x_nchw: np.ndarray) -> Future:
+        return _ANE_ASYNC_POOL.submit(self.run_nchw_fp16, x_nchw)
 
     def close(self) -> None:
         st = getattr(self, "_st", None)
@@ -841,10 +1137,12 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 __all__ = [
     "ANEPlacementReport",
+    "CoreMLANELinearIsland",
     "CoreMLANESharedExpertIsland",
     "FP16_EXACT_INT_CEILING",
     "accelerator_mode",
     "ane_island_enabled",
+    "build_linear_mlpackage",
     "build_swiglu_shared_expert_mlpackage",
     "cosine_similarity",
     "validate_ane_tensor_shape",

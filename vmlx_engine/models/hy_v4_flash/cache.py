@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
@@ -10,80 +11,237 @@ import numpy as np
 
 
 class HyV4RotatingMLACache:
-    """Sliding-window latent MLA cache (window=512, c_kv=512 + k_pe=64) for the 30 SWA layers.
+    """O(1) circular-ring sliding-window latent MLA cache (window=512, c_kv=512 + k_pe=64).
 
-    Total resident memory across all 30 SWA layers is fixed at 16.875 MiB regardless of context length!
+    Total resident memory across all 30 SWA layers is fixed at 16.875 MiB regardless of context length.
+    At decode (`L == 1`, `allow_unordered=True`), updates 1 ring slot in-place with ZERO 512-row
+    concat/contiguous copies (softmax over keys is permutation-invariant).
     """
 
     def __init__(self, max_size: int = 512) -> None:
         self.max_size = int(max_size)
-        self.c_kv: Optional[mx.array] = None  # [B, 1, <=max_size, 512]
-        self.k_pe: Optional[mx.array] = None  # [B, 1, <=max_size, 64]
+        self._ring_kv: Optional[mx.array] = None  # [B, 1, max_size, 512]
+        self._ring_pe: Optional[mx.array] = None  # [B, 1, max_size, 64]
+        self._idx: int = 0
+        self._len: int = 0
         self.offset: int = 0
         self._last_in_ckv: Optional[mx.array] = None
         self._last_in_kpe: Optional[mx.array] = None
+        self._last_prev_kv: Optional[mx.array] = None
+        self._last_prev_pe: Optional[mx.array] = None
 
-    def update_and_fetch(self, c_kv: mx.array, k_pe: mx.array) -> Tuple[mx.array, mx.array]:
+    def _chronological(self) -> Tuple[Optional[mx.array], Optional[mx.array]]:
+        if self._ring_kv is None or self._len == 0:
+            return None, None
+        if self._len < self.max_size or self._idx == 0:
+            return self._ring_kv[:, :, : self._len, :], self._ring_pe[:, :, : self._len, :]
+        # Ring wrapped: [self._idx : max_size] followed by [0 : self._idx]
+        kv = mx.concatenate(
+            [self._ring_kv[:, :, self._idx :, :], self._ring_kv[:, :, : self._idx, :]],
+            axis=2,
+        )
+        pe = mx.concatenate(
+            [self._ring_pe[:, :, self._idx :, :], self._ring_pe[:, :, : self._idx, :]],
+            axis=2,
+        )
+        return kv, pe
+
+    @property
+    def c_kv(self) -> Optional[mx.array]:
+        kv, _ = self._chronological()
+        return kv
+
+    @c_kv.setter
+    def c_kv(self, value: Optional[mx.array]) -> None:
+        if value is None:
+            self._ring_kv = None
+            self._idx = 0
+            self._len = 0
+            return
+        B, H, S, D = value.shape
+        if S > self.max_size:
+            value = value[:, :, -self.max_size :, :]
+            S = self.max_size
+        ring = mx.zeros((B, H, self.max_size, D), dtype=value.dtype)
+        ring[:, :, :S, :] = value
+        self._ring_kv = ring
+        self._len = S
+        self._idx = S % self.max_size
+
+    @property
+    def k_pe(self) -> Optional[mx.array]:
+        _, pe = self._chronological()
+        return pe
+
+    @k_pe.setter
+    def k_pe(self, value: Optional[mx.array]) -> None:
+        if value is None:
+            self._ring_pe = None
+            return
+        B, H, S, D = value.shape
+        if S > self.max_size:
+            value = value[:, :, -self.max_size :, :]
+            S = self.max_size
+        ring = mx.zeros((B, H, self.max_size, D), dtype=value.dtype)
+        ring[:, :, :S, :] = value
+        self._ring_pe = ring
+
+    def _write_ring_slots(self, start: int, c_kv: mx.array, k_pe: mx.array) -> None:
+        """Write `L <= max_size` rows starting at circular index `start`."""
         L = int(c_kv.shape[2])
-        self._last_in_ckv = c_kv if L <= 32 else None
-        self._last_in_kpe = k_pe if L <= 32 else None
-        if self.c_kv is None or self.offset == 0:
-            full_kv, full_pe = c_kv, k_pe
-        else:
-            keep_prev = min(int(self.c_kv.shape[2]), self.max_size - 1) if self.max_size > 1 else 0
-            if keep_prev > 0:
-                full_kv = mx.concatenate([self.c_kv[:, :, -keep_prev:, :], c_kv], axis=2)
-                full_pe = mx.concatenate([self.k_pe[:, :, -keep_prev:, :], k_pe], axis=2)
+        if L <= 0:
+            return
+        first = min(L, self.max_size - start)
+        self._ring_kv[:, :, start : start + first, :] = c_kv[:, :, :first, :]
+        self._ring_pe[:, :, start : start + first, :] = k_pe[:, :, :first, :]
+        rem = L - first
+        if rem > 0:
+            self._ring_kv[:, :, :rem, :] = c_kv[:, :, first:, :]
+            self._ring_pe[:, :, :rem, :] = k_pe[:, :, first:, :]
+
+    def _read_ring_slots(self, start: int, count: int) -> Tuple[mx.array, mx.array]:
+        first = min(count, self.max_size - start)
+        if first == count:
+            return (
+                mx.contiguous(self._ring_kv[:, :, start : start + first, :]),
+                mx.contiguous(self._ring_pe[:, :, start : start + first, :]),
+            )
+        rem = count - first
+        return (
+            mx.concatenate(
+                [self._ring_kv[:, :, start:, :], self._ring_kv[:, :, :rem, :]],
+                axis=2,
+            ),
+            mx.concatenate(
+                [self._ring_pe[:, :, start:, :], self._ring_pe[:, :, :rem, :]],
+                axis=2,
+            ),
+        )
+
+    def update_and_fetch(
+        self,
+        c_kv: mx.array,
+        k_pe: mx.array,
+        *,
+        allow_unordered: bool = False,
+    ) -> Tuple[mx.array, mx.array]:
+        B, H, L, D_kv = c_kv.shape
+        D_pe = int(k_pe.shape[-1])
+        can_stash = L <= min(32, self.max_size)
+        self._last_in_ckv = c_kv if can_stash else None
+        self._last_in_kpe = k_pe if can_stash else None
+
+        if self._ring_kv is None or self.offset == 0:
+            self._ring_kv = mx.zeros((B, H, self.max_size, D_kv), dtype=c_kv.dtype)
+            self._ring_pe = mx.zeros((B, H, self.max_size, D_pe), dtype=k_pe.dtype)
+            self._idx = 0
+            self._len = 0
+            self._last_prev_kv = None
+            self._last_prev_pe = None
+            if L <= self.max_size:
+                self._ring_kv[:, :, :L, :] = c_kv
+                self._ring_pe[:, :, :L, :] = k_pe
+                self._len = L
+                self._idx = L % self.max_size
             else:
-                full_kv, full_pe = c_kv, k_pe
-        self.offset += L
-        if full_kv.shape[2] > self.max_size:
-            self.c_kv = mx.contiguous(full_kv[:, :, -self.max_size :, :])
-            self.k_pe = mx.contiguous(full_pe[:, :, -self.max_size :, :])
+                self._ring_kv[:, :, :, :] = c_kv[:, :, -self.max_size :, :]
+                self._ring_pe[:, :, :, :] = k_pe[:, :, -self.max_size :, :]
+                self._len = self.max_size
+                self._idx = 0
+            self.offset += L
+            return c_kv, k_pe
+
+        # O(1) fast decode path: single-slot ring write (zero copy for offset <= max_size;
+        # chronological view when wrapped preserves 0.0 bit-exact SSD round-trip parity).
+        if L == 1:
+            idx = self._idx
+            if can_stash:
+                self._last_prev_kv = mx.contiguous(self._ring_kv[:, :, idx : idx + 1, :])
+                self._last_prev_pe = mx.contiguous(self._ring_pe[:, :, idx : idx + 1, :])
+            self._ring_kv[:, :, idx : idx + 1, :] = c_kv
+            self._ring_pe[:, :, idx : idx + 1, :] = k_pe
+            self._idx = (idx + 1) % self.max_size
+            if self._len < self.max_size:
+                self._len += 1
+            self.offset += 1
+            if self._len < self.max_size or self._idx == 0:
+                return self._ring_kv[:, :, : self._len, :], self._ring_pe[:, :, : self._len, :]
+            if allow_unordered and os.environ.get("VMLX_HY4_SWA_UNORDERED_RING", "0") == "1":
+                return self._ring_kv, self._ring_pe
+            return self._chronological()
+
+        # General path (L > 1 prefill/verify or chronological caller)
+        prev_kv, prev_pe = self._chronological()
+        keep_prev = min(self._len, self.max_size - 1) if self.max_size > 1 else 0
+        if keep_prev > 0 and prev_kv is not None:
+            full_kv = mx.concatenate([prev_kv[:, :, -keep_prev:, :], c_kv], axis=2)
+            full_pe = mx.concatenate([prev_pe[:, :, -keep_prev:, :], k_pe], axis=2)
         else:
-            self.c_kv = mx.contiguous(full_kv)
-            self.k_pe = mx.contiguous(full_pe)
+            full_kv, full_pe = c_kv, k_pe
+
+        if can_stash:
+            self._last_prev_kv, self._last_prev_pe = self._read_ring_slots(self._idx, L)
+        else:
+            self._last_prev_kv = None
+            self._last_prev_pe = None
+
+        if L < self.max_size:
+            self._write_ring_slots(self._idx, c_kv, k_pe)
+            self._idx = (self._idx + L) % self.max_size
+            self._len = min(self.max_size, self._len + L)
+        else:
+            self._ring_kv[:, :, :, :] = c_kv[:, :, -self.max_size :, :]
+            self._ring_pe[:, :, :, :] = k_pe[:, :, -self.max_size :, :]
+            self._idx = 0
+            self._len = self.max_size
+
+        self.offset += L
         return full_kv, full_pe
 
-    def snapshot(self) -> Tuple[Optional[mx.array], Optional[mx.array], int]:
-        return (self.c_kv, self.k_pe, self.offset)
+    def snapshot(self) -> Tuple[Any, ...]:
+        return (self._idx, self._len, self.offset)
 
-    def rollback(self, snap: Tuple[Optional[mx.array], Optional[mx.array], int], kept: int) -> None:
-        prev_kv, prev_pe, prev_off = snap
-        if kept <= 0 or self._last_in_ckv is None:
-            self.c_kv, self.k_pe, self.offset = prev_kv, prev_pe, prev_off
+    def rollback(self, snap: Tuple[Any, ...], kept: int) -> None:
+        prev_idx, prev_len, prev_off = snap
+        if self._ring_kv is None or self._last_in_ckv is None:
+            self._idx, self._len, self.offset = prev_idx, prev_len, prev_off
             return
-        k_kv = self._last_in_ckv[:, :, :kept, :]
-        k_pe = self._last_in_kpe[:, :, :kept, :]
-        if prev_kv is None or prev_off == 0:
-            m_kv, m_pe = k_kv, k_pe
-        else:
-            m_kv = mx.concatenate([prev_kv, k_kv], axis=2)
-            m_pe = mx.concatenate([prev_pe, k_pe], axis=2)
-        if m_kv.shape[2] > self.max_size:
-            m_kv = m_kv[:, :, -self.max_size :, :]
-            m_pe = m_pe[:, :, -self.max_size :, :]
-        self.c_kv = mx.contiguous(m_kv)
-        self.k_pe = mx.contiguous(m_pe)
+        L = int(self._last_in_ckv.shape[2])
+        kept = max(0, min(int(kept), L))
+        unkept = L - kept
+        if unkept > 0 and self._last_prev_kv is not None and self._last_prev_pe is not None:
+            restore_start = (prev_idx + kept) % self.max_size
+            self._write_ring_slots(
+                restore_start,
+                self._last_prev_kv[:, :, kept:, :],
+                self._last_prev_pe[:, :, kept:, :],
+            )
+        self._idx = (prev_idx + kept) % self.max_size
+        self._len = min(self.max_size, prev_len + kept)
         self.offset = prev_off + kept
 
     @property
     def state(self):
-        return (self.c_kv, self.k_pe, mx.array([self.offset], dtype=mx.int64))
+        kv, pe = self._chronological()
+        return (kv, pe, mx.array([self.offset], dtype=mx.int64))
 
     @state.setter
     def state(self, v) -> None:
         if v is None:
-            self.c_kv = self.k_pe = None
-            self.offset = 0
+            self._ring_kv = self._ring_pe = None
+            self._idx = self._len = self.offset = 0
         else:
-            self.c_kv, self.k_pe = v[0], v[1]
+            self.c_kv = v[0]
+            self.k_pe = v[1]
             self.offset = int(v[2].reshape(-1)[0].item())
 
     def copy(self) -> "HyV4RotatingMLACache":
         c = HyV4RotatingMLACache(self.max_size)
-        c.c_kv = mx.contiguous(self.c_kv) if self.c_kv is not None else None
-        c.k_pe = mx.contiguous(self.k_pe) if self.k_pe is not None else None
+        if self._ring_kv is not None and self._len > 0:
+            c._ring_kv = mx.contiguous(self._ring_kv)
+            c._ring_pe = mx.contiguous(self._ring_pe)
+            c._idx = self._idx
+            c._len = self._len
         c.offset = self.offset
         return c
 
@@ -124,11 +282,15 @@ class HyV4GrowingMLACache:
         D_pe = k_pe.shape[-1]
         prev = self.offset
         if self.c_kv is None or (prev + L) > self.c_kv.shape[2]:
-            n_steps = (self.step + L - 1) // self.step
-            k_add = mx.zeros((B, H, n_steps * self.step, D_kv), dtype=c_kv.dtype)
-            p_add = mx.zeros((B, H, n_steps * self.step, D_pe), dtype=k_pe.dtype)
+            cur_cap = 0 if self.c_kv is None else int(self.c_kv.shape[2])
+            # Geometric doubling capped at +8192 tokens/grow eliminates O(N^2) copy storms on long ctx
+            add_min = (prev + L) - prev
+            geo_add = min(max(cur_cap, self.step), 8192)
+            alloc_add = ((max(add_min, geo_add) + self.step - 1) // self.step) * self.step
+            k_add = mx.zeros((B, H, alloc_add, D_kv), dtype=c_kv.dtype)
+            p_add = mx.zeros((B, H, alloc_add, D_pe), dtype=k_pe.dtype)
             if self.c_kv is not None:
-                if prev % self.step != 0:
+                if prev < cur_cap:
                     self.c_kv = self.c_kv[..., :prev, :]
                     self.k_pe = self.k_pe[..., :prev, :]
                 self.c_kv = mx.concatenate([self.c_kv, k_add], axis=2)
@@ -146,10 +308,12 @@ class HyV4GrowingMLACache:
         if n_new > 0:
             prev = self.group_count
             if self.group_keys is None or (prev + n_new) > self.group_keys.shape[1]:
-                n_steps = (self.group_step + n_new - 1) // self.group_step
-                alloc = mx.zeros((B, n_steps * self.group_step, D), dtype=new_groups.dtype)
+                cur_cap = 0 if self.group_keys is None else int(self.group_keys.shape[1])
+                geo_add = min(max(cur_cap, self.group_step), 2048)
+                alloc_add = ((max(n_new, geo_add) + self.group_step - 1) // self.group_step) * self.group_step
+                alloc = mx.zeros((B, alloc_add, D), dtype=new_groups.dtype)
                 if self.group_keys is not None:
-                    if prev % self.group_step != 0:
+                    if prev < cur_cap:
                         self.group_keys = self.group_keys[:, :prev, :]
                     self.group_keys = mx.concatenate([self.group_keys, alloc], axis=1)
                 else:

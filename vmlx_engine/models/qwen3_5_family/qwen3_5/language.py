@@ -15,6 +15,9 @@ from vmlx_engine.metal.quantized_projection_group import (
 )
 from vmlx_engine.metal.gdn_conv_decode import (
     fused_qwen35_gdn_conv_requested,
+    gdn_conv_silu_qknorm_decode,
+    gdn_conv_silu_qknorm_prefill,
+    gdn_fused_ba_g,
     qwen35_gdn_conv_decode,
 )
 from vmlx_engine.metal.qwen4_gdn_verify_window import (
@@ -98,9 +101,9 @@ def _qwen35_scaled_dot_product_attention(
     scale: float,
     mask: Optional[mx.array],
 ) -> mx.array:
-    from vmlx_engine.metal.qwen35_flash_decode import decode_attention
+    from vmlx_engine.metal.qwen35_flash_decode import decode_or_verify_attention
 
-    flash = decode_attention(queries, keys, values, scale, mask)
+    flash = decode_or_verify_attention(queries, keys, values, scale, mask)
     if flash is not None:
         return flash
     if _qwen35_force_fused_prefill(queries, keys, values, cache, mask):
@@ -323,6 +326,13 @@ class Qwen3_5MLP(nn.Module):
         if group is not None:
             gate, up = group(x)
             return self.down_proj(swiglu(gate, up))
+        # Fused TQLinear MLP (M=1..4 gate+up+SiLU single dispatch,
+        # M>=17 fused NAX/Steel gate+up+SiLU+H32 cold prefill epilogue).
+        gp = self.gate_proj
+        if getattr(gp, "_is_tq_linear", False) or type(gp).__name__ == "TQLinear":
+            fused = gp.fused_mlp(gp, self.up_proj, self.down_proj, x)
+            if fused is not None:
+                return fused
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
@@ -451,12 +461,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if conv_state.shape[0] != B:
                 conv_state = mx.zeros(
                     (B, self.conv_kernel_size - 1, self.conv_dim),
-                    dtype=inputs.dtype,
+                    dtype=mixed_qkv.dtype,
                 )
+            elif conv_state.dtype != mixed_qkv.dtype:
+                conv_state = conv_state.astype(mixed_qkv.dtype)
         else:
             conv_state = mx.zeros(
                 (B, self.conv_kernel_size - 1, self.conv_dim),
-                dtype=inputs.dtype,
+                dtype=mixed_qkv.dtype,
             )
 
         if mask is not None:
@@ -521,76 +533,118 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 cache[1] = next_state
             return self.out_proj(out_flat)
 
-        fused_conv = None
-        if self._fused_gdn_conv and not self.training:
-            fused_conv = qwen35_gdn_conv_decode(
-                mixed_qkv,
-                conv_state,
-                self.conv1d.weight,
-                enabled=True,
-            )
-        if fused_conv is not None:
-            conv_out, next_conv_state = fused_conv
+        qk_eps = getattr(self, "qk_l2norm_eps", None)
+        norm_eps = 1e-6 if qk_eps is None else float(qk_eps) / self.head_k_dim
+        rollback_sink = getattr(self, "_rollback_sink", None)
+
+        # Fused GDN conv + SiLU + split(q,k,v) + QK-RMSNorm + scaling (1 launch
+        # across FP16 & BF16 for decode S=1..16 AND token-blocked prefill S>16).
+        fused_qkv_norm = None
+        if (
+            self._fused_gdn_conv
+            and not self.training
+            and rollback_sink is None
+            and self.head_k_dim == self.head_v_dim
+            and self.conv_kernel_size == 4
+        ):
+            if 1 <= S <= 16:
+                fused_qkv_norm = gdn_conv_silu_qknorm_decode(
+                    mixed_qkv,
+                    conv_state,
+                    self.conv1d.weight,
+                    num_k_heads=self.num_k_heads,
+                    num_v_heads=self.num_v_heads,
+                    head_dim=self.head_k_dim,
+                    norm_eps=norm_eps,
+                    enabled=True,
+                )
+            elif S > 16 and mask is None:
+                fused_qkv_norm = gdn_conv_silu_qknorm_prefill(
+                    mixed_qkv,
+                    conv_state,
+                    self.conv1d.weight,
+                    num_k_heads=self.num_k_heads,
+                    num_v_heads=self.num_v_heads,
+                    head_dim=self.head_k_dim,
+                    eps=norm_eps,
+                    enabled=True,
+                )
+
+        if fused_qkv_norm is not None:
+            q, k, v, next_conv_state = fused_qkv_norm
             if cache is not None:
                 cache[0] = next_conv_state
+            state = cache[1] if cache else None
+            if state is not None and state.shape[0] != B:
+                state = None
         else:
-            conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
-            if cache is not None:
-                # mx.contiguous, not a bare slice. A slice is a VIEW: it pins the
-                # whole conv_input parent — (B, S+kernel-1, 8192) — for as long as
-                # the cache entry lives, so ~34MB per layer is held to keep ~0.05MB
-                # of state. Across 48 layers that is ~1.6GB of steady floor.
-                #
-                # It is a floor rather than a leak (one parent per layer, replaced
-                # each chunk and released at the first decode step), which is why
-                # the per-slot trace never showed it: `.nbytes` reports the VIEW
-                # size, not the parent it holds alive.
-                #
-                # Every sibling capture site already does this — the MTP patch at
-                # text_mtp/qwen_family.py (recurrent_step), the boundary captures in
-                # mllm_batch_generator, and upstream mlx_lm. This vendored VLM copy
-                # was the straggler, and it is the live path for Qwen3.5/3.6-VL
-                # loads that go through mlx_vlm_compat without the MTP patch.
-                cache[0] = mx.contiguous(
-                    conv_input[:, -(self.conv_kernel_size - 1) :]
+            fused_conv = None
+            if self._fused_gdn_conv and not self.training:
+                fused_conv = qwen35_gdn_conv_decode(
+                    mixed_qkv,
+                    conv_state,
+                    self.conv1d.weight,
+                    enabled=True,
                 )
-            conv_out = nn.silu(self.conv1d(conv_input))
+            if fused_conv is not None:
+                conv_out, next_conv_state = fused_conv
+                if cache is not None:
+                    cache[0] = next_conv_state
+            else:
+                conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
+                if cache is not None:
+                    cache[0] = mx.contiguous(
+                        conv_input[:, -(self.conv_kernel_size - 1) :]
+                    )
+                conv_out = nn.silu(self.conv1d(conv_input))
 
-        q, k, v = [
-            t.reshape(B, S, h, d)
-            for t, h, d in zip(
-                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
-                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
-                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
-            )
-        ]
+            q, k, v = [
+                t.reshape(B, S, h, d)
+                for t, h, d in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
 
-        state = cache[1] if cache else None
-        if state is not None and state.shape[0] != B:
-            state = None
-        inv_scale = k.shape[-1] ** -0.5
-        # Default: epsilon 1e-6 on the MEAN of squares (historical behaviour,
-        # = d * 1e-6 on the sum). transformers/FLA l2norm adds 1e-6 to the
-        # SUM; a model that sets ``qk_l2norm_eps`` (MiniCPM-V-4.7) gets that
-        # exact form via eps / d on the mean.
-        qk_eps = getattr(self, "qk_l2norm_eps", None)
-        norm_eps = 1e-6 if qk_eps is None else float(qk_eps) / k.shape[-1]
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, norm_eps)
-        k = inv_scale * mx.fast.rms_norm(k, None, norm_eps)
+            state = cache[1] if cache else None
+            if state is not None and state.shape[0] != B:
+                state = None
+            inv_scale = k.shape[-1] ** -0.5
+            q = (inv_scale**2) * mx.fast.rms_norm(q, None, norm_eps)
+            k = inv_scale * mx.fast.rms_norm(k, None, norm_eps)
 
-        # Opt-in speculative-verify capture (DSpark): the rows' recurrence
-        # inputs, the state they started from and the raw conv window, so a
-        # rejected suffix can be undone by replaying only the accepted rows
-        # (``vmlx_engine.dspark.minicpm_target``). None by default.
-        rollback_sink = getattr(self, "_rollback_sink", None)
-        if rollback_sink is not None:
-            rollback_sink.append(
-                (q, k, v, a, b, state, mask,
-                 mx.concatenate([conv_state, mixed_qkv], axis=1), self.conv_kernel_size)
-            )
+            if rollback_sink is not None:
+                rollback_sink.append(
+                    (q, k, v, a, b, state, mask,
+                     mx.concatenate([conv_state, mixed_qkv], axis=1), self.conv_kernel_size)
+                )
 
         fused_update = None
-        if self._fused_gdn_gates and not self.training:
+        if not self.training and 1 <= S <= 16 and mask is None:
+            ba_g = gdn_fused_ba_g(a, b, self.A_log, self.dt_bias)
+            if ba_g is not None:
+                from mlx_lm.models.gated_delta import gated_delta_kernel
+                from vmlx_engine.metal.gdn_packed import (
+                    packed_eligible,
+                    packed_enabled,
+                    packed_gated_delta,
+                )
+
+                g_f, beta_f = ba_g
+                st_in = (
+                    state
+                    if state is not None
+                    else mx.zeros(
+                        (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                        dtype=mx.float32,
+                    )
+                )
+                if packed_enabled() and packed_eligible(q, k, v, g_f, st_in, mask):
+                    fused_update = packed_gated_delta(q, k, v, g_f, beta_f, st_in)
+                else:
+                    fused_update = gated_delta_kernel(q, k, v, g_f, beta_f, st_in, mask)
+        if fused_update is None and self._fused_gdn_gates and not self.training:
             fused_update = qwen35_gated_delta_decode(
                 q,
                 k,

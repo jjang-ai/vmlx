@@ -1133,9 +1133,19 @@ class HyV4Indexer(Indexer):
                         grid=(n_tg_k * 256, 1, 1),
                         threadgroup=(256, 1, 1),
                     )[0]
-                    tk_r = mx.argpartition(scores_r, kth=-self.index_topk, axis=-1)[
-                        None, None, :, -self.index_topk :
-                    ]
+                    tk_r = None
+                    try:
+                        from ...metal.radix_topk import metal_radix_topk
+
+                        _rtk = metal_radix_topk(scores_r, self.index_topk)
+                        if _rtk is not None:
+                            tk_r = _rtk[None, None, :, :]
+                    except Exception:
+                        tk_r = None
+                    if tk_r is None:
+                        tk_r = mx.argpartition(scores_r, kth=-self.index_topk, axis=-1)[
+                            None, None, :, -self.index_topk :
+                        ]
                 else:
                     tk_r = _partition_scores(self.index_topk, False)(q_r, k_r, w_r, None)[
                         ..., -self.index_topk :
@@ -1182,6 +1192,14 @@ class HyV4Indexer(Indexer):
                 grid=(n_tg_k * 256, s, 1),
                 threadgroup=(256, 1, 1),
             )[0]
+            try:
+                from ...metal.radix_topk import metal_radix_topk
+
+                _rtk = metal_radix_topk(scores, self.index_topk)
+                if _rtk is not None:
+                    return _rtk[None, None, :, :]
+            except Exception:
+                pass
             return mx.argpartition(scores, kth=-self.index_topk, axis=-1)[
                 None, None, :, -self.index_topk :
             ]

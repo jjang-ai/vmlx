@@ -63,6 +63,19 @@ def _bounded_depth(depth: int) -> int:
     return max(1, min(native_mtp_max_depth(), int(depth or 1)))
 
 
+def _ensure_depth_capacity(state: NativeMTPAdaptiveValueState, depth: int = 1) -> None:
+    """Grow per-depth lists if native_mtp_max_depth() rose after state init (e.g. block drafter)."""
+    need = max(native_mtp_max_depth(), int(depth or 1))
+    while len(state.samples_by_depth) < need:
+        state.samples_by_depth.append([])
+    if len(state.last_sample_cycle) < need:
+        state.last_sample_cycle.extend([0] * (need - len(state.last_sample_cycle)))
+    if len(state.last_probe_cycle) < need:
+        state.last_probe_cycle.extend([0] * (need - len(state.last_probe_cycle)))
+    if len(state.probe_revert_counts) < need:
+        state.probe_revert_counts.extend([0] * (need - len(state.probe_revert_counts)))
+
+
 def add_depth_cycle_sample(
     state: NativeMTPAdaptiveValueState,
     *,
@@ -75,6 +88,7 @@ def add_depth_cycle_sample(
     """Record one complete stable-depth interval, rejecting invalid samples."""
 
     depth = _bounded_depth(depth)
+    _ensure_depth_capacity(state, depth)
     accepted_drafts = max(0, min(depth, int(accepted_drafts)))
     elapsed_ms = float(elapsed_ms)
     if elapsed_ms <= 0.0:
@@ -140,7 +154,9 @@ def depth_value_tps(
     *,
     minimum_samples: int = 1,
 ) -> float | None:
-    bucket = state.samples_by_depth[_bounded_depth(depth) - 1]
+    d = _bounded_depth(depth)
+    _ensure_depth_capacity(state, d)
+    bucket = state.samples_by_depth[d - 1]
     if len(bucket) < max(1, int(minimum_samples)):
         return None
     elapsed_ms = sum(sample.elapsed_ms for sample in bucket)
@@ -159,6 +175,7 @@ def depth_conditional_acceptance(
     """Return acceptance of the deepest draft conditional on reaching it."""
 
     depth = _bounded_depth(depth)
+    _ensure_depth_capacity(state, depth)
     bucket = state.samples_by_depth[depth - 1]
     if len(bucket) < max(1, int(minimum_samples)):
         return None
@@ -202,11 +219,12 @@ def note_forced_depth_change(
 
     origin = _bounded_depth(origin)
     target = _bounded_depth(target)
+    _ensure_depth_capacity(state, max(origin, target))
     state.active_probe_origin = 0
     state.active_probe_target = 0
     # A safety gate is evidence that the workload phase changed. Do not carry
     # old wall-value loser backoff into the new phase.
-    state.probe_revert_counts[:] = [0] * native_mtp_max_depth()
+    state.probe_revert_counts[:] = [0] * len(state.probe_revert_counts)
     if target == origin:
         return
     state.last_change_cycle = int(cycle)
@@ -243,6 +261,7 @@ def choose_depth_by_value(
 
     current = _bounded_depth(current_depth)
     ceiling = max(1, min(native_mtp_max_depth(), int(depth_ceiling or 1)))
+    _ensure_depth_capacity(state, max(current, ceiling))
     cycle = max(0, int(cycle))
     minimum_samples = max(2, int(minimum_samples))
     cooldown_cycles = max(minimum_samples, int(cooldown_cycles))

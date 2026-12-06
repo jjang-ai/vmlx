@@ -1156,21 +1156,26 @@ def serialize_tq_cache(
 def deserialize_tq_cache(
     tensors: Dict[str, Any],
     metadata: Dict[str, str],
+    *,
+    direct_tq: bool = False,
 ) -> List[Any]:
     """Deserialize TQ-native cache from safetensors data.
 
-    TQ layers are decoded from compressed form to float16 and wrapped in
-    KVCache objects. The caller should then call _recompress_to_tq() to
-    convert back to TurboQuantKVCache using the model's make_cache() template.
+    When ``direct_tq=True`` and direct TurboQuant Split-KV Flash-Decoding
+    supports a layer's geometry, hydrates directly into a direct-mode
+    ``TurboQuantKVCache`` with ZERO FP16 decode and ZERO re-encode stall!
+    Otherwise (and for legacy callers), decodes compressed TQ layers to float16
+    ``KVCache`` objects as before.
 
     Non-TQ layers are reconstructed as standard KVCache or placeholder objects.
 
     Args:
         tensors: Dict of named tensors from mx.load().
         metadata: Dict of string metadata from safetensors header.
+        direct_tq: If True, hydrate compatible TQ layers directly in compressed form.
 
     Returns:
-        List of cache layer objects (KVCache or placeholders).
+        List of cache layer objects (TurboQuantKVCache, KVCache, or placeholders).
     """
     if not HAS_MLX:
         raise RuntimeError("MLX required for TQ deserialization")
@@ -1192,7 +1197,34 @@ def deserialize_tq_cache(
     cache: List[Any] = []
 
     tq_decoded = 0
+    tq_direct = 0
     standard_loaded = 0
+
+    # Direct-compressed TQ hydration (zero FP16 decode, zero re-encode!).
+    _direct_supports = None
+    _RealTQ = None
+    if direct_tq:
+        try:
+            from .cache.kv_growth_patch import install_kv_runtime_speedups
+            from .metal.turboquant_flash_attn import (
+                supports_cache_geometry as _supports_tq_geom,
+                tq_flash_attn_enabled as _tq_flash_en,
+            )
+            from jang_tools.turboquant.cache import TurboQuantKVCache as _TQCls
+
+            if _tq_flash_en():
+                install_kv_runtime_speedups()
+                _direct_supports = _supports_tq_geom
+                _RealTQ = _TQCls
+        except Exception:
+            _direct_supports = None
+            _RealTQ = None
+
+    _DTYPE_MAP = {
+        "float16": mx.float16,
+        "bfloat16": mx.bfloat16,
+        "float32": mx.float32,
+    }
 
     # Prompt L2 files commonly contain dozens of attention layers with one
     # identical TQ codec/layout. Decoding them one at a time launches the same
@@ -1207,6 +1239,39 @@ def deserialize_tq_cache(
             continue
         entry = _serialized_tq_layer_entry(tensors, metadata, i)
         if entry is not None:
+            if _direct_supports is not None and _RealTQ is not None:
+                _, ek, ev, cfg = entry
+                if _direct_supports(cfg["key_dim"], cfg["value_dim"], ek.index_bits, ev.index_bits):
+                    tq_obj = _RealTQ(
+                        key_dim=int(cfg["key_dim"]),
+                        value_dim=int(cfg["value_dim"]),
+                        key_bits=int(cfg["key_bits"]),
+                        value_bits=int(cfg["value_bits"]),
+                        seed=int(cfg["seed"]),
+                        compress_after=0,
+                        sink_tokens=0,
+                    )
+                    tq_obj._compressed_keys = ek
+                    tq_obj._compressed_values = ev
+                    tq_obj._compressed_tokens = int(ek.shape[2])
+                    tq_obj.offset = int(cfg["offset"])
+                    tq_obj._vmlx_tq_key_dtype = _DTYPE_MAP.get(str(cfg.get("key_dtype") or ""), mx.float16)
+                    tq_obj._vmlx_tq_value_dtype = _DTYPE_MAP.get(str(cfg.get("value_dtype") or ""), mx.float16)
+                    tq_obj._tq_sink_k = None
+                    tq_obj._tq_sink_v = None
+                    tq_obj._tq_win_k = None
+                    tq_obj._tq_win_v = None
+                    tq_obj._tq_win_len = 0
+                    tq_obj._decoded_k_buffer = None
+                    tq_obj._decoded_v_buffer = None
+                    tq_obj._joined_k = None
+                    tq_obj._joined_v = None
+                    tq_obj.keys = None
+                    tq_obj.values = None
+                    tq_obj._vmlx_tq_direct_active = True
+                    tq_layers[i] = tq_obj
+                    tq_direct += 1
+                    continue
             tq_entries.append(entry)
             tq_entry_indices.append(i)
     if tq_entries:
@@ -1232,7 +1297,7 @@ def deserialize_tq_cache(
         cls_name = metadata.get(f"__layer_{i}_class__", "")
 
         if cls_name == _TQ_CLASS_NAME:
-            # ─── TQ layer: decode compressed → KVCache ───
+            # ─── TQ layer: direct compressed or decoded → KVCache ───
             kv = tq_layers.get(i)
             if kv is None:
                 kv = _deserialize_tq_layer(tensors, metadata, i)
@@ -1267,7 +1332,7 @@ def deserialize_tq_cache(
             cache.append(KVCache())
 
     logger.info(
-        f"TQ-native deserialize: {tq_decoded} TQ decoded, "
+        f"TQ-native deserialize: {tq_decoded} TQ ({tq_direct} direct zero-decode), "
         f"{standard_loaded} standard, {num_layers} total layers"
     )
     return cache

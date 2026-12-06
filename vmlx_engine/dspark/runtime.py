@@ -99,6 +99,10 @@ def load_dspark_runtime(model: Any, model_path: str | Path, *, model_types=None)
     override = os.environ.get("VMLX_DSPARK", "").strip().lower()
     if override in {"0", "false", "off", "no"}:
         return None
+    from ..speculative import get_draft_model, is_dflash2_enabled
+
+    if is_dflash2_enabled() or get_draft_model() is not None:
+        return None
     root = Path(model_path)
     try:
         cfg = json.loads((root / "config.json").read_text())
@@ -225,7 +229,7 @@ def load_dspark_runtime(model: Any, model_path: str | Path, *, model_types=None)
             "path": str(drafter_dir),
             "max_draft": max_draft,
             "fixed_width": fixed_width,
-            "grow_draft_ladder": pinned_max is None,
+            "grow_draft_ladder": pinned_max is None and fixed_width is None,
             "cost_per_row": float(os.environ.get("VMLX_DSPARK_COST_PER_ROW", str(spec.get("cost_per_row", 0.18)))),
             "model_type": model_type,
         }

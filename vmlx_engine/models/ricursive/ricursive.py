@@ -303,6 +303,11 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x):
+        gp = self.gate_proj
+        if hasattr(gp, "fused_mlp") and getattr(gp, "is_jangtq2_dense", False):
+            fused_tq = gp.fused_mlp(gp, self.up_proj, self.down_proj, x, limit=float(self.clamp or 0.0))
+            if fused_tq is not None:
+                return fused_tq
         gate, up = self.gate_proj(x), self.up_proj(x)
         from vmlx_engine.metal.ricursive_megakernels import ricursive_clamped_swiglu
 

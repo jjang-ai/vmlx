@@ -1,7 +1,7 @@
-"""Wave 5 single-pass contiguous safetensors reader and block-32 INT8 SSM compaction.
+"""Single-pass contiguous safetensors reader and block-32 INT8 SSM compaction.
 
 Single-pass contiguous reader (``VMLX_DISK_CACHE_FAST_READ=1`` default ON):
-  - Opens each safetensors file once (``os.open`` + macOS ``F_RDAHEAD``).
+  - Opens each safetensors file once (``os.open`` + macOS ``F_RDAHEAD`` or ``F_NOCACHE``).
   - Parses and strictly validates the header (size, offsets, shapes, dtypes) fail-closed.
   - Sorts tensors by byte offset, coalesces contiguous spans (<= 64 MiB), and reads
     large payloads with up to 4 parallel ``os.pread`` workers over the single FD.
@@ -29,10 +29,15 @@ from typing import Any
 import numpy as np
 
 _F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 _MAX_HEADER_BYTES = 64 << 20
 _MAX_SPAN_BYTES = 64 << 20
 _PARALLEL_THRESHOLD_BYTES = 8 << 20
 _PARALLEL_WORKERS = 4
+_READ_POOL = ThreadPoolExecutor(
+    max_workers=_PARALLEL_WORKERS,
+    thread_name_prefix="vmlx-st-read",
+)
 
 # Safetensors dtype tag -> (numpy_dtype, mlx_dtype, itemsize, view_as_mlx_dtype)
 # Resolves live `mlx.core` on every call so unit tests that temporarily stub
@@ -113,10 +118,9 @@ def _pread_span_parallel(fd: int, start: int, size: int) -> memoryview:
         tasks.append((rel, length))
         rel += length
 
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futs = [pool.submit(_fill, r, l) for r, l in tasks]
-        for fut in futs:
-            fut.result()
+    futs = [_READ_POOL.submit(_fill, r, l) for r, l in tasks]
+    for fut in futs:
+        fut.result()
     return mv
 
 
@@ -124,13 +128,28 @@ def fast_load_safetensors(
     path: str | Path,
     *,
     check_finite: bool = False,
+    nocache: bool = False,
+    exclude_predicate: Any = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Load safetensors arrays + metadata via single-pass coalesced pread, fail-closed."""
+    """Load safetensors arrays + metadata via single-pass coalesced pread, fail-closed.
+
+    Args:
+        nocache: When True on macOS, sets ``F_NOCACHE`` on the descriptor so bulk
+            weight loads do not evict hot file-backed tables from the OS page cache.
+        exclude_predicate: Optional ``callable(name) -> bool``; matching tensors are
+            not read from disk or materialized in memory.
+    """
     import mlx.core as mx
 
     p = Path(path)
-    if not fast_disk_read_enabled():
+    if not fast_disk_read_enabled() and exclude_predicate is None:
         arrays, metadata = mx.load(str(p), return_metadata=True)
+        # Detach from potentially read-only mmap pages so callers can safely
+        # donate or in-place mutate restored cache buffers without SIGBUS.
+        arrays = {
+            k: (mx.contiguous(mx.array(v)) if isinstance(v, mx.array) else v)
+            for k, v in arrays.items()
+        }
         mx.eval(*[v for v in arrays.values() if isinstance(v, mx.array)])
         return arrays, metadata
 
@@ -138,7 +157,10 @@ def fast_load_safetensors(
     fd = os.open(str(p), os.O_RDONLY)
     try:
         try:
-            fcntl.fcntl(fd, _F_RDAHEAD, 1)
+            if nocache:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            else:
+                fcntl.fcntl(fd, _F_RDAHEAD, 1)
         except OSError:
             pass
         st = os.fstat(fd)
@@ -162,16 +184,24 @@ def fast_load_safetensors(
         for name, spec in header.items():
             if name == "__metadata__":
                 continue
+            if exclude_predicate is not None and exclude_predicate(str(name)):
+                continue
             if not isinstance(spec, dict):
                 raise ValueError(f"Invalid tensor entry for {name!r}")
             dtype_tag = spec.get("dtype")
             shape_raw = spec.get("shape")
             offsets = spec.get("data_offsets")
             if dtype_tag not in st_dtypes:
-                # Exotic dtype: fall back cleanly to mx.load
+                # Exotic dtype: fall back cleanly to mx.load (only when no exclude filter)
+                if exclude_predicate is not None:
+                    raise TypeError(f"Unsupported safetensors dtype {dtype_tag!r} for {name!r}")
                 os.close(fd)
                 fd = -1
                 arrays, meta = mx.load(str(p), return_metadata=True)
+                arrays = {
+                    k: (mx.contiguous(mx.array(v)) if isinstance(v, mx.array) else v)
+                    for k, v in arrays.items()
+                }
                 mx.eval(*[v for v in arrays.values() if isinstance(v, mx.array)])
                 return arrays, meta
             if not isinstance(shape_raw, list) or not isinstance(offsets, list) or len(offsets) != 2:
@@ -189,8 +219,14 @@ def fast_load_safetensors(
                 )
             entries.append((off0, off1, name, dtype_tag, shape))
 
-        # Sort by file byte offset and coalesce into <= 64 MiB contiguous spans
+        if not entries:
+            return {}, {str(k): str(v) for k, v in metadata.items()}
+
+        # Sort by file byte offset and coalesce into <= 64 MiB contiguous spans.
+        # When exclude_predicate skips huge interleaved tensors, do not coalesce
+        # across gaps > 2 MiB so skipped tables are never read off disk.
         entries.sort(key=lambda e: e[0])
+        max_gap = (2 << 20) if exclude_predicate is not None else _MAX_SPAN_BYTES
         spans: list[tuple[int, int, list[tuple[int, int, str, str, tuple[int, ...]]]]] = []
         for entry in entries:
             off0, off1 = entry[0], entry[1]
@@ -199,7 +235,8 @@ def fast_load_safetensors(
                 continue
             s0, s1, items = spans[-1]
             new_end = max(s1, off1)
-            if new_end - s0 <= _MAX_SPAN_BYTES:
+            gap = max(0, off0 - s1)
+            if gap <= max_gap and new_end - s0 <= _MAX_SPAN_BYTES:
                 spans[-1] = (s0, new_end, items)
                 items.append(entry)
             else:
@@ -209,13 +246,13 @@ def fast_load_safetensors(
         # Read spans (parallel across spans if multiple spans and >= 8 MiB total, or parallel within a large span)
         total_span_bytes = sum(s1 - s0 for s0, s1, _ in spans)
         if len(spans) > 1 and total_span_bytes >= _PARALLEL_THRESHOLD_BYTES:
-            with ThreadPoolExecutor(max_workers=min(_PARALLEL_WORKERS, len(spans))) as pool:
-                span_bufs = list(
-                    pool.map(
-                        lambda sp: memoryview(_pread_exact(fd, sp[1] - sp[0], data_base + sp[0])),
-                        spans,
-                    )
+            futs = [
+                _READ_POOL.submit(
+                    lambda s0=sp[0], s1=sp[1]: memoryview(_pread_exact(fd, s1 - s0, data_base + s0))
                 )
+                for sp in spans
+            ]
+            span_bufs = [f.result() for f in futs]
         else:
             span_bufs = [
                 _pread_span_parallel(fd, data_base + s0, s1 - s0)
@@ -229,6 +266,15 @@ def fast_load_safetensors(
                     arr = mx.zeros(shape, dtype=mx_dt)
                 else:
                     raw_np = np.frombuffer(buf_mv[off0 - s0 : off1 - s0], dtype=np_dt).reshape(shape)
+                    if check_finite:
+                        # Host-side SIMD finite check avoids launching hundreds of tiny GPU kernels + syncs.
+                        if dtype_tag in ("F32", "F16"):
+                            if not bool(np.isfinite(raw_np).all()):
+                                raise ValueError(f"Non-finite floating value detected in {p.name} ({name})")
+                        elif dtype_tag == "BF16":
+                            # BF16 exponent mask 0x7F80: all 1s <=> Inf or NaN
+                            if bool(((raw_np & np.uint16(0x7F80)) == np.uint16(0x7F80)).any()):
+                                raise ValueError(f"Non-finite floating value detected in {p.name} ({name})")
                     # Copy into MLX buffer (mx.array copies host buffer safely before buf_mv is released)
                     arr = mx.array(raw_np)
                     if view_as_mx:
@@ -236,17 +282,128 @@ def fast_load_safetensors(
                 arrays[name] = arr
         if arrays:
             mx.eval(*arrays.values())
-        if check_finite:
-            float_arrs = [
-                v for v in arrays.values()
-                if v.dtype in (mx.float16, mx.bfloat16, mx.float32) and v.size > 0
-            ]
-            if float_arrs:
-                checks = [mx.all(mx.isfinite(v)) for v in float_arrs]
-                mx.eval(*checks)
-                if not all(bool(c.item()) for c in checks):
-                    raise ValueError(f"Non-finite floating value detected in {p.name}")
         return arrays, {str(k): str(v) for k, v in metadata.items()}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+_RAW_ST_DTYPES: dict[str, tuple[Any, int]] = {
+    "F32": (np.float32, 4),
+    "F16": (np.float16, 2),
+    "BF16": (np.uint16, 2),
+    "I8": (np.int8, 1),
+    "U8": (np.uint8, 1),
+    "I16": (np.int16, 2),
+    "U16": (np.uint16, 2),
+    "I32": (np.int32, 4),
+    "U32": (np.uint32, 4),
+    "I64": (np.int64, 8),
+    "U64": (np.uint64, 8),
+    "BOOL": (np.bool_, 1),
+}
+
+
+def fast_read_safetensors_raw(
+    path: str | Path,
+    *,
+    nocache: bool = False,
+    exclude_predicate: Any = None,
+) -> tuple[list[tuple[str, str, tuple[int, ...], memoryview | None]], dict[str, str]]:
+    """Thread-safe pure-OS/NumPy safetensors reader (zero MLX calls).
+
+    Reads only non-excluded tensor spans via coalesced ``os.pread`` (with
+    optional macOS ``F_NOCACHE`` to avoid evicting file-backed tables from
+    unified RAM). Callers convert returned ``(name, dtype_tag, shape, mv)``
+    entries to ``mx.array`` on the main thread.
+    """
+    p = Path(path)
+    fd = os.open(str(p), os.O_RDONLY)
+    try:
+        try:
+            if nocache:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            else:
+                fcntl.fcntl(fd, _F_RDAHEAD, 1)
+        except OSError:
+            pass
+        st = os.fstat(fd)
+        file_size = int(st.st_size)
+        if file_size < 8:
+            raise ValueError(f"Safetensors file too small: {file_size} bytes")
+        hdr_len = struct.unpack("<Q", _pread_exact(fd, 8, 0))[0]
+        if not 0 < hdr_len <= _MAX_HEADER_BYTES or 8 + hdr_len > file_size:
+            raise ValueError(
+                f"Invalid safetensors header length {hdr_len} for file_size={file_size}"
+            )
+        header = json.loads(_pread_exact(fd, hdr_len, 8).decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError("Safetensors header is not a JSON object")
+        metadata = header.get("__metadata__") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        data_base = 8 + hdr_len
+        data_limit = file_size - data_base
+
+        entries: list[tuple[int, int, str, str, tuple[int, ...]]] = []
+        for name, spec in header.items():
+            if name == "__metadata__":
+                continue
+            if exclude_predicate is not None and exclude_predicate(str(name)):
+                continue
+            if not isinstance(spec, dict):
+                raise ValueError(f"Invalid tensor entry for {name!r}")
+            dtype_tag = spec.get("dtype")
+            shape_raw = spec.get("shape")
+            offsets = spec.get("data_offsets")
+            if dtype_tag not in _RAW_ST_DTYPES:
+                raise TypeError(f"Unsupported safetensors dtype {dtype_tag!r} for {name!r}")
+            if not isinstance(shape_raw, list) or not isinstance(offsets, list) or len(offsets) != 2:
+                raise ValueError(f"Malformed shape/offsets for {name!r}")
+            shape = tuple(int(d) for d in shape_raw)
+            if any(d < 0 for d in shape):
+                raise ValueError(f"Negative dimension in {name!r}: {shape}")
+            off0, off1 = int(offsets[0]), int(offsets[1])
+            _, itemsize = _RAW_ST_DTYPES[dtype_tag]
+            expected_bytes = int(math.prod(shape)) * itemsize
+            if off0 < 0 or off1 < off0 or off1 > data_limit or (off1 - off0) != expected_bytes:
+                raise ValueError(
+                    f"Out-of-bounds or mismatched byte span for {name!r}: "
+                    f"[{off0}, {off1}) expected={expected_bytes} data_limit={data_limit}"
+                )
+            entries.append((off0, off1, str(name), str(dtype_tag), shape))
+
+        if not entries:
+            return [], {str(k): str(v) for k, v in metadata.items()}
+
+        entries.sort(key=lambda e: e[0])
+        max_gap = (2 << 20) if exclude_predicate is not None else _MAX_SPAN_BYTES
+        spans: list[tuple[int, int, list[tuple[int, int, str, str, tuple[int, ...]]]]] = []
+        for entry in entries:
+            off0, off1 = entry[0], entry[1]
+            if not spans:
+                spans.append((off0, off1, [entry]))
+                continue
+            s0, s1, items = spans[-1]
+            new_end = max(s1, off1)
+            gap = max(0, off0 - s1)
+            if gap <= max_gap and new_end - s0 <= _MAX_SPAN_BYTES:
+                spans[-1] = (s0, new_end, items)
+                items.append(entry)
+            else:
+                spans.append((off0, off1, [entry]))
+
+        raw_tensors: list[tuple[str, str, tuple[int, ...], memoryview | None]] = []
+        for s0, s1, items in spans:
+            if s1 == s0:
+                for _o0, _o1, name, dtype_tag, shape in items:
+                    raw_tensors.append((name, dtype_tag, shape, None))
+                continue
+            buf_mv = memoryview(_pread_exact(fd, s1 - s0, data_base + s0))
+            for off0, off1, name, dtype_tag, shape in items:
+                mv_slice = None if off1 == off0 else buf_mv[off0 - s0 : off1 - s0]
+                raw_tensors.append((name, dtype_tag, shape, mv_slice))
+        return raw_tensors, {str(k): str(v) for k, v in metadata.items()}
     finally:
         if fd >= 0:
             os.close(fd)
@@ -291,11 +448,164 @@ def dequantize_ssm_state_block32(q: Any, scale_f16: Any) -> Any:
     return (blocks * s).reshape(orig_shape)
 
 
+def fast_save_safetensors_gathered(
+    path: str | Path,
+    tensors: dict[str, Any],
+    metadata: dict[str, str] | None = None,
+    *,
+    nocache: bool = False,
+    fsync: bool = True,
+) -> int:
+    """Write a safetensors file via gathered ``os.writev`` without joining payload buffers.
+
+    Accepts both ``mx.array`` (evaluated in one batched ``mx.eval``) and ``np.ndarray``
+    leaves. Avoids intermediate byte-concatenation copies and optional macOS ``F_NOCACHE``
+    prevents multi-GB cache spills from evicting hot model weights out of the OS page cache.
+    Returns total bytes written.
+    """
+    import mlx.core as mx
+
+    mlx_to_st = {
+        mx.float32: ("F32", None),
+        mx.float16: ("F16", None),
+        mx.bfloat16: ("BF16", mx.uint16),
+        mx.int8: ("I8", None),
+        mx.uint8: ("U8", None),
+        mx.int16: ("I16", None),
+        mx.uint16: ("U16", None),
+        mx.int32: ("I32", None),
+        mx.uint32: ("U32", None),
+        mx.int64: ("I64", None),
+        mx.uint64: ("U64", None),
+        mx.bool_: ("BOOL", None),
+    }
+    np_to_st = {
+        np.dtype(np.float32): "F32",
+        np.dtype(np.float16): "F16",
+        np.dtype(np.int8): "I8",
+        np.dtype(np.uint8): "U8",
+        np.dtype(np.int16): "I16",
+        np.dtype(np.uint16): "U16",
+        np.dtype(np.int32): "I32",
+        np.dtype(np.uint32): "U32",
+        np.dtype(np.int64): "I64",
+        np.dtype(np.uint64): "U64",
+        np.dtype(np.bool_): "BOOL",
+    }
+
+    ordered_names = sorted(tensors.keys())
+    prepared_mlx: list[tuple[str, Any, str, tuple[int, ...]]] = []
+    prepared_np: dict[str, tuple[np.ndarray, str, tuple[int, ...]]] = {}
+
+    for name in ordered_names:
+        val = tensors[name]
+        if isinstance(val, mx.array):
+            if val.dtype not in mlx_to_st:
+                # Exotic dtype fallback: use MLX native saver
+                mx.save_safetensors(str(path), tensors, metadata or {})
+                return int(Path(path).stat().st_size)
+            st_tag, view_dt = mlx_to_st[val.dtype]
+            shape = tuple(int(d) for d in val.shape)
+            arr = mx.contiguous(val)
+            if view_dt is not None:
+                arr = arr.view(view_dt)
+            prepared_mlx.append((name, arr, st_tag, shape))
+        else:
+            np_arr = np.ascontiguousarray(val)
+            st_tag = np_to_st.get(np_arr.dtype)
+            if st_tag is None:
+                raise TypeError(f"Unsupported numpy dtype for safetensors: {np_arr.dtype}")
+            prepared_np[name] = (np_arr, st_tag, tuple(int(d) for d in np_arr.shape))
+
+    if prepared_mlx:
+        mx.eval(*[item[1] for item in prepared_mlx])
+        for name, arr, st_tag, shape in prepared_mlx:
+            prepared_np[name] = (np.ascontiguousarray(np.asarray(arr)), st_tag, shape)
+
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    buffers: list[memoryview] = []
+    offset = 0
+    for name in ordered_names:
+        np_arr, st_tag, shape = prepared_np[name]
+        nbytes = int(np_arr.nbytes)
+        header[name] = {
+            "dtype": st_tag,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        if nbytes > 0:
+            buffers.append(memoryview(np_arr).cast("B"))
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    # Pad header with spaces to 8-byte alignment for aligned NVMe/mmap reads
+    pad = (-len(hdr_bytes)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
+
+    iovecs: list[memoryview] = [memoryview(prefix)] + buffers
+    total_bytes = len(prefix) + offset
+
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if nocache:
+            try:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except OSError:
+                pass
+        # Flush in <= 64-iovec batches (macOS IOV_MAX is 1024; 64 keeps kernel copyin lean)
+        has_writev = hasattr(os, "writev")
+        idx = 0
+        cur_off = 0
+        n_iov = len(iovecs)
+        while idx < n_iov:
+            if has_writev:
+                batch = [iovecs[idx][cur_off:]]
+                end_idx = min(n_iov, idx + 64)
+                for j in range(idx + 1, end_idx):
+                    batch.append(iovecs[j])
+                written = os.writev(fd, batch)
+                if written <= 0:
+                    raise OSError("short gathered safetensors writev")
+                rem = written
+                while rem > 0 and idx < n_iov:
+                    avail = len(iovecs[idx]) - cur_off
+                    if rem >= avail:
+                        rem -= avail
+                        idx += 1
+                        cur_off = 0
+                    else:
+                        cur_off += rem
+                        rem = 0
+            else:
+                mv = iovecs[idx][cur_off:]
+                written = os.write(fd, mv)
+                if written <= 0:
+                    raise OSError("short safetensors write")
+                cur_off += written
+                if cur_off >= len(iovecs[idx]):
+                    idx += 1
+                    cur_off = 0
+        if fsync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    return total_bytes
+
+
 __all__ = [
     "can_compact_ssm_int8",
     "dequantize_ssm_state_block32",
     "fast_disk_read_enabled",
     "fast_load_safetensors",
+    "fast_save_safetensors_gathered",
     "int8_ssm_compaction_enabled",
     "quantize_ssm_state_block32",
 ]

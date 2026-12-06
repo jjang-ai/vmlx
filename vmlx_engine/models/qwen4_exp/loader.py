@@ -386,6 +386,21 @@ def _load_bfloat16_tensor(path: Path, key: str) -> mx.array:
     return mx.array(fp32).astype(mx.bfloat16)
 
 
+def _fast_shard_load_enabled() -> bool:
+    return os.environ.get("VMLX_QWEN4_FAST_LOAD", "1").strip().lower() not in {
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _is_ple_table_only_key(key: str) -> bool:
+    classification = _classify_ple_tensor(str(key))
+    return classification is not None and classification[0] == "table"
+
+
 def _load_non_table_weight_files(
     weight_files: list[Path],
     affine1_modules: frozenset[str],
@@ -406,6 +421,112 @@ def _load_non_table_weight_files(
             report_shard(completed, len(weight_files))
         except Exception:
             pass
+
+    affine_aliases: frozenset[str] = frozenset()
+    if affine1_modules:
+        aliases_set = set(affine1_modules)
+        for module_path in tuple(affine1_modules):
+            aliases_set.add(
+                module_path.replace(
+                    "model.language_model", "language_model.model", 1
+                )
+            )
+            aliases_set.add(
+                module_path.replace(
+                    "language_model.model", "model.language_model", 1
+                )
+            )
+            aliases_set.add(module_path.replace(".ple.ple_embedding.", ".ple."))
+        affine_aliases = frozenset(aliases_set)
+
+    # Fast parallel F_NOCACHE pread path for real on-disk safetensors shards:
+    # - Reads only non-PLE spans (skips PLE-only shards after header inspect)
+    # - Uses F_NOCACHE so loading 80+ GB of model weights never evicts the
+    #   file-backed PLE tables from the macOS unified page cache
+    # - Saturates NVMe across 3 bounded I/O workers while converting to MLX
+    #   arrays strictly on the calling thread (thread-safe, bounded RAM).
+    use_fast_pread = False
+    if _fast_shard_load_enabled() and weight_files:
+        try:
+            from safetensors import safe_open as _real_safe_open
+
+            use_fast_pread = (safe_open_fn is _real_safe_open)
+        except Exception:
+            use_fast_pread = False
+
+    if use_fast_pread:
+        from concurrent.futures import ThreadPoolExecutor
+        from vmlx_engine.utils.fast_safetensors_reader import (
+            _get_st_dtypes,
+            fast_read_safetensors_raw,
+        )
+
+        st_dtypes = _get_st_dtypes(mx)
+        n_files = len(weight_files)
+        max_workers = min(4, max(1, n_files))
+        max_inflight = min(3, n_files)
+
+        def _read_one(path: Path):
+            return fast_read_safetensors_raw(
+                path,
+                nocache=True,
+                exclude_predicate=_is_ple_table_only_key,
+            )
+
+        with ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="vmlx-qwen4-load",
+        ) as pool:
+            inflight = {}
+            next_submit = 0
+            while next_submit < max_inflight:
+                inflight[next_submit] = pool.submit(_read_one, weight_files[next_submit])
+                next_submit += 1
+
+            for file_index in range(n_files):
+                _report_shards(file_index)
+                raw_tensors, metadata = inflight.pop(file_index).result()
+                if next_submit < n_files:
+                    inflight[next_submit] = pool.submit(
+                        _read_one, weight_files[next_submit]
+                    )
+                    next_submit += 1
+                if file_index == 0:
+                    is_mlx_format = metadata.get("format") == "mlx"
+                if not raw_tensors:
+                    continue
+                shard: dict[str, mx.array] = {}
+                views_to_eval: list[mx.array] = []
+                for key, dtype_tag, shape, mv_slice in raw_tensors:
+                    np_dt, mx_dt, _isz, view_as_mx = st_dtypes[dtype_tag]
+                    if mv_slice is None:
+                        value = mx.zeros(shape, dtype=mx_dt)
+                    else:
+                        raw_np = np.frombuffer(mv_slice, dtype=np_dt).reshape(shape)
+                        value = mx.array(raw_np)
+                        if view_as_mx:
+                            value = value.view(mx_dt)
+                            views_to_eval.append(value)
+                    classification = _classify_ple_tensor(key)
+                    if classification is not None:
+                        suffix = classification[1]
+                        if suffix in ple_buffers:
+                            raise ValueError(f"duplicate qwen4_exp PLE buffer {suffix}")
+                        ple_buffers[suffix] = value
+                        continue
+                    if key in weights or key in shard:
+                        raise ValueError(f"duplicate qwen4_exp tensor {key}")
+                    shard[key] = value
+                if views_to_eval:
+                    mx.eval(*views_to_eval)
+                del raw_tensors
+                if affine_aliases:
+                    shard, _expanded = expand_affine1_shard_mlx(
+                        shard, affine_aliases
+                    )
+                weights.update(shard)
+        _report_shards(n_files)
+        return weights, is_mlx_format, ple_buffers
 
     for file_index, weight_file in enumerate(weight_files):
         _report_shards(file_index)
@@ -432,22 +553,9 @@ def _load_non_table_weight_files(
                 if key in weights or key in shard:
                     raise ValueError(f"duplicate qwen4_exp tensor {key}")
                 shard[str(key)] = value
-        if affine1_modules:
-            affine_aliases = set(affine1_modules)
-            for module_path in tuple(affine1_modules):
-                affine_aliases.add(
-                    module_path.replace(
-                        "model.language_model", "language_model.model", 1
-                    )
-                )
-                affine_aliases.add(
-                    module_path.replace(
-                        "language_model.model", "model.language_model", 1
-                    )
-                )
-                affine_aliases.add(module_path.replace(".ple.ple_embedding.", ".ple."))
+        if affine_aliases:
             shard, _expanded = expand_affine1_shard_mlx(
-                shard, frozenset(affine_aliases)
+                shard, affine_aliases
             )
         weights.update(shard)
     if weight_files:

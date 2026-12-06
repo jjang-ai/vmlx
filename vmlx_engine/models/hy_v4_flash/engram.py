@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Disk-backed Engram N-gram memory tables & 4-stream iHC gating for Hy4-flash.
 
-Design (zero wired GPU memory for 118.02 GiB of Engram tables):
+Design (zero wired GPU memory and zero OS mmap page-cache bloat for 118.02 GiB of Engram tables):
 - The 4 Engram embedding tables (layers 1, 11, 21, 31 — 1-based config IDs [2, 12, 22, 32])
-  stay untouched on NVMe SSD inside their original safetensors shards
-  (`model-00001..00004-of-00148.safetensors`).
-- Each table is mapped read-only via `np.memmap(..., MADV_RANDOM)` directly at the tensor's
-  exact byte offset (no copy, no conversion, 0 GiB GPU RAM!).
+  stay untouched on NVMe SSD inside their original safetensors shards.
+- Each table is opened read-only with ``fcntl(fd, F_NOCACHE, 1)`` and accessed via
+  ``os.pread`` (coalescing adjacent rows within 64 KiB windows) — avoiding macOS unified
+  page-cache / ``phys_footprint`` churn while maintaining 0 GiB GPU RAM.
 - On every token/chunk, 16 concurrent threads gather only the deduplicated hash-indexed
   BF16 (or FP8) rows (`16 rows x 96 dims = 3 KiB/token/layer`).
 - A background 4-thread prefetch pool overlaps layer `11`'s SSD gather while GPU executes
@@ -16,8 +16,9 @@ Design (zero wired GPU memory for 118.02 GiB of Engram tables):
 
 from __future__ import annotations
 
+import fcntl
 import json
-import mmap
+import os
 import struct
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -28,6 +29,9 @@ import mlx.nn as nn
 import numpy as np
 
 from .config import HyV4FlashConfig
+
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_COALESCE_GAP_BYTES = 65536
 
 # Matches PyTorch nn.RMSNorm default eps = torch.finfo(torch.float32).eps
 _ENGRAM_NORM_EPS = float(np.finfo(np.float32).eps)
@@ -70,46 +74,103 @@ class HyV4DiskEngramTable:
             raise ValueError(f"Expected 2-D Engram table for {tensor_name}, got {shape}")
         self.num_rows, self.head_dim = int(shape[0]), int(shape[1])
         self.dtype_str = dtype
+        self._data_offset = int(offset)
         if dtype == "BF16":
-            self.rows = np.memmap(self.path, np.uint16, mode="r", offset=offset, shape=shape)
+            self._row_dtype = np.dtype(np.uint16)
         elif dtype in ("F8_E4M3", "U8"):
-            self.rows = np.memmap(self.path, np.uint8, mode="r", offset=offset, shape=shape)
+            self._row_dtype = np.dtype(np.uint8)
         elif dtype == "F16":
-            self.rows = np.memmap(self.path, np.float16, mode="r", offset=offset, shape=shape)
+            self._row_dtype = np.dtype(np.float16)
         elif dtype == "F32":
-            self.rows = np.memmap(self.path, np.float32, mode="r", offset=offset, shape=shape)
+            self._row_dtype = np.dtype(np.float32)
         else:
             raise ValueError(f"Unsupported Engram table dtype {dtype!r} for {tensor_name}")
+        self._row_bytes = int(self.head_dim) * int(self._row_dtype.itemsize)
 
-        self.scales: Optional[np.memmap] = None
+        self._fd = os.open(str(self.path), os.O_RDONLY)
+        try:
+            fcntl.fcntl(self._fd, _F_NOCACHE, 1)
+        except OSError:
+            pass
+
+        self._scale_offset: Optional[int] = None
+        self._scale_cols: int = 0
+        self._scale_dtype: Optional[np.dtype] = None
+        self._scale_row_bytes: int = 0
+        self.scales: Optional[bool] = None
         self.scale_block: int = self.head_dim
         if scale_tensor_name is not None:
             s_off, s_shape, s_dtype = _read_safetensors_tensor_meta(self.path, scale_tensor_name)
-            s_np = np.uint8 if s_dtype in ("F8_E8M0", "U8") else (np.uint16 if s_dtype == "BF16" else np.float32)
-            self.scales = np.memmap(self.path, s_np, mode="r", offset=s_off, shape=s_shape)
+            s_np = np.dtype(np.uint8 if s_dtype in ("F8_E8M0", "U8") else (np.uint16 if s_dtype == "BF16" else np.float32))
+            self._scale_offset = int(s_off)
+            self._scale_cols = int(s_shape[1]) if len(s_shape) == 2 else 1
+            self._scale_dtype = s_np
+            self._scale_row_bytes = self._scale_cols * int(s_np.itemsize)
+            self.scales = True
             self.scale_dtype_str = s_dtype
-            self.scale_block = self.head_dim // int(s_shape[1]) if len(s_shape) == 2 and s_shape[1] > 0 else self.head_dim
+            self.scale_block = self.head_dim // self._scale_cols if self._scale_cols > 0 else self.head_dim
 
-        # Disable OS sequential read-ahead on random hash-indexed lookups (~1.5x faster cold NVMe rows/s)
-        for mm in (self.rows, self.scales):
-            if mm is not None:
-                try:
-                    mm._mmap.madvise(mmap.MADV_RANDOM)
-                except (AttributeError, OSError, ValueError):
-                    pass
+    def close(self) -> None:
+        fd = getattr(self, "_fd", None)
+        if isinstance(fd, int) and fd >= 0:
+            self._fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _pread_rows_slice(
+        self,
+        uniq: np.ndarray,
+        base_offset: int,
+        row_bytes: int,
+        out_view: np.ndarray,
+    ) -> None:
+        """Read sorted unique row indices via coalesced F_NOCACHE os.pread runs."""
+        n = int(uniq.shape[0])
+        if n == 0:
+            return
+        fd = self._fd
+        out_bytes = out_view.view(np.uint8).reshape(n, row_bytes)
+        i = 0
+        while i < n:
+            start_row = int(uniq[i])
+            j = i + 1
+            while j < n:
+                gap = (int(uniq[j]) - int(uniq[j - 1]) - 1) * row_bytes
+                span = (int(uniq[j]) - start_row + 1) * row_bytes
+                if gap <= _COALESCE_GAP_BYTES and span <= 4 * _COALESCE_GAP_BYTES:
+                    j += 1
+                else:
+                    break
+            if j == i + 1:
+                raw = os.pread(fd, row_bytes, base_offset + start_row * row_bytes)
+                out_bytes[i] = np.frombuffer(raw, dtype=np.uint8, count=row_bytes)
+            else:
+                end_row = int(uniq[j - 1])
+                span_bytes = (end_row - start_row + 1) * row_bytes
+                buf = os.pread(fd, span_bytes, base_offset + start_row * row_bytes)
+                raw_arr = np.frombuffer(buf, dtype=np.uint8)
+                for k in range(i, j):
+                    rel = (int(uniq[k]) - start_row) * row_bytes
+                    out_bytes[k] = raw_arr[rel : rel + row_bytes]
+            i = j
 
     def _gather_unique(self, uniq: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         n = int(uniq.shape[0])
-        out_rows = np.empty((n, self.head_dim), dtype=self.rows.dtype)
+        out_rows = np.empty((n, self.head_dim), dtype=self._row_dtype)
         out_scales = (
-            np.empty((n, self.scales.shape[1]), dtype=self.scales.dtype)
-            if self.scales is not None
+            np.empty((n, self._scale_cols), dtype=self._scale_dtype)
+            if self._scale_offset is not None and self._scale_dtype is not None
             else None
         )
-        if n <= 32:
-            np.take(self.rows, uniq, axis=0, out=out_rows)
-            if self.scales is not None and out_scales is not None:
-                np.take(self.scales, uniq, axis=0, out=out_scales)
+        if n <= 4:
+            self._pread_rows_slice(uniq, self._data_offset, self._row_bytes, out_rows)
+            if self._scale_offset is not None and out_scales is not None:
+                self._pread_rows_slice(uniq, self._scale_offset, self._scale_row_bytes, out_scales)
             return out_rows, out_scales
 
         step = max(1, (n + _TAKE_LANES - 1) // _TAKE_LANES)
@@ -117,9 +178,9 @@ class HyV4DiskEngramTable:
         def _take(lo: int) -> None:
             hi = min(n, lo + step)
             u = uniq[lo:hi]
-            np.take(self.rows, u, axis=0, out=out_rows[lo:hi])
-            if self.scales is not None and out_scales is not None:
-                np.take(self.scales, u, axis=0, out=out_scales[lo:hi])
+            self._pread_rows_slice(u, self._data_offset, self._row_bytes, out_rows[lo:hi])
+            if self._scale_offset is not None and out_scales is not None:
+                self._pread_rows_slice(u, self._scale_offset, self._scale_row_bytes, out_scales[lo:hi])
 
         list(_TAKE_POOL.map(_take, range(0, n, step)))
         return out_rows, out_scales

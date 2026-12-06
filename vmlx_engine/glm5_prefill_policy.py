@@ -21,14 +21,12 @@ def _register_sum_default_qualified() -> bool:
         import mlx.core as mx
 
         version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
         device = mx.device_info().get("device_name", "")
         return (
-            (
-                version in ("0.32.2", "0.32.3", "0.32.4", "0.32.5.dev20261101+360078a8")
-                or version.startswith("0.33.1")
-            )
+            parts >= (0, 32, 2)
             and mx.metal.is_available()
-            and device in ("Apple M5 Max", "Apple M5 Ultra")
+            and ("Apple M" in device)
         )
     except (ImportError, importlib.metadata.PackageNotFoundError, RuntimeError):
         return False

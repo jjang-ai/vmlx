@@ -271,6 +271,327 @@ def _fp8_dequant_kernel(mode: int, bn: int, bk: int, is_e5m2: bool):
     )
 
 
+_FP8_BLOCK_GATHER_MV_SRC = r"""
+  const uint n_idx = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+  const uint m_idx = threadgroup_position_in_grid.y;
+  const uint lane = thread_index_in_simdgroup;
+  const uint N = params[0];
+  const uint K = params[1];
+  const uint SN = params[2];
+  const uint SK = params[3];
+  const uint M_out = params[4];
+  const uint x_div = params[5];
+  if (n_idx >= N || m_idx >= M_out) return;
+
+  const uint e = indices[m_idx];
+  const uint x_row = m_idx / x_div;
+  const uint K_u32 = K >> 2;
+  const size_t w_base = ((size_t)e * N + n_idx) * K_u32;
+  const size_t sc_base = ((size_t)e * SN + (n_idx >> 7)) * SK;
+  const size_t x_base = (size_t)x_row * K;
+
+  float acc = 0.0f;
+  for (uint b_idx = 0u; b_idx < SK; ++b_idx) {
+    const uint start_u32 = b_idx * 32u;
+    const uint end_u32 = min(start_u32 + 32u, K_u32);
+    float blk_acc = 0.0f;
+    for (uint u = start_u32 + lane; u < end_u32; u += 32u) {
+      float4 wv = decode_e4m3x4(w[w_base + u]);
+      uint col = u << 2;
+      float4 xv = float4(x[x_base + col], x[x_base + col + 1u], x[x_base + col + 2u], x[x_base + col + 3u]);
+      blk_acc += dot(xv, wv);
+    }
+    acc += blk_acc * float(scales[sc_base + b_idx]);
+  }
+  float v = simd_sum(acc);
+  if (lane == 0u) y[(size_t)m_idx * N + n_idx] = static_cast<T>(v);
+"""
+
+_FP8_EXPERT_TILES_SRC = r"""
+  const uint tid = thread_index_in_threadgroup;
+  const uint E = params[0];
+  const uint M = params[1];
+  constexpr uint BM = 32u;
+
+  threadgroup uint s_tiles[2048];
+  threadgroup uint s_starts[2048];
+  threadgroup uint s_counts[2048];
+
+  for (uint e = tid; e < E; e += 256u) {
+    uint lo = 0u, hi = M;
+    while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (indices[mid] < e) lo = mid + 1u; else hi = mid;
+    }
+    uint start = lo;
+    hi = M;
+    while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (indices[mid] <= e) lo = mid + 1u; else hi = mid;
+    }
+    uint cnt = lo - start;
+    s_starts[e] = start;
+    s_counts[e] = cnt;
+    s_tiles[e] = (cnt + BM - 1u) / BM;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint running = 0u;
+    for (uint e = 0u; e < E; ++e) {
+      uint nt = s_tiles[e];
+      uint st = s_starts[e];
+      uint cnt = s_counts[e];
+      for (uint t = 0u; t < nt; ++t) {
+        uint row0 = st + t * BM;
+        uint rcnt = min(BM, cnt - t * BM);
+        tile_meta[running * 3u + 0u] = e;
+        tile_meta[running * 3u + 1u] = row0;
+        tile_meta[running * 3u + 2u] = rcnt;
+        running += 1u;
+      }
+    }
+    total_tiles[0] = running;
+  }
+"""
+
+_FP8_BLOCK_GATHER_QMM_SRC = r"""
+  const uint n_tile = threadgroup_position_in_grid.x;
+  const uint t_id = threadgroup_position_in_grid.y;
+  if (t_id >= total_tiles[0]) return;
+
+  const uint N = params[0];
+  const uint K = params[1];
+  const uint SN = params[2];
+  const uint SK = params[3];
+  const uint n0 = n_tile * 64u;
+  if (n0 >= N) return;
+
+  const uint e = tile_meta[t_id * 3u + 0u];
+  const uint m0 = tile_meta[t_id * 3u + 1u];
+  const uint m_cnt = tile_meta[t_id * 3u + 2u];
+
+  const uint tid = thread_index_in_threadgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint sg_m = sg >> 1;
+  const uint sg_n = sg & 1u;
+
+  threadgroup MT As[32][32];
+  threadgroup MT Bs[32][64];
+
+  simdgroup_float8x8 acc[2][4];
+  #pragma clang loop unroll(full)
+  for (uint i = 0u; i < 2u; ++i)
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j)
+      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  const uint K_u32 = K >> 2;
+  const size_t w_exp_base = (size_t)e * N * K_u32;
+  const size_t sc_exp_base = (size_t)e * SN * SK;
+  const uint s_row = n0 >> 7;
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    const float sc = float(scales[sc_exp_base + (size_t)s_row * SK + (k0 >> 7)]);
+    {
+      uint r_base = tid >> 2;
+      uint c_base = (tid & 3u) * 8u;
+      bool valid_r = (r_base < m_cnt);
+      size_t x_off = (size_t)(m0 + r_base) * K + k0 + c_base;
+      #pragma clang loop unroll(full)
+      for (uint c = 0u; c < 8u; ++c) {
+        As[r_base][c_base + c] = (valid_r && (k0 + c_base + c < K)) ? static_cast<MT>(x[x_off + c]) : MT(0);
+      }
+    }
+    {
+      uint n_local = tid >> 1;
+      uint u_half = (tid & 1u) * 4u;
+      uint n_glob = n0 + n_local;
+      bool valid_n = (n_glob < N);
+      size_t w_off = w_exp_base + (size_t)n_glob * K_u32 + (k0 >> 2) + u_half;
+      #pragma clang loop unroll(full)
+      for (uint u = 0u; u < 4u; ++u) {
+        uint k_local = (u_half + u) * 4u;
+        float4 wv = (valid_n && (k0 + k_local < K)) ? (decode_e4m3x4(w[w_off + u]) * sc) : float4(0.0f);
+        Bs[k_local + 0u][n_local] = static_cast<MT>(wv.x);
+        Bs[k_local + 1u][n_local] = static_cast<MT>(wv.y);
+        Bs[k_local + 2u][n_local] = static_cast<MT>(wv.z);
+        Bs[k_local + 3u][n_local] = static_cast<MT>(wv.w);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint kk = 0u; kk < 32u; kk += 8u) {
+      simdgroup_matrix<MT, 8, 8> ma[2];
+      simdgroup_matrix<MT, 8, 8> mb[4];
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 2u; ++i)
+        simdgroup_load(ma[i], &As[sg_m * 16u + i * 8u][kk], 32u);
+      #pragma clang loop unroll(full)
+      for (uint j = 0u; j < 4u; ++j)
+        simdgroup_load(mb[j], &Bs[kk][sg_n * 32u + j * 8u], 64u);
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 2u; ++i)
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j)
+          simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  threadgroup float Cs[32][64];
+  #pragma clang loop unroll(full)
+  for (uint i = 0u; i < 2u; ++i)
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j)
+      simdgroup_store(acc[i][j], &Cs[sg_m * 16u + i * 8u][sg_n * 32u + j * 8u], 64u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = tid; idx < 2048u; idx += 128u) {
+    uint r = idx >> 6;
+    uint c = idx & 63u;
+    if (r < m_cnt && (n0 + c) < N) {
+      y[(size_t)(m0 + r) * N + (n0 + c)] = static_cast<T>(Cs[r][c]);
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=1)
+def _fp8_block_gather_mv_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_fp8_block_gather_mv_v1",
+        input_names=["x", "w", "scales", "indices", "params"],
+        output_names=["y"],
+        source=_FP8_BLOCK_GATHER_MV_SRC,
+        header="#include <metal_stdlib>\nusing namespace metal;\n" + _FP8_DECODE_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fp8_expert_tiles_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_fp8_expert_tiles_v1",
+        input_names=["indices", "params"],
+        output_names=["tile_meta", "total_tiles"],
+        source=_FP8_EXPERT_TILES_SRC,
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fp8_block_gather_qmm_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_fp8_block_gather_qmm_v1",
+        input_names=["x", "w", "scales", "tile_meta", "total_tiles", "params"],
+        output_names=["y"],
+        source=_FP8_BLOCK_GATHER_QMM_SRC,
+        header="#include <metal_stdlib>\nusing namespace metal;\n" + _FP8_DECODE_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def _fp8_block_switch_metal(
+    x: mx.array,
+    w_u32: mx.array,
+    scales_f32: mx.array,
+    indices: mx.array,
+    *,
+    output_dims: int,
+    input_dims: int,
+    num_experts: int,
+    sorted_indices: bool = False,
+) -> mx.array:
+    """Zero-sync Metal grouped FP8 [128,128] MoE matmul for decode (M<=64) & prefill (M>64)."""
+    k = int(input_dims)
+    n = int(output_dims)
+    sn = int(scales_f32.shape[1])
+    sk = int(scales_f32.shape[2])
+    m_inner = int(x.shape[-2])
+    out_batch = mx.broadcast_shapes(x.shape[:-2], indices.shape)
+    out_shape = (*out_batch, m_inner, n)
+    m_out = int(math.prod(out_batch)) * m_inner
+    if m_out == 0:
+        return mx.zeros(out_shape, dtype=x.dtype)
+
+    idx_b = mx.broadcast_to(indices[..., None], (*out_batch, m_inner)).reshape(m_out).astype(mx.uint32)
+
+    # Small-M decode / spec-verify path: single-launch vectorized matvec, zero host sync.
+    if m_out <= 64:
+        m_x = int(x.size // k)
+        if m_x > 0 and (m_out % m_x) == 0 and x.shape[:-2] == out_batch[: len(x.shape[:-2])]:
+            # Check clean trailing broadcast (SwitchGLU up/gate: x=(...,1,1,K), indices=(...,top_k))
+            can_div = all(
+                (sx == sb) or (sx == 1 and i >= len(out_batch) - 1)
+                for i, (sx, sb) in enumerate(zip((1,) * (len(out_batch) - len(x.shape[:-2])) + x.shape[:-2], out_batch))
+            )
+        else:
+            can_div = False
+        if can_div and m_inner == 1:
+            x2 = x.reshape(m_x, k)
+            x_div = m_out // m_x
+        else:
+            x2 = mx.broadcast_to(x, (*out_batch, m_inner, k)).reshape(m_out, k)
+            x_div = 1
+        params = mx.array([n, k, sn, sk, m_out, x_div], dtype=mx.uint32)
+        n_groups = (n + 3) // 4
+        y2 = _fp8_block_gather_mv_kernel()(
+            inputs=[x2, w_u32, scales_f32, idx_b, params],
+            template=[("T", x.dtype)],
+            grid=(n_groups * 128, m_out, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m_out, n)],
+            output_dtypes=[x.dtype],
+        )[0]
+        return y2.reshape(out_shape)
+
+    # Large-M prefill path: sorted tile-scheduled simdgroup_matrix grouped GEMM (M1-M5).
+    x2 = mx.broadcast_to(x, (*out_batch, m_inner, k)).reshape(m_out, k)
+    inv_order = None
+    if not sorted_indices or m_inner != 1:
+        order = mx.argsort(idx_b)
+        x2 = x2[order]
+        idx_s = idx_b[order]
+        inv_order = mx.argsort(order)
+    else:
+        idx_s = idx_b
+
+    # M1 (Apple7) and M2 (Apple8) lack native bfloat16 simdgroup_matrix; use float32 MMA there and native T on M3-M5.
+    mma_dtype = x.dtype
+    if x.dtype == mx.bfloat16:
+        try:
+            from ..chip_caps import get_chip_caps
+
+            if not get_chip_caps().has_hw_bf16_sgm:
+                mma_dtype = mx.float32
+        except Exception:
+            pass
+
+    max_tiles = (m_out // 32) + num_experts
+    p_meta = mx.array([num_experts, m_out], dtype=mx.uint32)
+    tile_meta, total_tiles = _fp8_expert_tiles_kernel()(
+        inputs=[idx_s, p_meta],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(max_tiles, 3), (1,)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+    p_qmm = mx.array([n, k, sn, sk], dtype=mx.uint32)
+    y2 = _fp8_block_gather_qmm_kernel()(
+        inputs=[x2, w_u32, scales_f32, tile_meta, total_tiles, p_qmm],
+        template=[("T", x.dtype), ("MT", mma_dtype)],
+        grid=(((n + 63) // 64) * 128, max_tiles, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_out, n)],
+        output_dtypes=[x.dtype],
+    )[0]
+    if inv_order is not None:
+        y2 = y2[inv_order]
+    return y2.reshape(out_shape)
+
+
 @lru_cache(maxsize=16)
 def _unit_mxfp8_scales(n: int, k: int) -> mx.array:
     """Shared E8M0=1.0 (exponent 127) scale array so per-tensor/per-channel E4M3 prefill
@@ -511,8 +832,24 @@ class FP8BlockSwitchLinear(nn.Module):
                 mode="fp8",
                 sorted_indices=sorted_indices,
             )
+        elif (
+            mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and self.input_dims % 4 == 0
+            and self.num_experts <= 2048
+        ):
+            y = _fp8_block_switch_metal(
+                x,
+                self.weight,
+                self.scales.astype(mx.float32),
+                indices,
+                output_dims=self.output_dims,
+                input_dims=self.input_dims,
+                num_experts=self.num_experts,
+                sorted_indices=sorted_indices,
+            )
         else:
-            # Fallback per-expert dispatch for unaligned-K or older MLX
+            # Fallback per-expert dispatch for non-Metal / CPU or extreme expert counts
             outs = []
             flat_x = x.reshape(-1, self.input_dims)
             flat_idx = indices.reshape(-1).tolist()

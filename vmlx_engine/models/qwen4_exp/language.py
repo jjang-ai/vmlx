@@ -100,6 +100,7 @@ from vmlx_engine.metal.ple_conv_decode import (
 )
 from vmlx_engine.metal.gdn_conv_decode import (
     fused_gdn_conv_requested,
+    gdn_conv_silu_qknorm_prefill,
     qwen4_gdn_conv_decode,
 )
 from vmlx_engine.metal.qwen4_gdn_verify_window import (
@@ -1483,40 +1484,61 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
     ):
         batch_size, seq_len = qkv.shape[:2]
         keep = self.conv_kernel_size - 1
-        fused_conv = (
-            qwen4_gdn_conv_decode(
+        fused_prefill = (
+            gdn_conv_silu_qknorm_prefill(
                 qkv,
                 conv_state,
                 self.conv1d.weight,
-                enabled=self._fused_conv_decode,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_dim=self.head_k_dim,
+                eps=1e-6,
+                enabled=self._fused_conv_decode and not self.training,
             )
-            if lengths is None
+            if (
+                lengths is None
+                and seq_len > 16
+                and self.head_k_dim == self.head_v_dim
+            )
             else None
         )
-        if fused_conv is not None:
-            conv_out, new_conv_state = fused_conv
+        if fused_prefill is not None:
+            q, k, v, new_conv_state = fused_prefill
         else:
-            conv_input = mx.concatenate([conv_state, qkv], axis=1)
-            if lengths is not None:
-                ends = mx.clip(lengths, 0, seq_len)
-                positions = (ends[:, None] + mx.arange(keep))[..., None]
-                new_conv_state = mx.take_along_axis(
-                    conv_input, positions, axis=1
+            fused_conv = (
+                qwen4_gdn_conv_decode(
+                    qkv,
+                    conv_state,
+                    self.conv1d.weight,
+                    enabled=self._fused_conv_decode,
                 )
-            else:
-                new_conv_state = mx.contiguous(conv_input[:, -keep:, :])
-            conv_out = nn.silu(self.conv1d(conv_input))
-        q, k, v = [
-            tensor.reshape(batch_size, seq_len, heads, dim)
-            for tensor, heads, dim in zip(
-                mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
-                [self.num_k_heads, self.num_k_heads, self.num_v_heads],
-                [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                if lengths is None
+                else None
             )
-        ]
-        inv_scale = k.shape[-1] ** -0.5
-        q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-        k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
+            if fused_conv is not None:
+                conv_out, new_conv_state = fused_conv
+            else:
+                conv_input = mx.concatenate([conv_state, qkv], axis=1)
+                if lengths is not None:
+                    ends = mx.clip(lengths, 0, seq_len)
+                    positions = (ends[:, None] + mx.arange(keep))[..., None]
+                    new_conv_state = mx.take_along_axis(
+                        conv_input, positions, axis=1
+                    )
+                else:
+                    new_conv_state = mx.contiguous(conv_input[:, -keep:, :])
+                conv_out = nn.silu(self.conv1d(conv_input))
+            q, k, v = [
+                tensor.reshape(batch_size, seq_len, heads, dim)
+                for tensor, heads, dim in zip(
+                    mx.split(conv_out, [self.key_dim, 2 * self.key_dim], -1),
+                    [self.num_k_heads, self.num_k_heads, self.num_v_heads],
+                    [self.head_k_dim, self.head_k_dim, self.head_v_dim],
+                )
+            ]
+            inv_scale = k.shape[-1] ** -0.5
+            q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
+            k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
         out, new_ssm_state = gated_delta_update(
             q,
             k,
@@ -2520,13 +2542,14 @@ class QSAAttention(nn.Module):
         direct_prefill = False
         sparse_fused_prefill = False
         if (
-            os.environ.get("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0") == "1"
+            os.environ.get("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "1").strip().lower()
+            not in {"", "0", "false", "no", "off"}
             # The helper owns the measured upper row bound. Keep media bulk
             # chunks eligible for its checks instead of duplicating a stale
             # smaller limit here; decode and verification remain excluded.
             and S >= 256 and B == 1 and not self.training
             and self.indexer.compress_ratio == 4 and self.indexer.block_topk == 512
-            and 32768 <= T <= 131072
+            and 8192 <= T <= 131072
         ):
             from vmlx_engine.metal import qwen4_sparse_fused_prefill
             block_shape = mx.zeros((S, 512), dtype=mx.int32)
@@ -2731,6 +2754,18 @@ class SharedExpertMLP(nn.Module):
         return True
 
     def __call__(self, x):
+        # Opt-in public-API CoreML ANE offload for static-shape prefill chunks
+        # (VMLX_ACCELERATOR=auto|ane-coreml; shipping default "metal" skips with zero overhead).
+        if (
+            x.ndim == 3
+            and int(x.shape[0]) == 1
+            and int(x.shape[1]) >= 256
+            and (int(x.shape[1]) % 32) == 0
+            and os.environ.get("VMLX_ACCELERATOR", "metal").strip().lower() in {"ane-coreml", "auto"}
+        ):
+            ane_out = self._try_ane_prefill(x)
+            if ane_out is not None:
+                return ane_out
         if self.gate_up_group is not None:
             if fused_moe_epilogue_requested() and x.ndim >= 2 and 1 <= int(x.shape[-2]) <= 16:
                 activated = swiglu_split_fused(self.gate_up_group.raw(x))
@@ -2740,6 +2775,70 @@ class SharedExpertMLP(nn.Module):
         else:
             gate, up = self.gate_proj(x), self.up_proj(x)
         return self.down_proj(nn.silu(gate) * up)
+
+    def _try_ane_prefill(self, x: mx.array) -> Optional[mx.array]:
+        """Execute shared-expert SwiGLU on ANE when opt-in VMLX_ACCELERATOR is active."""
+        try:
+            from vmlx_engine.ane_hybrid import CoreMLANESharedExpertIsland, ane_island_enabled
+
+            if not ane_island_enabled():
+                return None
+            seq_len = int(x.shape[1])
+            islands = getattr(self, "_ane_islands", None)
+            if islands is None:
+                islands = {}
+                object.__setattr__(self, "_ane_islands", islands)
+            island = islands.get(seq_len)
+            if island is False:
+                return None
+            if island is None:
+                def _deq(mod):
+                    if isinstance(mod, nn.QuantizedLinear):
+                        return np.asarray(
+                            mx.dequantize(
+                                mod.weight, mod.scales, mod.biases,
+                                group_size=mod.group_size, bits=mod.bits, mode=mod.mode,
+                                dtype=mx.float16,
+                            ),
+                            dtype=np.float16,
+                        )
+                    return np.asarray(mod.weight.astype(mx.float16), dtype=np.float16)
+
+                if self.gate_up_group is not None:
+                    w_full = np.asarray(
+                        mx.dequantize(
+                            self.gate_up_group.weight,
+                            self.gate_up_group.scales,
+                            self.gate_up_group.biases,
+                            group_size=self.gate_up_group.group_size,
+                            bits=self.gate_up_group.bits,
+                            mode=self.gate_up_group.mode,
+                            dtype=mx.float16,
+                        ),
+                        dtype=np.float16,
+                    )
+                    split_i = int(self.gate_up_group.split_indices[0])
+                    w_gate, w_up = w_full[:split_i], w_full[split_i:]
+                else:
+                    w_gate, w_up = _deq(self.gate_proj), _deq(self.up_proj)
+                w_down = _deq(self.down_proj)
+                island = CoreMLANESharedExpertIsland(
+                    w_gate=w_gate,
+                    w_up=w_up,
+                    w_down=w_down,
+                    w_shared_gate=None,
+                    seq_len=seq_len,
+                    require_ane_exclusive=True,
+                )
+                islands[seq_len] = island
+            x_np = np.asarray(x[0].astype(mx.float16), dtype=np.float16)
+            y_np = island.run_seq_fp16(x_np)
+            return mx.array(y_np, dtype=mx.float16).astype(x.dtype)[None, :, :]
+        except Exception:
+            islands = getattr(self, "_ane_islands", None)
+            if isinstance(islands, dict):
+                islands[int(x.shape[1])] = False
+            return None
 
 
 def prepare_quantized_projection_groups(model: nn.Module) -> Dict[str, int]:
@@ -3895,10 +3994,10 @@ class LanguageModel(nn.Module):
         head = state.head if state.head is not None else self.lm_head
         if state.head is not None:
             state.calls += 1
-        # Lossless active-vocab cut for 248K-vocab quantized MTP proposal heads:
-        # slices [0:98304] + [248032:248320] (-60.3% DRAM bytes per draft step).
-        # Target still verifies every draft against the full 248K lm_head.
-        raw_cut = os.environ.get("VMLX_QWEN4_MTP_DRAFT_VOCAB", "tf").strip().lower()
+        # Opt-in active-vocab cut for 248K-vocab quantized MTP proposal heads
+        # (default off: on M5 Max q4 proposal head, full 1-launch QMV is 28%
+        # faster than 2-slice matmul + full-vocab -inf scatter: 1.61 vs 2.06 ms).
+        raw_cut = os.environ.get("VMLX_QWEN4_MTP_DRAFT_VOCAB", "off").strip().lower()
         if (
             raw_cut in ("tf", "prefix")
             and isinstance(head, nn.QuantizedLinear)
@@ -3927,7 +4026,13 @@ class LanguageModel(nn.Module):
         return head(mtp_hidden)
 
     def mtp_forward(
-        self, hidden_states, next_token_ids, mtp_cache, return_hidden=False
+        self,
+        hidden_states,
+        next_token_ids,
+        mtp_cache,
+        return_hidden: bool = False,
+        return_logits: bool = True,
+        last_logits_only: bool = False,
     ):
         mtp_hidden, expanded_hidden = self.mtp(
             hidden_states,
@@ -3936,6 +4041,10 @@ class LanguageModel(nn.Module):
             mtp_cache,
             return_expanded=True,
         )
+        if not return_logits:
+            return (None, expanded_hidden) if return_hidden else None
+        if last_logits_only and mtp_hidden.ndim >= 2 and int(mtp_hidden.shape[1]) > 1:
+            mtp_hidden = mtp_hidden[:, -1:, :]
         logits = self._mtp_project_logits(mtp_hidden)
         return (logits, expanded_hidden) if return_hidden else logits
 

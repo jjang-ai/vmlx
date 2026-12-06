@@ -240,7 +240,7 @@ def _apply_ollama_video_controls(body: dict, req: dict) -> None:
 
 def _apply_ollama_cache_controls(body: dict, req: dict[str, Any]) -> None:
     """Forward explicit vMLX cache controls to canonical request validation."""
-    for field in ("cache_salt", "skip_prefix_cache"):
+    for field in ("cache_salt", "skip_prefix_cache", "cache_intent"):
         if field in body:
             req[field] = body[field]
 

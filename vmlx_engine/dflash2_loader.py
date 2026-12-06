@@ -14,7 +14,20 @@ def apply_no_rope_layers(draft, cfg) -> list:
     """Honour config ``no_rope_layers``: the upstream drafter rotates every layer, and a NoPE layer trained without rotation must not be."""
     import dflash.model_mlx as runtime
 
-    ids = [int(i) for i in cfg.get("no_rope_layers") or []]
+    raw_ids = cfg.get("no_rope_layers")
+    if raw_ids is None:
+        return []
+    if not isinstance(raw_ids, (list, tuple)):
+        raise ValueError(f"no_rope_layers must be a list of layer indices, got {type(raw_ids).__name__}")
+    n_layers = len(draft.layers)
+    ids: list[int] = []
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"no_rope_layers entries must be integers, got {item!r}")
+        if item < 0 or item >= n_layers:
+            raise ValueError(f"no_rope_layers index {item} out of range [0, {n_layers - 1}]")
+        if item not in ids:
+            ids.append(item)
 
     class _NoRopeAttention(runtime.DFlashAttention):
         def __call__(self, x, x_ctx, rope, cache):
@@ -77,6 +90,12 @@ def apply_draft_context_window(draft, target_type) -> int | None:
 
     draft.make_cache = make_cache
     draft._vmlx_context_window = int(window)
+    try:
+        from .metal.dflash2_ring_attn import install_dflash2_ring_attention
+
+        install_dflash2_ring_attention(draft)
+    except Exception:
+        pass
     return int(window)
 
 

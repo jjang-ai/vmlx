@@ -87,8 +87,8 @@ def ternary_packed_modules(jang_config: Mapping[str, Any]) -> frozenset[str]:
     return modules
 
 
-def expand_ternary_packed_mlx(packed, scales):
-    """uint8 [rows, groups*26] + float16 scales -> (uint32 2-bit words, scales, biases)."""
+def _expand_ternary_packed_lazy(packed, scales):
+    """Build lazy MLX graph for uint8 [rows, groups*26] + float16 scales -> (words, scales, biases, ok_scalar)."""
     if packed.dtype != mx.uint8 or packed.ndim != 2:
         raise ValueError(f"ternary_packed weight must be 2-D uint8, got {packed.dtype} {packed.shape}")
     rows, cols = packed.shape
@@ -111,21 +111,30 @@ def expand_ternary_packed_mlx(packed, scales):
         output_shapes=[(rows, groups * (GROUP // 16)), (total_groups,)],
         output_dtypes=[mx.uint32, mx.uint8],
     )
-    if not (mx.all(valid == 1) & mx.all(mx.isfinite(scales))).item():
-        raise ValueError("invalid packed ternary trits or non-finite scales")
+    ok_scalar = mx.all(valid == 1) & mx.all(mx.isfinite(scales))
     biases = -scales
-    mx.eval(words, biases)
-    return words, scales, biases
+    return words, scales, biases, ok_scalar
+
+
+def expand_ternary_packed_mlx(packed, scales):
+    """uint8 [rows, groups*26] + float16 scales -> (uint32 2-bit words, scales, biases)."""
+    words, scales16, biases16, ok_scalar = _expand_ternary_packed_lazy(packed, scales)
+    mx.eval(words, biases16, ok_scalar)
+    if not bool(ok_scalar.item()):
+        raise ValueError("invalid packed ternary trits or non-finite scales")
+    return words, scales16, biases16
 
 
 def expand_ternary_packed_shard_mlx(
     weights: Mapping[str, Any],
     storage_modules: frozenset[str] | set[str],
 ) -> tuple[dict[str, Any], int]:
-    """Expand every declared module present in one loaded shard."""
+    """Expand every declared module present in one loaded shard in a single batched GPU pass."""
     if not storage_modules:
         return dict(weights), 0
     expanded = dict(weights)
+    pending_eval: list[Any] = []
+    ok_flags: list[Any] = []
     count = 0
     for module_path in storage_modules:
         weight_key = f"{module_path}.weight"
@@ -137,9 +146,19 @@ def expand_ternary_packed_shard_mlx(
             raise ValueError(f"ternary_packed module {module_path!r} is missing its scales")
         if f"{module_path}.biases" in expanded:
             raise ValueError(f"ternary_packed module {module_path!r} must not store biases")
-        words, scales16, biases16 = expand_ternary_packed_mlx(value, scales)
+        words, scales16, biases16, ok_scalar = _expand_ternary_packed_lazy(value, scales)
         expanded[weight_key] = words
         expanded[f"{module_path}.scales"] = scales16
         expanded[f"{module_path}.biases"] = biases16
+        pending_eval.append(words)
+        pending_eval.append(biases16)
+        ok_flags.append(ok_scalar)
         count += 1
+    if ok_flags:
+        all_ok = ok_flags[0]
+        for flag in ok_flags[1:]:
+            all_ok = all_ok & flag
+        mx.eval(*pending_eval, all_ok)
+        if not bool(all_ok.item()):
+            raise ValueError("invalid packed ternary trits or non-finite scales")
     return expanded, count

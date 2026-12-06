@@ -291,10 +291,11 @@ def hy4_ihc_pre(
         fn_f32 = hc_fn.astype(mx.float32)
         base_f32 = hc_base.astype(mx.float32)
         scale_f32 = hc_scale.astype(mx.float32)
-        # For low-row decode/verify (B*L <= 4, D >= 1024), the 1-TG kernel ran on
-        # literally 1/80 M5 Ultra cores (23.6W!). Split-K across N_SPLITS TGs
-        # (16 on M5 Max, 32 on M5 Ultra) saturates GPU cores & memory bandwidth.
-        if B * L <= 4 and D >= 1024:
+        # For low-row decode/verify (B*L <= 16, D >= 1024), the 1-TG kernel ran on
+        # literally 1..16/80 M5 Ultra cores. Split-K across N_SPLITS TGs
+        # (16 on M5 Max, 32 on M5 Ultra) saturates GPU cores & memory bandwidth across
+        # both AR decode and DFly2 verify widths (L=2..16).
+        if B * L <= 16 and D >= 1024:
             from vmlx_engine.chip_caps import get_chip_caps
 
             n_splits = min(32, max(8, get_chip_caps().scale_splits(16)))
@@ -514,9 +515,28 @@ def hy4_router_topk(
     lead = x.shape[:-1]
     K = int(x.shape[-1])
     E = int(gate_weight.shape[0])
-    x2 = x.reshape(-1, K).astype(mx.float32)
-    T = int(x2.shape[0])
-    scores = mx.sigmoid(x2 @ gate_weight.astype(mx.float32).T)
+    x_raw = x.reshape(-1, K)
+    T = int(x_raw.shape[0])
+    logits = None
+    if (
+        1 <= T <= 16
+        and gate_weight.dtype == mx.bfloat16
+        and K % 8 == 0
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        from vmlx_engine.metal.nemotron_bf16_router import nemotron_bf16_logits
+
+        x_bf = x_raw if x_raw.dtype == mx.bfloat16 else x_raw.astype(mx.bfloat16)
+        logits = nemotron_bf16_logits(x_bf, gate_weight, max_rows=16)
+    if logits is None:
+        if T > 16 and gate_weight.dtype == mx.bfloat16:
+            x_bf = x_raw if x_raw.dtype == mx.bfloat16 else x_raw.astype(mx.bfloat16)
+            logits = (x_bf @ gate_weight.T).astype(mx.float32)
+        else:
+            x2 = x_raw.astype(mx.float32)
+            logits = x2 @ gate_weight.astype(mx.float32).T
+    scores = mx.sigmoid(logits)
     if (
         E == 512
         and 1 <= top_k <= 32
@@ -584,9 +604,12 @@ class HyV4MXFP4SwitchGLU(nn.Module):
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
 
-        if T * top_k >= self.SORT_THRESHOLD:
+        sort_threshold = max(self.SORT_THRESHOLD, int(1.5 * self.num_experts))
+        if T * top_k >= sort_threshold:
+            from vmlx_engine.jangh import kernels as jh_kernels
+
             order = mx.argsort(idx_2d.reshape(-1))
-            inv_order = mx.argsort(order)
+            inv_order = jh_kernels.invert_permutation(order)
             tok_idx = order // top_k
             sorted_exp = idx_2d.reshape(-1)[order]
             x_sorted = x2[tok_idx][:, None, :]
@@ -613,6 +636,9 @@ class HyV4MXFP4SwitchGLU(nn.Module):
                 mode="mxfp4",
                 sorted_indices=True,
             )[:, 0, :]
+            fused_out = jh_kernels.weighted_unsort(down, inv_order, rw_2d, dtype)
+            if fused_out is not None:
+                return fused_out.reshape(*lead, K_in)
             down = down[inv_order].reshape(T, top_k, K_in)
         else:
             x_exp = x2[:, None, None, :]

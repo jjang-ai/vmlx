@@ -284,6 +284,10 @@ def attach_ergo_dspark(model: Any, model_path: str | Path, *, tap_one_based: boo
     """Attach bundled DSpark drafter runtime onto a loaded Ergo model wrapper or inner model."""
     if os.environ.get("VMLX_DSPARK", "1").strip().lower() in {"0", "false", "off", "no"}:
         return None
+    from ..speculative import get_draft_model, is_dflash2_enabled
+
+    if is_dflash2_enabled() or get_draft_model() is not None:
+        return None
     dspark_dir = Path(model_path) / "dspark"
     if not (dspark_dir / "config.json").is_file():
         return None

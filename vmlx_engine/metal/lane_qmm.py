@@ -109,7 +109,8 @@ _MATMUL_BODY = """
     run_col[r] = at[0];
     run_row[r] = at[1];
   }
-  const device uint4* pairs = (const device uint4*)SBt;  // 4 columns of (scale, bias) bf16 pairs per load
+  const device uint4* pairs = (const device uint4*)SBt;  // 4 columns of (scale, bias) 16-bit pairs per load
+  using sb_t = metal::conditional_t<SCALE_F16 != 0, half, bfloat>;
 
   // Fold group g's products into the accumulators: acc = fma(scale, P, fma(bias, rowsum, acc)).
   auto fold = [&](int g, thread auto& prod) {
@@ -118,7 +119,7 @@ _MATMUL_BODY = """
       const int col = col0 + run_col[r];
       const int row = row0 + run_row[r];
       const uint4 raw = (N % COLS == 0 || col < N) ? pairs[(g * N + col) / 4] : uint4(0);
-      const vec<bfloat, 8> sb = as_type<vec<bfloat, 8>>(raw);
+      const vec<sb_t, 8> sb = as_type<vec<sb_t, 8>>(raw);
       const float rs = rowsum[g * RS + row];
       _Pragma("clang loop unroll(full)")
       for (int j = 0; j < 4; j++) {
@@ -276,7 +277,8 @@ _ONE_ROW_BODY = """
         product += xi * float(code & MASK);
       }
       const int64_t at = (int64_t(g) * N + col) * 2;
-      acc = fma(float(as_type<bfloat>(pairs[at])), product, fma(float(as_type<bfloat>(pairs[at + 1])), rowsum, acc));
+      using sb_t = metal::conditional_t<SCALE_F16 != 0, half, bfloat>;
+      acc = fma(float(as_type<sb_t>(pairs[at])), product, fma(float(as_type<sb_t>(pairs[at + 1])), rowsum, acc));
     }
   }
   // Add the K slices in slice order and store.
@@ -373,8 +375,9 @@ def untile_weight(weight: mx.array, *, bits: int, group: int = 64) -> mx.array:
 
 
 def pack_scales(scales: mx.array, biases: mx.array) -> mx.array:
-    """(N, K/G) scales and biases -> (K/G, N, 2) bf16 (scale, bias) pairs, group-major."""
-    return mx.stack([scales.T, biases.T], axis=-1).astype(mx.bfloat16)
+    """(N, K/G) scales and biases -> (K/G, N, 2) 16-bit (scale, bias) pairs, group-major."""
+    out_dtype = mx.float16 if scales.dtype == mx.float16 else mx.bfloat16
+    return mx.stack([scales.T, biases.T], axis=-1).astype(out_dtype)
 
 
 def _groups_ok(bits: int, group: int) -> bool:
@@ -384,7 +387,7 @@ def _groups_ok(bits: int, group: int) -> bool:
 def supports(weight: mx.array, scales: mx.array, x: mx.array, bits: int, group_size: int, mode: str = "affine") -> bool:
     if mode != "affine" or not _groups_ok(bits, group_size):
         return False
-    if x.dtype != mx.bfloat16 or scales.dtype != mx.bfloat16 or weight.dtype != mx.uint32 or weight.ndim != 2:
+    if x.dtype != mx.bfloat16 or scales.dtype not in (mx.bfloat16, mx.float16) or weight.dtype != mx.uint32 or weight.ndim != 2:
         return False
     k = int(x.shape[-1])
     return k % 64 == 0 and int(weight.shape[1]) * 32 == k * bits and int(weight.shape[0]) % 4 == 0
@@ -417,7 +420,7 @@ class _Launch:
 
     __slots__ = ("rowsum", "rowsum_kw", "matmul", "matmul_kw", "rows", "rowsum_key")
 
-    def __init__(self, N: int, K: int, M: int, bits: int, group: int, tiled: bool) -> None:
+    def __init__(self, N: int, K: int, M: int, bits: int, group: int, tiled: bool, scale_f16: bool = False) -> None:
         if not _groups_ok(bits, group):
             raise ValueError(f"lane matmul: unsupported {bits}-bit weights with groups of {group}")
         mp = ROW_TILE * -(-M // ROW_TILE)
@@ -430,7 +433,7 @@ class _Launch:
                               output_shapes=[(groups, rp)], output_dtypes=[mx.float32])
         sk = split_k(N, K)
         self.matmul = _compiled("matmul", {"N": N, "K": K, "G": group, "BITS": bits, "SK": sk, "COLS": COLS,
-                                           "ROW_BLOCK": block, "TILED": int(tiled)})
+                                           "ROW_BLOCK": block, "TILED": int(tiled), "SCALE_F16": int(scale_f16)})
         self.matmul_kw = dict(grid=(-(-N // COLS) * 32 * sk, -(-mp // block), 1), threadgroup=(32 * sk, 1, 1),
                               output_shapes=[(M, N)], output_dtypes=[mx.bfloat16])
         self.rowsum_key = (K, group, rp)
@@ -458,10 +461,11 @@ def lane_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, bits: int, grou
         M *= int(d)
     if M > MAX_ROWS:
         raise ValueError(f"lane_matmul takes at most {MAX_ROWS} rows, got {M}")
-    key = (N, K, M, bits, group, bool(tiled))
+    scale_f16 = sbt.dtype == mx.float16
+    key = (N, K, M, bits, group, bool(tiled), scale_f16)
     launch = _LAUNCHES.get(key)
     if launch is None:
-        launch = _LAUNCHES[key] = _Launch(N, K, M, bits, group, bool(tiled))
+        launch = _LAUNCHES[key] = _Launch(N, K, M, bits, group, bool(tiled), scale_f16=scale_f16)
     x2 = x.reshape(M, K)
     last = getattr(_XS_LAST, "slot", None) if _SHARE_XSUM else None
     if last is not None and last[0] is x and last[1] == launch.rowsum_key:
@@ -479,11 +483,12 @@ def one_row_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, bits: int, g
     """One bf16 row (..., K) times the packed ``weight``, with no matrix unit and no row-sum dispatch."""
     K = int(x.shape[-1])
     N = int(weight.shape[0])
-    key = ("one_row", N, K, bits, group, bool(tiled))
+    scale_f16 = sbt.dtype == mx.float16
+    key = ("one_row", N, K, bits, group, bool(tiled), scale_f16)
     launch = _LAUNCHES.get(key)
     if launch is None:
         sk = split_k(N, K)
-        kernel = _compiled("one_row", {"N": N, "K": K, "G": group, "BITS": bits, "COLS": COLS, "SK": sk, "TILED": int(tiled)})
+        kernel = _compiled("one_row", {"N": N, "K": K, "G": group, "BITS": bits, "COLS": COLS, "SK": sk, "TILED": int(tiled), "SCALE_F16": int(scale_f16)})
         launch = _LAUNCHES[key] = (kernel, dict(grid=(-(-N // COLS) * COLS * sk, 1, 1), threadgroup=(COLS * sk, 1, 1),
                                                 output_shapes=[(N,)], output_dtypes=[mx.bfloat16]))
     y = launch[0](inputs=[x.reshape(K), weight, sbt], **launch[1])[0]
@@ -504,9 +509,9 @@ class LaneQuantizedLinear(nn.QuantizedLinear):
         for d in x.shape[:-1]:
             rows *= int(d)
         tiled = getattr(self, "_lane_tiled", False)
-        if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False):
+        if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False) and mx.default_device() == mx.gpu:
             y = one_row_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
-        elif rows <= MAX_ROWS and x.dtype == mx.bfloat16:
+        elif rows <= MAX_ROWS and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             y = lane_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
         else:
             weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
@@ -533,9 +538,9 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
         for d in x.shape[:-1]:
             rows *= int(d)
         tiled = getattr(self, "_lane_tiled", False)
-        if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False):
+        if rows == 1 and x.dtype == mx.bfloat16 and getattr(self, "_lane_one_row", False) and mx.default_device() == mx.gpu:
             return one_row_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
-        if rows <= MAX_ROWS and x.dtype == mx.bfloat16:
+        if rows <= MAX_ROWS and x.dtype == mx.bfloat16 and mx.default_device() == mx.gpu:
             return lane_matmul(x, self["weight"], self._lane_sbt, bits=self.bits, group=self.group_size, tiled=tiled)
         weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
         if "scales" in self:
@@ -589,7 +594,7 @@ def _eligible(module) -> bool:
     k = int(w.shape[1]) * 32 // int(module.bits) if w.ndim == 2 else 0
     return (getattr(module, "mode", "affine") == "affine"
             and _groups_ok(module.bits, module.group_size)
-            and s.dtype == mx.bfloat16 and w.dtype == mx.uint32 and w.ndim == 2
+            and s.dtype in (mx.bfloat16, mx.float16) and w.dtype == mx.uint32 and w.ndim == 2
             and k % 64 == 0 and int(w.shape[0]) % 4 == 0)
 
 
@@ -598,7 +603,8 @@ def _count(table: dict, key: str) -> None:
 
 
 # Target families whose AR steps take the one-row kernel; VMLX_LANE_ONE_ROW=1|0 overrides the default both ways.
-ONE_ROW_FAMILIES = frozenset({"ricursive"})
+# NOTE: glm5_next is explicitly excluded — LaneQMM on glm5_next target corrupts generation past index_topk (~3K-6K ctx).
+ONE_ROW_FAMILIES = frozenset({"ricursive", "qwen3_5", "qwen3_5_vl", "qwen3_5_moe"})
 
 
 def _one_row_enabled(model) -> bool:
@@ -616,6 +622,11 @@ def install(model, *, tile: bool = True) -> dict:
     Returns counts {"lane": n, "tiled": n, "skipped": {kind: n}} for the load log.
     """
     if not available():
+        from . import metal3_lane_qmm
+
+        m3 = metal3_lane_qmm.install(model)
+        if m3.get("metal3", 0) > 0:
+            return m3
         return {"lane": 0, "tiled": 0, "skipped": {"no Metal 4 tensor ops": 1}}
     counts = {"lane": 0, "tiled": 0, "skipped": {}}
     keep_vocab = os.environ.get("VMLX_LANE_VOCAB_HEAD", "0") == "1"

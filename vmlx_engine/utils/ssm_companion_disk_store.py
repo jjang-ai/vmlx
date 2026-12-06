@@ -865,10 +865,9 @@ class SSMCompanionDiskStore:
                     delete_on_reject=False,
                 ):
                     return None
-            loaded, tensor_metadata = mx.load(
-                str(data_path),
-                return_metadata=True,
-            )
+            from .fast_safetensors_reader import fast_load_safetensors
+
+            loaded, tensor_metadata = fast_load_safetensors(data_path)
             if tensor_metadata.get(_RECORD_ID_METADATA_KEY) != record_id:
                 logger.info(
                     "SSM disk cache data/sidecar generation mismatch; "

@@ -401,7 +401,7 @@ class HyV4MLAAttention(nn.Module):
                 c_kv, k_pe = inner.update_and_fetch_kv(c_kv, k_pe)
             else:
                 assert isinstance(inner, HyV4RotatingMLACache)
-                c_kv, k_pe = inner.update_and_fetch(c_kv, k_pe)
+                c_kv, k_pe = inner.update_and_fetch(c_kv, k_pe, allow_unordered=(L == 1))
 
         S = int(c_kv.shape[2])
         sinks = self._sinks(q_nope.dtype)
@@ -441,10 +441,10 @@ class HyV4MLAAttention(nn.Module):
                 out = out_lat @ self.unembed_out.swapaxes(-1, -2)
             else:
                 # Long prefill on short DSA (L > 16, S <= 2048) or long SWA chunk (L > 16, S > 512):
-                # expand K/V once and run banded 256-token strips to bound peak mask RAM!
+                # expand K/V once and run banded 512-token strips (halves strip launches vs 256 while keeping peak mask RAM <= 32 MB).
                 k_full = c_kv @ self.embed_q  # [B, H, S, 192]
                 v_full = c_kv @ self.unembed_out.swapaxes(-1, -2)  # [B, H, S, 256]
-                strip = 256
+                strip = 512
                 prefix = S - L
                 outs = []
                 for s0 in range(0, L, strip):

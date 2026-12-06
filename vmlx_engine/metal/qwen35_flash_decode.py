@@ -34,10 +34,24 @@ import mlx.core as mx
 from .sdpa_flash_decode import MAX_ROWS, chunk_size, sdpa_flash
 
 # One-row flash beats MLX's vector kernel from ~16k keys at this geometry (8k: 0.235 vs 0.226 ms, 16k: 0.256 vs 0.274).
-# Generalized across Qwen3.5/3.8 geometries: 27B (GQA 6), 35B / MiniCPM-V-4.7 (GQA 8), Ornith-122B (GQA 16).
+# Multi-row verify (2 <= L <= 32, e.g. DFlash2/MTP) hits the MLX SDPA qL*gqa > 32 cliff much earlier (~2k keys!).
+# Generalized across Qwen3.5/3.8/Ripple geometries: 27B (GQA 6), 35B / MiniCPM-V-4.7 (GQA 8), Ripple (GQA 10), Ornith-122B (GQA 16).
 DEFAULT_MIN_KEYS = 16384
-_SUPPORTED_GQA = frozenset({4, 6, 8, 12, 16})
+DEFAULT_MULTI_ROW_MIN_KEYS = 2048
+_SUPPORTED_GQA = frozenset({4, 6, 8, 10, 12, 16})
 _HEAD_DIM = 256
+
+
+def multi_row_min_keys() -> int:
+    raw = os.environ.get("VMLX_QWEN35_FLASH_MULTI_MIN_KEYS", "").strip().lower()
+    if not raw:
+        return DEFAULT_MULTI_ROW_MIN_KEYS
+    if raw in {"off", "false", "no"}:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_MULTI_ROW_MIN_KEYS
 
 
 def min_keys() -> int:
@@ -84,6 +98,22 @@ def decode_attention(queries, keys, values, scale: float, mask) -> Optional[mx.a
     if int(queries.shape[2]) != 1 or not (mask is None or (isinstance(mask, str) and mask == "causal")):
         return None
     threshold = min_keys()
+    if threshold <= 0 or not _geometry(queries, keys, values) or int(keys.shape[2]) < threshold:
+        return None
+    return _flash(queries, keys, values, scale)
+
+
+def decode_or_verify_attention(queries, keys, values, scale: float, mask) -> Optional[mx.array]:
+    """Unified split-key flash decode/verify for 1 <= L <= MAX_ROWS (eliminates the MLX SDPA qL*gqa > 32 cliff
+    for DFlash2 verify blocks S=2..32 on Qwen3.8-27B, Ornith-122B, Qwen3.5, and Bonsai-2.5-27B!)."""
+    rows = int(queries.shape[2])
+    if rows == 1:
+        return decode_attention(queries, keys, values, scale, mask)
+    if not (2 <= rows <= MAX_ROWS):
+        return None
+    if not (mask is None or (isinstance(mask, str) and mask == "causal")):
+        return None
+    threshold = multi_row_min_keys()
     if threshold <= 0 or not _geometry(queries, keys, values) or int(keys.shape[2]) < threshold:
         return None
     return _flash(queries, keys, values, scale)

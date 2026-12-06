@@ -1495,17 +1495,50 @@ def serve_command(args):
                     getattr(args, "tool_call_parser", None) or "ernie(auto)",
                     getattr(args, "reasoning_parser", None) or "ernie(auto)",
                 )
-            elif _op_c.get("model_type") == "lyber_hy4_text":
-                # The conversion keeps the source tokenizer's media IDs but
-                # ships only text weights, including when the draft is off.
-                args.is_mllm = False
-                args.force_text_only = server._force_text_only = True
-                _is_lyber_dfly = (
-                    getattr(args, "dspark", "auto") != "off"
-                    and not getattr(args, "speculative_model", None)
-                    and _op_os.path.isfile(_op_os.path.join(args.model, "dfly2", "model.safetensors"))
+            elif (
+                _op_c.get("model_type") == "lyber_hy4_text"
+                or (
+                    _op_c.get("model_type") == "lyber_hy4"
+                    and isinstance(_op_c.get("text_config"), dict)
+                    and _op_c["text_config"].get("model_type") == "lyber_hy4_text"
                 )
-                if _is_lyber_dfly:
+            ):
+                # Priority: DFlash2 > DFly2. Only force text-only DFly2 when no
+                # explicit or bundled DFlash2 drafter is selected.
+                _has_dflash2_override = bool(getattr(args, "speculative_model", None))
+                if not _has_dflash2_override and not getattr(args, "no_bundled_dflash2", False):
+                    from .speculative import find_bundled_dflash2
+                    _has_dflash2_override = bool(find_bundled_dflash2(args.model))
+                if not _has_dflash2_override:
+                    # The conversion keeps the source tokenizer's media IDs but
+                    # ships only text weights, including when the draft is off.
+                    args.is_mllm = False
+                    args.force_text_only = server._force_text_only = True
+                    _dfly_dir = _op_os.path.join(args.model, "dfly2")
+                    _has_dfly_weights = (
+                        _op_os.path.isfile(_op_os.path.join(_dfly_dir, "model.safetensors"))
+                        or _op_os.path.isfile(_op_os.path.join(_dfly_dir, "model.safetensors.index.json"))
+                    )
+                    _is_lyber_dfly = (
+                        getattr(args, "dspark", "auto") != "off"
+                        and _has_dfly_weights
+                    )
+                    if _is_lyber_dfly:
+                        args.continuous_batching = False
+            elif str(_op_c.get("model_type", "")).lower() == "minicpmv4_7":
+                # Single-request bundled DSpark target: disable continuous batching
+                # by default on direct CLI launches when DSpark is enabled and no
+                # higher-priority DFlash2 drafter overrides it.
+                _has_dflash2_override = bool(getattr(args, "speculative_model", None))
+                if not _has_dflash2_override and not getattr(args, "no_bundled_dflash2", False):
+                    from .speculative import find_bundled_dflash2
+                    _has_dflash2_override = bool(find_bundled_dflash2(args.model))
+                _dspark_cfg = _op_os.path.join(args.model, "dspark", "config.json")
+                if (
+                    not _has_dflash2_override
+                    and getattr(args, "dspark", "auto") != "off"
+                    and _op_os.path.isfile(_dspark_cfg)
+                ):
                     args.continuous_batching = False
             elif str(_op_c.get("model_type", "")).lower() == "hy_v4_flash":
                 from .models.hy_v4_flash.cache import register_hy4_cache_class
@@ -1976,20 +2009,27 @@ def serve_command(args):
     # MTP depth 3 both active. The external drafter wins because it is the
     # explicit, per-session choice; native MTP is a bundle property that would
     # otherwise switch itself on silently underneath it.
-    if getattr(args, "speculative_model", None) and not getattr(
-        args, "disable_native_mtp", False
-    ):
-        args.disable_native_mtp = True
-        args.native_mtp_depth = None
-        # Remember why: if the drafter is dropped later, native MTP comes back.
-        args._native_mtp_disabled_for_drafter = True
-        logger.info(
-            "Native MTP disabled: an external speculative model is in use "
-            "(%s). The two cannot share a decode step, so the explicitly "
-            "selected drafter wins. Drop --speculative-model to use the "
-            "bundle's own MTP heads instead.",
-            args.speculative_model,
-        )
+    if getattr(args, "speculative_model", None):
+        # Enforce strict priority: DFlash2 / external drafter > DFly2 / DSpark / LiLiCorr > Native MTP.
+        args._lower_spec_saved_env = {
+            k: os.environ.get(k)
+            for k in ("VMLX_DSPARK", "VMLX_DFLY2", "HY4_DISABLE_DFLY2", "VMLX_NEMOTRON_LILICORR")
+        }
+        os.environ["VMLX_DSPARK"] = "0"
+        os.environ["VMLX_DFLY2"] = "0"
+        os.environ["HY4_DISABLE_DFLY2"] = "1"
+        os.environ["VMLX_NEMOTRON_LILICORR"] = "0"
+        args._lower_spec_disabled_for_drafter = True
+        if not getattr(args, "disable_native_mtp", False):
+            args.disable_native_mtp = True
+            args.native_mtp_depth = None
+            # Remember why: if the drafter is dropped later, native MTP comes back.
+            args._native_mtp_disabled_for_drafter = True
+            logger.info(
+                "Native MTP & lower-priority drafters disabled: external/DFlash2 speculative model is in use "
+                "(%s). Drop --speculative-model / pass --no-bundled-dflash2 to use lower-priority speculative methods.",
+                args.speculative_model,
+            )
 
     if getattr(args, "disable_native_mtp", False):
         os.environ["VMLINUX_NATIVE_MTP"] = "0"
@@ -2740,11 +2780,24 @@ def serve_command(args):
                 file=sys.stderr,
             )
         args.speculative_model = None
+        if getattr(args, "_lower_spec_disabled_for_drafter", False):
+            saved = getattr(args, "_lower_spec_saved_env", None) or {}
+            for k, prev in saved.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
+            args._lower_spec_disabled_for_drafter = False
         if getattr(args, "_native_mtp_disabled_for_drafter", False):
             # The drafter that displaced native MTP is gone; do not leave the
-            # bundle on plain AR.
+            # bundle on plain AR. Also clear the env override set when the
+            # external drafter temporarily suppressed native MTP.
             args.disable_native_mtp = False
             args._native_mtp_disabled_for_drafter = False
+            if os.environ.get("VMLINUX_NATIVE_MTP") == "0":
+                os.environ.pop("VMLINUX_NATIVE_MTP", None)
+            if os.environ.get("VMLX_NATIVE_MTP") == "0":
+                os.environ.pop("VMLX_NATIVE_MTP", None)
             print(
                 "     Native MTP restored (it was only disabled for the drafter).",
                 file=sys.stderr,
@@ -3300,7 +3353,7 @@ def serve_command(args):
             from .glm_dflash2 import configure_prefix_disk
 
             configure_prefix_disk(
-                not getattr(args, "disable_block_disk_cache", False),
+                bool(getattr(args, "enable_block_disk_cache", False)),
                 getattr(args, "block_disk_cache_dir", None),
                 getattr(args, "block_disk_cache_max_gb", None),
                 args.model,

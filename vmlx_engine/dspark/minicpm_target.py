@@ -79,10 +79,11 @@ def _cache_offset(cache, idx: int) -> int:
 
 
 class MiniCPMDSparkTarget:
-    # Verify rows run on the row-exact kernels, which cover up to MAX_VERIFY_ROWS rows per call.
-    max_verify_rows = MAX_VERIFY_ROWS
+    # Verify rows run on the row-exact kernels in exact mode; fast mode uses stock multi-row kernels.
+    max_verify_rows: Optional[int] = MAX_VERIFY_ROWS
 
     def __init__(self, model):
+        self.max_verify_rows = MAX_VERIFY_ROWS if verify_mode() == "exact" else None
         self.model = model
         self.lm = model.language_model
         self.nm = self.lm.model

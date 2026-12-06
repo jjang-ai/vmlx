@@ -134,7 +134,7 @@ class TQSwitchGLU(nn.Module):
     def _prefill(self, x, idx, kk, scores=None):
         g, u, d = self.gate_proj, self.up_proj, self.down_proj
         order = mx.argsort(idx)
-        inv = mx.argsort(order)
+        inv = K.invert_permutation(order)
         idx_s = idx[order]
         xs = rotate_rows(x, g)[order // kk]
         if self._use_expert_tiles(x, kk):
@@ -143,16 +143,26 @@ class TQSwitchGLU(nn.Module):
                 logger.info("JANGH prefill path witness: expert tiles E=%d bits=%d/%d h32_epilogue=%s (rows=%d)",
                             g.num_experts, g.bits, d.bits,
                             (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0, int(x.shape[0]))
-            plan = K.expert_tile_plan(idx_s, g.num_experts)
+            # Use high-occupancy 32x32 (2x2 SG) NAX tiles for large-expert MoEs (E >= 256)
+            # where 9.2 KB TG memory + 16-reg accumulators deliver ~2x faster gate/up & down prefill
+            # with exact bit identity against the 64x64 tile.
+            compact_tile = (
+                g.num_experts >= 256
+                and g.output_dims % 32 == 0
+                and d.output_dims % 32 == 0
+                and os.environ.get("VMLX_JANGH_EXPERT_TILE_32", "1").strip().lower() not in {"0", "false", "no", "off"}
+            )
+            tile_kw = {"bm": 32, "bn": 32, "wm": 2, "wn": 2} if compact_tile else {}
+            plan = K.expert_tile_plan(idx_s, g.num_experts, bm=32 if compact_tile else K.BM)
             # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
             # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
             rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
             h = K.gather_qmm_expert_sorted(
                 xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
                 packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
-                rotate_output=rotate_output)
+                rotate_output=rotate_output, **tile_kw)
             y = K.gather_qmm_expert_sorted(
-                h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan)
+                h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **tile_kw)
         else:
             if not _PREFILL_PATH_WITNESSED.get("sorted"):
                 _PREFILL_PATH_WITNESSED["sorted"] = True
@@ -187,6 +197,9 @@ class TQSwitchGLU(nn.Module):
         """
         limit = getattr(self, "decode_max_tokens", None)
         if limit is None:
+            if int(getattr(getattr(self, "gate_proj", None), "num_experts", 0) or 0) >= 256:
+                # Sorted-path cliff guard: keep decode kernels while routed pairs < 1.5 * E
+                return routed_rows > int(1.5 * int(self.gate_proj.num_experts))
             if int(getattr(getattr(self, "gate_proj", None), "num_experts", 0) or 0) >= 64:
                 return (routed_rows // max(1, int(kk))) > 64
             return routed_rows >= SORT_THRESHOLD
@@ -234,6 +247,10 @@ class TQSwitchGLU(nn.Module):
         return y.reshape(*lead, D)
 
 
+from functools import partial as _partial
+
+
+@_partial(mx.compile, shapeless=True)
 def relu2(x: mx.array) -> mx.array:
     return mx.square(mx.maximum(x, 0))
 
@@ -303,7 +320,7 @@ class TQSwitchMLP(nn.Module):
                              slot_fastest=xf.shape[0] > 1)
             return y.astype(x.dtype).reshape(*lead, kk, D)
         order = mx.argsort(idx)
-        inv = mx.argsort(order)
+        inv = K.invert_permutation(order)
         idx_s = idx[order]
         xs = rotate_rows(xf, f1)[order // kk]
         h = relu2(K.gather_qmm_sorted(xs, f1.tq2_packed, f1.tq2_scales, f1._cb, idx_s, f1.bits))

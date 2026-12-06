@@ -74,12 +74,12 @@ def _layout_dyn(steps: int, dtype, hk: int, hv: int, d: int = HEAD_DIM, taps: in
     ch = 2 * hk * d + vw
     return (
         (1, (batch, steps, vw), dtype),                     # z
-        (2, (batch, steps, hv), dtype),                     # b
-        (3, (batch, steps, hv), dtype),                     # a
+        (2, (batch, steps, hv), _COEFFICIENT_DTYPES),       # b
+        (3, (batch, steps, hv), _COEFFICIENT_DTYPES),       # a
         (4, (batch, taps - 1, ch), dtype),                  # conv window
-        (5, (ch, taps, 1), dtype),                          # conv weight
+        (5, (ch, taps, 1), _COEFFICIENT_DTYPES),            # conv weight
         (8, (batch, hv, d, d), mx.float32),                 # recurrent state (optional for fused_step)
-        (9, (d,), dtype),                                   # norm weight
+        (9, (d,), _COEFFICIENT_DTYPES),                     # norm weight
     )
 
 
@@ -97,7 +97,12 @@ def _arrays_match_dyn(
             if allow_none_state and index == 8:
                 continue
             return False
-        if tuple(value.shape) != shape or value.dtype != want:
+        if tuple(value.shape) != shape:
+            return False
+        if isinstance(want, tuple):
+            if value.dtype not in want:
+                return False
+        elif value.dtype != want:
             return False
     return True
 
@@ -257,8 +262,8 @@ def _build_source(*, emit_snapshots: bool) -> str:
   const device T* conv_b = conv_state;
   device T* conv_out_b = conv_state_out;
   const device T* z_b = z;
-  const device T* b_b = b;
-  const device T* a_b = a;
+  const device BT* b_b = b;
+  const device AT* a_b = a;
   device float* state_out_b = recurrent_state_out;
   device T* output_b = output;"""
         if emit_snapshots
@@ -270,8 +275,8 @@ def _build_source(*, emit_snapshots: bool) -> str:
   const device T* conv_b = conv_state + (size_t)batch_idx * WIN * WIDTH;
   device T* conv_out_b = conv_state_out + (size_t)batch_idx * WIN * WIDTH;
   const device T* z_b = z + (size_t)batch_idx * (uint)S * (uint)HV * D;
-  const device T* b_b = b + (size_t)batch_idx * (uint)S * (uint)HV;
-  const device T* a_b = a + (size_t)batch_idx * (uint)S * (uint)HV;
+  const device BT* b_b = b + (size_t)batch_idx * (uint)S * (uint)HV;
+  const device AT* a_b = a + (size_t)batch_idx * (uint)S * (uint)HV;
   device float* state_out_b = recurrent_state_out + (size_t)batch_idx * (uint)HV * D * D;
   device T* output_b = output + (size_t)batch_idx * (uint)S * (uint)HV * D;"""
     )
@@ -405,12 +410,14 @@ def _build_source(*, emit_snapshots: bool) -> str:
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint d = flat; d < D; d += THREADS) {
-      T normed = static_cast<T>(y_vec[d] * scalars[4]);
-      normed = norm_weight[d] * normed;
+      const T normed_t = static_cast<T>(y_vec[d] * scalars[4]);
+      const float normed_f = (sizeof(NWT) == sizeof(T))
+          ? float(static_cast<T>(norm_weight[d]) * normed_t)
+          : (float(norm_weight[d]) * float(normed_t));
       const size_t at = (size_t)t * (uint)HV * D + head * D + d;
       const float zf = float(z_b[at]);
       const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
-      output_b[at] = static_cast<T>(float(normed) * gate);
+      output_b[at] = static_cast<T>(normed_f * gate);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }""" + final_state_write + r"""
@@ -594,12 +601,14 @@ SOURCE_TREE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint d = flat; d < D; d += THREADS) {
-      T normed = static_cast<T>(y_vec[d] * scalars[4]);
-      normed = norm_weight[d] * normed;
+      const T normed_t = static_cast<T>(y_vec[d] * scalars[4]);
+      const float normed_f = (sizeof(NWT) == sizeof(T))
+          ? float(static_cast<T>(norm_weight[d]) * normed_t)
+          : (float(norm_weight[d]) * float(normed_t));
       const size_t at = (size_t)t * (uint)HV * D + head * D + d;
       const float zf = float(z[at]);
       const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
-      output[at] = static_cast<T>(float(normed) * gate);
+      output[at] = static_cast<T>(normed_f * gate);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -645,6 +654,9 @@ def gdn_verify_tree(
                 state_in, norm_weight, float(norm_eps), tree_parents.astype(mx.int32)],
         template=[
             ("T", qkv.dtype),
+            ("BT", b.dtype),
+            ("AT", a.dtype),
+            ("NWT", norm_weight.dtype),
             ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
             ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
             ("S", steps), ("RG", threadgroup_y),
@@ -723,6 +735,9 @@ def gdn_fused_step(
                 state_in, norm_weight, float(norm_eps)],
         template=[
             ("T", qkv.dtype),
+            ("BT", b.dtype),
+            ("AT", a.dtype),
+            ("NWT", norm_weight.dtype),
             ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
             ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
             ("S", steps), ("RG", threadgroup_y),
@@ -776,6 +791,9 @@ def gdn_verify_window(
                 recurrent_state, norm_weight, float(norm_eps)],
         template=[
             ("T", qkv.dtype),
+            ("BT", b.dtype),
+            ("AT", a.dtype),
+            ("NWT", norm_weight.dtype),
             ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
             ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
             ("S", steps), ("RG", threadgroup_y),

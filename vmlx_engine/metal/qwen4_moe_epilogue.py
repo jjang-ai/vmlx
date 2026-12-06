@@ -29,77 +29,86 @@ def fused_moe_epilogue_requested() -> bool:
 
 
 _ROUTER_SRC = r"""
-    // One SIMD group (32 threads) per token row.
+    // One SIMD group (32 threads) per token row; register-resident (ZERO TG mem, ZERO barriers!).
+    // Runtime ROWS via logits_shape[0] avoids recompiling a new Metal PSO per prefill/batch length.
     uint lane = thread_index_in_simdgroup;
     uint row = threadgroup_position_in_grid.x;
-    if (row >= (uint)ROWS) return;
+    uint rows = (uint)logits_shape[0];
+    if (row >= rows) return;
 
     constexpr uint STRIDE = HAS_SHARED ? ((uint)E + 1u) : (uint)E;
+    constexpr uint PER_LANE = ((uint)E + 31u) / 32u;
     const device T* row_in = logits + (size_t)row * STRIDE;
 
-    // Pass 1: exact fp32 max over E experts.
+    // Pass 1: load & exact fp32 max over E experts.
+    float p[PER_LANE];
     float local_max = -3.402823466e+38f;
-    for (uint e = lane; e < (uint)E; e += 32u) {
-        local_max = metal::max(local_max, float(row_in[e]));
+    #pragma unroll
+    for (uint r = 0u; r < PER_LANE; ++r) {
+        uint e = lane + r * 32u;
+        float v = (e < (uint)E) ? float(row_in[e]) : -INFINITY;
+        p[r] = v;
+        if (e < (uint)E) local_max = metal::max(local_max, v);
     }
     float row_max = simd_max(local_max);
 
-    // Pass 2: exp(x - max) and sum_exp, stored in threadgroup memory.
-    threadgroup float probs[512];
+    // Pass 2: exp(x - max) and normalize in registers.
     float local_sum = 0.0f;
-    for (uint e = lane; e < (uint)E; e += 32u) {
-        float ex = metal::precise::exp(float(row_in[e]) - row_max);
-        probs[e] = ex;
-        local_sum += ex;
+    #pragma unroll
+    for (uint r = 0u; r < PER_LANE; ++r) {
+        uint e = lane + r * 32u;
+        if (e < (uint)E) {
+            float ex = metal::precise::exp(p[r] - row_max);
+            p[r] = ex;
+            local_sum += ex;
+        } else {
+            p[r] = -2.0f;
+        }
     }
     float inv_sum = 1.0f / simd_sum(local_sum);
-    for (uint e = lane; e < (uint)E; e += 32u) {
-        probs[e] *= inv_sum;
+    #pragma unroll
+    for (uint r = 0u; r < PER_LANE; ++r) {
+        uint e = lane + r * 32u;
+        if (e < (uint)E) p[r] *= inv_sum;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 3: exact top-K selection (K <= 16).
+    // Pass 3: exact top-K selection (K <= 16), smallest index wins exact ties.
     float top_vals[16];
     uint top_ids[16];
     float sum_top = 0.0f;
     for (uint k = 0u; k < (uint)K; ++k) {
         float best_v = -1.0f;
-        uint best_e = 0u;
-        for (uint e = lane; e < (uint)E; e += 32u) {
-            float v = probs[e];
-            if (v > best_v) {
-                best_v = v;
+        uint best_e = 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint r = 0u; r < PER_LANE; ++r) {
+            uint e = lane + r * 32u;
+            if (e < (uint)E && p[r] > best_v) {
+                best_v = p[r];
                 best_e = e;
             }
         }
         float gmax = simd_max(best_v);
         uint cand = (best_v == gmax) ? best_e : 0xFFFFFFFFu;
         uint win_e = simd_min(cand);
-        if (lane == 0u) {
-            top_vals[k] = gmax;
-            top_ids[k] = win_e;
-            sum_top += gmax;
-            probs[win_e] = -2.0f;
+        top_vals[k] = gmax;
+        top_ids[k] = win_e;
+        sum_top += gmax;
+        #pragma unroll
+        for (uint r = 0u; r < PER_LANE; ++r) {
+            if ((lane + r * 32u) == win_e) p[r] = -2.0f;
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    float inv_top = NORM ? (sum_top > 0.0f ? (1.0f / sum_top) : 1.0f) : 1.0f;
     if (lane < (uint)K) {
-        // Broadcast lane 0's arrays via threadgroup scratch (probs[0..31]).
-        // Reuse probs[0..15] for vals and probs[16..31] for ids.
+        out_inds[(size_t)row * (uint)K + lane] = top_ids[lane];
+        out_scores[(size_t)row * (uint)K + lane] = T(top_vals[lane] * inv_top);
     }
-    if (lane == 0u) {
-        float inv_top = NORM ? (sum_top > 0.0f ? (1.0f / sum_top) : 1.0f) : 1.0f;
-        for (uint k = 0u; k < (uint)K; ++k) {
-            out_inds[(size_t)row * (uint)K + k] = top_ids[k];
-            out_scores[(size_t)row * (uint)K + k] = T(top_vals[k] * inv_top);
-        }
-        if (HAS_SHARED) {
-            float sg = float(row_in[(uint)E]);
-            float mag = metal::precise::exp(-metal::abs(sg));
-            float sig = sg < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
-            out_shared_gate[row] = T(sig);
-        }
+    if (HAS_SHARED && lane == 0u) {
+        float sg = float(row_in[(uint)E]);
+        float mag = metal::precise::exp(-metal::abs(sg));
+        float sig = sg < 0.0f ? (mag / (1.0f + mag)) : (1.0f / (1.0f + mag));
+        out_shared_gate[row] = T(sig);
     }
 """
 
@@ -131,7 +140,7 @@ _SHARED_ADD_SRC = r"""
 """
 
 
-# Wave 6 W6.3: Fuses shared_expert_gate(x) dot product + sigmoid + routed + sig * shared
+# Fuses shared_expert_gate(x) dot product + sigmoid + routed + sig * shared
 # into ONE dispatch (1 threadgroup = 256 threads = 8 simdgroups per row, <= 64 rows).
 _SHARED_DOT_ADD_SRC = r"""
     uint tid = thread_position_in_threadgroup.x;
@@ -172,7 +181,7 @@ _SHARED_DOT_ADD_SRC = r"""
 @lru_cache(maxsize=1)
 def _router_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen_moe_router_topk_v1",
+        name="vmlx_qwen_moe_router_topk_v2",
         input_names=["logits"],
         output_names=["out_inds", "out_scores", "out_shared_gate"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -245,7 +254,6 @@ def moe_router_topk(
             ("T", logits.dtype),
             ("E", num_experts),
             ("K", top_k),
-            ("ROWS", rows),
             ("NORM", 1 if norm_topk_prob else 0),
             ("HAS_SHARED", 1 if has_shared_gate else 0),
         ],
@@ -330,7 +338,7 @@ def shared_gate_dot_add_fused(
     routed: mx.array,
     shared: mx.array,
 ) -> mx.array | None:
-    """Wave 6 W6.3: Fused ``routed + sigmoid(x @ gate_w.T) * shared`` in ONE Metal dispatch (1..64 rows)."""
+    """Fused ``routed + sigmoid(x @ gate_w.T) * shared`` in ONE Metal dispatch (1..64 rows)."""
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
     if routed.shape != shared.shape or x.shape != routed.shape or routed.ndim < 2:

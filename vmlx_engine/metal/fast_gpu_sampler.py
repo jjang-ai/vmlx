@@ -621,3 +621,694 @@ def fast_gpu_sample_temp(
         output_dtypes=[mx.uint32],
     )[0]
     return out.reshape(orig_shape)
+
+
+# ---------------------------------------------------------------------------
+# General two-stage 1024-bitonic + 32-bit monotonic-float binary-search GPU
+# sampler (covers top_p < 1, min_p > 0, top_k > 64, V <= 1M) with 64-bit
+# tail-precise Philox Gumbel & +Inf/NaN guard.
+# ---------------------------------------------------------------------------
+FAST_GPU_SAMPLER_GENERAL_MAX_VOCAB = 1_048_576
+_GEN_CHUNK = 1024
+_GEN_HEADER_WORDS = 8
+_GEN_CHUNK_WORDS = _GEN_HEADER_WORDS + 4 * _GEN_CHUNK  # 4104 uint32 words
+
+_GENERAL_SHARED_HEADER = r"""
+constant constexpr uint kSampleChunk = 1024;
+constant constexpr uint kSampleHeader = 8;
+constant constexpr uint kSampleChunkWords = kSampleHeader + 4 * kSampleChunk;
+
+inline uint vmlx_sample_key(float f) {
+  uint u = (f == 0.0f) ? 0u : as_type<uint>(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+inline float vmlx_key_to_float(uint key) {
+  uint u = (key & 0x80000000u) ? (key & 0x7FFFFFFFu) : ~key;
+  return as_type<float>(u);
+}
+
+inline bool vmlx_sample_better(float a, int ai, float b, int bi) {
+  return ai >= 0 && (bi < 0 || a > b || (a == b && ai < bi));
+}
+
+inline uint4 vmlx_philox4x32(uint4 c, uint2 k) {
+  for (int r = 0; r < 10; r++) {
+    uint hi0 = metal::mulhi(0xD2511F53u, c.x), lo0 = 0xD2511F53u * c.x;
+    uint hi1 = metal::mulhi(0xCD9E8D57u, c.z), lo1 = 0xCD9E8D57u * c.z;
+    c = uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+    k += uint2(0x9E3779B9u, 0xBB67AE85u);
+  }
+  return c;
+}
+
+inline float vmlx_gumbel(uint2 seed, ulong position, uint token) {
+  uint4 r = vmlx_philox4x32(
+      uint4(token, uint(position), uint(position >> 32), 0u),
+      seed);
+  const float s32 = 2.3283064365386963e-10f;
+  float e;
+  if (r.x < 0x80000000u) {
+    e = -metal::precise::log((float(r.x) + (float(r.y) + 0.5f) * s32) * s32);
+  } else {
+    float v = (float(~r.x) + (float(~r.y) + 0.5f) * s32) * s32;
+    e = v > 0.0625f
+        ? -metal::precise::log(1.0f - v)
+        : v * (1.0f + v * (0.5f + v * (1.0f / 3.0f + v * (0.25f + v * (0.2f +
+              v * (1.0f / 6.0f + v * (1.0f / 7.0f)))))));
+  }
+  return -metal::precise::log(e);
+}
+
+struct VmlxSampleShared {
+  float f[64];
+  uint u[64];
+  int i[64];
+};
+
+inline float vmlx_tg_sum(
+    float v, threadgroup VmlxSampleShared& sh, ushort lane, ushort sg, thread uint& phase) {
+  const uint bank = (phase++ & 1u) * 32u;
+  v = metal::simd_sum(v);
+  if (lane == 0) sh.f[bank + sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return metal::simd_sum(sh.f[bank + lane]);
+}
+
+inline uint vmlx_tg_sum_u(
+    uint v, threadgroup VmlxSampleShared& sh, ushort lane, ushort sg, thread uint& phase) {
+  const uint bank = (phase++ & 1u) * 32u;
+  v = metal::simd_sum(v);
+  if (lane == 0) sh.u[bank + sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return metal::simd_sum(sh.u[bank + lane]);
+}
+
+inline uint vmlx_tg_max_u(
+    uint v, threadgroup VmlxSampleShared& sh, ushort lane, ushort sg, thread uint& phase) {
+  const uint bank = (phase++ & 1u) * 32u;
+  v = metal::simd_max(v);
+  if (lane == 0) sh.u[bank + sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return metal::simd_max(sh.u[bank + lane]);
+}
+
+inline int vmlx_tg_argmax(
+    float v, int id, threadgroup VmlxSampleShared& sh, ushort lane, ushort sg, thread uint& phase) {
+  const uint bank = (phase++ & 1u) * 32u;
+  for (ushort off = 16; off > 0; off >>= 1) {
+    float ov = metal::simd_shuffle_down(v, off);
+    int oi = metal::simd_shuffle_down(id, off);
+    if (vmlx_sample_better(ov, oi, v, id)) {
+      v = ov;
+      id = oi;
+    }
+  }
+  if (lane == 0) {
+    sh.f[bank + sg] = v;
+    sh.i[bank + sg] = id;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float bv = sh.f[bank + lane];
+  int bi = sh.i[bank + lane];
+  for (ushort off = 16; off > 0; off >>= 1) {
+    float ov = metal::simd_shuffle_down(bv, off);
+    int oi = metal::simd_shuffle_down(bi, off);
+    if (vmlx_sample_better(ov, oi, bv, bi)) {
+      bv = ov;
+      bi = oi;
+    }
+  }
+  return metal::simd_broadcast(bi, 0);
+}
+
+inline float vmlx_tg_max(
+    float v, threadgroup VmlxSampleShared& sh, ushort lane, ushort sg, thread uint& phase) {
+  const uint bank = (phase++ & 1u) * 32u;
+  v = metal::simd_max(v);
+  if (lane == 0) sh.f[bank + sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return metal::simd_max(sh.f[bank + lane]);
+}
+
+template <typename Ptr>
+inline uint vmlx_chunk_lower_bound(Ptr c, uint key, uint id) {
+  uint lo = 0, hi = kSampleChunk;
+  while (lo < hi) {
+    uint mid = (lo + hi) >> 1;
+    uint mk = vmlx_sample_key(as_type<float>(c[kSampleHeader + 4 * mid]));
+    uint mi = c[kSampleHeader + 4 * mid + 1];
+    if (mk < key || (mk == key && mi < id)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+template <typename Ptr>
+inline float vmlx_chunk_mass_below(
+    Ptr c, uint key, uint id, float top, float inv_temp) {
+  if (c[1] == 0 || c[0] != 0) return 0.0f;
+  uint end = vmlx_chunk_lower_bound(c, key, id);
+  if (end == 0) return 0.0f;
+  float prefix = as_type<float>(c[kSampleHeader + 4 * (end - 1) + 2]);
+  return prefix * metal::precise::exp((as_type<float>(c[2]) - top) * inv_temp);
+}
+
+template <typename Ptr>
+inline uint vmlx_chunk_count_ge(Ptr c, uint key, uint id) {
+  if (c[1] == 0 || c[0] != 0) return 0u;
+  uint start = vmlx_chunk_lower_bound(c, key, id);
+  return kSampleChunk - start;
+}
+"""
+
+_GENERAL_STAGE_A_SRC = r"""
+threadgroup VmlxSampleShared sh;
+uint phase = 0;
+threadgroup float scores[kSampleChunk];
+threadgroup uint ids[kSampleChunk];
+
+const uint chunk = threadgroup_position_in_grid.x;
+const uint row = threadgroup_position_in_grid.y;
+const ushort sg = ushort(simdgroup_index_in_threadgroup);
+const ushort lane = ushort(thread_index_in_simdgroup);
+const ushort tid = sg * 32u + lane;
+
+const uint vocab = params_u[0];
+const uint chunks = params_u[1];
+const uint top_k = params_u[2];
+const ulong base_pos = ulong(params_u[3]) | (ulong(params_u[4]) << 32);
+const float inv_temp = params_f[0];
+const float top_p_cut = params_f[1];
+const uint2 seed = uint2(seed_words[0], seed_words[1]);
+
+const uint lo = chunk * kSampleChunk;
+const uint len = lo < vocab ? metal::min(kSampleChunk, vocab - lo) : 0u;
+const auto x = logits + ulong(row) * ulong(vocab);
+
+bool bad = false;
+float score = -INFINITY;
+uint id = 0xFFFFFFFFu;
+if (tid < len) {
+  float raw = float(x[lo + tid]);
+  if (isnan(raw) || raw == INFINITY) {
+    bad = true;
+  } else {
+    score = raw;
+  }
+  id = lo + tid;
+}
+
+uint finite = vmlx_tg_sum_u(uint(score != -INFINITY), sh, lane, sg, phase);
+bool any_bad = vmlx_tg_sum_u(uint(bad), sh, lane, sg, phase) != 0u;
+int best_id = vmlx_tg_argmax(
+    score, score != -INFINITY ? int(id) : -1, sh, lane, sg, phase);
+float chunk_max = vmlx_tg_max(score, sh, lane, sg, phase);
+
+device uint* dst = partials + (ulong(row) * ulong(chunks) + ulong(chunk)) * ulong(kSampleChunkWords);
+if (tid == 0) {
+  dst[0] = uint(any_bad);
+  dst[1] = finite;
+  dst[2] = as_type<uint>(chunk_max);
+  dst[3] = uint(best_id);
+  dst[4] = 0u;
+  dst[5] = 0u;
+  dst[6] = 0u;
+  dst[7] = 0u;
+}
+if (finite == 0u || any_bad) {
+  return;
+}
+
+const ulong position = base_pos + ulong(row);
+if (top_p_cut == 0.0f && top_k == 0u) {
+  const uint at = kSampleHeader + 4u * uint(tid);
+  dst[at] = as_type<uint>(score);
+  dst[at + 1] = id;
+  dst[at + 2] = 0u;
+  dst[at + 3] = as_type<uint>(
+      score != -INFINITY ? vmlx_gumbel(seed, position, id) : -INFINITY);
+  return;
+}
+
+for (uint width = 2; width <= kSampleChunk; width <<= 1) {
+  for (uint stride = width >> 1; stride != 0; stride >>= 1) {
+    float other;
+    uint other_id;
+    if (stride < 32u) {
+      other = metal::simd_shuffle_xor(score, ushort(stride));
+      other_id = metal::simd_shuffle_xor(id, ushort(stride));
+    } else {
+      scores[tid] = score;
+      ids[tid] = id;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      other = scores[tid ^ stride];
+      other_id = ids[tid ^ stride];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    bool lower = ((uint(tid) & width) == 0u) == ((uint(tid) & stride) == 0u);
+    bool other_less = other < score || (other == score && other_id < id);
+    bool other_more = other > score || (other == score && other_id > id);
+    if (lower ? other_less : other_more) {
+      score = other;
+      id = other_id;
+    }
+  }
+}
+
+float weight = (score != -INFINITY)
+    ? metal::precise::exp((score - chunk_max) * inv_temp)
+    : 0.0f;
+float mass = metal::simd_prefix_inclusive_sum(weight);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 31u) sh.f[sg] = mass;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float before = metal::simd_prefix_exclusive_sum(sh.f[lane]);
+mass += metal::simd_broadcast(before, sg);
+
+const uint at = kSampleHeader + 4u * uint(tid);
+dst[at] = as_type<uint>(score);
+dst[at + 1] = id;
+dst[at + 2] = as_type<uint>(mass);
+dst[at + 3] = as_type<uint>(
+    score != -INFINITY ? vmlx_gumbel(seed, position, id) : -INFINITY);
+if (tid == kSampleChunk - 1) {
+  dst[4] = as_type<uint>(mass);
+}
+"""
+
+_GENERAL_STAGE_B_SRC = r"""
+threadgroup VmlxSampleShared sh;
+uint phase = 0;
+
+const uint row = threadgroup_position_in_grid.y;
+const ushort sg = ushort(simdgroup_index_in_threadgroup);
+const ushort lane = ushort(thread_index_in_simdgroup);
+const ushort tid = sg * 32u + lane;
+
+const uint vocab = params_u[0];
+const uint chunks = params_u[1];
+const uint top_k = params_u[2];
+const float inv_temp = params_f[0];
+const float top_p_cut = params_f[1];
+const float min_p = params_f[2];
+
+const auto row_base = partials + ulong(row) * ulong(chunks) * ulong(kSampleChunkWords);
+
+bool bad = false;
+uint finite = 0u;
+float best = -INFINITY;
+int best_id = -1;
+for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+  const auto c = row_base + ulong(cidx) * ulong(kSampleChunkWords);
+  bad = bad || (c[0] != 0u);
+  finite += c[1];
+  float sc = as_type<float>(c[2]);
+  int id = int(c[3]);
+  if (c[1] != 0u && vmlx_sample_better(sc, id, best, best_id)) {
+    best = sc;
+    best_id = id;
+  }
+}
+bad = vmlx_tg_sum_u(uint(bad), sh, lane, sg, phase) != 0u;
+finite = vmlx_tg_sum_u(finite, sh, lane, sg, phase);
+int argmax_id = vmlx_tg_argmax(best, best_id, sh, lane, sg, phase);
+float top = vmlx_tg_max(best, sh, lane, sg, phase);
+
+int chosen = argmax_id >= 0 ? argmax_id : 0;
+if (!bad && finite > 0u) {
+  const uint neg_inf_key = vmlx_sample_key(-INFINITY);
+  uint eff_key = 0u;
+  uint eff_id = 0u;
+  bool has_suffix_cut = false;
+
+  if (top_p_cut > 0.0f) {
+    float total = 0.0f;
+    for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+      const auto c = row_base + ulong(cidx) * ulong(kSampleChunkWords);
+      if (c[1] != 0u) {
+        total += as_type<float>(c[4]) *
+            metal::precise::exp((as_type<float>(c[2]) - top) * inv_temp);
+      }
+    }
+    total = vmlx_tg_sum(total, sh, lane, sg, phase);
+    const float budget = top_p_cut * total;
+
+    uint cut_key = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+      uint probe = cut_key | (1u << uint(bit));
+      float mass = 0.0f;
+      for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+        mass += vmlx_chunk_mass_below(
+            row_base + ulong(cidx) * ulong(kSampleChunkWords),
+            probe, 0u, top, inv_temp);
+      }
+      if (vmlx_tg_sum(mass, sh, lane, sg, phase) <= budget) {
+        cut_key = probe;
+      }
+    }
+    uint lo = 0u, hi = vocab;
+    while (lo < hi) {
+      uint probe = lo + (hi - lo + 1u) / 2u;
+      float mass = 0.0f;
+      for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+        mass += vmlx_chunk_mass_below(
+            row_base + ulong(cidx) * ulong(kSampleChunkWords),
+            cut_key, probe, top, inv_temp);
+      }
+      if (vmlx_tg_sum(mass, sh, lane, sg, phase) <= budget) {
+        lo = probe;
+      } else {
+        hi = probe - 1u;
+      }
+    }
+    eff_key = cut_key;
+    eff_id = lo;
+    has_suffix_cut = true;
+  }
+
+  if (top_k > 0u && top_k < finite) {
+    uint tk_key = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+      uint probe = tk_key | (1u << uint(bit));
+      if (probe <= neg_inf_key) {
+        tk_key = probe;
+        continue;
+      }
+      uint cnt = 0u;
+      for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+        cnt += vmlx_chunk_count_ge(
+            row_base + ulong(cidx) * ulong(kSampleChunkWords), probe, 0u);
+      }
+      if (vmlx_tg_sum_u(cnt, sh, lane, sg, phase) >= top_k) {
+        tk_key = probe;
+      }
+    }
+    uint lo = 0u, hi = vocab;
+    while (lo < hi) {
+      uint probe = lo + (hi - lo + 1u) / 2u;
+      uint cnt = 0u;
+      for (uint cidx = uint(tid); cidx < chunks; cidx += kSampleChunk) {
+        cnt += vmlx_chunk_count_ge(
+            row_base + ulong(cidx) * ulong(kSampleChunkWords), tk_key, probe);
+      }
+      if (vmlx_tg_sum_u(cnt, sh, lane, sg, phase) >= top_k) {
+        lo = probe;
+      } else {
+        hi = probe - 1u;
+      }
+    }
+    if (!has_suffix_cut || tk_key > eff_key || (tk_key == eff_key && lo > eff_id)) {
+      eff_key = tk_key;
+      eff_id = lo;
+      has_suffix_cut = true;
+    }
+  }
+
+  float skip_floor = -INFINITY;
+  if (has_suffix_cut) {
+    skip_floor = vmlx_key_to_float(eff_key);
+  }
+  if (min_p > 0.0f) {
+    float mp_floor = top + metal::precise::log(min_p) / inv_temp - 1e-3f;
+    skip_floor = metal::max(skip_floor, mp_floor);
+  }
+  skip_floor = metal::min(skip_floor, top);
+
+  float draw = -INFINITY;
+  int draw_id = -1;
+  uint last_max_id = 0u;
+  for (uint cidx = 0u; cidx < chunks; cidx++) {
+    const auto c = row_base + ulong(cidx) * ulong(kSampleChunkWords);
+    if (c[1] == 0u) continue;
+    if (as_type<float>(c[2]) < skip_floor) continue;
+    const uint at = kSampleHeader + 4u * uint(tid);
+    float score = as_type<float>(c[at]);
+    uint id = c[at + 1];
+    if (score == -INFINITY || id >= vocab) continue;
+    if (score == top) {
+      last_max_id = metal::max(last_max_id, id);
+    }
+    bool live = true;
+    if (has_suffix_cut) {
+      uint key = vmlx_sample_key(score);
+      live = (key > eff_key || (key == eff_key && id >= eff_id));
+    }
+    float lw = (score - top) * inv_temp;
+    if (live && min_p > 0.0f) {
+      live = metal::precise::exp(lw) >= min_p;
+    }
+    if (live) {
+      float candidate = lw + as_type<float>(c[at + 3]);
+      if (vmlx_sample_better(candidate, int(id), draw, draw_id)) {
+        draw = candidate;
+        draw_id = int(id);
+      }
+    }
+  }
+  int winner = vmlx_tg_argmax(draw, draw_id, sh, lane, sg, phase);
+  if (winner >= 0) {
+    chosen = winner;
+  } else {
+    uint retain_id = vmlx_tg_max_u(last_max_id, sh, lane, sg, phase);
+    chosen = int(retain_id);
+  }
+}
+
+if (tid == 0u) {
+  tokens[row] = uint(chosen);
+}
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _general_stage_a_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_sample_chunks_gen",
+        input_names=["logits", "seed_words", "params_u", "params_f"],
+        output_names=["partials"],
+        source=_GENERAL_STAGE_A_SRC,
+        header=_GENERAL_SHARED_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _general_stage_b_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_sample_reduce_gen",
+        input_names=["partials", "params_u", "params_f"],
+        output_names=["tokens"],
+        source=_GENERAL_STAGE_B_SRC,
+        header=_GENERAL_SHARED_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def supports_fast_gpu_general_sampler(vocab_size: int, dtype: mx.Dtype) -> bool:
+    return (
+        fast_gpu_sampler_enabled()
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+        and dtype in _DTYPE_TO_MSL
+        and 1 <= int(vocab_size) <= FAST_GPU_SAMPLER_GENERAL_MAX_VOCAB
+    )
+
+
+def fast_gpu_sample_general(
+    logits: mx.array,
+    *,
+    temp: float,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    seed_u32: Optional[mx.array] = None,
+    base_position: int = 0,
+) -> mx.array:
+    """General two-stage Metal GPU sampler for arbitrary top_p, min_p, and top_k (V <= 1M)."""
+    orig_shape = logits.shape[:-1]
+    V = int(logits.shape[-1])
+    B = max(1, logits.size // V)
+    eff_top_p = float(top_p) if (0.0 < float(top_p or 0.0) < 1.0) else 1.0
+    eff_top_k = int(top_k) if (0 < int(top_k or 0) < V) else 0
+    eff_min_p = float(min_p) if (0.0 < float(min_p or 0.0) < 1.0) else 0.0
+
+    # Fast small-top-K path when 1 <= top_k <= 64 and V <= 327,680.
+    if 1 <= eff_top_k <= FAST_GPU_SAMPLER_MAX_TOP_K and V <= FAST_GPU_SAMPLER_MAX_VOCAB:
+        return fast_gpu_sample_top_k(
+            logits,
+            temp=temp,
+            top_k=eff_top_k,
+            top_p=eff_top_p if eff_top_p < 1.0 else 0.0,
+            min_p=eff_min_p,
+            seed_u32=seed_u32,
+        )
+
+    # Pure temperature path (no filters active).
+    if eff_top_p >= 1.0 and eff_top_k == 0 and eff_min_p == 0.0 and V <= FAST_GPU_SAMPLER_MAX_VOCAB:
+        return fast_gpu_sample_temp(logits, temp=temp, seed_u32=seed_u32)
+
+    x2 = mx.contiguous(logits.reshape(B, V))
+    chunks = (V + _GEN_CHUNK - 1) // _GEN_CHUNK
+    top_p_cut = max(0.0, 1.0 - eff_top_p) if eff_top_p < 1.0 else 0.0
+
+    params_u = mx.array(
+        [
+            V,
+            chunks,
+            eff_top_k,
+            int(base_position) & 0xFFFFFFFF,
+            (int(base_position) >> 32) & 0xFFFFFFFF,
+        ],
+        dtype=mx.uint32,
+    )
+    params_f = mx.array([1.0 / float(temp), top_p_cut, eff_min_p], dtype=mx.float32)
+    if seed_u32 is None:
+        seed_u32 = mx.random.randint(0, 0x7FFFFFFF, shape=(2,), dtype=mx.uint32)
+    else:
+        seed_u32 = seed_u32.reshape(2).astype(mx.uint32)
+
+    partials = _general_stage_a_kernel()(
+        inputs=[x2, seed_u32, params_u, params_f],
+        template=[("T", x2.dtype)],
+        grid=(chunks * _GEN_CHUNK, B, 1),
+        threadgroup=(_GEN_CHUNK, 1, 1),
+        output_shapes=[(B, chunks, _GEN_CHUNK_WORDS)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    drawn = _general_stage_b_kernel()(
+        inputs=[partials, params_u, params_f],
+        grid=(_GEN_CHUNK, B, 1),
+        threadgroup=(_GEN_CHUNK, 1, 1),
+        output_shapes=[(B,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return drawn.reshape(orig_shape)
+
+
+_PER_ROW_STAGE_A_SRC = _GENERAL_STAGE_A_SRC.replace(
+    "const uint top_k = params_u[2];\n"
+    "const ulong base_pos = ulong(params_u[3]) | (ulong(params_u[4]) << 32);\n"
+    "const float inv_temp = params_f[0];\n"
+    "const float top_p_cut = params_f[1];",
+    "const uint top_k = row_top_k[row];\n"
+    "const ulong base_pos = ulong(params_u[2]) | (ulong(params_u[3]) << 32);\n"
+    "const float inv_temp = row_params_f[row * 3u + 0u];\n"
+    "const float top_p_cut = row_params_f[row * 3u + 1u];",
+).replace(
+    "if (top_p_cut == 0.0f && top_k == 0u) {",
+    "if (inv_temp <= 0.0f) { return; }\n"
+    "if (top_p_cut == 0.0f && top_k == 0u) {",
+)
+
+_PER_ROW_STAGE_B_SRC = _GENERAL_STAGE_B_SRC.replace(
+    "const uint top_k = params_u[2];\n"
+    "const float inv_temp = params_f[0];\n"
+    "const float top_p_cut = params_f[1];\n"
+    "const float min_p = params_f[2];",
+    "const uint top_k = row_top_k[row];\n"
+    "const float inv_temp = row_params_f[row * 3u + 0u];\n"
+    "const float top_p_cut = row_params_f[row * 3u + 1u];\n"
+    "const float min_p = row_params_f[row * 3u + 2u];",
+).replace(
+    "if (!bad && finite > 0u) {",
+    "if (!bad && finite > 0u && inv_temp > 0.0f) {",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _general_per_row_stage_a_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_sample_chunks_per_row_gen",
+        input_names=["logits", "seed_words", "params_u", "row_top_k", "row_params_f"],
+        output_names=["partials"],
+        source=_PER_ROW_STAGE_A_SRC,
+        header=_GENERAL_SHARED_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _general_per_row_stage_b_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_sample_reduce_per_row_gen",
+        input_names=["partials", "params_u", "row_top_k", "row_params_f"],
+        output_names=["tokens"],
+        source=_PER_ROW_STAGE_B_SRC,
+        header=_GENERAL_SHARED_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fast_gpu_sample_general_per_row(
+    logits: mx.array,
+    *,
+    temps: list[float] | tuple[float, ...],
+    top_ps: list[float] | tuple[float, ...],
+    top_ks: list[int] | tuple[int, ...],
+    min_ps: list[float] | tuple[float, ...],
+    seed_u32: Optional[mx.array] = None,
+    base_position: int = 0,
+) -> mx.array:
+    """Vectorized per-row heterogeneous Metal GPU sampler for continuous batching (B >= 1).
+
+    Each row in the batch applies its own (temp, top_p, top_k, min_p) — including
+    greedy rows (temp <= 0) mixed alongside stochastic rows — in a single 2-stage
+    GPU dispatch instead of B sequential per-request sampler chains.
+    """
+    orig_shape = logits.shape[:-1]
+    V = int(logits.shape[-1])
+    B = max(1, logits.size // V)
+    if len(temps) != B or len(top_ps) != B or len(top_ks) != B or len(min_ps) != B:
+        raise ValueError("per-row sampler parameter lengths must match batch size")
+    x2 = mx.contiguous(logits.reshape(B, V))
+    chunks = (V + _GEN_CHUNK - 1) // _GEN_CHUNK
+    row_top_k_list: list[int] = []
+    row_f_list: list[float] = []
+    for t, tp, tk, mp in zip(temps, top_ps, top_ks, min_ps):
+        tf = float(t or 0.0)
+        if tf <= 0.0:
+            row_top_k_list.append(0)
+            row_f_list.extend((0.0, 0.0, 0.0))
+        else:
+            eff_tp = float(tp) if (0.0 < float(tp or 0.0) < 1.0) else 1.0
+            eff_tk = int(tk) if (0 < int(tk or 0) < V) else 0
+            eff_mp = float(mp) if (0.0 < float(mp or 0.0) < 1.0) else 0.0
+            row_top_k_list.append(eff_tk)
+            row_f_list.extend((1.0 / tf, max(0.0, 1.0 - eff_tp) if eff_tp < 1.0 else 0.0, eff_mp))
+
+    params_u = mx.array(
+        [
+            V,
+            chunks,
+            int(base_position) & 0xFFFFFFFF,
+            (int(base_position) >> 32) & 0xFFFFFFFF,
+        ],
+        dtype=mx.uint32,
+    )
+    row_top_k = mx.array(row_top_k_list, dtype=mx.uint32)
+    row_params_f = mx.array(row_f_list, dtype=mx.float32)
+    if seed_u32 is None:
+        seed_u32 = mx.random.randint(0, 0x7FFFFFFF, shape=(2,), dtype=mx.uint32)
+    else:
+        seed_u32 = seed_u32.reshape(2).astype(mx.uint32)
+
+    partials = _general_per_row_stage_a_kernel()(
+        inputs=[x2, seed_u32, params_u, row_top_k, row_params_f],
+        template=[("T", x2.dtype)],
+        grid=(chunks * _GEN_CHUNK, B, 1),
+        threadgroup=(_GEN_CHUNK, 1, 1),
+        output_shapes=[(B, chunks, _GEN_CHUNK_WORDS)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    drawn = _general_per_row_stage_b_kernel()(
+        inputs=[partials, params_u, row_top_k, row_params_f],
+        grid=(_GEN_CHUNK, B, 1),
+        threadgroup=(_GEN_CHUNK, 1, 1),
+        output_shapes=[(B,)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return drawn.reshape(orig_shape)

@@ -54,10 +54,13 @@ interface ResolvedSession {
   embeddingModel?: string;
 }
 
+type CacheIntent = "interactive" | "auxiliary" | "bypass";
+
 type PreparedSession =
   | { status: "ready"; session: ResolvedSession }
   | { status: "client_disconnected"; session: ResolvedSession }
   | { status: "unload_failed"; session: ResolvedSession }
+  | { status: "auxiliary_swap_blocked"; session: ResolvedSession; message: string }
   | {
       status: "load_failed";
       session: ResolvedSession;
@@ -859,7 +862,7 @@ export class ApiGateway extends EventEmitter {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
           "Access-Control-Allow-Headers":
-            "Content-Type, Authorization, X-Requested-With, x-api-key, anthropic-version, anthropic-beta",
+            "Content-Type, Authorization, X-Requested-With, x-api-key, anthropic-version, anthropic-beta, x-vmlx-cache-intent",
           "Access-Control-Max-Age": "86400",
         })
       )
@@ -1073,8 +1076,20 @@ export class ApiGateway extends EventEmitter {
       return this.handleOfflineModelCapabilities(res, session);
     }
 
-    const prepared = await this.prepareSessionForRouting(session, res);
+    const cacheIntent = this.extractCacheIntent(req, body);
+    const prepared = await this.prepareSessionForRouting(session, res, { cacheIntent });
     if (prepared.status === "client_disconnected") return;
+    if (prepared.status === "auxiliary_swap_blocked") {
+      return this.sendProtocolError(
+        req,
+        res,
+        409,
+        prepared.message,
+        "conflict_error",
+        "auxiliary_swap_blocked",
+        { retry_after: 5 },
+      );
+    }
     if (prepared.status === "unload_failed") {
       return this.sendProtocolError(
         req,
@@ -1102,8 +1117,10 @@ export class ApiGateway extends EventEmitter {
 
     // Track active downstream request on routedSession so concurrent swaps drain cleanly.
     this.trackSessionResponse(routedSession.id, res);
-    // Touch session to prevent idle sleep
-    sessionManager.touchSession(routedSession.id);
+    // Touch session to prevent idle sleep (skip auxiliary housekeeping probes).
+    if (cacheIntent !== "auxiliary") {
+      sessionManager.touchSession(routedSession.id);
+    }
 
     return this.proxyRequest(req, res, routedSession, body);
   }
@@ -1326,6 +1343,42 @@ export class ApiGateway extends EventEmitter {
     return names;
   }
 
+  private extractCacheIntent(
+    req: IncomingMessage,
+    bodyOrParsed?: Buffer | Record<string, any>,
+  ): CacheIntent | undefined {
+    const normalize = (raw: unknown): CacheIntent | undefined => {
+      if (typeof raw !== "string") return undefined;
+      const v = raw.trim().toLowerCase();
+      if (v === "interactive" || v === "auxiliary" || v === "bypass") return v;
+      return undefined;
+    };
+    const headerVal = req.headers["x-vmlx-cache-intent"];
+    const fromHeader = normalize(Array.isArray(headerVal) ? headerVal[0] : headerVal);
+    if (fromHeader) return fromHeader;
+    if (!bodyOrParsed) return undefined;
+    if (Buffer.isBuffer(bodyOrParsed)) {
+      if (bodyOrParsed.length === 0) return undefined;
+      const text = bodyOrParsed.toString("utf8");
+      if (!text.includes("cache_intent")) return undefined;
+      try {
+        return normalize(JSON.parse(text)?.cache_intent);
+      } catch {
+        return undefined;
+      }
+    }
+    return normalize(bodyOrParsed.cache_intent);
+  }
+
+  private singleModelSettleMs(): number {
+    const raw = process.env.VMLX_SINGLE_MODEL_SETTLE_MS;
+    if (raw != null && raw.trim() !== "") {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= 0) return Math.min(n, 10_000);
+    }
+    return process.env.VITEST ? 0 : 1_100;
+  }
+
   private async enforceSingleModelMode(
     targetSessionId: string,
     clientRes?: ServerResponse,
@@ -1337,6 +1390,7 @@ export class ApiGateway extends EventEmitter {
       return ["running", "loading", "standby"].includes(s.status);
     });
     let ok = true;
+    let stoppedAny = false;
     for (const s of sessions) {
       // Wait briefly for any in-flight gateway stream on the displaced session
       // to complete cleanly before unloading it, while honoring client disconnect.
@@ -1347,6 +1401,7 @@ export class ApiGateway extends EventEmitter {
           `[gateway] single-model mode: stopping session ${s.id} before routing to ${targetSessionId}`,
         );
         await sessionManager.stopSession(s.id);
+        stoppedAny = true;
       } catch (err) {
         ok = false;
         console.warn(
@@ -1365,6 +1420,13 @@ export class ApiGateway extends EventEmitter {
           `[gateway] single-model mode: failed to stop untracked engine before ${targetSessionId}: ${err}`,
         );
       }
+    }
+    // Brief settle wait after unloading a displaced local engine so macOS Metal /
+    // unified memory wired pages are reclaimed before starting the next model.
+    const settleMs = stoppedAny && ok ? this.singleModelSettleMs() : 0;
+    if (settleMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, settleMs));
+      if (clientRes && !this.responseWritable(clientRes)) return false;
     }
     return ok;
   }
@@ -1438,12 +1500,36 @@ export class ApiGateway extends EventEmitter {
   private async prepareSessionForRouting(
     session: ResolvedSession,
     clientRes?: ServerResponse,
+    options?: { cacheIntent?: CacheIntent },
   ): Promise<PreparedSession> {
     return this.withSingleModelTransition(async () => {
       if (clientRes && !this.responseWritable(clientRes)) {
         return { status: "client_disconnected", session };
       }
       const target = this.getResolvedSessionById(session.id) || session;
+      // Auxiliary/housekeeping requests must never evict an active
+      // interactive local session or tear down its RAM prefix cache in single-model mode.
+      if (
+        this.singleModelMode &&
+        options?.cacheIntent === "auxiliary" &&
+        target.status !== "running"
+      ) {
+        const activeOther = db
+          .getSessions()
+          .find(
+            (s: any) =>
+              s.id !== target.id &&
+              s.type !== "remote" &&
+              (s.status === "running" || s.status === "loading" || s.status === "standby"),
+          );
+        if (activeOther) {
+          return {
+            status: "auxiliary_swap_blocked",
+            session: target,
+            message: `Auxiliary request for '${target.modelName}' blocked to protect active interactive session '${activeOther.modelName || activeOther.id}'`,
+          };
+        }
+      }
       if (target.status !== "running" && target.status !== "loading") {
         try {
           // A stale/malformed target must fail before Single Model mode unloads
@@ -1590,6 +1676,10 @@ export class ApiGateway extends EventEmitter {
     } else {
       const token = this.bearerCredential(clientReq);
       if (token) headers.Authorization = `Bearer ${token}`;
+    }
+    const cacheIntent = clientReq.headers["x-vmlx-cache-intent"];
+    if (typeof cacheIntent === "string" && cacheIntent.trim()) {
+      headers["x-vmlx-cache-intent"] = cacheIntent.trim();
     }
     return headers;
   }
@@ -2265,8 +2355,15 @@ export class ApiGateway extends EventEmitter {
       });
     }
 
-    const prepared = await this.prepareSessionForRouting(session, res);
+    const cacheIntent = this.extractCacheIntent(req, parsed);
+    const prepared = await this.prepareSessionForRouting(session, res, { cacheIntent });
     if (prepared.status === "client_disconnected") return;
+    if (prepared.status === "auxiliary_swap_blocked") {
+      return this.sendJson(res, 409, {
+        error: prepared.message,
+        code: "auxiliary_swap_blocked",
+      });
+    }
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -2283,7 +2380,9 @@ export class ApiGateway extends EventEmitter {
     if (!this.responseWritable(res)) return;
 
     this.trackSessionResponse(routedSession.id, res);
-    sessionManager.touchSession(routedSession.id);
+    if (cacheIntent !== "auxiliary") {
+      sessionManager.touchSession(routedSession.id);
+    }
 
     // Translate Ollama → OpenAI
     const opts = parsed.options || {};
@@ -2293,6 +2392,7 @@ export class ApiGateway extends EventEmitter {
       stream: parsed.stream !== false,
       stream_options: { include_usage: true },
     };
+    if (cacheIntent) openaiBody.cache_intent = cacheIntent;
     this.applyOllamaNumPredict(opts, openaiBody);
     this.applyOllamaMediaControls(parsed, openaiBody);
     if (opts.temperature != null) openaiBody.temperature = opts.temperature;
@@ -2648,8 +2748,15 @@ export class ApiGateway extends EventEmitter {
       });
     }
 
-    const prepared = await this.prepareSessionForRouting(session, res);
+    const cacheIntent = this.extractCacheIntent(req, parsed);
+    const prepared = await this.prepareSessionForRouting(session, res, { cacheIntent });
     if (prepared.status === "client_disconnected") return;
+    if (prepared.status === "auxiliary_swap_blocked") {
+      return this.sendJson(res, 409, {
+        error: prepared.message,
+        code: "auxiliary_swap_blocked",
+      });
+    }
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -2666,7 +2773,9 @@ export class ApiGateway extends EventEmitter {
     if (!this.responseWritable(res)) return;
 
     this.trackSessionResponse(routedSession.id, res);
-    sessionManager.touchSession(routedSession.id);
+    if (cacheIntent !== "auxiliary") {
+      sessionManager.touchSession(routedSession.id);
+    }
 
     const opts = parsed.options || {};
     const isStreaming = parsed.stream !== false;
@@ -2676,9 +2785,11 @@ export class ApiGateway extends EventEmitter {
           model: parsed.model || routedSession.modelName,
           prompt: parsed.prompt || "",
           stream: isStreaming,
+          ...(cacheIntent ? { cache_intent: cacheIntent } : {}),
         }
       : {
           model: parsed.model || routedSession.modelName,
+          ...(cacheIntent ? { cache_intent: cacheIntent } : {}),
           messages: [
             ...(typeof parsed.system === "string" && parsed.system
               ? [{ role: "system", content: parsed.system }]
@@ -2933,6 +3044,7 @@ export class ApiGateway extends EventEmitter {
         });
     });
     proxyReq.on("timeout", () => {
+      ollamaGenTimedOut = true;
       proxyReq.destroy();
       if (!res.headersSent) this.sendJson(res, 504, { error: "Timed out" });
     });
@@ -3038,8 +3150,15 @@ export class ApiGateway extends EventEmitter {
     if (!session) return this.sendJson(res, 404, { error: "model not found" });
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const prepared = await this.prepareSessionForRouting(session, res);
+    const cacheIntent = this.extractCacheIntent(req, parsed);
+    const prepared = await this.prepareSessionForRouting(session, res, { cacheIntent });
     if (prepared.status === "client_disconnected") return;
+    if (prepared.status === "auxiliary_swap_blocked") {
+      return this.sendJson(res, 409, {
+        error: prepared.message,
+        code: "auxiliary_swap_blocked",
+      });
+    }
     if (prepared.status === "unload_failed") {
       return this.sendJson(res, 503, {
         error: "Another local model could not be unloaded",
@@ -3056,7 +3175,9 @@ export class ApiGateway extends EventEmitter {
     if (!this.responseWritable(res)) return;
 
     this.trackSessionResponse(routedSession.id, res);
-    sessionManager.touchSession(routedSession.id);
+    if (cacheIntent !== "auxiliary") {
+      sessionManager.touchSession(routedSession.id);
+    }
 
     // Translate Ollama embeddings → OpenAI
     const embedModel = parsed.model || routedSession.modelName;

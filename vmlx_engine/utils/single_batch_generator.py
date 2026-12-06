@@ -230,7 +230,12 @@ class SingleBatchGenerator:
         self.max_tokens = max_tokens
         self.sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
         self.logits_processors = logits_processors or []
-        self.prefill_step_size = prefill_step_size
+        try:
+            from ..chip_caps import recommended_prefill_step_size
+
+            self.prefill_step_size = recommended_prefill_step_size(model, prefill_step_size)
+        except Exception:
+            self.prefill_step_size = prefill_step_size
         self.prefill_batch_size = 1
         self.completion_batch_size = 1
         self.max_kv_size = max_kv_size

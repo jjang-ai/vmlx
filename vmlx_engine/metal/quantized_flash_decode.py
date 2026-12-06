@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure Metal 3 W8D.2 L1-Shared BK=4 Split-KV Flash-Decoding for affine Q4/Q8 QuantizedKVCache.
+"""Pure Metal 3 L1-Shared BK=4 Split-KV Flash-Decoding for affine Q4/Q8 QuantizedKVCache.
 
 Architecture (NAX-free pure Metal 2.4/3, full speed on M1–M4 and M5+):
   1. Up to 8 SIMD groups (256 threads) per threadgroup share ONE ``(b, h_kv)`` KV head
@@ -53,18 +53,18 @@ def quantized_flash_decode_enabled() -> bool:
     }
 
 
-def _k_dot_code(u: int, d_dim: int, bits: int) -> str:
-    """Folded-bias Q4/Q8 K dot product for token offset `u`: `ks * dot(q, q_k) + kb * q_sum`."""
+def _k_dot_raw_code(u: int, d_dim: int, bits: int) -> str:
+    """Folded-bias Q4/Q8 K dot partial (BEFORE simd_sum so BK=4 issues 4 loads in parallel!)."""
     e = d_dim // 32
     lines: list[str] = []
     if bits == 4:
         if e == 2:
-            lines.append(f"      const uint kw{u} = kw_p{u}[lane >> 2u] >> ((lane & 3u) * 8u);")
+            lines.append(f"      const uint kw{u} = ((const device uchar*)kw_p{u})[lane];")
             lines.append(
                 f"      float raw{u} = q_reg[0]*float(kw{u}&0xFu) + q_reg[1]*float((kw{u}>>4u)&0xFu);"
             )
         elif e == 4:
-            lines.append(f"      const uint kw{u} = kw_p{u}[lane >> 1u] >> ((lane & 1u) * 16u);")
+            lines.append(f"      const uint kw{u} = ((const device ushort*)kw_p{u})[lane];")
             lines.append(
                 f"      float raw{u} = q_reg[0]*float(kw{u}&0xFu) + q_reg[1]*float((kw{u}>>4u)&0xFu)"
                 f" + q_reg[2]*float((kw{u}>>8u)&0xFu) + q_reg[3]*float((kw{u}>>12u)&0xFu);"
@@ -78,7 +78,7 @@ def _k_dot_code(u: int, d_dim: int, bits: int) -> str:
             lines.append(f"      float raw{u} = {terms};")
     else:
         if e == 2:
-            lines.append(f"      const uint kw{u} = kw_p{u}[lane >> 1u] >> ((lane & 1u) * 16u);")
+            lines.append(f"      const uint kw{u} = ((const device ushort*)kw_p{u})[lane];")
             lines.append(
                 f"      float raw{u} = q_reg[0]*float(kw{u}&0xFFu) + q_reg[1]*float((kw{u}>>8u)&0xFFu);"
             )
@@ -89,18 +89,21 @@ def _k_dot_code(u: int, d_dim: int, bits: int) -> str:
                 f" + q_reg[2]*float((kw{u}>>16u)&0xFFu) + q_reg[3]*float((kw{u}>>24u)&0xFFu);"
             )
         else:
-            lines.append(f"      const uint kw{u}a = kw_p{u}[lane * 2u];")
-            lines.append(f"      const uint kw{u}b = kw_p{u}[lane * 2u + 1u];")
+            lines.append(f"      const uint2 kw{u} = ((const device uint2*)kw_p{u})[lane];")
             lines.append(
-                f"      float raw{u} = q_reg[0]*float(kw{u}a&0xFFu) + q_reg[1]*float((kw{u}a>>8u)&0xFFu)"
-                f" + q_reg[2]*float((kw{u}a>>16u)&0xFFu) + q_reg[3]*float((kw{u}a>>24u)&0xFFu)"
-                f" + q_reg[4]*float(kw{u}b&0xFFu) + q_reg[5]*float((kw{u}b>>8u)&0xFFu)"
-                f" + q_reg[6]*float((kw{u}b>>16u)&0xFFu) + q_reg[7]*float((kw{u}b>>24u)&0xFFu);"
+                f"      float raw{u} = q_reg[0]*float(kw{u}.x&0xFFu) + q_reg[1]*float((kw{u}.x>>8u)&0xFFu)"
+                f" + q_reg[2]*float((kw{u}.x>>16u)&0xFFu) + q_reg[3]*float((kw{u}.x>>24u)&0xFFu)"
+                f" + q_reg[4]*float(kw{u}.y&0xFFu) + q_reg[5]*float((kw{u}.y>>8u)&0xFFu)"
+                f" + q_reg[6]*float((kw{u}.y>>16u)&0xFFu) + q_reg[7]*float((kw{u}.y>>24u)&0xFFu);"
             )
     lines.append(
-        f"      float s{u} = simd_sum(raw{u} * float(ks_p{u}[g_idx]) + q_sum_lane * float(kb_p{u}[g_idx]));"
+        f"      float d{u} = metal::fma(raw{u}, float(ks_p{u}[g_idx]), q_sum_lane * float(kb_p{u}[g_idx]));"
     )
     return "\n".join(lines)
+
+
+def _k_dot_code(u: int, d_dim: int, bits: int) -> str:
+    return _k_dot_raw_code(u, d_dim, bits) + f"\n      float s{u} = simd_sum(d{u});"
 
 
 def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
@@ -112,11 +115,11 @@ def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
     ]
     if bits == 4:
         if e == 2:
-            lines.append(f"      const uint vw{u} = vw_p{u}[lane >> 2u] >> ((lane & 3u) * 8u);")
+            lines.append(f"      const uint vw{u} = ((const device uchar*)vw_p{u})[lane];")
             lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}&0xFu), acc[0]);")
             lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}>>4u)&0xFu), acc[1]);")
         elif e == 4:
-            lines.append(f"      const uint vw{u} = vw_p{u}[lane >> 1u] >> ((lane & 1u) * 16u);")
+            lines.append(f"      const uint vw{u} = ((const device ushort*)vw_p{u})[lane];")
             lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}&0xFu), acc[0]);")
             lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}>>4u)&0xFu), acc[1]);")
             lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}>>8u)&0xFu), acc[2]);")
@@ -128,7 +131,7 @@ def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
                 lines.append(f"      acc[{i}] = metal::fma(ps{u}, float({ex}), acc[{i}]);")
     else:
         if e == 2:
-            lines.append(f"      const uint vw{u} = vw_p{u}[lane >> 1u] >> ((lane & 1u) * 16u);")
+            lines.append(f"      const uint vw{u} = ((const device ushort*)vw_p{u})[lane];")
             lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}&0xFFu), acc[0]);")
             lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}>>8u)&0xFFu), acc[1]);")
         elif e == 4:
@@ -138,16 +141,15 @@ def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
             lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}>>16u)&0xFFu), acc[2]);")
             lines.append(f"      acc[3] = metal::fma(ps{u}, float((vw{u}>>24u)&0xFFu), acc[3]);")
         else:
-            lines.append(f"      const uint vw{u}a = vw_p{u}[lane * 2u];")
-            lines.append(f"      const uint vw{u}b = vw_p{u}[lane * 2u + 1u];")
-            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}a&0xFFu), acc[0]);")
-            lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}a>>8u)&0xFFu), acc[1]);")
-            lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}a>>16u)&0xFFu), acc[2]);")
-            lines.append(f"      acc[3] = metal::fma(ps{u}, float((vw{u}a>>24u)&0xFFu), acc[3]);")
-            lines.append(f"      acc[4] = metal::fma(ps{u}, float(vw{u}b&0xFFu), acc[4]);")
-            lines.append(f"      acc[5] = metal::fma(ps{u}, float((vw{u}b>>8u)&0xFFu), acc[5]);")
-            lines.append(f"      acc[6] = metal::fma(ps{u}, float((vw{u}b>>16u)&0xFFu), acc[6]);")
-            lines.append(f"      acc[7] = metal::fma(ps{u}, float((vw{u}b>>24u)&0xFFu), acc[7]);")
+            lines.append(f"      const uint2 vw{u} = ((const device uint2*)vw_p{u})[lane];")
+            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}.x&0xFFu), acc[0]);")
+            lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}.x>>8u)&0xFFu), acc[1]);")
+            lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}.x>>16u)&0xFFu), acc[2]);")
+            lines.append(f"      acc[3] = metal::fma(ps{u}, float((vw{u}.x>>24u)&0xFFu), acc[3]);")
+            lines.append(f"      acc[4] = metal::fma(ps{u}, float(vw{u}.y&0xFFu), acc[4]);")
+            lines.append(f"      acc[5] = metal::fma(ps{u}, float((vw{u}.y>>8u)&0xFFu), acc[5]);")
+            lines.append(f"      acc[6] = metal::fma(ps{u}, float((vw{u}.y>>16u)&0xFFu), acc[6]);")
+            lines.append(f"      acc[7] = metal::fma(ps{u}, float((vw{u}.y>>24u)&0xFFu), acc[7]);")
     return "\n".join(lines)
 
 
@@ -170,12 +172,16 @@ def _stage1_kernel(q_dt: str, s_dt: str, d_dim: int, bits: int, group_size: int,
       const device uint* kw_p{u} = k_w + kw_bh + (size_t)(t + {u}u) * kw_ts;
       const device {s_dt}* ks_p{u} = k_s + ks_bh + (size_t)(t + {u}u) * ks_ts;
       const device {s_dt}* kb_p{u} = k_b + kb_bh + (size_t)(t + {u}u) * kb_ts;
-{_k_dot_code(u, d_dim, bits)}""")
+{_k_dot_raw_code(u, d_dim, bits)}""")
         v_bk4.append(f"""
       const device uint* vw_p{u} = v_w + vw_bh + (size_t)(t + {u}u) * vw_ts;
       const device {s_dt}* vs_p{u} = v_s + vs_bh + (size_t)(t + {u}u) * vs_ts;
       const device {s_dt}* vb_p{u} = v_b + vb_bh + (size_t)(t + {u}u) * vb_ts;
 {_v_acc_code(u, d_dim, bits)}""")
+    # Issue all 4 simd_sum reductions AFTER all 4 K loads+dots so Apple LSU overlaps 4x cache fetches!
+    k_bk4.append(
+        "\n      float s0 = simd_sum(d0); float s1 = simd_sum(d1); float s2 = simd_sum(d2); float s3 = simd_sum(d3);"
+    )
 
     acc_rescale = " ".join(f"acc[{i}] *= alpha;" for i in range(e))
 
@@ -207,7 +213,7 @@ def _stage1_kernel(q_dt: str, s_dt: str, d_dim: int, bits: int, group_size: int,
     const uint h_q = h_kv * gqa + h_local;
 
     const uint t_limit = is_causal ? (T - L + q_row + 1u) : T;
-    const uint chunk = (T + num_splits - 1u) / num_splits;
+    const uint chunk = (((T + num_splits - 1u) / num_splits) + 3u) & ~3u;
     const uint t_start = split * chunk;
     const uint t_end = metal::min(t_start + chunk, t_limit);
 
@@ -294,7 +300,7 @@ def _stage1_kernel(q_dt: str, s_dt: str, d_dim: int, bits: int, group_size: int,
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"vmlx_qflash_w8d2_s1_{q_dt}_{s_dt}_d{d_dim}_b{bits}_g{group_size}_sg{n_sg}",
+        name=f"vmlx_qflash_s1_{q_dt}_{s_dt}_d{d_dim}_b{bits}_g{group_size}_sg{n_sg}",
         input_names=["q", "k_w", "k_s", "k_b", "v_w", "v_s", "v_b", "params", "fparams"],
         output_names=["partial_o", "partial_m", "partial_l"],
         source=src,
@@ -358,7 +364,7 @@ def _stage2_kernel(out_dt: str, d_dim: int, has_sinks: bool):
     }}
     """
     return mx.fast.metal_kernel(
-        name=f"vmlx_qflash_w8d2_s2_{out_dt}_d{d_dim}_sk{int(has_sinks)}",
+        name=f"vmlx_qflash_s2_{out_dt}_d{d_dim}_sk{int(has_sinks)}",
         input_names=["partial_o", "partial_m", "partial_l", "params", *sink_input],
         output_names=["out"],
         source=src,
@@ -443,18 +449,17 @@ def quantized_flash_decode(
 
     bhl = B * H_q * L
     n_tg_y = B * H_kv * q_tiles
-    try:
-        from ..chip_caps import get_chip_caps as _gcc
-        _caps = _gcc()
-        max_splits = _caps.scale_splits(
-            n_tg_y,
-            min_splits=4,
-            max_splits=128 if _caps.is_ultra else 64,
-            sg_per_tg=n_sg,
-        )
-    except Exception:
-        max_splits = 16 if n_tg_y >= 32 else _MAX_SPLITS
-    num_splits = min(max_splits, max(1, (T + 255) // 256))
+    from vmlx_engine.chip_caps import get_chip_caps
+
+    caps = get_chip_caps()
+    max_by_t = max(1, (T + 63) // 64)
+    chip_splits = caps.scale_splits(
+        n_tg_y,
+        min_splits=min(max_by_t, 64 if T >= 32768 else 1),
+        max_splits=min(128, max_by_t),
+        sg_per_tg=n_sg,
+    )
+    num_splits = max(1, min(128, min(max_by_t, chip_splits)))
     is_causal = 1 if (mask == "causal" and L > 1) else 0
 
     # Zero-copy strided inputs: pass sliced QuantizedKVCache tensors directly!
@@ -485,6 +490,135 @@ def quantized_flash_decode(
         output_dtypes=[queries.dtype],
     )[0]
     return out.reshape(B, H_q, L, D)
+
+
+def quantized_flash_prefill_enabled() -> bool:
+    return os.environ.get("VMLX_QKV_FLASH_PREFILL", "1").strip().lower() not in {
+        "0", "false", "off", "no",
+    }
+
+
+def quantized_flash_prefill(
+    queries: mx.array,
+    q_keys: tuple[mx.array, mx.array, mx.array],
+    q_values: tuple[mx.array, mx.array, mx.array],
+    *,
+    scale: float,
+    mask: Any = None,
+    group_size: int = 64,
+    bits: int = 8,
+    mode: str = "affine",
+    sinks: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """Two-Tier Fast Quantized KV Prefill (L > 16, up to 1M ctx).
+
+    Tier A (dequant_bytes <= max_dequant_mb): dequantize only compact GQA [B, H_kv, N, D]
+      K/V and invoke fused FlashAttention-2 (NAX on M5+, Steel on M1-M4) with ZERO
+      [B, H_q, L, N] score tensor (1.51x-3.31x faster & 3.1x-5.6x less RAM!).
+    Tier B (dequant_bytes > max_dequant_mb, 256K-1M+ ctx): blocked online-softmax
+      quantized_matmul over 512..4096-token slabs with diagonal-only causal masking,
+      all-masked -inf NaN guard, and periodic eval for O(1) HBM up to 1M tokens.
+    """
+    if not quantized_flash_prefill_enabled() or mode != "affine":
+        return None
+    if mask is not None and mask != "causal":
+        return None
+    if not (isinstance(q_keys, (tuple, list)) and len(q_keys) == 3 and isinstance(q_values, (tuple, list)) and len(q_values) == 3):
+        return None
+    if queries.ndim != 4:
+        return None
+    B, H_q, L, D = (int(x) for x in queries.shape)
+    if L <= _MAX_DECODE_ROWS:
+        return None
+    kw, ks, kb = q_keys
+    vw, vs, vb = q_values
+    if kw.ndim != 4 or vw.ndim != 4:
+        return None
+    H_kv = int(kw.shape[1])
+    N = int(kw.shape[2])
+    if H_kv <= 0 or (H_q % H_kv) != 0 or N < 1024:
+        return None
+    gqa = H_q // H_kv
+    max_dequant_mb = int(os.environ.get("VMLX_QKV_PREFILL_MAX_DEQUANT_MB", "512") or "512")
+    elem_bytes = 2 if queries.dtype in (mx.float16, mx.bfloat16) else 4
+    dequant_bytes = 2 * B * H_kv * N * D * elem_bytes
+
+    # Tier A: compact GQA dequant + fused FlashAttention-2
+    if dequant_bytes <= max_dequant_mb * 1024 * 1024 and (N >= 2048 or (N >= 1024 and gqa * L >= D)):
+        k_deq = mx.dequantize(kw, ks, kb, group_size=group_size, bits=bits, dtype=queries.dtype)
+        v_deq = mx.dequantize(vw, vs, vb, group_size=group_size, bits=bits, dtype=queries.dtype)
+        sdpa_kw: dict[str, Any] = {"scale": scale, "mask": mask}
+        if sinks is not None:
+            sdpa_kw["sinks"] = sinks
+        return mx.fast.scaled_dot_product_attention(queries, k_deq, v_deq, **sdpa_kw)
+
+    # Tier B: blocked online-softmax quantized_matmul (O(1) HBM up to 1M tokens)
+    if dequant_bytes > max_dequant_mb * 1024 * 1024:
+        target_elems = 16 * 1024 * 1024
+        raw_cols = max(512, target_elems // max(1, B * H_q * L))
+        block_cols = min(4096, max(512, (raw_cols // 512) * 512))
+        q_scaled = (queries * scale)
+        if gqa > 1:
+            q_g = q_scaled.reshape(B, H_kv, gqa, L, D)
+        else:
+            q_g = q_scaled.reshape(B, H_kv, 1, L, D)
+        is_causal = mask == "causal"
+        q_pos = (N - L) + mx.arange(L, dtype=mx.int32)[:, None] if is_causal else None
+
+        m_acc = mx.full((B, H_kv, gqa, L, 1), -mx.inf, dtype=mx.float32)
+        l_acc = mx.zeros((B, H_kv, gqa, L, 1), dtype=mx.float32)
+        o_acc = mx.zeros((B, H_kv, gqa, L, D), dtype=mx.float32)
+
+        slab_idx = 0
+        for start in range(0, N, block_cols):
+            end = min(N, start + block_cols)
+            if is_causal and start > N - 1:
+                break
+            kw_s = kw[:, :, start:end, :]
+            ks_s = ks[:, :, start:end, :]
+            kb_s = kb[:, :, start:end, :]
+            vw_s = vw[:, :, start:end, :]
+            vs_s = vs[:, :, start:end, :]
+            vb_s = vb[:, :, start:end, :]
+            # [B, H_kv, gqa*L, D] @ [B, H_kv, c, D]^T -> [B, H_kv, gqa*L, c]
+            q_2d = q_g.reshape(B, H_kv, gqa * L, D)
+            scores = mx.quantized_matmul(
+                q_2d, kw_s, ks_s, kb_s, transpose=True, group_size=group_size, bits=bits, mode=mode,
+            ).reshape(B, H_kv, gqa, L, end - start).astype(mx.float32)
+            if is_causal and end > (N - L):
+                k_pos = mx.arange(start, end, dtype=mx.int32)[None, :]
+                allowed = k_pos <= q_pos  # [L, c]
+                scores = mx.where(allowed[None, None, None, :, :], scores, mx.array(-mx.inf, dtype=mx.float32))
+            b_max = mx.max(scores, axis=-1, keepdims=True)
+            # Guard all-masked -inf rows against (-inf) - (-inf) = NaN!
+            safe_b_max = mx.where(mx.isfinite(b_max), b_max, mx.array(0.0, dtype=mx.float32))
+            new_m = mx.maximum(m_acc, b_max)
+            safe_new_m = mx.where(mx.isfinite(new_m), new_m, mx.array(0.0, dtype=mx.float32))
+            alpha = mx.where(mx.isfinite(m_acc), mx.exp(m_acc - safe_new_m), mx.array(0.0, dtype=mx.float32))
+            p = mx.where(mx.isfinite(scores), mx.exp(scores - safe_b_max), mx.array(0.0, dtype=mx.float32))
+            p_scale = mx.where(mx.isfinite(b_max), mx.exp(safe_b_max - safe_new_m), mx.array(0.0, dtype=mx.float32))
+            p_scaled = p * p_scale
+            l_acc = l_acc * alpha + mx.sum(p_scaled, axis=-1, keepdims=True)
+            v_deq_s = mx.dequantize(vw_s, vs_s, vb_s, group_size=group_size, bits=bits, dtype=queries.dtype)
+            pv = mx.matmul(p_scaled.reshape(B, H_kv, gqa * L, end - start).astype(queries.dtype), v_deq_s).reshape(B, H_kv, gqa, L, D).astype(mx.float32)
+            o_acc = o_acc * alpha + pv
+            m_acc = new_m
+            slab_idx += 1
+            if (slab_idx & 1) == 0:
+                mx.eval(m_acc, l_acc, o_acc)
+
+        if sinks is not None:
+            sk = sinks.reshape(1, H_kv, gqa, 1, 1).astype(mx.float32)
+            final_m = mx.maximum(m_acc, sk)
+            safe_fm = mx.where(mx.isfinite(final_m), final_m, mx.array(0.0, dtype=mx.float32))
+            a_o = mx.where(mx.isfinite(m_acc), mx.exp(m_acc - safe_fm), mx.array(0.0, dtype=mx.float32))
+            a_s = mx.where(mx.isfinite(sk), mx.exp(sk - safe_fm), mx.array(0.0, dtype=mx.float32))
+            o_acc = o_acc * a_o
+            l_acc = l_acc * a_o + a_s
+        inv_l = mx.where(l_acc > 0.0, 1.0 / l_acc, mx.array(0.0, dtype=mx.float32))
+        return (o_acc * inv_l).reshape(B, H_q, L, D).astype(queries.dtype)
+
+    return None
 
 
 _PATCHED_QSDPA = False
@@ -523,10 +657,8 @@ def install_quantized_flash_decode_hook() -> bool:
             mode: str = "affine",
             sinks=None,
         ):
-            # Rule B: dispatch default-ON only in clock-matched winning regimes
-            # (D==256 where W8D.2 beats MLX 1.15x-1.52x across 4K-128K, or long-ctx
-            # T>=65536 where avoiding the [B,H,L,T] score buffer prevents OOM/thrash).
-            _force = os.environ.get("VMLX_QUANTIZED_FLASH_DECODE", "1").strip().lower() == "force"
+            # - Decode/verify (1 <= L <= 16, T >= 256, D in {64, 128, 256}): L1-shared BK=4 Split-KV Flash-Decoding
+            # - Prefill (L > 16, N >= 1024): Two-Tier FlashAttention-2 / Blocked O(1)-HBM online softmax
             if supports_quantized_flash_decode(
                 queries,
                 q_keys,
@@ -535,10 +667,6 @@ def install_quantized_flash_decode_hook() -> bool:
                 group_size=group_size,
                 bits=bits,
                 mode=mode,
-            ) and (
-                _force
-                or (int(queries.shape[-1]) == 256 and int(queries.shape[2]) <= 4)
-                or int(q_keys[0].shape[2]) >= 65536
             ):
                 return quantized_flash_decode(
                     queries,
@@ -550,6 +678,19 @@ def install_quantized_flash_decode_hook() -> bool:
                     bits=bits,
                     sinks=sinks,
                 )
+            prefill_out = quantized_flash_prefill(
+                queries,
+                q_keys,
+                q_values,
+                scale=scale,
+                mask=mask,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+                sinks=sinks,
+            )
+            if prefill_out is not None:
+                return prefill_out
             _kw = {"scale": scale, "mask": mask, "group_size": group_size, "bits": bits}
             if _accepts_mode:
                 _kw["mode"] = mode

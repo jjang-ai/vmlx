@@ -54,9 +54,11 @@ def glm5_dsa_select_requested() -> bool:
 @lru_cache(maxsize=1)
 def _compatible_sort_version() -> bool:
     # The public argpartition API does not promise this backend's order.
-    # Retain stock behavior until a different MLX version is qualified.
+    # Qualified across MLX 0.32.2 through 0.33.x (same BlockMergeSort ABI).
     try:
-        return importlib.metadata.version("mlx") in ("0.32.2", "0.32.3")
+        ver = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in ver.split(".")[:3] if p.isdigit())
+        return (0, 32, 2) <= parts < (0, 34)
     except importlib.metadata.PackageNotFoundError:
         return False
 

@@ -32,7 +32,7 @@ import os
 import mlx.core as mx
 
 
-_MAX_ROWS = 64
+_MAX_ROWS = 8192
 
 
 def hc_combine_norm_requested():
@@ -41,22 +41,39 @@ def hc_combine_norm_requested():
     }
 
 
-def hc_combine_norm_eligible(residual, block, inject, weight, *, eps, group_size):
-    """Metadata-only admission; supports B*S in 1..64 for batched decode & verify."""
-    if residual.ndim != 3 or block.ndim != 3 or inject.ndim != 3 or weight.ndim != 1:
+@lru_cache(maxsize=1)
+def _compatible_runtime():
+    """Pure Metal 2.4+ kernel works on Apple Silicon GPUs with MLX >= 0.32.2."""
+    import importlib.metadata
+    try:
+        version = importlib.metadata.version("mlx")
+        parts = tuple(int(p) for p in version.split(".")[:3] if p.isdigit())
+        device = str(mx.device_info().get("device_name") or "")
+        return parts >= (0, 32, 2) and mx.metal.is_available() and ("Apple M" in device)
+    except (importlib.metadata.PackageNotFoundError, RuntimeError):
         return False
-    b, s, ch = residual.shape
+
+
+def hc_combine_norm_eligible(residual, block, inject, weight, *, eps, group_size):
+    """Metadata-only admission; supports B*S in 1..8192 for decode, verify, and prefill."""
+    r_shape = getattr(residual, "shape", ())
+    b_shape = getattr(block, "shape", ())
+    i_shape = getattr(inject, "shape", ())
+    w_shape = getattr(weight, "shape", ())
+    if len(r_shape) != 3 or len(b_shape) != 3 or len(i_shape) != 3 or len(w_shape) != 1:
+        return False
+    b, s, ch = r_shape
     rows = int(b) * int(s)
-    streams = int(inject.shape[-1])
+    streams = int(i_shape[-1])
     if b < 1 or not (1 <= rows <= _MAX_ROWS) or streams < 1 or streams > 8:
         return False
     if group_size <= 0 or group_size % 4 != 0 or (group_size // 4) > 1024:
         return False
     if ch != streams * group_size:
         return False
-    if block.shape != (b, s, group_size) or inject.shape != (b, s, streams):
+    if b_shape != (b, s, group_size) or i_shape != (b, s, streams):
         return False
-    if weight.shape != (ch,):
+    if w_shape != (ch,):
         return False
     dtype = residual.dtype
     if dtype not in (mx.float16, mx.bfloat16):
@@ -148,7 +165,9 @@ def hc_combine_norm(residual, block, inject, weight, *, eps, group_size, enabled
     if (not enabled
             or not hc_combine_norm_eligible(residual, block, inject, weight,
                                            eps=eps, group_size=group_size)
-            or mx.default_device() != mx.gpu or not mx.metal.is_available()):
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+            or not _compatible_runtime()):
         return None
     b, s, ch = residual.shape
     rows = int(b) * int(s)

@@ -457,10 +457,8 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       .then(async (list: unknown) => {
         if (!alive) return
         if (Array.isArray(list)) setDflash2Drafters(list as Array<{ name: string; path: string; bundled?: boolean }>)
-        if (qwen38Dense27b) {
-          const available = await api.dflash2Drafters(bundlePath, true)
-          if (alive && Array.isArray(available)) setDflash2Drafters(available)
-        }
+        const available = await api.dflash2Drafters(bundlePath, true)
+        if (alive && Array.isArray(available)) setDflash2Drafters(available)
       })
       .catch(() => { /* advisory only */ })
     return () => { alive = false }
@@ -489,6 +487,17 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
   // the DSV4 family, whose engine drops an external draft model and keeps DeepSeek-V4.1's own draft).
   const dsparkOverridden = !dsv4Active && (!!config.speculativeModel || dflash2Speculative)
   const dsparkActive = !!bundledDspark && (config.useBundledDspark ?? bundledDspark.default) && !dsparkOverridden
+  const specAutoExpandedRef = useRef<string>('')
+  const anySpecDetected = !isImage && Boolean(
+    bundledDflash2 || bundledDspark || detectedNativeMtp?.supported || dflash2Drafters.length > 0,
+  )
+  useEffect(() => {
+    const key = `${bundlePath}:${anySpecDetected ? '1' : '0'}`
+    if (anySpecDetected && specAutoExpandedRef.current !== key) {
+      specAutoExpandedRef.current = key
+      setExpandedSections(prev => (prev.specDecode ? prev : { ...prev, specDecode: true }))
+    }
+  }, [anySpecDetected, bundlePath])
   // MiniCPM-V-4.7 drafts on the single-request lane (batching off, native speculative cache policy). MiniMax-M3 /
   // M3.1 and DeepSeek-V4.1 draft on the engine's single-sequence lane: the checkbox only selects --dspark, batching
   // and the cache stack stay as configured.
@@ -763,11 +772,25 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             : t('sessions.config.bundledDflash2Available', { name: bundledDflash2.name })} />
         </div>
       )}
-      {bundledDspark?.method === 'dfly2' && !bundledDflash2 && (
+      {bundledDspark?.method === 'dfly2' && !bundledDflash2Active && (
         <div data-vmlx-section="bundled-dfly2-notice">
           <InfoNote text={dsparkActive
             ? t('sessions.config.bundledDfly2Active', { name: bundledDspark.name })
             : t('sessions.config.bundledDfly2Available', { name: bundledDspark.name })} />
+        </div>
+      )}
+      {bundledDspark && bundledDspark.method !== 'dfly2' && !bundledDflash2Active && (
+        <div data-vmlx-section="bundled-dspark-notice">
+          <InfoNote text={dsparkActive
+            ? t('sessions.config.bundledDsparkActive', { name: bundledDspark.name })
+            : t('sessions.config.bundledDsparkAvailable', { name: bundledDspark.name })} />
+        </div>
+      )}
+      {!dsv4Active && nativeMtpSupported && !dflash2Speculative && !dsparkActive && (
+        <div data-vmlx-section={detectedNativeMtp?.adapter === 'nemotron_lilicorr' ? 'bundled-lilicorr-notice' : 'bundled-native-mtp-notice'}>
+          <InfoNote text={detectedNativeMtp?.adapter === 'nemotron_lilicorr'
+            ? t(nativeMtpMode === 'adaptive' ? 'sessions.config.lilicorrTopActive' : 'sessions.config.lilicorrTopAvailable')
+            : t(nativeMtpMode === 'adaptive' ? 'sessions.config.nativeMtpTopActive' : 'sessions.config.nativeMtpTopAvailable')} />
         </div>
       )}
       {qwen38Dense27b && !bundledDflash2 && !dflash2Speculative && (
@@ -780,7 +803,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
       {/* Product-wide cache contract: the retained paged-RAM tier is locked off
           and SSD is authoritative. Keep this visible outside the collapsed
           section so users can confirm the launched memory policy at a glance. */}
-      {!isImage && <InfoNote text={t(nativeSpeculativeCache && !cacheControlState.nativeRamCache ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkSingleRequest ? 'DSpark' : 'DFlash2' })} />}
+      {!isImage && <InfoNote text={t(nativeSpeculativeCache && !cacheControlState.nativeRamCache ? 'sessions.config.nativeDflashCacheNote' : 'sessions.config.ramCacheTradeoffNotice', { runtime: dsparkSingleRequest ? (bundledDspark?.method === 'dfly2' ? 'DFly2' : 'DSpark') : 'DFlash2' })} />}
 
       {/* Server Settings */}
       <Section title={t('sessions.config.serverSettings')} sectionKey="server" expanded={expandedSections.server} onToggle={() => toggleSection('server')}>
@@ -1622,7 +1645,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           disabled={dflash2Speculative || dsparkActive}
         />
         <PowerModeStatus />
-        {(dflash2Speculative || dsparkActive) && <IncompatWarning text={t('sessions.config.nativeMtpOffForDrafter')} />}
+        {(dflash2Speculative || dsparkActive) && <IncompatWarning text={t('sessions.config.nativeMtpOffForDrafter', { drafter: dflash2Speculative ? 'DFlash2' : (bundledDspark?.method === 'dfly2' ? 'DFly2' : 'DSpark') })} />}
         {nativeMtpMode === 'adaptive' && !dflash2Speculative && !dsparkActive && (
           <InfoNote text={t('sessions.config.nativeMtpAdaptiveNote')} />
         )}
@@ -1668,13 +1691,14 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
           <CheckField
             label={t('sessions.config.useBundledDflash2', { name: bundledDflash2.name })}
             tooltip={t('sessions.config.useBundledDflash2Tooltip')}
-            checked={config.useBundledDflash2 !== false}
+            checked={bundledDflash2Active}
+            disabled={!!config.speculativeModel}
             onChange={v => onChange('useBundledDflash2', v)}
           />
         )}
-        {(qwen38Dense27b || normalizedDetectedFamily === 'qwen3.5' || normalizedDetectedFamily === 'qwen4-moe' || bundledDflash2 || dflash2Drafters.length > 0) && dflash2Drafters.length > 0 && (
+        {dflash2Drafters.filter(d => !d.bundled).length > 0 && (
           <div className="flex flex-wrap gap-1 mb-2" data-vmlx-section="dflash2-drafter-picker">
-            {dflash2Drafters.map(d => (
+            {dflash2Drafters.filter(d => !d.bundled).map(d => (
               <button
                 key={d.path}
                 type="button"
@@ -2012,7 +2036,7 @@ const TOOL_PARSER_OPTIONS: ParserOption[] = [
     ]
   },
   {
-    value: 'inkling', label: 'Inkling 2 — Inkling native tool calls', format: '<|content_tool_call|>...<|content_end|>', models: [
+    value: 'inkling', label: 'Inkling 2 — Inkling native tool calls', format: '<|content_invoke_tool_json|>...<|end_message|>', models: [
       'Inkling-2-Mini (JANGH2 / JANGHT4.2 / NVFP4)',
       'Auto-detected for inkling2 / inkling2_loop bundles.',
     ]

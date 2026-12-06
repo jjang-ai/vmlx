@@ -29,10 +29,12 @@ def test_identity_default_frozen_and_validated(monkeypatch):
 @pytest.mark.parametrize("version,metal,device,expected", [
     ("0.32.2", True, "Apple M5 Max", True),
     ("0.32.3", True, "Apple M5 Max", True),
-    ("0.32.4", True, "Apple M5 Max", False),
-    ("0.33.0", True, "Apple M5 Max", False),
-    ("0.32.3", True, "Apple M4 Max", False),
-    ("0.32.3", True, "Apple M5 Ultra", False),
+    ("0.32.4", True, "Apple M5 Max", True),
+    ("0.33.0", True, "Apple M5 Max", True),
+    ("0.32.3", True, "Apple M4 Max", True),
+    ("0.32.3", True, "Apple M5 Ultra", True),
+    ("0.32.1", True, "Apple M5 Max", False),
+    ("0.32.3", True, "NVIDIA RTX", False),
     ("0.32.3", False, "Apple M5 Max", False),
 ])
 def test_availability_requires_qualified_version_and_device(

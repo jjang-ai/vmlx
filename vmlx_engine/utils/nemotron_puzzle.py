@@ -39,10 +39,25 @@ _ROUTER_W_CACHE: dict[int, tuple[tuple[int, ...], object]] = {}
 
 
 def _router_logits_fp32(x, weight):
-    """fp32 router logits (HF: F.linear(x.float(), weight.float())). Caches the FP32 transposed weight
-    so decode never recasts/copies the full [E, H] router matrix per token. Inside the native-MTP verify
-    scope each row is a separate single-row product to preserve exact near-tie parity with AR decode."""
+    """fp32 router logits (HF: F.linear(x.float(), weight.float())).
+
+    For BF16 decode/verify (`M <= 64`), reads BF16 router weights directly via
+    128-bit `uint4` loads and accumulates exact FP32 dot products per `(row, expert)`
+    simdgroup — zero permanent FP32 weight copy (`-164 MB` RAM & `-164 MB/tok` DRAM BW)
+    and inherently row-exact for native-MTP verify. Falls back to cached FP32 matmul for
+    prefill (`M > 64`) or non-BF16 tensors.
+    """
     import mlx.core as mx
+
+    if x.dtype == mx.bfloat16 and weight.dtype == mx.bfloat16:
+        try:
+            from vmlx_engine.metal.nemotron_bf16_router import nemotron_bf16_logits
+
+            fast = nemotron_bf16_logits(x, weight)
+            if fast is not None:
+                return fast
+        except Exception:
+            pass
 
     w_id = id(weight)
     w_shape = tuple(weight.shape)
@@ -96,6 +111,14 @@ def patch_mamba2_ssm_chunk_step() -> None:
             return
 
         def _fast_ssm_attn(*args, step: int = target_step, **kwargs):
+            try:
+                from vmlx_engine.metal.mamba2_chunk_prefill import mamba2_batched_ssm_attn
+
+                res = mamba2_batched_ssm_attn(*args, step=step, **kwargs)
+                if res is not None:
+                    return res
+            except Exception:
+                pass
             return orig_ssm_attn(*args, step=step, **kwargs)
 
         _fast_ssm_attn._vmlx_step_patched = True
@@ -197,6 +220,26 @@ def patch_nemotron_h_for_puzzle() -> None:
 
         class Float32Router(nemotron_h.MoEGate):
             def __call__(self, x):
+                if (
+                    x.dtype == mx.bfloat16
+                    and self.weight.dtype == mx.bfloat16
+                    and getattr(self, "n_group", 1) == 1
+                ):
+                    try:
+                        from vmlx_engine.metal.nemotron_bf16_router import nemotron_bf16_route
+
+                        routed = nemotron_bf16_route(
+                            x,
+                            self.weight,
+                            self.e_score_correction_bias,
+                            top_k=int(self.top_k),
+                            norm_topk_prob=bool(self.norm_topk_prob),
+                            routed_scaling_factor=float(self.routed_scaling_factor),
+                        )
+                        if routed is not None:
+                            return routed
+                    except Exception:
+                        pass
                 return nemotron_h.group_expert_select(
                     _router_logits_fp32(x, self.weight),
                     self.e_score_correction_bias,

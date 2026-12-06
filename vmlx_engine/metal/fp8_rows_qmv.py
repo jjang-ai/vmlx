@@ -78,8 +78,16 @@ _SOURCE = r"""
     for (int row = 0; row < RPS; row++) {
       const device uint8_t* wl = ws + row * K;
       float s = e8m0_value(sc[row * (K / group_size)]);
+      const uint2 wpack = *(const device uint2*)wl;
       float wv[values_per_thread];
-      for (int i = 0; i < values_per_thread; i++) wv[i] = e4m3_value(wl[i]);
+      wv[0] = e4m3_value(uint8_t(wpack.x));
+      wv[1] = e4m3_value(uint8_t(wpack.x >> 8));
+      wv[2] = e4m3_value(uint8_t(wpack.x >> 16));
+      wv[3] = e4m3_value(uint8_t(wpack.x >> 24));
+      wv[4] = e4m3_value(uint8_t(wpack.y));
+      wv[5] = e4m3_value(uint8_t(wpack.y >> 8));
+      wv[6] = e4m3_value(uint8_t(wpack.y >> 16));
+      wv[7] = e4m3_value(uint8_t(wpack.y >> 24));
       for (int r = 0; r < ROWS; r++) {
         float accum = 0.0f;
         for (int i = 0; i < values_per_thread; i++) accum += float(x_thread[r][i]) * wv[i];

@@ -67,12 +67,12 @@ class TQLinear(nn.Module):
     # affine lane matmul (metal/lane_qmm.py): one-row steps get slower, wide verifies get nearly free.
     sorted_lane = False
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, pre_rotated: bool = False) -> mx.array:
         lead, Kd = x.shape[:-1], x.shape[-1]
         x2 = x.reshape(-1, Kd); T = x2.shape[0]
         idx = mx.zeros((T,), dtype=mx.uint32)
-        rot = self.rotation == "hadamard32"
-        if getattr(self, "sorted_lane", False) and K.nax_available():
+        rot = (self.rotation == "hadamard32") and (not pre_rotated)
+        if getattr(self, "sorted_lane", False):
             xr = K.h32_rows(x2, x2.dtype) if rot else x2
             y = K.gather_qmm_sorted(xr, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits)
             return y.astype(x.dtype).reshape(*lead, self.output_dims)
@@ -80,16 +80,78 @@ class TQLinear(nn.Module):
         threshold = K.SPLITK_MIN_ROWS if K.splitk_eligible(T, Kd, self.output_dims, x.dtype) else ROWS_THRESHOLD
         if _rows_enabled() and K.rows_kernel_supports(self.bits) and (T < threshold or exact):
             if T == 1:
-                y = K.gather_qmv_rows(x2, self.tq2_packed, self.tq2_scales, idx[:1], self.bits, rotate=rot)
+                y = K.gather_qmv_rows(x2, self.tq2_packed, self.tq2_scales, idx[:1], self.bits, rotate=rot, out_dtype=x.dtype)
             else:
                 xr = K.h32_rows_cached(x) if rot else x2          # keyed on the module input: gate and up share it
-                y = K.gather_qmv_rows(xr, self.tq2_packed, self.tq2_scales, idx[:1], self.bits)
+                y = K.gather_qmv_rows(xr, self.tq2_packed, self.tq2_scales, idx[:1], self.bits, out_dtype=x.dtype)
+            return y.reshape(*lead, self.output_dims)
         elif T < SORT_THRESHOLD or exact:
             y = K.gather_qmv(x2, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits, x_per_dispatch=True, rotate=rot)
         else:
             xr = K.h32_rows_cached(x, x2.dtype) if rot else x2
             y = K.gather_qmm_dense(xr, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits)
         return y.astype(x.dtype).reshape(*lead, self.output_dims)
+
+    @staticmethod
+    def fused_mlp(gate: "TQLinear", up: "TQLinear", down: "TQLinear", x: mx.array, *, limit: float = 0.0) -> mx.array | None:
+        """Fused Dense JANGH MLP (M=1..4 single-launch Gate+Up+SiLU; M>=33 fused prefill).
+
+        Keeps M=5..32 on Split-K across both NAX and non-NAX Apple Silicon GPUs.
+        """
+        import os
+        if os.environ.get("VMLX_JANGH_DENSE_FUSED_MLP", "1").strip().lower() in ("0", "off", "false", "no"):
+            return None
+        if not (isinstance(gate, TQLinear) and isinstance(up, TQLinear) and isinstance(down, TQLinear)):
+            return None
+        if gate.bits != up.bits or gate.rotation != up.rotation or gate.output_dims != up.output_dims:
+            return None
+        lead, Kd = x.shape[:-1], x.shape[-1]
+        x2 = x.reshape(-1, Kd)
+        T = int(x2.shape[0])
+        if T <= 0 or x.dtype not in (mx.bfloat16, mx.float16):
+            return None
+        rot_gu = gate.rotation == "hadamard32"
+        # Row-exact / sorted-lane flags protect decode (T=1) vs speculative verify (T<=32)
+        # bit parity; cold prefill chunks (T >= min_prefill_m) never participate in verify
+        # parity and always benefit from single-pass fused gate+up+SiLU+H32!
+        verify_exact = any(
+            getattr(m, "sorted_lane", False) or getattr(m, "row_exact_verify", False)
+            for m in (gate, up, down)
+        )
+        # M=1..4 fused Gate+Up+SiLU QMV (single launch without dual-weight register pressure)
+        if not verify_exact and 1 <= T <= 4 and K.rows_kernel_supports(gate.bits) and _rows_enabled():
+            if T == 1:
+                h = K.gather_qmv_gate_up_silu_rows(
+                    x2, gate.tq2_packed, gate.tq2_scales, up.tq2_packed, up.tq2_scales,
+                    gate.bits, rotate=rot_gu, limit=limit, out_dtype=x.dtype,
+                )
+            else:
+                xr = K.h32_rows(x2, mx.float32) if rot_gu else x2
+                h = K.gather_qmv_gate_up_silu_rows(
+                    xr, gate.tq2_packed, gate.tq2_scales, up.tq2_packed, up.tq2_scales,
+                    gate.bits, rotate=False, limit=limit, out_dtype=x.dtype,
+                )
+            return down(h).reshape(*lead, down.output_dims)
+        # M>=33 (> SPLITK_MAX_ROWS=32) fused cold prefill (eliminates separate
+        # up_proj + swiglu + down H32 rotation while keeping DFlash2 width=16/32 on Split-K)
+        min_prefill_m = int(os.environ.get("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M", "33") or "33")
+        if T >= min_prefill_m and gate.bits in (2, 3, 4, 6):
+            xr = K.h32_rows(x2, x.dtype) if rot_gu else x2
+            idx = mx.zeros((T,), dtype=mx.uint32)
+            # Note: on NAX with E=1 expert plan, rotate_output=True fuses H32 into gate+up epilogue!
+            if K.nax_available() and down.rotation == "hadamard32" and gate.output_dims % 64 == 0:
+                plan = K.expert_tile_plan(idx, 1)
+                h = K.gather_qmm_expert_sorted(
+                    xr, gate.tq2_packed, gate.tq2_scales, idx, gate.bits, plan,
+                    packed_u=up.tq2_packed, scales_u=up.tq2_scales, limit=limit, rotate_output=True,
+                )
+                return down(h, pre_rotated=True).reshape(*lead, down.output_dims)
+            h = K.gather_qmm_sorted(
+                xr, gate.tq2_packed, gate.tq2_scales, gate._cb, idx, gate.bits,
+                packed_u=up.tq2_packed, scales_u=up.tq2_scales, limit=limit,
+            )
+            return down(h).reshape(*lead, down.output_dims)
+        return None
 
 
 _ROWS_ENV = None

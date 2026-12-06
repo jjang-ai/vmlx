@@ -106,12 +106,11 @@ def _runtime_supported() -> tuple[bool, str]:
         return False, "mlx_distribution_missing"
     if _version_tuple(mlx_version) < (0, 32, 1):
         return False, f"mlx_{mlx_version}_below_0.32.1"
-    architecture = str(mx.device_info().get("architecture", "")).lower()
-    if not architecture.startswith("applegpu_g17"):
-        return False, f"unsupported_gpu_{architecture or 'unknown'}"
-    macos = _version_tuple(platform.mac_ver()[0])
-    if macos < (26, 2):
-        return False, "macos_below_26.2"
+    from ..chip_caps import get_chip_caps
+
+    caps = get_chip_caps()
+    if not caps.has_nax:
+        return False, f"unsupported_nax_{caps.architecture or 'unknown'}"
     return True, "supported"
 
 

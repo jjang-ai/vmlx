@@ -1061,7 +1061,7 @@
       "useBundledDfly2TextLaneTooltip": "인라인 DFly2 레이어가 포함된 모델에서 기본으로 켜집니다. 추가 KV 메모리 없이 대상 모델의 KV 캐시를 재사용하며 텍스트와 비전 프롬프트 모두에 적응형 드래프트 폭을 적용합니다. 끄면 일반 디코딩.",
       "useBundledDflash2": "번들에 포함된 DFlash2 드래프터 사용({{name}})",
       "useBundledDflash2Tooltip": "모델 번들에 DFlash2 드래프터가 있으면 기본으로 켜집니다. 아래에 입력한 드래프트 모델이 우선합니다. 끄면 번들의 네이티브 MTP(Adaptive/AR)를 사용합니다.",
-      "nativeMtpOffForDrafter": "DFlash2 드래프터가 선택된 동안 네이티브 MTP는 꺼집니다(같은 디코딩 단계를 공유할 수 없음). Adaptive MTP로 돌아가려면 드래프트 모델을 비우거나 번들 드래프터를 끄세요.",
+      "nativeMtpOffForDrafter": "{{drafter}}가 활성화된 동안 네이티브 MTP는 꺼집니다(우선순위: DFlash2 > DFly2 / DSpark / LiLiCorr > 네이티브 MTP). 적응형 MTP를 사용하려면 {{drafter}}를 비활성화하세요.",
       "dflash2AdaptiveBlockNote": "DFlash2는 검증 폭을 적응적으로 선택합니다. 초기 드래프트 폭 설정은 적용되지 않습니다.",
       "dfly2FastVerify": "고속 DFly2 검증",
       "dfly2FastVerifyTooltip": "여러 드래프트 토큰을 한꺼번에 검증합니다. 처리량이 증가할 수 있으나 greedy 출력이 달라질 수 있습니다. 정확한 행 단위 검증을 원하면 꺼 두세요.",
@@ -1081,7 +1081,13 @@
       "fp8KvCompatComposite": "참고: 커스텀 압축/희소 어텐션 아키텍처(DeepSeek-V4, MiniMax-M3, Lyber-HY4 / Hy4-flash, GLM-5.3, ERNIE-5.5, openPangu, ZAYA, TurboQuant)는 고유 네이티브 캐시를 자동으로 유지합니다.",
       "fp8KvDisabledTurboQuant": "이 번들은 보정된 TurboQuant KV 압축을 사용하므로 네이티브 FP8 KV 캐시가 자동으로 우회됩니다.",
       "fp8KvDisabledComposite": "이 아키텍처는 커스텀 압축/희소 어텐션 캐시(MLA/MSA/CSA/CCA)를 사용하며 고유 형식을 자동으로 유지합니다.",
-      "fp8WeightsDetectedNote": "config.json / safetensors 헤더에서 네이티브 {{scheme}} 가중치 메타데이터가 감지되었습니다 (BF16 확장 없이 직접 로드됨)."
+      "fp8WeightsDetectedNote": "config.json / safetensors 헤더에서 네이티브 {{scheme}} 가중치 메타데이터가 감지되었습니다 (BF16 확장 없이 직접 로드됨).",
+      "bundledDsparkActive": "이 번들에는 DSpark 드래프터({{name}})가 포함되어 있으며 적응형 검증 폭으로 기본 활성화되어 있습니다. 추측 디코딩에서 끌 수 있습니다.",
+      "bundledDsparkAvailable": "이 번들에는 DSpark 드래프터({{name}})가 포함되어 있습니다(현재 꺼짐). 추측 디코딩에서 활성화할 수 있습니다.",
+      "lilicorrTopActive": "이 번들에는 LiLiCorr 드래프터가 포함되어 있으며 적응형 검증 깊이로 기본 활성화되어 있습니다. 추측 디코딩에서 조정할 수 있습니다.",
+      "lilicorrTopAvailable": "이 번들에는 LiLiCorr 드래프터가 포함되어 있습니다(현재 꺼짐). 추측 디코딩에서 활성화할 수 있습니다.",
+      "nativeMtpTopActive": "내장 네이티브 MTP가 감지되어 기본 활성화되었습니다(적응형 깊이). 추측 디코딩에서 조정할 수 있습니다.",
+      "nativeMtpTopAvailable": "내장 네이티브 MTP가 감지되었습니다(현재 꺼짐). 추측 디코딩에서 적응형 MTP를 활성화할 수 있습니다."
     },
     "create": {
       "title": "세션 생성",

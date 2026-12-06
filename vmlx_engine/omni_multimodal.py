@@ -1872,8 +1872,14 @@ async def dispatch_omni_chat_completion(
     # fresh state, not a persistent salted namespace. Neither restore nor
     # publication may run for this request.
     _cache_salt = getattr(request, "cache_salt", None)
-    _bypass_cache = getattr(request, "skip_prefix_cache", None) is True or (
-        isinstance(_cache_salt, str) and bool(_cache_salt)
+    _cache_intent = getattr(request, "cache_intent", None)
+    _bypass_cache = (
+        getattr(request, "skip_prefix_cache", None) is True
+        or (isinstance(_cache_salt, str) and bool(_cache_salt))
+        or (
+            isinstance(_cache_intent, str)
+            and _cache_intent.strip().lower() in ("auxiliary", "bypass")
+        )
     )
 
     def _run_chat(token_callback=None, prompt_rail_callback=None):

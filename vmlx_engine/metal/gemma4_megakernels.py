@@ -604,9 +604,13 @@ def gemma4_sdpa_decode_d512(
     from ..chip_caps import get_chip_caps
 
     caps = get_chip_caps()
-    max_sp = caps.scale_splits(64)
-    target_tgs = caps.scale_splits(512)
-    n_splits = max(1, min(max_sp, max(1, target_tgs // max(1, B * n_heads)), N // 32))
+    n_splits = caps.scale_splits(
+        B * n_heads,
+        min_splits=1,
+        max_splits=64 if caps.is_max_or_ultra else 32,
+        sg_per_tg=1,
+    )
+    n_splits = max(1, min(n_splits, N // 32))
     use_keqv = 1 if (k_eq_v and (k is v)) else 0
 
     part_o, part_m, part_l = kp(

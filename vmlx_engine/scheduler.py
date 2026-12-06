@@ -1121,6 +1121,10 @@ class Scheduler:
             or self._uses_zaya_cache
             or self._uses_m3_msa_cache
             or getattr(self, "_uses_dsv41_cache", False)
+            or (
+                self._model_type_for_runtime == "ergo"
+                and getattr(self.model, "_vmlx_dspark_runtime", None) is not None
+            )
         )
         if _single_batch_native_family:
             changed = []
@@ -4403,10 +4407,8 @@ class Scheduler:
         self._gen_prompt_lens_supported_for = (gen, supported)
         return supported
 
-    def _create_batch_generator(
-        self, sampling_params: SamplingParams
-    ) -> BatchGenerator:
-        """Create a BatchGenerator with the given sampling parameters."""
+    def _build_sampler(self, sampling_params: SamplingParams):
+        """Build the model-appropriate sampler and preserve greedy/DSpark contract tags."""
         if getattr(self, "_uses_m3_msa_cache", False):
             sampler = make_minimax_m3_sampler(
                 temp=sampling_params.temperature,
@@ -4432,12 +4434,19 @@ class Scheduler:
         if float(sampling_params.temperature or 0.0) == 0.0:
             try:
                 setattr(sampler, "_vmlx_accepts_logits", True)
-                # Read only by the DSV4.1 DSpark generator: speculative verify is greedy-exact.
+                # Read by DSpark generators: speculative verify is greedy-exact.
                 setattr(sampler, "_vmlx_greedy", True)
             except Exception:
                 pass
         if not getattr(self, "_uses_m3_msa_cache", False):
             _tag_sampling_params(sampler, sampling_params)
+        return sampler
+
+    def _create_batch_generator(
+        self, sampling_params: SamplingParams
+    ) -> BatchGenerator:
+        """Create a BatchGenerator with the given sampling parameters."""
+        sampler = self._build_sampler(sampling_params)
 
         # Build logits processors (e.g., repetition penalty).
         #
@@ -4513,6 +4522,64 @@ class Scheduler:
         except Exception as _dsv4_err:
             logger.debug(f"DSV4 generator detection failed: {_dsv4_err}")
 
+        # Priority: DSpark / DFly2 strictly outranks Native MTP when both exist.
+        if (
+            getattr(self.model, "_vmlx_dspark_runtime", None) is not None
+            and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
+        ):
+            # A text-lane DSpark target (MiniMax-M3 / M3.1 / Ergo / Hy4-flash) whose bundle ships its drafter
+            # (dspark/runtime.py, attached at load; VMLX_DSPARK=0 keeps plain decoding): DSpark rounds on the engine
+            # cache for eligible requests, the inherited SingleBatchGenerator path for every other request.
+            try:
+                from .utils.dspark_text_generator import DSparkTextGenerator
+                logger.info("DSpark drafter attached — using DSparkTextGenerator (speculative decode, Adaptive width)")
+                return DSparkTextGenerator(
+                    model=self.model,
+                    max_tokens=sampling_params.max_tokens,
+                    stop_tokens=stop_tokens,
+                    sampler=sampler,
+                    logits_processors=None,
+                    prefill_batch_size=1,
+                    completion_batch_size=1,
+                    prefill_step_size=self.config.prefill_step_size,
+                    prompt_snapshot_max_bytes=_prompt_snapshot_max_bytes,
+                    mixed_swa_boundary_capture=self._mixed_swa_inline_capture_wanted(),
+                    mixed_swa_capture_block_size=int(
+                        getattr(self.block_aware_cache, "block_size", 64) or 64
+                    ),
+                )
+            except Exception as _dspark_text_err:
+                logger.warning("DSpark text generator init failed (%s); falling back", _dspark_text_err)
+
+        if (
+            getattr(self.model, "_dspark", None) is not None
+            and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
+        ):
+            # V4.1 DSpark draft attached at load (default-on; --dspark off leaves it unattached, so this lane is
+            # skipped and the plain SingleBatchGenerator below serves AR): speculative decode with
+            # DSparkRunner.prefill(session=<engine cache>) + decode_stream. Subclasses SingleBatchGenerator (same
+            # ctor), so it only engages when a draft is present; the default AR path is never affected.
+            try:
+                from .utils.dsv41_dspark_generator import DSV41DSparkGenerator
+                logger.info("DSV4.1 dSpark draft attached — using DSV41DSparkGenerator (speculative decode)")
+                return DSV41DSparkGenerator(
+                    model=self.model,
+                    max_tokens=sampling_params.max_tokens,
+                    stop_tokens=stop_tokens,
+                    sampler=sampler,
+                    logits_processors=None,
+                    prefill_batch_size=1,
+                    completion_batch_size=1,
+                    prefill_step_size=self.config.prefill_step_size,
+                    prompt_snapshot_max_bytes=_prompt_snapshot_max_bytes,
+                    mixed_swa_boundary_capture=self._mixed_swa_inline_capture_wanted(),
+                    mixed_swa_capture_block_size=int(
+                        getattr(self.block_aware_cache, "block_size", 64) or 64
+                    ),
+                )
+            except Exception as _dspark_gen_err:
+                logger.warning("DSV4.1 dSpark generator init failed (%s); falling back", _dspark_gen_err)
+
         try:
             from .native_mtp import model_has_native_mtp_runtime
 
@@ -4550,63 +4617,6 @@ class Scheduler:
                 return generator
         except Exception as _mtp_gen_err:
             logger.debug(f"Native MTP generator detection failed: {_mtp_gen_err}")
-
-        if (
-            getattr(self.model, "_vmlx_dspark_runtime", None) is not None
-            and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
-        ):
-            # A text-lane DSpark target (MiniMax-M3 / M3.1) whose bundle ships its drafter (dspark/runtime.py,
-            # attached at load; VMLX_DSPARK=0 keeps plain decoding): DSpark rounds on the engine cache for eligible
-            # requests, the inherited SingleBatchGenerator path for every other request.
-            try:
-                from .utils.dspark_text_generator import DSparkTextGenerator
-                logger.info("DSpark drafter attached — using DSparkTextGenerator (speculative decode, Adaptive width)")
-                return DSparkTextGenerator(
-                    model=self.model,
-                    max_tokens=sampling_params.max_tokens,
-                    stop_tokens=stop_tokens,
-                    sampler=sampler,
-                    logits_processors=None,
-                    prefill_batch_size=1,
-                    completion_batch_size=1,
-                    prefill_step_size=self.config.prefill_step_size,
-                    prompt_snapshot_max_bytes=_prompt_snapshot_max_bytes,
-                    mixed_swa_boundary_capture=self._mixed_swa_inline_capture_wanted(),
-                    mixed_swa_capture_block_size=int(
-                        getattr(self.block_aware_cache, "block_size", 64) or 64
-                    ),
-                )
-            except Exception as _dspark_text_err:
-                logger.warning("DSpark text generator init failed (%s); AR SingleBatchGenerator", _dspark_text_err)
-
-        if (
-            getattr(self.model, "_dspark", None) is not None
-            and int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
-        ):
-            # V4.1 DSpark draft attached at load (default-on; --dspark off leaves it unattached, so this lane is
-            # skipped and the plain SingleBatchGenerator below serves AR): speculative decode with
-            # DSparkRunner.prefill(session=<engine cache>) + decode_stream. Subclasses SingleBatchGenerator (same
-            # ctor), so it only engages when a draft is present; the default AR path is never affected.
-            try:
-                from .utils.dsv41_dspark_generator import DSV41DSparkGenerator
-                logger.info("DSV4.1 dSpark draft attached — using DSV41DSparkGenerator (speculative decode)")
-                return DSV41DSparkGenerator(
-                    model=self.model,
-                    max_tokens=sampling_params.max_tokens,
-                    stop_tokens=stop_tokens,
-                    sampler=sampler,
-                    logits_processors=None,
-                    prefill_batch_size=1,
-                    completion_batch_size=1,
-                    prefill_step_size=self.config.prefill_step_size,
-                    prompt_snapshot_max_bytes=_prompt_snapshot_max_bytes,
-                    mixed_swa_boundary_capture=self._mixed_swa_inline_capture_wanted(),
-                    mixed_swa_capture_block_size=int(
-                        getattr(self.block_aware_cache, "block_size", 64) or 64
-                    ),
-                )
-            except Exception as _dspark_gen_err:
-                logger.warning("DSV4.1 dSpark generator init failed (%s); AR SingleBatchGenerator", _dspark_gen_err)
 
         if int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1:
             logger.info(
@@ -4797,30 +4807,19 @@ class Scheduler:
                 )
                 return False
 
-            # Clear all prefix caches when BatchGenerator changes —
-            # BatchKVCache objects and block tables are tied to their generator instance
+            # Never wipe resident RAM prefix caches on sampler parameter changes!
+            # Stored per-layer KV/hybrid caches depend only on prompt tokens, never on
+            # temperature/top_p/top_k/min_p/repetition_penalty. Wiping here let background
+            # auxiliary / title-gen calls (with different temperature) destroy active
+            # interactive session RAM caches.
             if self.batch_generator is not None:
-                if self.block_aware_cache is not None:
-                    # Block-aware paged cache stores extracted per-layer state
-                    # and reconstructs fresh cache objects on the scheduler
-                    # worker. It is not sampler-bound, so preserve it across
-                    # BatchGenerator recreation; clearing here creates stale
-                    # hit bookkeeping and destroys legitimate prefix reuse.
-                    logger.debug(
-                        "Preserving paged cache across BatchGenerator recreation"
-                    )
-                elif self.memory_aware_cache is not None:
-                    logger.debug(
-                        "Clearing memory-aware cache: BatchGenerator being recreated"
-                    )
-                    self.memory_aware_cache.clear()
-                    cleared_cache = True
-                elif self.prefix_cache is not None:
-                    logger.debug(
-                        "Clearing prefix cache: BatchGenerator being recreated"
-                    )
-                    self.prefix_cache.clear()
-                    cleared_cache = True
+                if hasattr(self.batch_generator, "sampler") and not self._pld_spec_enabled:
+                    self.batch_generator.sampler = self._build_sampler(sampling_params)
+                    self._current_sampler_params = sampler_params
+                    return False
+                logger.debug(
+                    "Preserving prefix caches across BatchGenerator recreation (sampler change)"
+                )
 
             self.batch_generator = self._create_batch_generator(sampling_params)
             self._current_sampler_params = sampler_params
@@ -6753,11 +6752,11 @@ class Scheduler:
                             bits=layer_cache.bits,
                         )
                         new_cache.keys = tuple(
-                            _from_numpy(_to_numpy(t)[..., :safe_target, :], t.dtype)
+                            mx.contiguous(t[..., :safe_target, :])
                             for t in k
                         )
                         new_cache.values = tuple(
-                            _from_numpy(_to_numpy(t)[..., :safe_target, :], t.dtype)
+                            mx.contiguous(t[..., :safe_target, :])
                             for t in v
                         )
                         new_cache.offset = safe_target
@@ -6790,27 +6789,16 @@ class Scheduler:
                         else:
                             new_cache = KVCache()
                         ndim = k.ndim
-                        # Convert PARENT arrays to numpy BEFORE slicing.
-                        # Slicing in numpy avoids the Metal command buffer
-                        # bug entirely — no lazy MLX ops, no GPU involvement.
+                        # GPU-native contiguous slice avoids BF16->FP32->CPU->GPU round-trip
+                        # spikes on turn exit; batched mx.eval below materializes cleanly.
                         if ndim == 4:
                             safe_target = logical_truncate_target(layer_cache, target_len, k.shape[2])
-                            np_k, np_v = _to_numpy(k), _to_numpy(v)
-                            new_cache.keys = _from_numpy(
-                                np_k[:, :, :safe_target, :], k.dtype
-                            )
-                            new_cache.values = _from_numpy(
-                                np_v[:, :, :safe_target, :], v.dtype
-                            )
+                            new_cache.keys = mx.contiguous(k[:, :, :safe_target, :])
+                            new_cache.values = mx.contiguous(v[:, :, :safe_target, :])
                         elif ndim == 3:
                             safe_target = logical_truncate_target(layer_cache, target_len, k.shape[1])
-                            np_k, np_v = _to_numpy(k), _to_numpy(v)
-                            new_cache.keys = _from_numpy(
-                                np_k[:, :safe_target, :], k.dtype
-                            )
-                            new_cache.values = _from_numpy(
-                                np_v[:, :safe_target, :], v.dtype
-                            )
+                            new_cache.keys = mx.contiguous(k[:, :safe_target, :])
+                            new_cache.values = mx.contiguous(v[:, :safe_target, :])
                         else:
                             return None
                         new_cache.offset = min(target_len, safe_target)
@@ -6851,6 +6839,21 @@ class Scheduler:
                 # Unknown cache type
                 return None
 
+        # Batch-materialize all GPU-sliced KV/QuantizedKV buffers in a single submit
+        _to_eval = []
+        for _lyr in truncated:
+            _lk = getattr(_lyr, "keys", None)
+            _lv = getattr(_lyr, "values", None)
+            if isinstance(_lk, mx.array):
+                _to_eval.append(_lk)
+            elif isinstance(_lk, tuple):
+                _to_eval.extend(x for x in _lk if isinstance(x, mx.array))
+            if isinstance(_lv, mx.array):
+                _to_eval.append(_lv)
+            elif isinstance(_lv, tuple):
+                _to_eval.extend(x for x in _lv if isinstance(x, mx.array))
+        if _to_eval:
+            mx.eval(*_to_eval)
         return truncated
 
     def _extract_cache_states(self, raw_cache: List[Any]) -> List[Dict[str, Any]]:
@@ -9282,6 +9285,7 @@ class Scheduler:
             or self.block_aware_cache is None
             or block_table is None
             or fetch_num <= 0
+            or getattr(self.block_aware_cache, "last_reconstruct_has_native_cumulative", False)
         ):
             return reconstructed
 
@@ -13183,6 +13187,14 @@ class Scheduler:
                                 "whole-prompt",
                             ):
                                 cache_to_store = None
+                            elif (
+                                self._is_hybrid
+                                and getattr(self.memory_aware_cache, "__class__", None) is not None
+                                and type(self.memory_aware_cache).__name__ == "ExactBoundaryMemoryStore"
+                            ):
+                                # Never truncate a post-decode hybrid cache into ExactBoundaryMemoryStore:
+                                # KV would be truncated to N-1 while SSM/GDN layers still carry post-decode state!
+                                cache_to_store = None
                             else:
                                 cache_to_store = self._truncate_cache_to_prompt_length(
                                     request._extracted_cache, prompt_len
@@ -13417,6 +13429,14 @@ class Scheduler:
                                 max(prompt_len - 1, 0),
                                 "whole-prompt",
                             ):
+                                cache_to_store = None
+                            elif (
+                                self._is_hybrid
+                                and getattr(self.memory_aware_cache, "__class__", None) is not None
+                                and type(self.memory_aware_cache).__name__ == "ExactBoundaryMemoryStore"
+                            ):
+                                # Never truncate a post-decode hybrid cache into ExactBoundaryMemoryStore:
+                                # KV would be truncated to N-1 while SSM/GDN layers still carry post-decode state!
                                 cache_to_store = None
                             else:
                                 cache_to_store = self._truncate_cache_to_prompt_length(

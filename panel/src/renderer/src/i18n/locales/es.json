@@ -1061,7 +1061,7 @@
       "useBundledDfly2TextLaneTooltip": "Activado por defecto cuando el paquete incluye capas DFly2 integradas. Reutiliza la caché KV del modelo sin memoria KV adicional y adapta el ancho de borrador para texto y visión. Desactivado = decodificación normal.",
       "useBundledDflash2": "Usar el drafter DFlash2 incluido ({{name}})",
       "useBundledDflash2Tooltip": "Activado por defecto cuando el paquete del modelo incluye un drafter DFlash2. Un modelo borrador indicado abajo tiene prioridad. Desactivado = se usa el MTP nativo del paquete (Adaptativo/AR).",
-      "nativeMtpOffForDrafter": "El MTP nativo está desactivado mientras haya un drafter DFlash2 seleccionado (no pueden compartir el paso de decodificación). Borra el modelo borrador o desactiva el drafter incluido para volver a usar MTP adaptativo.",
+      "nativeMtpOffForDrafter": "El MTP nativo está desactivado mientras {{drafter}} está activo (prioridad: DFlash2 > DFly2 / DSpark / LiLiCorr > MTP nativo). Desactiva {{drafter}} para usar MTP adaptativo.",
       "dflash2AdaptiveBlockNote": "DFlash2 selecciona el ancho de verificación de forma adaptativa. El ajuste de ancho inicial no se aplica.",
       "dfly2FastVerify": "Verificación rápida DFly2",
       "dfly2FastVerifyTooltip": "Verifica varios tokens de borrador juntos. Puede aumentar el rendimiento y cambiar ligeramente la salida greedy. Déjalo desactivado para verificación exacta por fila.",
@@ -1081,7 +1081,13 @@
       "fp8KvCompatComposite": "Nota: Las arquitecturas de atención comprimida/dispersa personalizadas (DeepSeek-V4, MiniMax-M3, Lyber-HY4 / Hy4-flash, GLM-5.3, ERNIE-5.5, openPangu, ZAYA y TurboQuant) conservan automáticamente sus cachés nativas.",
       "fp8KvDisabledTurboQuant": "Este paquete utiliza compresión KV TurboQuant calibrada; la caché KV nativa FP8 se omite automáticamente.",
       "fp8KvDisabledComposite": "Esta arquitectura utiliza una caché de atención comprimida/dispersa personalizada (MLA/MSA/CSA/CCA) y conserva su formato nativo automáticamente.",
-      "fp8WeightsDetectedNote": "Metadatos de pesos nativos {{scheme}} detectados en config.json / cabeceras safetensors (cargados directamente sin expansión BF16)."
+      "fp8WeightsDetectedNote": "Metadatos de pesos nativos {{scheme}} detectados en config.json / cabeceras safetensors (cargados directamente sin expansión BF16).",
+      "bundledDsparkActive": "Este paquete incluye un borrador DSpark ({{name}}), activo por defecto con ancho de verificación adaptativo. Desactívalo en Decodificación Especulativa.",
+      "bundledDsparkAvailable": "Este paquete incluye un borrador DSpark ({{name}}), actualmente desactivado. Actívalo en Decodificación Especulativa.",
+      "lilicorrTopActive": "Este paquete incluye un borrador LiLiCorr, activo por defecto con profundidad de verificación adaptativa. Ajústalo en Decodificación Especulativa.",
+      "lilicorrTopAvailable": "Este paquete incluye un borrador LiLiCorr, actualmente desactivado. Actívalo en Decodificación Especulativa.",
+      "nativeMtpTopActive": "MTP nativo integrado detectado y activo por defecto (profundidad adaptativa). Ajústalo en Decodificación Especulativa.",
+      "nativeMtpTopAvailable": "MTP nativo integrado detectado (actualmente desactivado). Activa MTP adaptativo en Decodificación Especulativa."
     },
     "create": {
       "title": "Crear sesión",

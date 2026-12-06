@@ -24,11 +24,14 @@ def _kernel(channels: int, kernel_size: int, dilation: int):
     source = f"""
         uint channel = thread_position_in_grid.x;
         if (channel >= {channels}u) return;
+        uint b = threadgroup_position_in_grid.z;
 
         const uint S = (uint)STEPS;
         constexpr uint K = {kernel_size}u;
         constexpr uint DIL = {dilation}u;
         constexpr uint SLEN = {state_length}u;
+        const size_t st_base = (size_t)b * SLEN * {channels}u + channel;
+        const size_t tok_base = (size_t)b * S * {channels}u + channel;
         float w[K];
         for (uint tap = 0u; tap < K; ++tap) {{
             w[tap] = float(weight[(size_t)channel * K + tap]);
@@ -39,22 +42,22 @@ def _kernel(channels: int, kernel_size: int, dilation: int):
             for (uint tap = 0u; tap < K; ++tap) {{
                 uint pos = s + tap * DIL;
                 float v = (pos < SLEN)
-                    ? float(state[(size_t)pos * {channels}u + channel])
-                    : float(token[(size_t)(pos - SLEN) * {channels}u + channel]);
+                    ? float(state[st_base + (size_t)pos * {channels}u])
+                    : float(token[tok_base + (size_t)(pos - SLEN) * {channels}u]);
                 acc += v * w[tap];
             }}
-            convolved[(size_t)s * {channels}u + channel] = T(acc / (1.0f + metal::exp(-acc)));
+            convolved[tok_base + (size_t)s * {channels}u] = T(acc / (1.0f + metal::exp(-acc)));
         }}
         for (uint p = 0u; p < SLEN; ++p) {{
             uint src = S + p;
-            next_state[(size_t)p * {channels}u + channel] = (src < SLEN)
-                ? state[(size_t)src * {channels}u + channel]
-                : token[(size_t)(src - SLEN) * {channels}u + channel];
+            next_state[st_base + (size_t)p * {channels}u] = (src < SLEN)
+                ? state[st_base + (size_t)src * {channels}u]
+                : token[tok_base + (size_t)(src - SLEN) * {channels}u];
         }}
 """
     return mx.fast.metal_kernel(
         name=(
-            f"vmlx_qwen4_ple_conv_v2_k{kernel_size}_d{dilation}_c{channels}"
+            f"vmlx_qwen4_ple_conv_v3_k{kernel_size}_d{dilation}_c{channels}"
         ),
         input_names=["state", "token", "weight"],
         output_names=["next_state", "convolved"],
@@ -72,15 +75,16 @@ def qwen4_ple_conv_decode(
     dilation: int,
     enabled: bool | None = None,
 ) -> tuple[mx.array, mx.array] | None:
-    """Return ``(silu(conv), next_state)`` for B=1, S=1..16 PLE decode/verify."""
+    """Return ``(silu(conv), next_state)`` for B >= 1, S=1..16 PLE decode/verify."""
 
     if enabled is None:
         enabled = fused_ple_conv_requested()
-    if not enabled or x.ndim != 3 or int(x.shape[0]) != 1 or not (1 <= int(x.shape[1]) <= _MAX_ROWS):
+    if not enabled or x.ndim != 3 or int(x.shape[0]) < 1 or not (1 <= int(x.shape[1]) <= _MAX_ROWS):
         return None
+    batch = int(x.shape[0])
     steps = int(x.shape[1])
     channels = int(x.shape[-1])
-    if state.ndim != 3 or tuple(state.shape[:1]) != (1,):
+    if state.ndim != 3 or int(state.shape[0]) != batch:
         return None
     if weight.ndim != 2 or int(weight.shape[0]) != channels:
         return None
@@ -98,7 +102,7 @@ def qwen4_ple_conv_decode(
     next_state, convolved = _kernel(channels, kernel_size, dilation)(
         inputs=[state, x, weight],
         template=[("T", x.dtype), ("STEPS", steps)],
-        grid=(channels, 1, 1),
+        grid=(channels, 1, batch),
         threadgroup=(min(256, channels), 1, 1),
         output_shapes=[tuple(state.shape), tuple(x.shape)],
         output_dtypes=[x.dtype, x.dtype],

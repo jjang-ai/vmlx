@@ -69,6 +69,13 @@ class LaneStats:
     draft_tokens_accepted: int = 0
     accepted_by_depth: List[int] = field(default_factory=lambda: [0, 0, 0])
     drafted_by_depth: List[int] = field(default_factory=lambda: [0, 0, 0])
+
+    def ensure_depth_slots(self, depth: int) -> None:
+        need = max(3, int(depth or 1))
+        if len(self.accepted_by_depth) < need:
+            self.accepted_by_depth.extend([0] * (need - len(self.accepted_by_depth)))
+        if len(self.drafted_by_depth) < need:
+            self.drafted_by_depth.extend([0] * (need - len(self.drafted_by_depth)))
     seed_main_forwards: int = 0
     verify_main_forwards: int = 0
     mtp_forwards: int = 0
@@ -150,7 +157,7 @@ def build_record(uid: Any, stats: LaneStats, finish_reason: str) -> dict:
         "drafted_by_depth": list(stats.drafted_by_depth),
         "depth_acceptance_rates": {
             f"d{i + 1}": rate(int(stats.accepted_by_depth[i]), int(stats.drafted_by_depth[i]))
-            for i in range(3)
+            for i in range(max(3, min(len(stats.accepted_by_depth), len(stats.drafted_by_depth))))
         },
         "adaptive_depth_value": dict(stats.adaptive_depth_value),
         "recovery": dict(stats.recovery),

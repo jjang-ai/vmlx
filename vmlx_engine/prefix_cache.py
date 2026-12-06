@@ -7202,6 +7202,11 @@ class BlockAwarePrefixCache:
         # with distinct prefixes. No-op when the ceiling is disabled. The blocks
         # just stored for this request are ref_count>=1, so they are never the
         # ones evicted here.
+        # Protect the brand-new tip block and its ancestry chain before budget trim!
+        if block_table.block_ids:
+            _tip_blk = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
+            if _tip_blk is not None and _tip_blk.block_hash is not None:
+                self.paged_cache.mark_protected_tip(_tip_blk.block_hash)
         if self.paged_cache.enforces_byte_budget:
             self.paged_cache.enforce_byte_budget()
         self._store_phase_mark("bookkeeping")
@@ -10017,6 +10022,9 @@ class BlockAwarePrefixCache:
 
             self._last_reconstruct_disk_blocks = len(disk_backed_block_ids)
             self._last_reconstruct_tq_blocks = tq_native_entry_count
+            self.last_reconstruct_has_native_cumulative = bool(
+                cumulative_count > 0 and len(reconstructed_caches) == num_layers
+            )
             reconstruction_succeeded = True
             if block_table.block_ids:
                 _tip_block = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])

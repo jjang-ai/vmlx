@@ -130,10 +130,14 @@ class ARFallback:
             self.probe_burst = max(1, int(probe_burst))
         if ar_switch_streak is not None:
             self.ar_switch_streak = max(1, int(ar_switch_streak))
-        self.draft_rate: Optional[float] = None     # committed tokens per second of draft rounds (EMA)
+        self.draft_rate: Optional[float] = None     # committed tokens per second of draft rounds (ratio-of-EMAs)
+        self._ema_tokens: Optional[float] = None
+        self._ema_seconds: Optional[float] = None
         self.width_seconds: dict = {}                # verify rows T -> round seconds (EMA)
+        self._width_outlier_streak: dict = {}        # consecutive high samples per verify row count
         self.position_accept: list = []              # P(draft j accepted | drafts < j accepted), EMA per position
         self.ar_seconds: Optional[float] = None     # seconds per AR step (EMA)
+        self._ar_cold_retried: bool = False
         self.ar_left = 0
         self.since_probe = 0
         self.rounds = 0
@@ -272,22 +276,35 @@ class ARFallback:
         expected = self.round_seconds(rows) if rows is not None else (
             self.ar_seconds * (1.0 + self.prior_fixed) if self.ar_seconds is not None else None
         )
-        # Skip one-off Metal PSO compile spikes (e.g. 109ms on first width=9 probe when
-        # steady-state neighbors are ~35-41ms) so they never permanently poison width_seconds.
-        if expected is not None and seconds > max(0.08, self.ar_outlier_ratio * expected):
-            return
-        if (
+        # Skip one-off Metal PSO compile spikes on first sight of a verify width so they
+        # never permanently poison width_seconds, but confirm genuinely slow widths on the
+        # second consecutive high reading so width selection and AR fallback see true cost.
+        is_first_spike = (
             rows is not None
             and rows not in self.width_seconds
             and expected is not None
             and seconds > max(0.06, 1.8 * expected)
-        ):
-            return
+        )
+        is_gross_outlier = expected is not None and seconds > max(0.08, self.ar_outlier_ratio * expected)
+        if is_first_spike or is_gross_outlier:
+            key = int(rows) if rows is not None else -1
+            streak = self._width_outlier_streak.get(key, 0) + 1
+            self._width_outlier_streak[key] = streak
+            if streak < 2:
+                return
+        elif rows is not None:
+            self._width_outlier_streak[int(rows)] = 0
         if rows is not None:
             prev = self.width_seconds.get(rows)
             self.width_seconds[rows] = seconds if prev is None else prev + self.alpha * (seconds - prev)
         rate = tokens / max(seconds, 1e-9)
-        self.draft_rate = rate if self.draft_rate is None else self.draft_rate + self.alpha * (rate - self.draft_rate)
+        if self._ema_tokens is None or self._ema_seconds is None:
+            self._ema_tokens = float(tokens)
+            self._ema_seconds = max(float(seconds), 1e-9)
+        else:
+            self._ema_tokens += self.alpha * (float(tokens) - self._ema_tokens)
+            self._ema_seconds += self.alpha * (max(float(seconds), 1e-9) - self._ema_seconds)
+        self.draft_rate = self._ema_tokens / max(self._ema_seconds, 1e-9)
         if self.ar_seconds is not None:
             ar_rate = 1.0 / self.ar_seconds
             if ar_rate > self.draft_rate * (1.0 + self.margin) and ar_rate > rate * (1.0 + self.margin):
@@ -330,6 +347,19 @@ class ARFallback:
         self.rounds_since_ar = 0
         reprobe, self._reprobe = self._reprobe, False
         if self.ar_seconds is None:
+            # If the single-step AR seed hit a cold 1-row Metal PSO compile (slower than
+            # 1.5x the already-measured multi-row draft round), discard that cold spike once
+            # and measure one warm AR step so the AR baseline is not poisoned for 256 rounds.
+            min_draft_s = min(self.width_seconds.values()) if self.width_seconds else None
+            if (
+                steps == 1
+                and not self._ar_cold_retried
+                and min_draft_s is not None
+                and per_step > max(0.06, 1.5 * min_draft_s)
+            ):
+                self._ar_cold_retried = True
+                self.ar_left = 1
+                return
             self.ar_seconds = per_step
             # If Round 1 paid cold Metal shader JIT compilation before AR was seeded,
             # discard that poisoned cold sample so the next round measures warm drafting.
@@ -339,6 +369,8 @@ class ARFallback:
                 if s0 > max(0.25, self.ar_outlier_ratio * est0):
                     self.width_seconds.clear()
                     self.draft_rate = None
+                    self._ema_tokens = None
+                    self._ema_seconds = None
         elif reprobe:
             self.ar_seconds = 0.3 * self.ar_seconds + 0.7 * per_step
         elif self.ar_outlier_ratio > 0 and per_step > self.ar_outlier_ratio * self.ar_seconds:
@@ -661,16 +693,22 @@ def iter_dspark(
             ar_seconds = getattr(ar_fallback, "ar_seconds", None)
             round_rate = len(new) / max(round_seconds, 1e-9)
             if width_probe is not None:
-                stats.horizon_probes += 1
-                if round_rate > width_probe[2]:
-                    stats.horizon_promotions += 1
+                # If this is the very first verify at the newly widened row count (k + 1),
+                # Metal PSO compilation can add a one-time spike; warm it once and judge the
+                # promotion on the following warm round at that width.
+                if stats.widths.get(k + 1, 0) == 0 and max_new - produced - len(new) > k + 1:
+                    pending_width_probe = width_probe
                 else:
-                    # A wider round must beat the preceding winning rung, not
-                    # merely AR. Retreat after a loss, but leave it eligible for
-                    # a later measured probe when the workload changes.
-                    max_draft = width_probe[1]
-                    next_horizon_probe = stats.rounds + ARFallback.explore_every
-                stats.draft_horizon = max_draft
+                    stats.horizon_probes += 1
+                    if round_rate > width_probe[2]:
+                        stats.horizon_promotions += 1
+                    else:
+                        # A wider round must beat the preceding winning rung, not
+                        # merely AR. Retreat after a loss, but leave it eligible for
+                        # a later measured probe when the workload changes.
+                        max_draft = width_probe[1]
+                        next_horizon_probe = stats.rounds + ARFallback.explore_every
+                    stats.draft_horizon = max_draft
             if (grow_draft_ladder and k == max_draft and accepted == k
                     and ar_seconds is not None and round_seconds < len(new) * ar_seconds
                     and stats.rounds >= next_horizon_probe

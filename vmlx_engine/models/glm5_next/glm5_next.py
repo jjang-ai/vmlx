@@ -86,7 +86,7 @@ from vmlx_engine.metal.glm5_mhc_decode import (
     fused_glm5_mhc_requested,
     glm5_mhc_decode,
 )
-from vmlx_engine.metal.glm5_mhc_norm import try_glm5_hc_norm
+from vmlx_engine.metal.glm5_mhc_norm import try_glm5_hc_norm, try_glm5_hc_norm_verify
 from vmlx_engine.metal.glm5_hc_place_decode import (
     fused_glm5_hc_place_requested,
     glm5_hc_place_decode,
@@ -1574,6 +1574,12 @@ class Glm5NextIndexer(nn.Module):
                 pool_scores = dsa_pool_index_scores(
                     q, pool_keys, head_w, self.scale, enabled=dsa_index_scores_requested(),
                 )
+            if pool_scores is None and 1 <= S <= 16 and B == 1 and n_pools >= 64:
+                from vmlx_engine.metal.dsa_index_scores import dsa_decode_index_scores
+                pool_scores = dsa_decode_index_scores(
+                    q.astype(mx.bfloat16), pool_keys.astype(mx.bfloat16), head_w, self.scale,
+                    enabled=dsa_index_scores_requested(),
+                )
             if pool_scores is None:
                 pool_scores = sparse_index_scores_decode(
                     q,
@@ -1670,9 +1676,10 @@ class MLAAttention(nn.Module):
         # They are derived runtime state rather than checkpoint parameters.
         self._w_kb_nope: mx.array | None = None
         self._w_kb_v: mx.array | None = None
+        self._w_kb_by_dtype: dict[Any, tuple[mx.array, mx.array, mx.array]] = {}
 
-    def _kb_factors(self) -> tuple[mx.array, mx.array]:
-        """Return dequantized per-head K/V factors for absorbed MLA."""
+    def _kb_factors(self, target_dtype: Any = None) -> tuple[mx.array, mx.array]:
+        """Return dequantized per-head K/V factors for absorbed MLA (cached per dtype)."""
 
         if self._w_kb_nope is None:
             w = self.kv_b_proj.weight
@@ -1694,7 +1701,28 @@ class MLAAttention(nn.Module):
             self._w_kb_nope = w[:, : self.qk, :]
             self._w_kb_v = w[:, self.qk :, :]
             mx.eval(self._w_kb_nope, self._w_kb_v)
-        return self._w_kb_nope, self._w_kb_v
+        if target_dtype is None or self._w_kb_nope.dtype == target_dtype:
+            return self._w_kb_nope, self._w_kb_v
+        cached = self._w_kb_by_dtype.get(target_dtype)
+        if cached is None:
+            wk = self._w_kb_nope.astype(target_dtype)
+            wv = self._w_kb_v.astype(target_dtype)
+            wv_t = mx.contiguous(wv.swapaxes(-1, -2))
+            mx.eval(wk, wv, wv_t)
+            cached = (wk, wv, wv_t)
+            self._w_kb_by_dtype[target_dtype] = cached
+        return cached[0], cached[1]
+
+    def _kb_v_t(self, target_dtype: Any) -> mx.array:
+        """Return cached transposed per-head V factor ``w_v^T`` in ``target_dtype``."""
+        cached = self._w_kb_by_dtype.get(target_dtype)
+        if cached is not None:
+            return cached[2]
+        wk, wv = self._kb_factors(target_dtype)
+        wv_t = mx.contiguous(wv.swapaxes(-1, -2))
+        mx.eval(wv_t)
+        self._w_kb_by_dtype[target_dtype] = (wk, wv, wv_t)
+        return wv_t
 
     def _kb_quant(self):
         """Per-head kv_b factors as the STORED affine codes (2026-10-10, VMLX_GLM5_MLA_QMM): ((wk, sk, bk), (wv, sv, bv),
@@ -1912,8 +1940,8 @@ class MLAAttention(nn.Module):
             q_eff = self._qmm_q_eff(q, kbq).astype(q.dtype)
             w_v = None
         else:
-            w_k, w_v = self._kb_factors()
-            q_eff = mx.matmul(q, w_k[None].astype(q.dtype))
+            w_k, w_v = self._kb_factors(q.dtype)
+            q_eff = mx.matmul(q, w_k[None])
         if small_slab and total <= self.index_topk:
             # Speculative-verify slab (2..16 rows): single batched absorbed-MLA Metal launch
             # covering all T rows with causal r <= past + t (zero per-row Python dispatch loop).
@@ -1921,7 +1949,7 @@ class MLAAttention(nn.Module):
             if attended is not None:
                 self._log_mla_path_once("absorbed-dense-verify-slab", query_tokens=T, total=total)
                 values = (self._qmm_values(attended, kbq).astype(attended.dtype) if kbq is not None else
-                          mx.matmul(attended, w_v[None].swapaxes(-1, -2).astype(attended.dtype)))
+                          mx.matmul(attended, self._kb_v_t(attended.dtype)[None]))
                 values = values.transpose(0, 2, 1, 3).reshape(B, T, self.n_heads * self.vd)
                 return self.o_proj(values)
         if total <= self.index_topk:
@@ -1972,10 +2000,13 @@ class MLAAttention(nn.Module):
             if T == 1 and mla_decode_attn_requested():
                 # selected rows read by index (no gathered copy, no mask tensor), fp32 accumulation
                 attended = glm5_mla_decode_attn(q_eff, latent, self.scale, indices, valid, past)
-            elif small_slab:
-                rows = [glm5_mla_decode_attn(q_eff[:, :, t:t + 1], latent, self.scale, indices[:, t:t + 1],
-                                             valid[:, t:t + 1], past + t) for t in range(T)]
-                attended = mx.concatenate(rows, axis=2) if all(r_ is not None for r_ in rows) else None
+            elif small_slab and mla_decode_attn_requested():
+                # Batched multi-query indexed MLA (1 launch instead of T serial dispatches per layer!)
+                attended = glm5_mla_decode_attn(q_eff, latent, self.scale, indices, valid, past_len=past)
+                if attended is None:
+                    rows = [glm5_mla_decode_attn(q_eff[:, :, t:t + 1], latent, self.scale, indices[:, t:t + 1],
+                                                 valid[:, t:t + 1], past + t) for t in range(T)]
+                    attended = mx.concatenate(rows, axis=2) if all(r_ is not None for r_ in rows) else None
             if attended is None:
                 attended = self._gather_absorbed_attention(
                     q_eff,
@@ -2248,6 +2279,8 @@ class DecoderLayer(nn.Module):
     def __call__(self, streams: mx.array, cache=None, n_confirmed: int = 0):
         residual = streams
         fused_hc_norm = try_glm5_hc_norm(streams, self.attn_hc, self.input_layernorm)
+        if fused_hc_norm is None and streams.shape[1] <= 16:
+            fused_hc_norm = try_glm5_hc_norm_verify(streams, self.attn_hc, self.input_layernorm)
         if fused_hc_norm is None and streams.shape[1] > 4 and mhc_prefill_fused_requested():
             fused_hc_norm = glm5_mhc_mix_norm_prefill(streams, self.attn_hc, self.input_layernorm)
         if fused_hc_norm is None:
@@ -2267,6 +2300,8 @@ class DecoderLayer(nn.Module):
 
         residual = streams
         fused_hc_norm = try_glm5_hc_norm(streams, self.ffn_hc, self.post_attention_layernorm)
+        if fused_hc_norm is None and streams.shape[1] <= 16:
+            fused_hc_norm = try_glm5_hc_norm_verify(streams, self.ffn_hc, self.post_attention_layernorm)
         if fused_hc_norm is None and streams.shape[1] > 4 and mhc_prefill_fused_requested():
             fused_hc_norm = glm5_mhc_mix_norm_prefill(streams, self.ffn_hc, self.post_attention_layernorm)
         if fused_hc_norm is None:
@@ -2403,9 +2438,8 @@ class Glm5NextModel(nn.Module):
                     "active_bytes=%d peak_bytes=%d",
                     i, x.shape[1], mx.get_active_memory(), mx.get_peak_memory(),
                 )
-            elif x.shape[1] <= 16:
-                # Pipeline decode/verify layers asynchronously so GPU stays saturated
-                # across consecutive layer dispatches without draining.
+            elif x.shape[1] <= 16 and (((i + 1) % 8 == 0) or i == len(self.layers) - 1):
+                # Pipeline decode/verify in 8-layer waves instead of 45 per-layer command-buffer splits.
                 mx.async_eval(streams)
         hidden = mx.mean(streams, axis=2)
         return hidden if return_pre_norm else self.norm(hidden)

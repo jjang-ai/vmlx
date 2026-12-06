@@ -1061,7 +1061,7 @@
       "useBundledDfly2TextLaneTooltip": "インライン DFly2 レイヤーを含むモデルで既定オンです。ターゲットモデルの KV キャッシュを追加メモリなしで再利用し、テキスト・視覚プロンプトのドラフト幅を適応調整します。オフ = 通常のデコード。",
       "useBundledDflash2": "同梱の DFlash2 ドラフター（{{name}}）を使用",
       "useBundledDflash2Tooltip": "モデルバンドルに DFlash2 ドラフターが含まれる場合は既定でオン。下で指定したドラフトモデルが優先されます。オフにするとバンドルのネイティブ MTP（Adaptive/AR）が使われます。",
-      "nativeMtpOffForDrafter": "DFlash2 ドラフター選択中はネイティブ MTP がオフです（同じデコードステップを共有できません）。Adaptive MTP に戻すには、ドラフトモデルを空にするか同梱ドラフターをオフにしてください。",
+      "nativeMtpOffForDrafter": "{{drafter}} が有効な間はネイティブ MTP はオフになります（優先順位: DFlash2 > DFly2 / DSpark / LiLiCorr > ネイティブ MTP）。適応 MTP を使うには {{drafter}} を無効にしてください。",
       "dflash2AdaptiveBlockNote": "DFlash2は検証幅を適応的に選択します。初期ドラフト幅の設定は適用されません。",
       "dfly2FastVerify": "高速 DFly2 検証",
       "dfly2FastVerifyTooltip": "複数のドラフトトークンをまとめて検証します。スループットが向上しますが greedy 出力が変わる場合があります。行単位の厳密な検証にはオフのままにしてください。",
@@ -1081,7 +1081,13 @@
       "fp8KvCompatComposite": "注：カスタム圧縮/スパース Attention アーキテクチャ（DeepSeek-V4, MiniMax-M3, Lyber-HY4 / Hy4-flash, GLM-5.3, ERNIE-5.5, openPangu, ZAYA, TurboQuant）は独自のネイティブキャッシュを自動維持します。",
       "fp8KvDisabledTurboQuant": "このバンドルは調整済み TurboQuant KV 圧縮を使用しているため、ネイティブ FP8 KV キャッシュは自動的にバイパスされます。",
       "fp8KvDisabledComposite": "このアーキテクチャはカスタム圧縮/スパース Attention キャッシュ（MLA/MSA/CSA/CCA）を使用しており、ネイティブ形式を自動維持します。",
-      "fp8WeightsDetectedNote": "config.json / safetensors ヘッダーからネイティブ {{scheme}} 重みメタデータを検出しました（BF16 展開なしで直接ロードされます）。"
+      "fp8WeightsDetectedNote": "config.json / safetensors ヘッダーからネイティブ {{scheme}} 重みメタデータを検出しました（BF16 展開なしで直接ロードされます）。",
+      "bundledDsparkActive": "このバンドルには DSpark ドラフター（{{name}}）が含まれており、適応検証幅でデフォルト有効です。投機的デコードで無効化できます。",
+      "bundledDsparkAvailable": "このバンドルには DSpark ドラフター（{{name}}）が含まれています（現在無効）。投機的デコードで有効化できます。",
+      "lilicorrTopActive": "このバンドルには LiLiCorr ドラフターが含まれており、適応検証深度でデフォルト有効です。投機的デコードで調整できます。",
+      "lilicorrTopAvailable": "このバンドルには LiLiCorr ドラフターが含まれています（現在オフ）。投機的デコードで有効化できます。",
+      "nativeMtpTopActive": "内蔵ネイティブ MTP を検出しました（適応深度でデフォルト有効）。投機的デコードで調整できます。",
+      "nativeMtpTopAvailable": "内蔵ネイティブ MTP を検出しました（現在オフ）。投機的デコードで適応 MTP を有効化できます。"
     },
     "create": {
       "title": "セッションを作成",

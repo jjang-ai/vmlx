@@ -113,7 +113,11 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
           !defaultsOnly && nativeMtpModeEditedRef.current ? prev.nativeMtpMode : undefined,
           detected?.nativeMtp?.defaultMode,
         ),
-        lilicorrMode: !defaultsOnly && lilicorrModeEditedRef.current ? prev.lilicorrMode : undefined,
+        lilicorrMode: !defaultsOnly && lilicorrModeEditedRef.current
+          ? prev.lilicorrMode
+          : (detected?.nativeMtp?.adapter === 'nemotron_lilicorr'
+              ? resolveNativeMtpStartupMode(detected?.family, undefined, detected?.nativeMtp?.defaultMode)
+              : undefined),
         // Auto remains undefined; detection is displayed separately and launch
         // resolves the effective value. Materializing detection here made a
         // model-derived default indistinguishable from an explicit user choice.

@@ -261,45 +261,55 @@ _DECODE_SCORE_TGQ_SRC = r"""
 """
 
 _DECODE_SCORE_DIRECT_SRC = r"""
-    // General L >= 1 vectorized path reading Q from L2 cache and K once per key.
+    // General L = 1..16 vectorized path: reads K[s] ONCE per key into registers
+    // and scores ALL L verify queries against it (cuts M1-M4 verify K DRAM reads by Lx!).
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid >> 5;
     const uint lane = tid & 31u;
     const uint tg = threadgroup_position_in_grid.x;
-    const uint l = threadgroup_position_in_grid.y;
     const uint S = uint(k_shape[1]);
     const float sc = scale[0];
 
     const uint s = tg * 8u + sg;
     if (s >= S) return;
 
-    const device T* q_l = q + size_t(l) * uint(H * D);
-    const device float* w_l = w + size_t(l) * uint(H);
     const device T* k_ptr = k + size_t(s) * uint(D);
 
-    float total = 0.0f;
     if (D == 128) {
-        float4 kv = float4(*(const device vec<T, 4>*)(k_ptr + lane * 4u));
-        for (uint h = 0u; h < uint(H); ++h) {
-            float4 qv = float4(*(const device vec<T, 4>*)(q_l + h * 128u + lane * 4u));
-            float d = simd_sum(dot(qv, kv));
-            if (HAS_SCALE) d *= sc;
-            total += metal::max(d, 0.0f) * w_l[h];
+        const float4 kv = float4(*(const device vec<T, 4>*)(k_ptr + lane * 4u));
+        for (uint l = 0u; l < uint(LQ); ++l) {
+            const device T* q_l = q + size_t(l) * uint(H * 128);
+            const device float* w_l = w + size_t(l) * uint(H);
+            float total = 0.0f;
+            for (uint h = 0u; h < uint(H); ++h) {
+                float4 qv = float4(*(const device vec<T, 4>*)(q_l + h * 128u + lane * 4u));
+                float d = simd_sum(dot(qv, kv));
+                if (HAS_SCALE) d *= sc;
+                total += metal::max(d, 0.0f) * w_l[h];
+            }
+            if (lane == 0u) {
+                out[size_t(l) * size_t(S) + s] = total;
+            }
         }
     } else {
-        for (uint h = 0u; h < uint(H); ++h) {
-            float d = 0.0f;
-            const device T* qp = q_l + h * uint(D);
-            for (uint i = lane; i < uint(D); i += 32u) {
-                d += float(qp[i]) * float(k_ptr[i]);
+        for (uint l = 0u; l < uint(LQ); ++l) {
+            const device T* q_l = q + size_t(l) * uint(H * D);
+            const device float* w_l = w + size_t(l) * uint(H);
+            float total = 0.0f;
+            for (uint h = 0u; h < uint(H); ++h) {
+                float d = 0.0f;
+                const device T* qp = q_l + h * uint(D);
+                for (uint i = lane; i < uint(D); i += 32u) {
+                    d += float(qp[i]) * float(k_ptr[i]);
+                }
+                d = simd_sum(d);
+                if (HAS_SCALE) d *= sc;
+                total += metal::max(d, 0.0f) * w_l[h];
             }
-            d = simd_sum(d);
-            if (HAS_SCALE) d *= sc;
-            total += metal::max(d, 0.0f) * w_l[h];
+            if (lane == 0u) {
+                out[size_t(l) * size_t(S) + s] = total;
+            }
         }
-    }
-    if (lane == 0u) {
-        out[size_t(l) * size_t(S) + s] = total;
     }
 """
 
@@ -316,10 +326,10 @@ def _decode_score_tgq_kernel(dtype_name: str, H: int, D: int, has_scale: bool):
     )
 
 
-@lru_cache(maxsize=16)
-def _decode_score_direct_kernel(dtype_name: str, H: int, D: int, has_scale: bool):
+@lru_cache(maxsize=32)
+def _decode_score_direct_kernel(dtype_name: str, L: int, H: int, D: int, has_scale: bool):
     return mx.fast.metal_kernel(
-        name=f"vmlx_dsa_decode_dir_{dtype_name}_h{H}_d{D}_s{int(has_scale)}",
+        name=f"vmlx_dsa_decode_dir_{dtype_name}_l{L}_h{H}_d{D}_s{int(has_scale)}",
         input_names=["q", "k", "w", "scale"],
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -336,9 +346,10 @@ def dsa_decode_index_scores(
     *,
     enabled: bool = True,
 ) -> mx.array | None:
-    """Fused decode DSA indexer scores: q (1, L, H, D), k (1, S, D), w (1, L, H) -> (1, L, S) fp32.
+    """Fused decode/verify DSA indexer scores: q (1, L, H, D), k (1, S, D), w (1, L, H) -> (1, L, S) fp32.
 
     Supports bfloat16, float16, and float32 operands without materializing (1, H, L, S).
+    Uses M5 MPP multi-row matrix-unit kernel for L=1..16 (zero K re-read) and register-reused K for M1-M4.
     Returns None when not admitted.
     """
     if not enabled or not dsa_index_scores_requested():
@@ -356,8 +367,8 @@ def dsa_decode_index_scores(
     if D % 32 != 0 or D > 256 or H < 1 or H > 256:
         return None
 
-    # M5 MPP zero-padding decode path (tiles H x 128 on hardware matrix units!)
-    if L == 1 and q.dtype in (mx.bfloat16, mx.float16) and S >= 128 and H % 16 == 0:
+    # M5 MPP zero-padding decode/verify path (tiles (L, H) x 128 on hardware matrix units!)
+    if 1 <= L <= 16 and q.dtype in (mx.bfloat16, mx.float16) and S >= 64 and H % 16 == 0 and L * H <= 2048:
         from .dsa_index_scores_mpp import dsa_decode_index_scores_mpp
         out = dsa_decode_index_scores_mpp(q, k, w, float(scale))
         if out is not None:
@@ -382,10 +393,10 @@ def dsa_decode_index_scores(
         )[0]
 
     n_tg = (S + 7) // 8
-    return _decode_score_direct_kernel(dname, H, D, has_scale)(
+    return _decode_score_direct_kernel(dname, L, H, D, has_scale)(
         inputs=[q, k, wf, sc],
-        template=[("T", q.dtype), ("H", H), ("D", D), ("HAS_SCALE", int(has_scale))],
-        grid=(n_tg * 256, L, 1),
+        template=[("T", q.dtype), ("LQ", L), ("H", H), ("D", D), ("HAS_SCALE", int(has_scale))],
+        grid=(n_tg * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, L, S)],
         output_dtypes=[mx.float32],

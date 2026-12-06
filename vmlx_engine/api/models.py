@@ -11,7 +11,7 @@ These models define the request and response schemas for:
 
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter, computed_field, field_validator, model_validator
 
@@ -424,6 +424,7 @@ class ChatCompletionRequest(BaseModel):
     # within the run; pass a new salt on every turn for strict isolation.
     cache_salt: str | None = None
     skip_prefix_cache: bool | None = None
+    cache_intent: Literal["interactive", "auxiliary", "bypass"] | None = None
     # mlxstudio#100 — Continue (VS Code) and other Anthropic-style clients
     # send the reasoning toggle as a nested object: `reasoning: {"effort": "..."}`.
     # Accept that shape too and normalize into `reasoning_effort` via a
@@ -751,6 +752,7 @@ class CompletionRequest(BaseModel):
     # Cache bypass (see ChatCompletionRequest.cache_salt for semantics).
     cache_salt: str | None = None
     skip_prefix_cache: bool | None = None
+    cache_intent: Literal["interactive", "auxiliary", "bypass"] | None = None
     # Raw completions on a chat-template-only family (any is_mllm engine) are
     # wrapped through the chat rail with enable_thinking forced off by
     # default -- these let a caller explicitly opt into reasoning instead of
@@ -1097,7 +1099,7 @@ class ResponsesToolDefinition(BaseModel):
         func = {"name": self.name}
         if self.description:
             func["description"] = self.description
-        if self.parameters:
+        if self.parameters is not None:
             func["parameters"] = self.parameters
         if self.strict is not None:
             func["strict"] = self.strict
@@ -1216,6 +1218,7 @@ class ResponsesRequest(BaseModel):
     # `_compute_bypass_prefix_cache` plumbing as Chat/Completions.
     cache_salt: str | None = None
     skip_prefix_cache: bool | None = None
+    cache_intent: Literal["interactive", "auxiliary", "bypass"] | None = None
 
     @field_validator("chat_template_kwargs")
     @classmethod

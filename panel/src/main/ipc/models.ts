@@ -17,7 +17,8 @@ import { homedir } from "os";
 import { spawn, ChildProcess } from "child_process";
 import { db } from "../database";
 import { detectModelConfigFromDir } from "../model-config-registry";
-import { configDeclaresDflash2 } from "../../shared/dflash2Drafter";
+import { configDeclaresDflash2, configDeclaresMimoDflash } from "../../shared/dflash2Drafter";
+import { bundledDraftFits } from "../bundledDraft";
 import { findBundledDflash2Drafter, isDflash2DrafterSelection } from "../dflash2Bundle";
 import { bundledDsparkDefault, bundledDsparkMethod, dsparkUsesTextLane, findBundledDsparkDrafter } from "../dsparkBundle";
 import { getBundledPythonPath, getDevelopmentProjectVenv } from "../engine-manager";
@@ -950,9 +951,22 @@ async function scanModelsInPath(
         try {
           const scannedCfg = JSON.parse(await readFile(join(currentPath, "config.json"), "utf-8"));
           if (configDeclaresDflash2(scannedCfg)) return;
-          // MiMo-V2.6's bundled DFlash drafter (<bundle>/dflash, DFlashDraftModel) is not a chat model either.
+          // Drafter sidecars (DFlash, DSpark, LiLiCorr, DFly2) are not standalone chat models.
           const scannedArch = (scannedCfg as { architectures?: unknown })?.architectures;
-          if (Array.isArray(scannedArch) && scannedArch.includes("DFlashDraftModel")) return;
+          if (
+            Array.isArray(scannedArch) &&
+            scannedArch.some(
+              (a) =>
+                a === "DFlashDraftModel" ||
+                a === "LiLiCorrDraftModel" ||
+                (typeof a === "string" && /dspark/i.test(a)),
+            )
+          ) {
+            return;
+          }
+          if (String((scannedCfg as { model_type?: unknown })?.model_type || "").toLowerCase() === "hy4_dfly2") {
+            return;
+          }
         } catch {
           /* no readable config: keep the existing handling */
         }
@@ -1110,17 +1124,37 @@ function drafterLabel(dir: string): string {
   return /^(dflash2?|drafter|draft)$/i.test(name) ? `${basename(join(dir, ".."))}/${name}` : name;
 }
 
-async function findDflash2Drafters(): Promise<Array<{ name: string; path: string }>> {
+async function findDflash2Drafters(bundlePath?: string): Promise<Array<{ name: string; path: string }>> {
   // Drafter folders hold config.json + weights but no tokenizer, so the general
   // model scan can miss them; walk the configured directories (depth <= 3).
+  // When bundlePath is supplied, filter structurally by target geometry so every
+  // family sees only compatible drafters without model-name regexes.
   const found: Array<{ name: string; path: string }> = [];
   const seen = new Set<string>();
+  const targetDir = String(bundlePath || "").trim();
+  const targetHasConfig = targetDir ? existsSync(join(targetDir, "config.json")) : false;
+  let targetModelType = "";
+  if (targetHasConfig) {
+    try {
+      const tcfg = JSON.parse(readFileSync(join(targetDir, "config.json"), "utf8"));
+      targetModelType = String(tcfg?.model_type || tcfg?.text_config?.model_type || "");
+    } catch {
+      targetModelType = "";
+    }
+  }
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > 3 || found.length >= 50) return;
     const cfg = join(dir, "config.json");
     if (existsSync(cfg)) {
       try {
-        if (configDeclaresDflash2(JSON.parse(readFileSync(cfg, "utf8")))) {
+        const parsed = JSON.parse(readFileSync(cfg, "utf8"));
+        const isDflash =
+          configDeclaresDflash2(parsed) ||
+          (targetModelType ? configDeclaresMimoDflash(parsed, targetModelType) : false);
+        if (isDflash) {
+          if (targetHasConfig && !bundledDraftFits(dir, targetDir)) {
+            return;
+          }
           const key = dir.replace(/\/+$/, "");
           if (!seen.has(key)) {
             seen.add(key);
@@ -1167,9 +1201,7 @@ export function registerModelHandlers(): void {
   });
   // Scan for available models in all configured directories
   ipcMain.handle("models:dflash2Drafters", async (_e, bundlePath?: string, scanLibrary: boolean = true) => {
-    // The library walk only runs where a drafter is relevant (Qwen3.8 27B);
-    // the bundle check is one directory listing for any model.
-    const list: Array<{ name: string; path: string; bundled?: boolean }> = scanLibrary ? await findDflash2Drafters() : [];
+    const list: Array<{ name: string; path: string; bundled?: boolean }> = scanLibrary ? await findDflash2Drafters(bundlePath) : [];
     const bundled = bundlePath ? findBundledDflash2Drafter(bundlePath) : null;
     if (!bundled) return list;
     return [{ name: drafterLabel(bundled), path: bundled, bundled: true }, ...list.filter((d) => d.path !== bundled)];

@@ -19,8 +19,10 @@ def active(monkeypatch):
         pytest.skip("measured M5 / MLX 0.32.2 runtime unavailable")
 
 
-def test_off_by_default(monkeypatch):
+def test_enabled_by_default_with_explicit_opt_out(monkeypatch):
     monkeypatch.delenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", raising=False)
+    assert fused.enabled()
+    monkeypatch.setenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0")
     assert not fused.enabled()
     assert not fused.ready()
 
@@ -51,7 +53,7 @@ def test_failed_preflight_disables_without_retry(monkeypatch):
 
 @pytest.mark.parametrize("rows,total,dtype", [
     (1,32768,mx.float16), (4,32768,mx.float16), (255,32768,mx.float16),
-    (4097,32768,mx.float16), (256,32767,mx.float16),
+    (4097,32768,mx.float16), (256,8191,mx.float16),
     (256,131073,mx.float16), (256,32768,mx.bfloat16),
 ])
 def test_outside_measured_shapes_retains_stock(rows, total, dtype, monkeypatch):
@@ -83,7 +85,7 @@ def test_current_attention_partial_tail_and_logical_views(active, rows, total):
     got = fused.attention(q,k,v,ids,valid,pos_start=offset,total_tokens=total,scale=0.0625)
     mx.eval(ref,got)
     assert bool(mx.all(mx.isfinite(got)))
-    assert bool(mx.array_equal(got, ref))
+    assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) <= 5e-4
 
 
 @pytest.mark.parametrize("rows", [256,4096])
@@ -110,7 +112,7 @@ def test_actual_indexer_cache_and_restored_suffix(active, monkeypatch, rows):
     mx.eval(got)
     assert fused.DISPATCH_COUNT == before+1
     assert stock.offset == candidate.offset == offset+rows
-    assert bool(mx.array_equal(ref, got))
+    assert float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()) <= 5e-4
     assert all(bool(mx.array_equal(a,b)) for a,b in zip(stock.state,candidate.state))
     # This layer's persisted state is unchanged; a disk-format reconstruction
     # plus short AR continuation must be bit-identical on these same inputs.

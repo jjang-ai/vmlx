@@ -140,9 +140,14 @@ def _decode_lane(K, L: int, W: int, wexpr: str, acc0: str, acc1: str, xt: str) -
 
 # ------------------------------------------------------------------------------------------- 1/3: row rotation
 @functools.lru_cache(maxsize=None)
-def _rot_rows_kernel(K: int, xdt: str, per_row_signs: bool):
-    """out[r] = H128_blockwise(x[r] * s) (f32). s = su (K,) shared, or s = sv[idx_row] (E, K) gathered per row."""
+def _rot_rows_kernel(K: int, xdt: str, per_row_signs: bool, odt: str = "float"):
+    """out[r] = H128_blockwise(x[r] * s) in odt (f32 or bf16/f16). s = su (K,) shared, or s = sv[idx_row] (E, K)."""
     sidx = "sidx[r]" if per_row_signs else "0u"
+    store = (
+        "for (uint i = 0; i < 4u; i++) out[base + i] = v[i] * 0.08838834764831845f;"
+        if odt == "float"
+        else f"for (uint i = 0; i < 4u; i++) out[base + i] = static_cast<{odt}>(v[i] * 0.08838834764831845f);"
+    )
     src = f"""
     uint lane = thread_index_in_simdgroup; uint blk = threadgroup_position_in_grid.x; uint r = threadgroup_position_in_grid.y;
     size_t base = (size_t)r * {K}u + blk * 128u + lane * 4u;
@@ -155,17 +160,21 @@ def _rot_rows_kernel(K: int, xdt: str, per_row_signs: bool):
       bool upper = (lane & d) != 0u;
       for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(v[i], d); v[i] = upper ? (o - v[i]) : (v[i] + o); }}
     }}
-    for (uint i = 0; i < 4u; i++) out[base + i] = v[i] * 0.08838834764831845f;
+    {store}
     """
     ins = ["x", "s"] + (["sidx"] if per_row_signs else [])
-    return mx.fast.metal_kernel(name=f"jt_rotrows_k{K}_{xdt}_{int(per_row_signs)}", input_names=ins, output_names=["out"], source=src)
+    sfx = "" if odt == "float" else f"_{odt}"
+    return mx.fast.metal_kernel(name=f"jt_rotrows_k{K}_{xdt}_{int(per_row_signs)}{sfx}", input_names=ins, output_names=["out"], source=src)
 
 
-def rotate_rows(x: mx.array, s: mx.array, sidx: mx.array | None = None) -> mx.array:
+def rotate_rows(x: mx.array, s: mx.array, sidx: mx.array | None = None, out_dtype=mx.float32) -> mx.array:
     R, K = x.shape
     ins = [x, s] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
-    return _rot_rows_kernel(K, _dt(x), sidx is not None)(inputs=ins, grid=(32 * (K // 128), R, 1), threadgroup=(32, 1, 1),
-                                                         output_shapes=[(R, K)], output_dtypes=[mx.float32])[0]
+    odt = _dt(mx.zeros((1,), dtype=out_dtype)) if out_dtype != mx.float32 else "float"
+    return _rot_rows_kernel(K, _dt(x), sidx is not None, odt)(
+        inputs=ins, grid=(32 * (K // 128), R, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(R, K)], output_dtypes=[out_dtype],
+    )[0]
 
 
 # ------------------------------------------------------------------------------------------- 2: gate+up+SwiGLU
@@ -864,6 +873,22 @@ def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int
           {_UNROLL} for (uint r = 0; r < 4u; r++) od[r] = ho * float(wout[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]); }} }}
       {_UNROLL} for (uint r = 0; r < 4u; r++) od[r] = simd_sum(od[r]);"""
     outl = "" if n_out == 0 else " y += od[r];"
+    if p_sg == kslots:
+        slot_accum = "acc[r] = y;"
+        reduce_body = f"""
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        float tot = 0.0f;
+        {_UNROLL} for (uint s = 0u; s < {kslots}u; s++) tot = fma(float(rw[t * {kslots}u + s]), sg_buf[s][r], tot);
+        out[(size_t)t * {N}u + row0 + r] = tot;
+      }}"""
+    else:
+        slot_accum = "acc[r] = fma(wgt, y, acc[r]);"
+        reduce_body = f"""
+      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
+        float tot = sg_buf[0][r];
+        {_UNROLL} for (uint s = 1u; s < {p_sg}u; s++) tot += sg_buf[s][r];
+        out[(size_t)t * {N}u + row0 + r] = tot;
+      }}"""
     src = f"""
     uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint row0 = threadgroup_position_in_grid.y * 4u; uint t = threadgroup_position_in_grid.z;
@@ -871,7 +896,7 @@ def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int
     threadgroup float sg_buf[{p_sg}][4];
     float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
     for (uint sl = sgi; sl < {kslots}u; sl += {p_sg}u) {{
-      uint ts = t * {kslots}u + sl; uint e = idx[ts]; float wgt = float(rw[ts]);{outl_pre}
+      uint ts = t * {kslots}u + sl; uint e = idx[ts]; float wgt = float(rw[ts]); (void)wgt;{outl_pre}
       const device uint32_t* wp = wd + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5);
       const device float* xp = hr + (size_t)ts * {kin}u + lane * 16u;
       float d0[4], d1[4];
@@ -882,17 +907,12 @@ def _down_v3_par(kin: int, N: int, K, L: int, n_out: int, kslots: int, p_sg: int
       {_UNROLL} for (uint r = 0; r < 4u; r++) {{
         float D0 = simd_sum(d0[r]), D1 = simd_sum(d1[r]);
         float y = ((D0 - {float(mu[0])}f * SE) * {float(isd[0])}f + (D1 - {float(mu[1])}f * SO) * {float(isd[1])}f) * sd[(size_t)e * {N}u + row0 + r];{outl}
-        acc[r] = fma(wgt, y, acc[r]);
+        {slot_accum}
       }}
     }}
     if (lane == 0u) {{ {_UNROLL} for (uint r = 0; r < 4u; r++) sg_buf[sgi][r] = acc[r]; }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgi == 0u && lane == 0u) {{
-      {_UNROLL} for (uint r = 0; r < 4u; r++) {{
-        float tot = sg_buf[0][r];
-        {_UNROLL} for (uint s = 1u; s < {p_sg}u; s++) tot += sg_buf[s][r];
-        out[(size_t)t * {N}u + row0 + r] = tot;
-      }}
+    if (sgi == 0u && lane == 0u) {{{reduce_body}
     }}
     """
     ins = ["hr", "h", "idx", "rw", "wd", "sd"] + (["ocol", "wout"] if n_out else [])

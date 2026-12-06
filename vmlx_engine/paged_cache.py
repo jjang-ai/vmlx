@@ -1429,10 +1429,11 @@ class PagedCacheManager:
             ]
             candidates.sort(key=lambda b: b.last_access)
             # Protect the brand-new post-tool-call tip AND its entire parent_hash
-            # ancestor chain back to root block 0 so tight-RAM pressure eviction
-            # never breaks the active tool-call chain by deleting block 0 first.
+            # ancestor chain back to root block 0 under BOTH static-ceiling and
+            # live phys_footprint pressure eviction so we never break the active
+            # tool-call chain by deleting block 0 first.
             protected_hash = self._protected_tip_hash
-            if pressure_overage > 0 and len(candidates) > 1:
+            if len(candidates) > 1:
                 if protected_hash is None or not any(b.block_hash == protected_hash for b in candidates):
                     protected_hash = candidates[-1].block_hash
             protected_chain: set = set()
@@ -1458,7 +1459,7 @@ class PagedCacheManager:
             for block in candidates:
                 if self.resident_bytes <= target_resident_bytes:
                     break
-                if pressure_overage > 0 and block.block_hash in protected_chain and len(candidates) > len(protected_chain):
+                if block.block_hash in protected_chain and len(candidates) > len(protected_chain):
                     continue
                 if self._maybe_evict_cached_block(block):
                     evicted += 1
@@ -1467,7 +1468,7 @@ class PagedCacheManager:
             if self.resident_bytes > target_resident_bytes:
                 forced = self._force_drop_undrainable_locked(
                     target_resident_bytes,
-                    protect_hash=protected_hash if pressure_overage > 0 else None,
+                    protect_hash=protected_hash,
                 )
                 evicted += forced
         if evicted and pressure_overage > 0:
@@ -1862,6 +1863,7 @@ class PagedCacheManager:
             for i in range(num_cached_blocks, num_full_blocks):
                 block = blocks[i]
                 if block.block_hash is not None:
+                    block.touch()
                     parent_hash = block.block_hash
                     continue  # Already cached
 

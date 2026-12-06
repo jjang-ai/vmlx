@@ -672,6 +672,11 @@ def _verify_tree_sampled(
       - Otherwise sample bonus from exact normalized residual ``p`` with ``{tok(c_1)..tok(c_m)}`` zeroed!
     Achieves maximum theoretical acceptance probability ``sum_j p(tok(c_j))`` with ZERO bias.
     """
+    from vmlx_engine.metal.dflash2_gpu_accept import gpu_accept_enabled, verify_tree_sampled_fast
+
+    if gpu_accept_enabled() and mx.default_device() == mx.gpu and mx.metal.is_available():
+        return verify_tree_sampled_fast(tree_tokens, tree_parents, target_probs)
+
     import dflash.model_mlx as runtime
 
     children: dict[int, list[int]] = {}
@@ -1060,10 +1065,14 @@ class _TreeWidthChooser:
         spec_rate = self._rate_of(best)
         t_ar = self.cost.get("ar")
         if t_ar is None:
-            # Measure AR only when spec drops below 120 tok/s (never interrupt fast code!)
-            if spec_rate > 0 and spec_rate < 120.0 and self.cycles >= 4:
+            # Measure AR whenever acceptance is below saturation (works on every chip speed)
+            ema_best = self.ema_tok.get(best, 0.0)
+            if self.cycles >= 4 and (ema_best <= 0.0 or ema_best < 0.65 * best):
                 return ("ar", self.ar_burst)
             return ("spec", self.width)
+        if self.spec_since_ar >= 256:
+            self.spec_since_ar = 0
+            return ("ar", self.ar_burst)
         ar_rate = 1.0 / t_ar
         if spec_rate >= 0.95 * ar_rate:
             self.ar_since_probe = 0
@@ -1107,23 +1116,33 @@ class _TreeWidthChooser:
             warm.add(width)
         else:
             c = self.cost.get(width)
+            streaks = self.cost.setdefault("outlier_streak", {})
             if c is None:
                 if not after_ar:
-                    # Guard against first-measured cold-compile / SSD spikes poisoning a new width.
+                    # Guard against first-measured cold-compile / SSD spikes poisoning a new width,
+                    # confirming genuinely slow widths on the second consecutive high sample.
                     known = [(w, self.cost[w]) for w in self.widths if w in self.cost]
                     if known:
                         ow, oc = min(known, key=lambda kv: abs(kv[0] - width))
                         expected_c = oc * (14.0 + width) / (14.0 + ow)
-                        if seconds <= 1.8 * expected_c:
+                        if seconds <= 1.8 * expected_c or streaks.get(width, 0) >= 1:
                             self.cost[width] = seconds
+                            streaks[width] = 0
+                        else:
+                            streaks[width] = streaks.get(width, 0) + 1
                     else:
                         self.cost[width] = seconds
+                        streaks[width] = 0
             elif seconds < c:
                 # Always allow faster warmed timings (even after_ar!) to heal any cold-SSD spike!
                 self.cost[width] = c + 0.5 * (seconds - c)
-            elif not after_ar and seconds <= 1.8 * c:
+                streaks[width] = 0
+            elif not after_ar and (seconds <= 1.8 * c or streaks.get(width, 0) >= 1):
                 # Slowly track upward drift; reject one-off cold SSD / GC spikes (>1.8x)!
                 self.cost[width] = c + 0.12 * (seconds - c)
+                streaks[width] = 0
+            elif not after_ar:
+                streaks[width] = streaks.get(width, 0) + 1
 
         if len(self.widths) == 1:
             return
@@ -1249,6 +1268,12 @@ def stream_qwen4_dflash2(
     from . import dflash2_runtime as dr
 
     target = Qwen4DFlashTarget(model, draft.config.target_layer_ids)
+    try:
+        from .chip_caps import recommended_prefill_step_size
+
+        prefill_step_size = recommended_prefill_step_size(model, prefill_step_size)
+    except Exception:
+        pass
     sampler = runtime.make_sampler(temperature, top_p, top_k)
 
     if not isinstance(tokenizer, runtime.TokenizerWrapper):
@@ -1700,18 +1725,18 @@ def stream_qwen4_dflash2(
                     prompt_arr.size, prompt_tps, n, tic,
                 )
                 resp.drafted = 0
+                _y0 = time.perf_counter()
                 yield resp
+                _yw = time.perf_counter() - _y0
+                if ar_pipe is not None and _yw > 0.0:
+                    ar_pipe = (ar_pipe[0], ar_pipe[1], ar_pipe[2] + _yw, ar_pipe[3])
                 continue
 
-            # Speculative verify cycle!
-            if use_tree:
-                # Keep tree size locked to chooser.width (4/8/12/16) even on the final tail cycle
-                # so we NEVER trigger a cold Metal shader compile for a one-off size like 5/7/9/13!
-                bs = int(chooser.width)
-            else:
-                bs = min(chooser.width, max_tokens - n + 1)
-                if bs <= 1:
-                    break
+            # Speculative verify cycle! Lock width to chooser.width even on the final tail cycle
+            # so neither tree nor linear paths compile a one-off tail width (clipping new_tokens after).
+            bs = int(chooser.width)
+            if bs <= 1:
+                break
             _cycle_t0 = pending_lat_t0 if pending_lat_t0 is not None else time.perf_counter()
             pending_lat_t0 = None
 
@@ -1867,7 +1892,11 @@ def stream_qwen4_dflash2(
                         prompt_arr.size, prompt_tps, n, tic,
                     )
                     resp.drafted = tree_size - 1
+                    _y0 = time.perf_counter()
                     yield resp
+                    _yw = time.perf_counter() - _y0
+                    if pending_lat_t0 is not None and _yw > 0.0:
+                        pending_lat_t0 += _yw
 
                     cycle_committed = 0
                     cycle_kept = 0

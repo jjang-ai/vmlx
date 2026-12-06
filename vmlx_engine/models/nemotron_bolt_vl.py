@@ -598,35 +598,46 @@ def load_mtp_head(text, bundle):
 
 
 def load_nemotron_bolt_vl(bundle):
-    from ..native_mtp import maybe_apply_native_mtp
+    from ..native_mtp import maybe_apply_native_mtp, set_native_mtp_drafter_max_depth
+    from ..speculative import get_draft_model, is_dflash2_enabled
     from ..utils.jang_loader import load_jang_model
     text, tokenizer = load_jang_model(str(bundle))
     config = json.loads((Path(bundle) / "config.json").read_text())
     mtp = None
-    if int(config.get("num_nextn_predict_layers") or 0) > 0:
-        status = maybe_apply_native_mtp(str(bundle), allow_runtime=True)
-        if status.get("runtime_active"):
-            mtp = load_mtp_head(text, bundle)
-            if mtp is not None:
-                from . import nemotron_mamba_rollback
-                nemotron_mamba_rollback.apply()
     language_model = None
-    from ..native_mtp import set_native_mtp_drafter_max_depth
-
     set_native_mtp_drafter_max_depth(None)
-    lilicorr_dir = Path(bundle) / "lilicorr"
-    if mtp is None and lilicorr_dir.is_dir() and os.environ.get("VMLX_NEMOTRON_LILICORR", "0").strip() == "1":
-        # Opt-in until a live A/B qualifies it (offline greedy tau 2.8-4.9 on this target, ledger B12).
-        from . import nemotron_mamba_rollback
-        from .nemotron_lilicorr import LiLiCorrDrafter
 
-        drafter = LiLiCorrDrafter(lilicorr_dir)
-        nemotron_mamba_rollback.apply()
-        language_model = LiLiCorrLanguageModel(text, drafter)
-        # One drafter pass proposes block - 1 path tokens, verified byte-exact at D7 (ledger B13): Adaptive's ladder
-        # may climb there instead of stopping at the recursive-head default D3.
-        set_native_mtp_drafter_max_depth(int(drafter.block) - 1)
-        logger.info("Nemotron-3.5-Bolt LiLiCorr drafter attached (block %d, taps %s, window %d)",
-                    drafter.block, drafter.layer_ids, drafter.window)
+    # Priority: DFlash2 > LiLiCorr > Native MTP.
+    _dflash2_active = is_dflash2_enabled() or get_draft_model() is not None
+    if not _dflash2_active:
+        lilicorr_dir = Path(bundle) / "lilicorr"
+        _lilicorr_env = os.environ.get("VMLX_NEMOTRON_LILICORR", "1").strip().lower()
+        _lilicorr_enabled = _lilicorr_env not in {"0", "false", "off", "no"}
+        if lilicorr_dir.is_dir() and _lilicorr_enabled and (lilicorr_dir / "config.json").is_file():
+            try:
+                from . import nemotron_mamba_rollback
+                from .nemotron_lilicorr import LiLiCorrDrafter
+
+                drafter = LiLiCorrDrafter(lilicorr_dir)
+                nemotron_mamba_rollback.apply()
+                language_model = LiLiCorrLanguageModel(text, drafter)
+                set_native_mtp_drafter_max_depth(int(drafter.block) - 1)
+                logger.info(
+                    "Nemotron-3.5-Bolt LiLiCorr drafter attached (block %d, taps %s, window %d)",
+                    drafter.block, drafter.layer_ids, drafter.window,
+                )
+            except Exception as exc:
+                logger.warning("Nemotron-3.5-Bolt LiLiCorr drafter not loaded (%s); checking native MTP", exc)
+                language_model = None
+                set_native_mtp_drafter_max_depth(None)
+
+        if language_model is None and int(config.get("num_nextn_predict_layers") or 0) > 0:
+            status = maybe_apply_native_mtp(str(bundle), allow_runtime=True)
+            if status.get("runtime_active"):
+                mtp = load_mtp_head(text, bundle)
+                if mtp is not None:
+                    from . import nemotron_mamba_rollback
+                    nemotron_mamba_rollback.apply()
+
     model = Model(text, bundle, config, mtp=mtp, language_model=language_model)
     return model, NemotronBoltProcessor(tokenizer, bundle), config

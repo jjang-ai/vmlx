@@ -3035,8 +3035,8 @@ describe('Nemotron image-only native runtime controls', () => {
     expect(detectModelConfigFromDir(dir).nativeMtp).toBeUndefined()
     writeFileSync(join(draft, 'draft.safetensors'), Buffer.from([1]))
     expect(detectModelConfigFromDir(dir).nativeMtp).toMatchObject({
-      adapter: 'nemotron_lilicorr', supported: true, defaultMode: 'off',
-      depth: 3, depthSource: 'runtime-default', runtimeScope: 'text+vl',
+      adapter: 'nemotron_lilicorr', supported: true, defaultMode: 'auto',
+      depth: 7, depthSource: 'lilicorr-bundled', runtimeScope: 'text+vl',
     })
     writeFileSync(join(draft, 'config.json'), JSON.stringify({
       architectures: ['DifferentDraftModel'], block_size: 8,

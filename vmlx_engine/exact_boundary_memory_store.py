@@ -35,6 +35,39 @@ logger = logging.getLogger(__name__)
 _BYTES_PER_MB = 1024 * 1024
 
 
+def _clone_tree(obj: Any) -> Any:
+    """Recursively isolate-clone nested MLX arrays/tuples/lists without CPU bounce."""
+    import copy as _copy
+    import mlx.core as mx
+
+    if obj is None:
+        return None
+    if isinstance(obj, mx.array):
+        return mx.contiguous(mx.array(obj))
+    if isinstance(obj, tuple):
+        return tuple(_clone_tree(x) for x in obj)
+    if isinstance(obj, list):
+        return [_clone_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_tree(v) for k, v in obj.items()}
+    return _copy.deepcopy(obj)
+
+
+def _collect_arrays_from_layer(layer: Any, out: list[Any]) -> None:
+    import mlx.core as mx
+
+    def _walk(v: Any) -> None:
+        if isinstance(v, mx.array):
+            out.append(v)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                _walk(x)
+
+    for attr in ("keys", "values", "cache", "caches", "idx_keys"):
+        if hasattr(layer, attr):
+            _walk(getattr(layer, attr))
+
+
 def _clone_exact_layer(layer: Any) -> Any:
     """Create an isolated full-length clone of a cache layer for exact-boundary fetch.
 
@@ -55,6 +88,33 @@ def _clone_exact_layer(layer: Any) -> Any:
             )
         except Exception:
             return None
+
+    if cls_name == "MiniMaxM3SparseCache":
+        try:
+            from .models.minimax_m3.cache import clone_minimax_m3_sparse
+
+            pos = int(getattr(layer, "offset", 0) or 0)
+            return clone_minimax_m3_sparse(
+                layer,
+                pos,
+                copy_fn=lambda v: mx.contiguous(mx.array(v)) if isinstance(v, mx.array) else v,
+                require_idx_keys=False,
+            )
+        except Exception:
+            return None
+
+    # Typed caches with native isolated `.copy()` (HyV4LayerCache, ErnieLayerCache, etc.)
+    if cls_name in {"HyV4LayerCache", "ErnieLayerCache", "OpenPanguV2LayerCache", "Glm5KDACache", "Glm5MLACache"}:
+        if hasattr(layer, "copy") and callable(layer.copy):
+            try:
+                return layer.copy()
+            except Exception:
+                pass
+        if hasattr(type(layer), "from_state") and hasattr(layer, "state") and hasattr(layer, "meta_state"):
+            try:
+                return type(layer).from_state(_clone_tree(layer.state), layer.meta_state)
+            except Exception:
+                return None
 
     # CacheList (e.g. ZAYA CCA CacheList or nested KV/Arrays containers)
     if cls_name == "CacheList" and hasattr(layer, "caches"):
@@ -80,10 +140,7 @@ def _clone_exact_layer(layer: Any) -> Any:
     if cls_name in {"ArraysCache", "MambaCache"} and isinstance(getattr(layer, "cache", None), list):
         try:
             cloned = _copy.copy(layer)
-            cloned.cache = [
-                None if a is None else (mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else _copy.deepcopy(a))
-                for a in layer.cache
-            ]
+            cloned.cache = [_clone_tree(a) for a in layer.cache]
             return cloned
         except Exception:
             return None
@@ -92,7 +149,7 @@ def _clone_exact_layer(layer: Any) -> Any:
     try:
         from copy import deepcopy
 
-        if cls_name == "Fp8KVCache" and hasattr(layer, "clone_full"):
+        if cls_name in {"Fp8KVCache", "RotatingFp8KVCache"} and hasattr(layer, "clone_full"):
             return layer.clone_full()
 
         # For KVCache, avoid deepcopy of full capacity buffers: slice to offset.
@@ -126,22 +183,31 @@ def _clone_exact_layer(layer: Any) -> Any:
             fresh.values = mx.contiguous(mx.array(values)) if values is not None else None
             return fresh
 
+        if cls_name == "QuantizedKVCache":
+            fresh = object.__new__(type(layer))
+            for k, v in vars(layer).items():
+                if k in ("keys", "values"):
+                    continue
+                setattr(fresh, k, v)
+            fresh.keys = _clone_tree(getattr(layer, "keys", None))
+            fresh.values = _clone_tree(getattr(layer, "values", None))
+            return fresh
+
+        if cls_name == "TurboQuantKVCache":
+            if hasattr(layer, "copy") and callable(layer.copy):
+                return layer.copy()
+            fresh = object.__new__(type(layer))
+            for k, v in vars(layer).items():
+                setattr(fresh, k, _clone_tree(v) if isinstance(v, (mx.array, list, tuple)) else v)
+            return fresh
+
         if hasattr(layer, "state"):
-            state = layer.state
-            if isinstance(state, list):
-                copied_state = [
-                    mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else deepcopy(a)
-                    for a in state
-                ]
-            elif isinstance(state, tuple):
-                copied_state = tuple(
-                    mx.contiguous(mx.array(a)) if isinstance(a, mx.array) else deepcopy(a)
-                    for a in state
-                )
-            elif isinstance(state, mx.array):
-                copied_state = mx.contiguous(mx.array(state))
-            else:
-                copied_state = deepcopy(state)
+            copied_state = _clone_tree(layer.state)
+            if hasattr(type(layer), "from_state") and hasattr(layer, "meta_state"):
+                try:
+                    return type(layer).from_state(copied_state, layer.meta_state)
+                except Exception:
+                    pass
             try:
                 fresh = type(layer)()
             except Exception:
@@ -354,15 +420,34 @@ class ExactBoundaryMemoryStore:
         mem_bytes = self._estimate_bytes(stored_cache)
 
         with self._lock:
+            if mem_bytes > self._max_memory:
+                # Never pop the existing entry before verifying the replacement fits.
+                # Shed all older entries if live phys_footprint safely accommodates keeping
+                # the single newest post-tool-call tip under 90% physical RAM; otherwise skip.
+                allow_oversized_tip = False
+                try:
+                    from .utils.memory_limits import (
+                        get_phys_footprint_limit_fraction,
+                        get_physical_memory_bytes,
+                        get_process_phys_footprint_bytes,
+                    )
+
+                    _fp = get_process_phys_footprint_bytes()
+                    _pm = get_physical_memory_bytes()
+                    if _fp is not None and _pm is not None and _pm > 0:
+                        _limit_bytes = int(_pm * get_phys_footprint_limit_fraction(0.90))
+                        _projected = max(0, _fp - self._current_memory) + mem_bytes
+                        if _projected <= _limit_bytes:
+                            allow_oversized_tip = True
+                except Exception:
+                    pass
+                if not allow_oversized_tip:
+                    return False
+
             if key in self._entries:
                 old = self._entries.pop(key)
                 self._current_memory = max(0, self._current_memory - old.memory_bytes)
                 old.cache = []
-
-            if mem_bytes > self._max_memory:
-                # If even a single entry exceeds the explicit budget, still trim older entries
-                # only if it fits within budget; otherwise skip cleanly.
-                return False
 
             # Insert & protect brand-new post-tool-call tip BEFORE trimming older LRU entries!
             entry = _ExactBoundaryEntry(
@@ -434,9 +519,26 @@ class ExactBoundaryMemoryStore:
             source_cache = entry.cache
 
         def _do_clone():
-            return _clone_exact_cache_list(source_cache)
+            res = _clone_exact_cache_list(source_cache)
+            if res is not None:
+                import mlx.core as mx
 
-        if self._clone_executor is not None:
+                arrs: list[Any] = []
+                for lyr in res:
+                    _collect_arrays_from_layer(lyr, arrs)
+                if arrs:
+                    mx.eval(*arrs)
+            return res
+
+        # Guard against self-deadlock if fetch() is invoked on the clone executor thread itself.
+        _on_executor_thread = (
+            self._clone_executor is not None
+            and any(
+                t is threading.current_thread()
+                for t in getattr(self._clone_executor, "_threads", ())
+            )
+        )
+        if self._clone_executor is not None and not _on_executor_thread:
             try:
                 cloned = self._clone_executor.submit(_do_clone).result()
             except Exception:
