@@ -7412,7 +7412,15 @@ async def track_request_time(request: Request, call_next):
     # Cancel endpoints should NOT trigger JIT wake or reset idle timer —
     # they are lightweight checks, not inference requests.
     is_cancel = "/cancel" in path
-    is_inference = not is_cancel and any(
+    # The managed encoder handlers wake under the same lifecycle lock after
+    # validating the request, just like the System One handler.
+    decision_engine = getattr(app.state, "decision_engine", None)
+    managed_encoder = (
+        path == "/v1/embeddings" and getattr(decision_engine, "embedding_path", None) is not None
+    ) or (
+        path == "/v1/rerank" and getattr(decision_engine, "reranker_path", None) is not None
+    )
+    is_inference = not is_cancel and not managed_encoder and any(
         path.startswith(p) for p in _inference_endpoints
     )
     # Update last request time for inference only — metadata queries shouldn't keep model awake

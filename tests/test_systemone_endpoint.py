@@ -160,6 +160,126 @@ def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
     assert not engine.loaded
 
 
+@pytest.mark.parametrize("first_route", ["embedding", "rerank", "decision"])
+def test_hindsight_bundle_releases_and_reloads_all_models(
+    client, monkeypatch, tmp_path, first_route
+):
+    from threading import get_ident
+    from types import SimpleNamespace
+
+    from starlette.datastructures import State
+
+    from vmlx_engine import embedding, reranker, server
+    from vmlx_engine.engine.decision import DecisionEngine
+
+    events = []
+
+    def record(action):
+        events.append((action, get_ident()))
+
+    def load_decision():
+        record("decision load")
+        engine._model = object()
+
+    class Embedder:
+        def __init__(self, model_path):
+            assert model_path == str(tmp_path / "embed")
+
+        def load(self):
+            record("embedding load")
+
+        def count_tokens(self, texts):
+            return 3
+
+        def embed(self, texts):
+            record("embedding infer")
+            return [[1.0, 0.0] for _ in texts]
+
+    class Reranker:
+        def __init__(self, model_path):
+            assert model_path == str(tmp_path / "rank")
+            record("rerank load")
+
+        def rerank(self, **kwargs):
+            record("rerank infer")
+            return [SimpleNamespace(index=0, relevance_score=0.75, document=None)]
+
+        def unload(self):
+            record("rerank unload")
+
+    engine = DecisionEngine(
+        tmp_path,
+        tmp_path,
+        128,
+        embedding_path=tmp_path / "embed",
+        reranker_path=tmp_path / "rank",
+    )
+    monkeypatch.setattr(engine, "_load", load_decision)
+    monkeypatch.setattr(engine, "_score", lambda request: {"model": request.model})
+    monkeypatch.setattr(embedding, "EmbeddingEngine", Embedder)
+    monkeypatch.setattr(reranker, "Reranker", Reranker)
+    monkeypatch.setattr(server, "_model_type", "decision")
+    monkeypatch.setattr(server, "_model_name", "hs-decide-1-flash")
+    monkeypatch.setattr(server, "_served_model_name", None)
+    monkeypatch.setattr(server, "_wake_lock", None)
+    monkeypatch.setattr(server, "_standby_state", None)
+    monkeypatch.setattr(server, "_pre_sleep_cache_limit", None)
+    monkeypatch.setattr(server, "_decision_requests", 0)
+    monkeypatch.setattr(server.app, "state", State({"decision_engine": engine}))
+
+    requests = {
+        "embedding": ("/v1/embeddings", {"model": "hs-embed-1", "input": ["label"]}),
+        "rerank": (
+            "/v1/rerank",
+            {"model": "hs-rerank-1", "query": "label", "documents": ["label"]},
+        ),
+        "decision": (
+            "/v1/systemone",
+            {
+                "model": "hs-decide-1-flash",
+                "state": "label",
+                "questions": {"q": {"type": "noul"}},
+            },
+        ),
+    }
+
+    def run(route):
+        path, payload = requests[route]
+        response = client.post(path, json=payload)
+        assert response.status_code == 200, response.json()
+        result = response.json()
+        if route == "rerank":
+            result.pop("id")
+        return result
+
+    with client:
+        assert {row["id"] for row in client.get("/v1/models").json()["data"]} >= {
+            "hs-embed-1",
+            "hs-rerank-1",
+            "hs-decide-1-flash",
+        }
+        before = {route: run(route) for route in requests}
+        assert before["embedding"]["data"][0]["embedding"] == [1.0, 0.0]
+        assert before["rerank"]["results"][0]["relevance_score"] == 0.75
+        assert client.post("/admin/deep-sleep").json() == {"status": "deep_sleep"}
+        assert not engine.loaded
+        assert engine._embedding is None and engine._reranker is None
+        assert (
+            client.post(
+                "/v1/rerank", json={**requests["rerank"][1], "model": "typo"}
+            ).status_code
+            == 404
+        )
+        assert not engine.loaded
+        assert run(first_route) == before[first_route]
+        for route in requests.keys() - {first_route}:
+            assert run(route) == before[route]
+    actions = [action for action, _ in events]
+    for action in ("decision load", "embedding load", "rerank load", "rerank unload"):
+        assert actions.count(action) == 2
+    assert len({thread for _, thread in events}) == 1
+
+
 @pytest.mark.parametrize("status", [200, 400])
 def test_preserves_backend_contract(client, monkeypatch, status):
     received = {}
