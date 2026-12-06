@@ -23,6 +23,26 @@ import { sessionManager } from "./sessions";
 import { detectModelConfigFromDir } from "./model-config-registry";
 import { EventEmitter } from "events";
 import { extractGatewayModelFromBody } from "./gateway-body";
+import { splitAdditionalArgs } from "../shared/launchArgValues";
+
+const HINDSIGHT_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  "/v1/embeddings": "hs-embed-1",
+  "/v1/rerank": "hs-rerank-1",
+  "/v1/systemone": "hs-decide-1-flash",
+});
+
+function hasHindsightBundle(config: { additionalArgs?: unknown }): boolean {
+  if (typeof config.additionalArgs !== "string") return false;
+  try {
+    const args = splitAdditionalArgs(config.additionalArgs);
+    return args.includes("--systemone") &&
+      ["--hindsight-embedding", "--hindsight-reranker"].every(flag =>
+        args.some(arg => arg === flag || arg.startsWith(`${flag}=`)),
+      );
+  } catch {
+    return false;
+  }
+}
 import {
   reasoningParserIsEnabled,
   resolveEffectiveReasoningParser,
@@ -52,6 +72,7 @@ interface ResolvedSession {
   config?: string;
   servedModelName?: string;
   embeddingModel?: string;
+  hindsightBundle?: boolean;
 }
 
 type CacheIntent = "interactive" | "auxiliary" | "bypass";
@@ -1066,7 +1087,7 @@ export class ApiGateway extends EventEmitter {
       );
     }
 
-    const session = this.resolveSession(modelName);
+    const session = this.resolveSession(modelName, method === "POST" ? url.split("?")[0] : undefined);
     if (!session) {
       const available = this.getAvailableModelNames();
       return this.sendProtocolError(
@@ -1189,7 +1210,7 @@ export class ApiGateway extends EventEmitter {
   // Model Resolution
   // ═══════════════════════════════════════════════════════════════
 
-  private resolveSession(modelName?: string): ResolvedSession | undefined {
+  private resolveSession(modelName?: string, path?: string): ResolvedSession | undefined {
     const sessions = db.getSessions();
     if (!sessions.length) return undefined;
 
@@ -1197,7 +1218,7 @@ export class ApiGateway extends EventEmitter {
     const localSessions = sessions.filter((s) => s.type !== "remote");
     if (!localSessions.length) return undefined;
 
-    const candidates: ResolvedSession[] = localSessions.map((s) => {
+    const resolved: ResolvedSession[] = localSessions.map((s) => {
       let config: any = {};
       try {
         config = JSON.parse(s.config || "{}");
@@ -1212,8 +1233,15 @@ export class ApiGateway extends EventEmitter {
         config: s.config,
         servedModelName: config.servedModelName || undefined,
         embeddingModel: config.embeddingModel || undefined,
+        hindsightBundle: hasHindsightBundle(config),
       };
     });
+    if (path && Object.prototype.hasOwnProperty.call(HINDSIGHT_ROUTES, path) && modelName === HINDSIGHT_ROUTES[path]) {
+      const bundle = resolved.find((session) => session.hindsightBundle);
+      if (bundle) return bundle;
+    }
+    const candidates = resolved.filter((session) => !session.hindsightBundle);
+    if (!candidates.length) return undefined;
 
     // No model specified — prefer running session, then first available
     if (!modelName) {
@@ -1841,6 +1869,14 @@ export class ApiGateway extends EventEmitter {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
 
+      if (hasHindsightBundle(config)) {
+        for (const id of Object.values(HINDSIGHT_ROUTES)) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          models.push({ id, object: "model", created: Math.floor((s.createdAt || Date.now()) / 1000), owned_by: "vmlx-engine" });
+        }
+        continue;
+      }
       // Primary name: alias if set, otherwise basename
       const primaryName =
         config.servedModelName ||

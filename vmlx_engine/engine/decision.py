@@ -15,25 +15,49 @@ from ..mlx_memory import clear_mlx_memory_cache
 
 logger = logging.getLogger(__name__)
 
+HINDSIGHT_EMBEDDING_MODEL = "hs-embed-1"
+HINDSIGHT_RERANK_MODEL = "hs-rerank-1"
+
 
 class DecisionEngine:
     """Load and score on the same MLX thread, like the direct generation engine."""
 
-    def __init__(self, model_path: Path, tokenizer_path: Path, max_tokens: int):
+    def __init__(
+        self,
+        model_path: Path,
+        tokenizer_path: Path,
+        max_tokens: int,
+        *,
+        embedding_path: Path | None = None,
+        reranker_path: Path | None = None,
+    ):
         self.model_path = model_path
         self.tokenizer_path = tokenizer_path
         self.max_tokens = max_tokens
         self._model: Any = None
         self._tokenizer: Any = None
+        self.embedding_path = embedding_path
+        self.reranker_path = reranker_path
+        self._embedding = None
+        self._reranker = None
         self._lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="decision-engine-model"
         )
 
     async def answer(self, request: SystemOneRequest) -> dict:
+        return await self._run(self._answer, request)
+
+    async def embed(self, texts):
+        return await self._run(self._embed, texts)
+
+    async def rerank(self, **kwargs):
+        return await self._run(self._rank, kwargs)
+
+    async def _run(self, fn, *args):
         async with self._lock:
             loop = asyncio.get_running_loop()
-            work = loop.run_in_executor(self._executor, self._answer, request)
+            work = loop.run_in_executor(self._executor, fn, *args)
             try:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:
@@ -54,10 +78,7 @@ class DecisionEngine:
                 )
 
     async def release(self) -> None:
-        async with self._lock:
-            await asyncio.get_running_loop().run_in_executor(
-                self._executor, self._unload
-            )
+        await self._run(self._unload)
 
     async def unload(self) -> None:
         async with self._lock:
@@ -96,8 +117,28 @@ class DecisionEngine:
         from ..api.systemone import clear_tokenizer_caches
 
         self._model, self._tokenizer = None, None
+        self._embedding = None
+        if self._reranker is not None:
+            self._reranker.unload()
+            self._reranker = None
         clear_tokenizer_caches()
         clear_mlx_memory_cache(log=logger)
+
+    def _embed(self, texts):
+        from ..embedding import EmbeddingEngine
+
+        if self._embedding is None:
+            engine = EmbeddingEngine(str(self.embedding_path))
+            engine.load()
+            self._embedding = engine
+        return self._embedding.count_tokens(texts), self._embedding.embed(texts)
+
+    def _rank(self, kwargs):
+        from ..reranker import Reranker
+
+        if self._reranker is None:
+            self._reranker = Reranker(str(self.reranker_path))
+        return self._reranker.rerank(**kwargs)
 
     def _answer(self, request: SystemOneRequest) -> dict:
         try:

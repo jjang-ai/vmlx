@@ -18475,6 +18475,13 @@ async def list_models() -> ModelsResponse:
         if _embedding_model_locked not in seen:
             models.append(ModelInfo(id=_embedding_model_locked))
             seen.add(_embedding_model_locked)
+    bundle = getattr(app.state, "decision_engine", None)
+    if getattr(bundle, "embedding_path", None) is not None:
+        from .engine.decision import HINDSIGHT_EMBEDDING_MODEL, HINDSIGHT_RERANK_MODEL
+
+        for alias in (HINDSIGHT_EMBEDDING_MODEL, HINDSIGHT_RERANK_MODEL):
+            if alias not in seen:
+                models.append(ModelInfo(id=alias))
     return ModelsResponse(data=models)
 
 
@@ -19441,6 +19448,13 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
     try:
         # Resolve model name
         model_name = request.model
+        bundle = getattr(app.state, "decision_engine", None)
+        managed = getattr(bundle, "embedding_path", None) is not None
+        if managed:
+            from .engine.decision import HINDSIGHT_EMBEDDING_MODEL
+
+            if model_name != HINDSIGHT_EMBEDDING_MODEL:
+                raise HTTPException(status_code=404, detail="Embedding model not found")
 
         # If an embedding model was pre-configured at startup, only allow that model
         if (
@@ -19482,19 +19496,25 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
         # Lock protects the load-and-use sequence so a concurrent request
         # cannot hot-swap _embedding_engine between load and embed calls.
         global _embedding_lock
-        if _embedding_lock is None:
-            _embedding_lock = asyncio.Lock()
-        async with _embedding_lock:
-            # Lazy-load or swap embedding engine
-            load_embedding_model(model_name, lock=False, reuse_existing=True)
+        if managed and bundle is not None:
+            async with _managed_model_request():
+                start_time = time.perf_counter()
+                prompt_tokens, embeddings = await bundle.embed(texts)
+        else:
+            if _embedding_lock is None:
+                _embedding_lock = asyncio.Lock()
+            async with _embedding_lock:
+                # Lazy-load or swap embedding engine
+                load_embedding_model(model_name, lock=False, reuse_existing=True)
 
-            start_time = time.perf_counter()
+                start_time = time.perf_counter()
 
-            # Count tokens for usage reporting
-            prompt_tokens = _embedding_engine.count_tokens(texts)
+                # Count tokens for usage reporting
+                assert _embedding_engine is not None
+                prompt_tokens = _embedding_engine.count_tokens(texts)
 
-            # Generate embeddings (batch)
-            embeddings = _embedding_engine.embed(texts)
+                # Generate embeddings (batch)
+                embeddings = _embedding_engine.embed(texts)
 
         elapsed = time.perf_counter() - start_time
         logger.info(
@@ -19545,6 +19565,12 @@ async def create_systemone(request: Request):
 
 
 async def _answer_systemone(engine, request):
+    async with _managed_model_request():
+        return await engine.answer(request)
+
+
+@asynccontextmanager
+async def _managed_model_request():
     global _wake_lock, _decision_requests, _last_request_time
     if _wake_lock is None:
         _wake_lock = asyncio.Lock()
@@ -19555,12 +19581,12 @@ async def _answer_systemone(engine, request):
                 "active", "already_active"
             ):
                 raise HTTPException(
-                    status_code=503, detail="System One engine could not wake"
+                    status_code=503, detail="Model session could not wake"
                 )
         _decision_requests += 1
         _last_request_time = time.time()
     try:
-        return await engine.answer(request)
+        yield
     finally:
         _decision_requests -= 1
         _last_request_time = time.time()
@@ -19603,6 +19629,13 @@ async def create_rerank(request: Request):
     top_n = body.get("top_n")
     return_documents = body.get("return_documents", False)
     model = body.get("model", "")
+    bundle = getattr(request.app.state, "decision_engine", None)
+    managed = getattr(bundle, "reranker_path", None) is not None
+    if managed:
+        from .engine.decision import HINDSIGHT_RERANK_MODEL
+
+        if model != HINDSIGHT_RERANK_MODEL:
+            raise HTTPException(status_code=404, detail="Reranking model not found")
 
     if not query:
         raise HTTPException(status_code=400, detail="query is required")
@@ -19629,42 +19662,47 @@ async def create_rerank(request: Request):
     # Serialize model load/swap — prevents two concurrent requests from
     # racing on unload+create when different models are requested
     global _reranker_lock
-    if _reranker_lock is None:
-        _reranker_lock = asyncio.Lock()
-    async with _reranker_lock:
-        # Load reranker if needed (or if model changed)
-        if _reranker is None or (model and _reranker.model_path != model):
-            if not model:
-                raise HTTPException(
-                    status_code=400, detail="model is required for first rerank request"
-                )
-            from .reranker import Reranker
+    local_reranker = None
+    if not managed:
+        if _reranker_lock is None:
+            _reranker_lock = asyncio.Lock()
+        async with _reranker_lock:
+            # Load reranker if needed (or if model changed)
+            if _reranker is None or (model and _reranker.model_path != model):
+                if not model:
+                    raise HTTPException(
+                        status_code=400, detail="model is required for first rerank request"
+                    )
+                from .reranker import Reranker
 
-            if _reranker is not None:
-                _reranker.unload()
-            try:
-                _reranker = Reranker(model)
-            except Exception as _load_err:
-                # Bad model path / HF repo / network issue → 400, not 500
-                # (the caller can fix their request). Log the full error
-                # server-side for diagnosis; return a concise message.
-                logger.error(f"Reranker load failed for '{model}': {_load_err}")
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Failed to load reranker model '{model}': {_load_err}",
-                )
-        # Capture local ref inside lock to prevent concurrent unload during rerank
-        local_reranker = _reranker
+                if _reranker is not None:
+                    _reranker.unload()
+                try:
+                    _reranker = Reranker(model)
+                except Exception as _load_err:
+                    # Bad model path / HF repo / network issue → 400, not 500
+                    # (the caller can fix their request). Log the full error
+                    # server-side for diagnosis; return a concise message.
+                    logger.error(f"Reranker load failed for '{model}': {_load_err}")
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Failed to load reranker model '{model}': {_load_err}",
+                    )
+            # Capture local ref inside lock to prevent concurrent unload during rerank
+            local_reranker = _reranker
 
     from .reranker import UnsupportedRerankerError
 
     try:
-        results = local_reranker.rerank(
-            query=query,
-            documents=doc_texts,
-            top_n=top_n,
-            return_documents=return_documents,
-        )
+        options = dict(query=query, documents=doc_texts, top_n=top_n, return_documents=return_documents)
+        if managed and bundle is not None:
+            async with _managed_model_request():
+                results = await bundle.rerank(**options)
+        else:
+            assert local_reranker is not None
+            results = local_reranker.rerank(**options)
+    except HTTPException:
+        raise
     except UnsupportedRerankerError as e:
         # Caller-fixable: name the unsupported architecture (issue #398).
         raise HTTPException(status_code=400, detail=str(e))
@@ -19696,7 +19734,7 @@ async def create_rerank(request: Request):
             for r in results
         ],
         "meta": {
-            "model": model or local_reranker.model_path,
+            "model": model or getattr(local_reranker, "model_path", ""),
         },
     }
 

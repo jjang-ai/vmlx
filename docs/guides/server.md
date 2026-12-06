@@ -185,6 +185,10 @@ See [Embeddings Guide](embeddings.md) for details.
 
 The optional `POST /v1/systemone` engine route accepts text requests for `hs-decide-1-flash` with `choice`, `noul`, and `score` questions. To manage this model as a desktop session, select the MLX-converted weights, set the served model name to `hs-decide-1-flash`, and add `--systemone` to Additional Arguments. If the tokenizer lives in a separate directory, add `--systemone-tokenizer "/path/to/tokenizer"`. This session loads one decision model, releases it on deep sleep, and reloads it through the standard wake lifecycle. Point Hindsight at the desktop Gateway and use the configured served model name.
 
+To serve all three Hindsight models from one desktop session, also add `--hindsight-embedding "/path/to/hs-embed-1" --hindsight-reranker "/path/to/hs-rerank-1"` to Additional Arguments. Both directories are required. The Gateway advertises `hs-embed-1`, `hs-rerank-1`, and `hs-decide-1-flash` and routes each alias to its corresponding endpoint. Soft sleep retains weights. Deep sleep releases all three models, and the next inference request wakes the session. The encoders reload on their first use after a wake.
+
+Configure Hindsight with the OpenAI embeddings provider at `<gateway>/v1`, the Cohere-compatible reranker at `<gateway>/v1/rerank`, and the `typesafe` decision provider at `<gateway>`. All three calls use the session’s API key when one is configured.
+
 For an engine hosted without a desktop session, set these variables to enable in-process inference.
 
 | Variable | Value |

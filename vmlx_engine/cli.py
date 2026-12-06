@@ -1418,6 +1418,10 @@ def serve_command(args):
     from .server import RateLimiter, app, load_model
 
     logger = logging.getLogger(__name__)
+    if getattr(args, "hindsight_embedding", None) or getattr(args, "hindsight_reranker", None):
+        if not getattr(args, "systemone", False) or getattr(args, "embedding_model", None):
+            logger.error("Hindsight encoder flags require --systemone without --embedding-model")
+            sys.exit(2)
     _is_image = _is_image_serve_request(args)
     _is_lyber_dfly = False
 
@@ -3273,7 +3277,9 @@ def serve_command(args):
         model_path = Path(args.model).expanduser().resolve()
         try:
             app.state.decision_engine = new_decision_engine(
-                model_path, tokenizer_path=args.systemone_tokenizer
+                model_path, tokenizer_path=args.systemone_tokenizer,
+                embedding_path=args.hindsight_embedding,
+                reranker_path=args.hindsight_reranker,
             )
         except ValueError as exc:
             logger.error("Invalid System One configuration: %s", exc)
@@ -4106,6 +4112,8 @@ Examples:
         "--systemone-tokenizer", default=None,
         help="Local tokenizer directory for a System One session; defaults to the model directory.",
     )
+    serve_parser.add_argument("--hindsight-embedding", help="Local hs-embed-1 weights for --systemone.")
+    serve_parser.add_argument("--hindsight-reranker", help="Local hs-rerank-1 weights for --systemone.")
     serve_parser.add_argument(
         "--image-quantize", type=int, default=None, choices=[3, 4, 5, 6, 8],
         help="Quantization bits for image models (mflux). "

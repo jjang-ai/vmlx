@@ -54,17 +54,39 @@ async def _read_body(request: Request) -> bytes:
     return bytes(body)
 
 
-def new_decision_engine(model_path: Path, *, tokenizer_path: str | None = None):
+def new_decision_engine(
+    model_path: Path,
+    *,
+    tokenizer_path: str | None = None,
+    embedding_path: str | None = None,
+    reranker_path: str | None = None,
+):
     from .engine.decision import DecisionEngine
 
     max_tokens = int(os.getenv("VMLX_SYSTEMONE_MAX_TOKENS", "8192"))
     if not 1 <= max_tokens <= _MAX_TEXT_TOKENS:
         raise ValueError("System One token limit is out of range")
     tokenizer = tokenizer_path or os.getenv("VMLX_SYSTEMONE_TOKENIZER_PATH")
+    if bool(embedding_path) != bool(reranker_path):
+        raise ValueError("Configure both Hindsight encoder directories")
+    embedding = Path(embedding_path).expanduser().resolve() if embedding_path else None
+    reranker = Path(reranker_path).expanduser().resolve() if reranker_path else None
+    if embedding is not None and (
+        reranker is None or not embedding.is_dir() or not reranker.is_dir()
+    ):
+        raise ValueError("Hindsight encoders require local model directories")
+    if embedding is None:
+        return DecisionEngine(
+            model_path,
+            Path(tokenizer).expanduser() if tokenizer else model_path,
+            max_tokens,
+        )
     return DecisionEngine(
         model_path,
         Path(tokenizer).expanduser() if tokenizer else model_path,
         max_tokens,
+        embedding_path=embedding,
+        reranker_path=reranker,
     )
 
 
