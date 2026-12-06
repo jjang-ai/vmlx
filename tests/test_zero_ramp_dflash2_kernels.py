@@ -290,9 +290,10 @@ def test_dedup_affine_moe_v3_unsplit_hot_experts(expert_dim, dtype):
     assert max_diff <= tol, f"max_diff={max_diff} > {tol}"
 
 
-def test_tree_width_chooser_zero_ramp_saturation_and_ar_stability():
+def test_tree_width_chooser_zero_ramp_saturation_and_ar_stability(monkeypatch):
     from vmlx_engine.qwen4_dflash2 import _TreeWidthChooser
 
+    monkeypatch.setenv("VMLX_QWEN4_PROACTIVE_TREE", "0")
     cost = {
         4: 0.015,
         8: 0.019,
@@ -337,14 +338,133 @@ def test_tree_width_chooser_zero_ramp_saturation_and_ar_stability():
     assert saw_ar is True
 
 
+def test_proactive_tree_width_selection_and_calibration(monkeypatch):
+    from vmlx_engine.qwen4_dflash2 import _TreeWidthChooser
+
+    monkeypatch.setenv("VMLX_QWEN4_PROACTIVE_TREE", "1")
+    widths = (4, 6, 8, 12, 15, 16)
+    # Chip A (cliff at 16): prefers 15 on confident chains, shrinks to 4 on uncertain tokens.
+    cost_cliff = {
+        4: 0.013, 6: 0.015, 8: 0.017, 12: 0.020, 15: 0.0215, 16: 0.0255,
+        "ar": 0.0095, "warm": {"ar", *widths}, "prewarmed": True,
+    }
+    ch_a = _TreeWidthChooser(widths, cost=dict(cost_cliff), temperature=0.0)
+    assert ch_a.proactive is True
+    # Uncertain prose token: marginal draft mass past w=4 is tiny -> picks w=4 immediately.
+    low_exp = {4: 1.1, 6: 1.2, 8: 1.28, 12: 1.35, 15: 1.38, 16: 1.39}
+    assert ch_a.select_proactive_width(low_exp) == 4
+    # Confident easy-code chain: picks 15 on cliff chip!
+    high_exp = {4: 2.9, 6: 4.8, 8: 6.7, 12: 10.4, 15: 13.1, 16: 13.9}
+    assert ch_a.select_proactive_width(high_exp) == 15
+
+    # Chip B (flat at 16, e.g. M5 Ultra): picks 16 on the exact same confident chain!
+    cost_flat = {
+        4: 0.0105, 6: 0.012, 8: 0.0138, 12: 0.0165, 15: 0.0182, 16: 0.0185,
+        "ar": 0.0090, "warm": {"ar", *widths}, "prewarmed": True,
+    }
+    ch_b = _TreeWidthChooser(widths, cost=dict(cost_flat), temperature=0.0)
+    assert ch_b.select_proactive_width(high_exp) == 16
+
+    # Online gamma calibration moves smoothly downward when actual < predicted and upward when actual > predicted.
+    g0 = ch_b.gamma
+    for _ in range(8):
+        ch_b.observe(8, 2, 0.014, predicted_drafts=3.5)
+    assert ch_b.gamma < g0
+    g_lo = ch_b.gamma
+    for _ in range(12):
+        ch_b.observe(16, 14, 0.019, predicted_drafts=9.0)
+    assert ch_b.gamma > g_lo
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("rows", [1, 8, 15, 16, 20, 24, 32])
+def test_narrow_linear_and_narrow_matmul_exact_match(dtype, rows, monkeypatch):
+    from vmlx_engine.metal.narrow_matmul_fix import narrow_linear, narrow_matmul
+
+    mx.random.seed(123 + rows)
+    lin = nn.Linear(2048, 260, bias=False)
+    lin.weight = (mx.random.normal((260, 2048)) * 0.05).astype(dtype)
+    lin_b = nn.Linear(2048, 257, bias=True)
+    lin_b.weight = (mx.random.normal((257, 2048)) * 0.05).astype(dtype)
+    lin_b.bias = (mx.random.normal((257,)) * 0.05).astype(dtype)
+    x = (mx.random.normal((1, rows, 2048)) * 0.2).astype(dtype)
+    mx.eval(lin.weight, lin_b.weight, lin_b.bias, x)
+
+    monkeypatch.setenv("VMLX_NARROW_LINEAR_SPLIT", "1")
+    got = narrow_linear(lin, x)
+    got_b = narrow_linear(lin_b, x)
+    got_mm = narrow_matmul(x, lin.weight)
+    ref = lin(x)
+    ref_b = lin_b(x)
+    mx.eval(got, got_b, got_mm, ref, ref_b)
+
+    tol = 5e-3 if dtype == mx.float16 else 2e-2
+    assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) <= tol
+    assert float(mx.max(mx.abs(got_b.astype(mx.float32) - ref_b.astype(mx.float32))).item()) <= tol
+    assert float(mx.max(mx.abs(got_mm.astype(mx.float32) - ref.astype(mx.float32))).item()) <= tol
+
+
+def test_early_layer_submit_policy(monkeypatch):
+    from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+    monkeypatch.delenv("VMLX_EARLY_LAYER_SUBMIT", raising=False)
+    assert early_layer_submit_enabled(1) is True
+    assert early_layer_submit_enabled(16) is True
+    assert early_layer_submit_enabled(17) is False
+    assert early_layer_submit_enabled(0) is False
+
+    x = mx.ones((1, 4, 32), dtype=mx.float16) * 3.0
+    early_submit_layer(x)
+    mx.eval(x)
+    assert float(x[0, 0, 0].item()) == 3.0
+
+    monkeypatch.setenv("VMLX_EARLY_LAYER_SUBMIT", "0")
+    assert early_layer_submit_enabled(1) is False
+
+
+def test_compute_tree_fork_plan_stride4_checkpoints():
+    from vmlx_engine.metal.qwen4_gdn_verify_window import compute_tree_fork_plan
+
+    parents_16 = [-1] + list(range(15))
+    ws, n_slots = compute_tree_fork_plan(parents_16, checkpoint_stride=4)
+    # Checkpoints at stride 4 plus final leaf keep suffix replay <= 3 steps on any accepted length!
+    assert ws[-1] >= 0
+    assert n_slots <= 5
+    for target_node in range(16):
+        steps = 0
+        cur = target_node
+        while cur >= 0 and ws[cur] < 0:
+            steps += 1
+            cur = parents_16[cur]
+        assert steps <= 3, f"node {target_node} needed {steps} replay steps"
+
+
+def test_dspark_ar_fallback_prewarm_costs_and_env(monkeypatch):
+    from vmlx_engine.dspark.generate import ARFallback
+    from vmlx_engine.dspark.runtime import dspark_prewarm_enabled
+
+    fb = ARFallback(prewarm_costs={"ar": 0.012, "widths": {4: 0.018, 8: 0.024}})
+    assert fb.ar_seconds == pytest.approx(0.012)
+    assert fb.width_seconds[4] == pytest.approx(0.018)
+    assert fb.width_seconds[8] == pytest.approx(0.024)
+    fb.rounds = 1
+    # Already has warmed ar_seconds so step 2 does NOT force a cold AR seed step.
+    assert fb.next_is_ar() is False
+
+    monkeypatch.delenv("VMLX_DSPARK_PREWARM", raising=False)
+    monkeypatch.delenv("VMLX_SPEC_LOAD_WARMUP", raising=False)
+    assert dspark_prewarm_enabled() is True
+    monkeypatch.setenv("VMLX_DSPARK_PREWARM", "0")
+    assert dspark_prewarm_enabled() is False
+
+
 def test_prewarm_opt_out_env(monkeypatch):
     from vmlx_engine.dflash2_runtime import prewarm_enabled
 
     monkeypatch.delenv("VMLX_DFLASH2_PREWARM", raising=False)
     monkeypatch.delenv("VMLX_SPEC_LOAD_WARMUP", raising=False)
-    assert prewarm_enabled("qwen4_moe") is True
-    assert prewarm_enabled("qwen4_exp") is True
-    assert prewarm_enabled("ricursive") is True
+    for fam in ("qwen4_moe", "qwen4_exp", "ricursive", "qwen3_5", "qwen3_5_moe", "lfm2_moe", "minimax_m3_vl", "gemma4"):
+        assert prewarm_enabled(fam) is True
     assert prewarm_enabled("llama") is False
 
     monkeypatch.setenv("VMLX_SPEC_LOAD_WARMUP", "0")

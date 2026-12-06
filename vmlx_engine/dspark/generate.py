@@ -117,6 +117,7 @@ class ARFallback:
         probe_every: Optional[int] = None,
         probe_burst: Optional[int] = None,
         ar_switch_streak: Optional[int] = None,
+        prewarm_costs: Optional[dict] = None,
     ):
         if alpha is not None:
             self.alpha = float(alpha)
@@ -137,6 +138,15 @@ class ARFallback:
         self._width_outlier_streak: dict = {}        # consecutive high samples per verify row count
         self.position_accept: list = []              # P(draft j accepted | drafts < j accepted), EMA per position
         self.ar_seconds: Optional[float] = None     # seconds per AR step (EMA)
+        if isinstance(prewarm_costs, dict):
+            _pw_ar = prewarm_costs.get("ar")
+            if isinstance(_pw_ar, (int, float)) and float(_pw_ar) > 0.0:
+                self.ar_seconds = float(_pw_ar)
+            _pw_w = prewarm_costs.get("widths")
+            if isinstance(_pw_w, dict):
+                for _k, _v in _pw_w.items():
+                    if isinstance(_v, (int, float)) and float(_v) > 0.0:
+                        self.width_seconds[int(_k)] = float(_v)
         self._ar_cold_retried: bool = False
         self.ar_left = 0
         self.since_probe = 0

@@ -665,6 +665,9 @@ class HyV4FlashModel(nn.Module):
                 fut = tbl.prefetch(h_ids)
                 engram_futures[zidx] = (tbl, fut)
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(B * L)
         # Broadcast [B, L, D] -> 4-stream iHC [B, L, 4, D]
         hidden_hc = mx.broadcast_to(x[:, :, None, :], (B, L, self.config.hc_mult, D))
         for i, layer in enumerate(self.layers):
@@ -681,6 +684,8 @@ class HyV4FlashModel(nn.Module):
                 engram_mask=engram_mask_mx,
                 position_ids_3d=position_ids_3d,
             )
+            if _early:
+                early_submit_layer(hidden_hc)
 
         if tail_only and not return_last_hidden:
             hidden_hc = hidden_hc[:, -1:, :, :]

@@ -1513,7 +1513,16 @@ def stream_glm_dflash2(model, tokenizer, draft, prompt: str, *, max_tokens: int,
 
     if media is not None and prompt_tokens is None:
         raise ValueError("glm5_next DFlash2 media plan without its processor-expanded prompt tokens")
-    tw = tokenizer if isinstance(tokenizer, TokenizerWrapper) else TokenizerWrapper(tokenizer)
+    if isinstance(tokenizer, TokenizerWrapper):
+        tw = tokenizer
+    else:
+        tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+        if tw is None:
+            tw = TokenizerWrapper(tokenizer)
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", tw)
+            except Exception:
+                pass
     if prompt_tokens is None:
         specials = tuple(t for t in ("[gMASK]", getattr(tw, "bos_token", None)) if t)
         prompt_tokens = tw.encode(prompt, add_special_tokens=not any(prompt.startswith(t) for t in specials))

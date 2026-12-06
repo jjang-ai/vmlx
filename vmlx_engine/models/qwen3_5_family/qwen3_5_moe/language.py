@@ -32,7 +32,9 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         self,
         x: mx.array,
     ) -> mx.array:
-        gates = self.gate(x)
+        from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+        gates = narrow_linear(self.gate, x)
         k = self.top_k
         routed_fused = None
         if not self.training:

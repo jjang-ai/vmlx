@@ -681,7 +681,9 @@ class GatedResidual(nn.Module):
             and 1 <= hyper_input.shape[-2] <= _HC_VIEW_SPLIT_MAX_ROWS
         )
         if input_inject_weight is None:
-            mix = self.input_mix_weight_down(normed)
+            from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+            mix = narrow_linear(self.input_mix_weight_down, normed)
             if self._fused_mix and not self.use_combine and not view_split:
                 up = self.input_mix_weight_up
                 fused = None
@@ -706,7 +708,9 @@ class GatedResidual(nn.Module):
                 else None
             )
         else:
-            combined = input_inject_weight(normed)
+            from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+            combined = narrow_linear(input_inject_weight, normed)
             if self._fused_mix and self.use_combine and not view_split:
                 up = self.input_mix_weight_up
                 fused = None
@@ -2233,7 +2237,9 @@ class QSAIndexer(nn.Module):
                     mode=proj.mode,
                 )
             elif type(proj) is nn.Linear and "bias" not in proj:
-                raw_k = hidden_states @ proj.weight[q_dim:].T
+                from vmlx_engine.metal.narrow_matmul_fix import narrow_matmul
+
+                raw_k = narrow_matmul(hidden_states, proj.weight[q_dim:])
             else:
                 qk = proj(hidden_states)
                 q_raw, raw_k = mx.split(qk, [q_dim], axis=-1)
@@ -2951,7 +2957,15 @@ class SharedExpertMLP(nn.Module):
             ):
                 from vmlx_engine.chip_caps import get_chip_caps
 
-                if not get_chip_caps().has_nax:
+                _rows_sh = int(x.size) // int(x.shape[-1])
+                _has_nax = get_chip_caps().has_nax
+                # On M1-M4 Metal 3 (!has_nax), fused Q8 gate+up+SwiGLU wins across M=2..8;
+                # on M5 NAX, it also beats 2-dispatch Q8+SwiGLU on narrow shared-expert shapes
+                # (N <= 1024) at M in 6..8 by removing 40 serial dispatches per pass.
+                _use_q8_gu = (not _has_nax and 2 <= _rows_sh <= 8) or (
+                    _has_nax and int(g.split_indices[0]) <= 1024 and 6 <= _rows_sh <= 8
+                )
+                if _use_q8_gu:
                     from vmlx_engine.metal.q8_multirow_gemv import q8_multirow_gate_up_swiglu_tensors
 
                     s_i = int(g.split_indices[0])
@@ -2962,6 +2976,7 @@ class SharedExpertMLP(nn.Module):
                         group_size=int(g.group_size),
                         bits=8,
                         mode="affine",
+                        max_rows_override=8,
                     )
                     if activated is not None:
                         return self.down_proj(activated)
@@ -3206,10 +3221,12 @@ class SparseMoeBlock(nn.Module):
         k = self.top_k
         fused_sg = None
         if self.gate_and_shared_gate is not None:
+            from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
             combined_logits = (
                 self.gate_and_shared_gate.raw(x)
                 if isinstance(self.gate_and_shared_gate, QuantizedProjectionGroup)
-                else self.gate_and_shared_gate(x)
+                else narrow_linear(self.gate_and_shared_gate, x)
             )
             routed_res = (
                 moe_router_topk(
@@ -3234,7 +3251,9 @@ class SparseMoeBlock(nn.Module):
                     scores = scores / scores.sum(axis=-1, keepdims=True)
                 fused_sg = mx.sigmoid(sg_logit)
         else:
-            gate_logits = self.gate(x)
+            from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+            gate_logits = narrow_linear(self.gate, x)
             routed_res = (
                 moe_router_topk(
                     gate_logits,

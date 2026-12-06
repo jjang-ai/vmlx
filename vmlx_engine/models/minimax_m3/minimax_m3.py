@@ -366,8 +366,14 @@ class SparseMoeBlock(nn.Module):
     def __call__(self, x, linear=None, routed=None):
         """``linear(module, x)`` / ``routed(x, inds, scores)`` replace the projection / routed calls (DSpark verify)."""
         lin = _apply if linear is None else linear
+        if lin is _apply:
+            from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+            gate_logits = narrow_linear(self.gate, x)
+        else:
+            gate_logits = lin(self.gate, x)
         inds, scores = group_expert_select(
-            lin(self.gate, x), self.e_score_correction_bias, self.top_k, 1, 1,
+            gate_logits, self.e_score_correction_bias, self.top_k, 1, 1,
             self.routed_scaling_factor, self.norm_topk_prob)
         y = (self.routed if routed is None else routed)(x, inds, scores)
         # group_expert_select returns float32 scores, which promote the MoE output
@@ -446,10 +452,15 @@ class MiniMaxM3Model(nn.Module):
         mask = create_attention_mask(h, cache[0])
         aux = [] if return_aux else None
         aux_set = set(aux_layers) if return_aux else set()
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for li, (layer, c) in enumerate(zip(self.layers, cache)):
             h = layer(h, mask, c)
             if return_aux and li in aux_set:
                 aux.append(h)
+            if _early:
+                early_submit_layer(h)
         out = self.norm(h)
         return (out, aux) if return_aux else out
 

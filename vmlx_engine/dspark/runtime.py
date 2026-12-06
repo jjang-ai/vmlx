@@ -309,5 +309,84 @@ def attach_text_lane(model: Any, model_name: str | Path) -> dict | None:
         logger.warning("DSpark drafter not loaded for %s: %s; serving plain decoding", root, exc)
         return None
     if runtime is not None:
+        prewarm_dspark_runtime(runtime)
         object.__setattr__(model, "_vmlx_dspark_runtime", runtime)
     return runtime
+
+
+_WARMED_DSPARK_IDS: set[tuple[int, int]] = set()
+
+
+def dspark_prewarm_enabled() -> bool:
+    for env_key in ("VMLX_DSPARK_PREWARM", "VMLX_SPEC_LOAD_WARMUP"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in ("0", "off", "false", "no"):
+            return False
+    return True
+
+
+def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
+    """Compile DSpark Metal shaders & seed warmed AR/verify timings at load time (zero persistent RAM)."""
+    if not isinstance(dspark_rt, dict) or not dspark_prewarm_enabled():
+        return None
+    if dspark_rt.get("kind") == "dfly2":
+        return None
+    target = dspark_rt.get("target")
+    drafter = dspark_rt.get("drafter")
+    if target is None or drafter is None:
+        return None
+    pair_key = (id(target), id(drafter))
+    if pair_key in _WARMED_DSPARK_IDS:
+        return dspark_rt.get("prewarm_costs")
+    import time
+    import mlx.core as mx
+    from .generate import ARFallback, iter_dspark
+
+    t0 = time.perf_counter()
+    try:
+        max_d = max(1, int(dspark_rt.get("max_draft", 4)))
+        # Non-aligned prompt length compiles arbitrary-length prefill PSOs before Request #1!
+        prompt_ids = [(17 * i + 3) % 1000 + 100 for i in range(45)]
+        probe_widths = sorted({w for w in (2, 4, 5, min(7, max_d)) if 1 <= w <= max_d})
+        # Run 2 quick passes through iter_dspark: pass 1 compiles Metal PSOs across AR + verify,
+        # pass 2 captures clean warmed AR and draft-round timings.
+        costs_widths: dict[int, float] = {}
+        best_ar: Optional[float] = None
+        for r_idx in range(2):
+            for pw in probe_widths:
+                fb = ARFallback(burst=3, probe_every=32)
+                for _ in iter_dspark(
+                    target, drafter, prompt_ids, max_new=10, eos=set(),
+                    max_draft=max_d, fixed_width=pw, ar_fallback=fb,
+                    cost_per_row=float(dspark_rt.get("cost_per_row", 0.12)),
+                ):
+                    pass
+                if r_idx == 1:
+                    if fb.ar_seconds is not None and fb.ar_seconds > 0.0:
+                        best_ar = fb.ar_seconds if best_ar is None else min(best_ar, fb.ar_seconds)
+                    for k_w, v_s in fb.width_seconds.items():
+                        if v_s > 0.0:
+                            prev = costs_widths.get(int(k_w))
+                            costs_widths[int(k_w)] = v_s if prev is None else min(prev, v_s)
+        if hasattr(drafter, "reset"):
+            drafter.reset()
+        mx.clear_cache()
+        costs = {"ar": best_ar, "widths": costs_widths}
+        dspark_rt["prewarm_costs"] = costs
+        _WARMED_DSPARK_IDS.add(pair_key)
+        logger.info(
+            "DSpark prewarm (%s): ar=%s ms widths=%s in %.2fs",
+            dspark_rt.get("model_type", "?"),
+            "-" if best_ar is None else f"{best_ar * 1000:.1f}",
+            {k: round(v * 1000.0, 1) for k, v in sorted(costs_widths.items())},
+            time.perf_counter() - t0,
+        )
+        return costs
+    except Exception as exc:  # noqa: BLE001 - advisory; first request still runs cleanly
+        logger.warning("DSpark prewarm skipped: %s", exc)
+        try:
+            if hasattr(drafter, "reset"):
+                drafter.reset()
+        except Exception:
+            pass
+        return None

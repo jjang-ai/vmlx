@@ -157,7 +157,9 @@ class Router(nn.Module):
     def __call__(self, x: mx.array):
         x = mx.fast.rms_norm(x, self.scale * self._root_size, self.eps)
 
-        expert_scores = self.proj(x)
+        from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+
+        expert_scores = narrow_linear(self.proj, x)
 
         top_k_indices = mx.argpartition(
             expert_scores, kth=-self.config.top_k_experts, axis=-1
@@ -592,6 +594,9 @@ class Gemma4TextModel(nn.Module):
         # Apply each layer. We save all intermediate kvs and offset and grab
         # the previous one for the shared kv layers.
         masks = self._make_masks(h, cache)
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         intermediates = [(None, None)] * len(self.layers)
         for idx, (layer, c, mask, prev_idx, per_layer_input) in enumerate(
             zip(
@@ -614,6 +619,8 @@ class Gemma4TextModel(nn.Module):
             )
 
             intermediates[idx] = (kvs, offset)
+            if _early:
+                early_submit_layer(h)
 
         return self.norm(h)
 

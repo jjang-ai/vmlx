@@ -5021,8 +5021,10 @@ class MLXMultimodalLM:
                     self._dspark = _load_dspark_runtime(self.model, resolved_name)
                 if self._dspark is not None:
                     from ..dspark import session as _dspark_session
+                    from ..dspark.runtime import prewarm_dspark_runtime as _prewarm_dspark
 
                     _dspark_session.attach_ssd(resolved_name, self._dspark["path"])
+                    _prewarm_dspark(self._dspark)
             except Exception as exc:  # noqa: BLE001
                 self._dspark = None
                 logger.warning("DSpark drafter not loaded for %s: %s", resolved_name, exc)
@@ -7511,7 +7513,7 @@ class MLXMultimodalLM:
 
         session = {}
         ar_policy = (None if os.environ.get("VMLX_DSPARK_AR_FALLBACK", "1").strip().lower() in
-                     {"0", "false", "off", "no"} else ARFallback())
+                     {"0", "false", "off", "no"} else ARFallback(prewarm_costs=runtime.get("prewarm_costs")))
         logger.info("DSpark %s chat active for %s (prompt %d tokens, %d restored from %s)",
                     "media (%d image(s), %d video(s))" % (int(media.get("image_count") or 0),
                                                          int(media.get("video_count") or 0))

@@ -254,8 +254,10 @@ class MoEGate(nn.Module):
         assert config.topk_method == "noaux_tc", "Unsupported topk method."
 
     def __call__(self, x):
+        from vmlx_engine.metal.narrow_matmul_fix import narrow_matmul
+
         return group_expert_select(
-            x @ self.weight.T,
+            narrow_matmul(x, self.weight),
             self.e_score_correction_bias,
             self.top_k,
             self.n_group,
@@ -360,8 +362,13 @@ class DeepseekV3Model(PipelineMixin, nn.Module):
         if pipeline_rank < pipeline_size - 1:
             h = mx.distributed.recv_like(h, (pipeline_rank + 1))
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = pipeline_size == 1 and early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for l, c in zip(self.pipeline_layers, cache):
             h = l(h, mask, cache=c)
+            if _early:
+                early_submit_layer(h)
 
         # Send to the next process in the pipeline
         if pipeline_rank != 0:

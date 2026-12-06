@@ -139,6 +139,7 @@ class DSparkTextGenerator(SingleBatchGenerator):
         uses_ernie55 = self._cache_uses_ernie55(req.cache)
         uses_hy4 = self._cache_uses_hy4(req.cache)
         uses_n_minus_1 = uses_ernie55 or uses_hy4
+        _pw_costs = rt.get("prewarm_costs") if isinstance(rt, dict) else None
         if _off("VMLX_DSPARK_AR_FALLBACK"):
             policy = None
         elif uses_n_minus_1 or draft_sampler is not None:
@@ -150,9 +151,10 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 margin=0.03,
                 probe_burst=2,
                 ar_switch_streak=2,
+                prewarm_costs=_pw_costs,
             )
         else:
-            policy = ARFallback()
+            policy = ARFallback(prewarm_costs=_pw_costs)
         eos = {t for t in self.stop_tokens if isinstance(t, int)}
         req._dspark_policy = policy
         req._dspark_session = session

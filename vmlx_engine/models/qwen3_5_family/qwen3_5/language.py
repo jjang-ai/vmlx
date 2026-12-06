@@ -802,11 +802,16 @@ class Qwen3_5Model(nn.Module):
             else:
                 position_embeddings = fa_layer.self_attn.rotary_emb(h, position_ids)
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for layer, c in zip(self.layers, cache):
             mask = ssm_mask if layer.is_linear else fa_mask
             h = layer(
                 h, mask, c, position_ids, position_embeddings=position_embeddings
             )
+            if _early:
+                early_submit_layer(h)
 
         return self.norm(h)
 

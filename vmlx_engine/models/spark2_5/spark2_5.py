@@ -279,9 +279,14 @@ class Spark2_5Model(nn.Module):
             else None
         )
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for layer, c in zip(self.layers, cache):
             mask = full_mask if layer.layer_type == _FULL else sliding_mask
             h = layer(h, mask, c)
+            if _early:
+                early_submit_layer(h)
 
         return self.norm(h).astype(out_dtype)
 

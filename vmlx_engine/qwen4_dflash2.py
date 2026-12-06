@@ -82,6 +82,12 @@ def _tree_mode_enabled() -> bool:
     }
 
 
+def _proactive_tree_enabled() -> bool:
+    return os.environ.get("VMLX_QWEN4_PROACTIVE_TREE", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
+
+
 class PromptLookup4Gram:
     """Lightweight rolling 4-gram suffix lookup for lossless copy/edit acceleration (< 0.1 ms).
 
@@ -419,7 +425,7 @@ class _ActiveVocabProposer:
         if _tree_t_env:
             temp_eff = max(0.25, float(_tree_t_env))
         else:
-            temp_eff = max(float(temperature), 0.85) if temperature > 0 else 0.75
+            temp_eff = max(float(temperature), 0.75) if temperature > 0 else 0.75
         inv_t = 1.0 / temp_eff
 
         # Position 0 (depth 1): single known predecessor = anchor_id
@@ -494,7 +500,7 @@ class _ActiveVocabProposer:
         return self.finish_tree_lattice(pending)
 
 
-def build_dflash2_tree(
+def _build_dflash2_tree_core(
     anchor_id: int,
     tree_budget: int,
     candidates: list[list[int]],
@@ -505,14 +511,21 @@ def build_dflash2_tree(
     *,
     lookup_chain: Optional[list[int]] = None,
     lookup_match_len: int = 0,
-    max_depth: int = 11,
-) -> tuple[list[int], list[int], list[int]]:
-    """Pure-Python (<0.1ms) best-first Markov tree builder + calibrated mergeLookupChain.
+    max_depth: int = 15,
+    trained_depth: int = 7,
+    candidate_widths: Optional[tuple[int, ...]] = None,
+    width_selector: Optional[Any] = None,
+) -> tuple[list[int], list[int], list[int], float]:
+    """Best-first Markov tree builder with optional exact per-cycle proactive width selection.
 
-    Returns topological ``(tree_tokens, tree_parents, tree_depths)`` with ``len <= tree_budget``,
-    ``tree_tokens[0] == anchor_id``, ``tree_parents[0] == -1``, and ``0 <= tree_parents[i] < i``.
+    By linearity of expectation over any branching tree, the expected number of accepted
+    draft edges equals ``sum_{v != root} exp(cum_logp_v)``. When ``candidate_widths`` and
+    ``width_selector`` are provided, builds the priority-ordered neural tree up to
+    ``max(candidate_widths)``, evaluates expected drafts for every candidate width ``w``,
+    selects ``w* = argmax_w (E[tok | w] / cost[w])``, merges any calibrated lookup suffix
+    within ``w*``, and topologically orders the resulting tree.
     """
-    budget = max(2, min(int(tree_budget), 16))
+    max_budget = max(2, min(int(max(candidate_widths) if candidate_widths else tree_budget), 16))
     n_pos = min(len(candidates), max_depth)
 
     # Pre-index prev_ids[d-1] -> slot for O(1) Markov row lookup
@@ -526,14 +539,14 @@ def build_dflash2_tree(
     # Seed depth-1 children of root 0 (all K candidates so heap NEVER starves below budget!)
     c0 = candidates[0]
     ranked0 = sorted(range(len(c0)), key=lambda k: lp0[k], reverse=True)
-    for k in ranked0[: min(len(c0), budget)]:
+    for k in ranked0[: min(len(c0), max_budget)]:
         tok = int(c0[k])
         lp = float(lp0[k])
         if (0, tok) not in seen_child:
             seen_child.add((0, tok))
             heapq.heappush(heap, (-lp, 0, 1, tok))
 
-    while len(nodes) < budget and heap:
+    while len(nodes) < max_budget and heap:
         neg_cum, parent, depth, tok = heapq.heappop(heap)
         cum = -neg_cum
         nid = len(nodes)
@@ -551,13 +564,54 @@ def build_dflash2_tree(
                     seen_child.add((nid, ctok))
                     heapq.heappush(heap, (-(cum + step_lp), nid, depth + 1, ctok))
 
-    # Calibrated lossless mergeLookupChain (Section 8.4):
+    # Prefix expected neural drafts: prefix_exp[k] = sum_{i=1..k-1} P_cal(node_i).
+    # Softly discount out-of-distribution neural steps beyond the drafter's trained depth
+    # (block_size - 1) so uncertain extrapolation never over-selects W=15/16; high-confidence
+    # neural chains and prompt-lookup matches still easily win W=15/16.
+    td_cap = max(1, int(trained_depth))
+    prefix_exp: list[float] = [0.0] * (len(nodes) + 1)
+    running = 0.0
+    for idx_n in range(1, len(nodes)):
+        lp_i = float(nodes[idx_n][3])
+        d_i = int(nodes[idx_n][2])
+        p_i = math.exp(lp_i * 1.15) if lp_i > -20.0 else 0.0
+        if d_i > td_cap and lp_i < -0.35:
+            p_i *= 0.85 ** (d_i - td_cap)
+        running += p_i
+        prefix_exp[idx_n + 1] = running
+
+    budget = max(2, min(int(tree_budget), len(nodes)))
+    if candidate_widths and width_selector is not None and len(candidate_widths) > 1:
+        exp_by_w: dict[int, float] = {}
+        # Estimate extra lookup suffix mass when a high-confidence prompt-lookup hit exists.
+        lk_extra_steps = 0
+        lk_decay = 0.0
+        if lookup_chain and lookup_match_len >= 6:
+            lk_extra_steps = len(lookup_chain)
+            lk_decay = 0.88 if lookup_match_len >= 8 else 0.72
+        for w in candidate_widths:
+            w_eff = max(2, min(int(w), len(nodes)))
+            e_w = prefix_exp[w_eff]
+            if lk_extra_steps > 0:
+                cap_lk = min(lk_extra_steps, max(0, w_eff - 1))
+                # Calibrated geometric mass of prompt-lookup chain; take max with neural tree
+                lk_mass = sum(lk_decay ** (s + 1) for s in range(cap_lk))
+                if lk_mass > e_w:
+                    e_w = lk_mass
+            exp_by_w[int(w)] = e_w
+        chosen_w = int(width_selector(exp_by_w))
+        budget = max(2, min(chosen_w, len(nodes)))
+
+    # Truncate priority-ordered neural nodes to chosen budget (parent < nid strictly preserved!).
+    if len(nodes) > budget:
+        nodes = nodes[:budget]
+
+    # Calibrated lossless mergeLookupChain:
     # - Deduplicate shared prefix already in the neural tree.
-    # - match_len >= 8: high-priority suffix up to budget//2
+    # - match_len >= 8: high-priority suffix up to budget - 4
     # - match_len 6..7: medium-priority suffix up to 8 nodes (-0.50, -0.15/step)
     # - match_len 4..5: calibrated low-priority suffix up to 4 nodes (-1.65, -0.40/step)
     if lookup_chain and lookup_match_len >= 4:
-        # Build quick (parent, tok) -> nid map
         edge_to_node = {(int(nd[1]), int(nd[0])): i for i, nd in enumerate(nodes) if i > 0}
         cur = 0
         ci = 0
@@ -590,7 +644,6 @@ def build_dflash2_tree(
                     cur = nid
                     cur_depth += 1
                 else:
-                    # Find lowest-score non-lookup LEAF node that loses to lscore!
                     has_child = {int(nd[1]) for nd in nodes if int(nd[1]) >= 0}
                     victim = -1
                     victim_lp = lscore
@@ -609,15 +662,24 @@ def build_dflash2_tree(
                     cur = victim
                     cur_depth += 1
 
-    # Topological sort (BFS by depth) guarantees parents[i] < i and compact contiguous depths!
+    # Recompute exact expected drafts on final selected tree for online calibration.
+    final_exp = 0.0
+    for idx_n in range(1, len(nodes)):
+        lp_i = float(nodes[idx_n][3])
+        d_i = int(nodes[idx_n][2])
+        is_lk = bool(nodes[idx_n][4])
+        p_i = math.exp(lp_i * (1.0 if is_lk else 1.15)) if lp_i > -20.0 else 0.0
+        if (not is_lk) and d_i > td_cap and lp_i < -0.35:
+            p_i *= 0.85 ** (d_i - td_cap)
+        final_exp += p_i
+
+    # Topological sort (DFS prioritizing main trunk keeps straight chains at [0, 1, 2, ...])
     children_map: dict[int, list[int]] = {i: [] for i in range(len(nodes))}
     for i in range(1, len(nodes)):
         children_map[int(nodes[i][1])].append(i)
-    # Order children by descending cum_logp so main greedy trunk stays near indices 0,1,2...
     for ch_list in children_map.values():
         ch_list.sort(key=lambda idx_n: nodes[idx_n][3], reverse=True)
 
-    # DFS-prioritizing main trunk keeps straight chains at [0, 1, 2, ...] (zero-copy QSA commit!)
     order: list[int] = []
     stack = [0]
     while stack:
@@ -629,7 +691,40 @@ def build_dflash2_tree(
     tree_tokens = [int(nodes[old_i][0]) for old_i in order]
     tree_parents = [(-1 if old_i == 0 else old_to_new[int(nodes[old_i][1])]) for old_i in order]
     tree_depths = [int(nodes[old_i][2]) for old_i in order]
-    return tree_tokens, tree_parents, tree_depths
+    return tree_tokens, tree_parents, tree_depths, final_exp
+
+
+def build_dflash2_tree(
+    anchor_id: int,
+    tree_budget: int,
+    candidates: list[list[int]],
+    lp0: list[float],
+    lp_d: list[list[list[float]]],
+    lp_u: list[list[float]],
+    prev_ids: list[list[int]],
+    *,
+    lookup_chain: Optional[list[int]] = None,
+    lookup_match_len: int = 0,
+    max_depth: int = 11,
+) -> tuple[list[int], list[int], list[int]]:
+    """Pure-Python (<0.1ms) best-first Markov tree builder + calibrated mergeLookupChain.
+
+    Returns topological ``(tree_tokens, tree_parents, tree_depths)`` with ``len <= tree_budget``,
+    ``tree_tokens[0] == anchor_id``, ``tree_parents[0] == -1``, and ``0 <= tree_parents[i] < i``.
+    """
+    toks, parents, depths, _ = _build_dflash2_tree_core(
+        anchor_id,
+        tree_budget,
+        candidates,
+        lp0,
+        lp_d,
+        lp_u,
+        prev_ids,
+        lookup_chain=lookup_chain,
+        lookup_match_len=lookup_match_len,
+        max_depth=max_depth,
+    )
+    return toks, parents, depths
 
 
 def _build_tree_attention_mask(
@@ -1051,8 +1146,10 @@ def _qwen4_block_plan(trained_max: int) -> tuple[int, ...]:
                 return tuple(widths)
         except ValueError:
             pass
-    # Rule 0: adaptive counterfactual chooser across (4, 8, 12, 16) — never hard-capped!
-    return tuple(sorted({4, trained, min(12, 2 * trained), min(16, 2 * trained)}))
+    # Rule 0: adaptive counterfactual & proactive confidence ladder (no hard depth cap).
+    # Includes 15 alongside 16 so chips with an M==16 narrow-N cost step automatically prefer 15
+    # while chips where M==16 is flat automatically use all 16 slots via live measured costs.
+    return tuple(sorted({4, 6, trained, min(12, 2 * trained), min(15, 2 * trained), min(16, 2 * trained)}))
 
 
 class _TreeWidthChooser:
@@ -1064,7 +1161,7 @@ class _TreeWidthChooser:
     and explores the full ladder + AR fallback without any hard width cap.
     """
 
-    def __init__(self, widths: tuple[int, ...], cost: dict):
+    def __init__(self, widths: tuple[int, ...], cost: dict, *, temperature: float = 0.0):
         self.widths = tuple(sorted(set(int(w) for w in widths)))
         self.cost = cost
         self.legacy = False
@@ -1072,6 +1169,14 @@ class _TreeWidthChooser:
             len(self.widths) > 1
             and os.environ.get("VMLX_DFLASH2_AR_FALLBACK", "1") != "0"
         )
+        self.proactive = len(self.widths) > 1 and _proactive_tree_enabled()
+        # Ratio-of-EMAs online calibration scalar gamma mapping drafter expected drafts
+        # (sum_{v!=0} exp(cum_logp_v)) to empirical accepted drafts.
+        init_gamma = 0.85 if float(temperature) > 0.0 else 0.92
+        self._cal_actual: float = 2.5 * init_gamma
+        self._cal_pred: float = 2.5
+        self.gamma: float = init_gamma
+        self._ema_rate: Optional[float] = None
         # Start at 12 (or 8 if prewarmed cost[12] is much heavier than cost[8]) for high
         # immediate throughput + full counterfactual depth observation on Cycle 1.
         if 12 in self.widths:
@@ -1102,8 +1207,27 @@ class _TreeWidthChooser:
         if not known:
             return None
         near = min(known, key=lambda k: abs(k - w))
-        # Empirically measured Qwen4 scaling (~0.017 + 0.0012 * w): much flatter than linear!
-        return self.cost[near] * (14.0 + w) / (14.0 + near)
+        # Empirically measured Qwen4 scaling (~10.5 + 0.72 * w)
+        return self.cost[near] * (14.5 + w) / (14.5 + near)
+
+    def select_proactive_width(self, exp_by_width: dict[int, float]) -> int:
+        """Select optimal verify width w* = argmax_w ((1 + gamma * E[drafts | w]) / cost[w]) for THIS cycle."""
+        best_w = self.width
+        best_rate = -1.0
+        for w in self.widths:
+            exp_d = exp_by_width.get(w)
+            if exp_d is None:
+                continue
+            c = self._cost_of(w)
+            if c is None or c <= 0.0:
+                c = 0.0105 + 0.00072 * float(w)
+            e_tok = 1.0 + self.gamma * float(exp_d)
+            rate = e_tok / c
+            if rate > best_rate:
+                best_rate = rate
+                best_w = w
+        self.width = best_w
+        return best_w
 
     def _expected_tokens(self, w: int) -> float:
         et = self.ema_tok.get(w)
@@ -1149,7 +1273,7 @@ class _TreeWidthChooser:
             self.spec_probe_rem -= 1
             return ("spec", self.width)
         best = self._best_width()
-        spec_rate = self._rate_of(best)
+        spec_rate = self._ema_rate if (self.proactive and self._ema_rate is not None) else self._rate_of(best)
         t_ar = self.cost.get("ar")
         if t_ar is None:
             # Measure AR whenever acceptance is below saturation (works on every chip speed)
@@ -1161,9 +1285,10 @@ class _TreeWidthChooser:
             self.spec_since_ar = 0
             return ("ar", self.ar_burst)
         ar_rate = 1.0 / t_ar
-        # Require both solid sample depth on the best width and a clear deficit vs AR
-        # so normal prose variance never whipsaws into slow AR bursts.
-        if self.obs_n.get(best, 0) < 4 or spec_rate >= 0.82 * ar_rate:
+        # Require both solid sample depth and a clear deficit vs AR so normal prose
+        # variance never whipsaws into slow AR bursts.
+        min_obs_ok = (self.cycles >= 8) if self.proactive else (self.obs_n.get(best, 0) >= 4)
+        if (not min_obs_ok) or spec_rate >= 0.85 * ar_rate:
             self.ar_since_probe = 0
             return ("spec", self.width)
         if self.ar_since_probe >= 16:
@@ -1196,6 +1321,7 @@ class _TreeWidthChooser:
         seconds: float,
         after_ar: bool = False,
         tree_kept_rows: Optional[list[int]] = None,
+        predicted_drafts: Optional[float] = None,
     ) -> None:
         if seconds <= 0 or width not in self.widths:
             return
@@ -1212,6 +1338,17 @@ class _TreeWidthChooser:
         else:
             alpha = 0.16
         self.ema_tok[width] = float(tokens) if prev_et is None else (prev_et + alpha * (float(tokens) - prev_et))
+        obs_rate = float(tokens) / seconds
+        if self._ema_rate is None:
+            self._ema_rate = obs_rate
+        else:
+            self._ema_rate = self._ema_rate + 0.18 * (obs_rate - self._ema_rate)
+        if predicted_drafts is not None and predicted_drafts >= 0.0:
+            actual_drafts = max(0.0, float(tokens - 1))
+            self._cal_actual = 0.88 * self._cal_actual + 0.12 * actual_drafts
+            self._cal_pred = 0.88 * self._cal_pred + 0.12 * float(predicted_drafts)
+            raw_gamma = self._cal_actual / max(0.25, self._cal_pred)
+            self.gamma = min(1.40, max(0.45, raw_gamma))
 
         warm = self.cost.setdefault("warm", set())
         if width not in warm:
@@ -1246,7 +1383,7 @@ class _TreeWidthChooser:
             elif not after_ar:
                 streaks[width] = streaks.get(width, 0) + 1
 
-        if len(self.widths) == 1:
+        if len(self.widths) == 1 or self.proactive:
             return
         best = self._best_width()
         prewarmed = bool(self.cost.get("prewarmed"))
@@ -1781,7 +1918,7 @@ def stream_qwen4_dflash2(
         )
         # Rule 0 Adaptive chooser: explores full ladder (4, 8, 12, 16) with no hard depth cap.
         if use_tree:
-            chooser = _TreeWidthChooser(widths, cost=cost_table)
+            chooser = _TreeWidthChooser(widths, cost=cost_table, temperature=temperature)
         else:
             chooser = dr._BlockChooser(widths, cost=cost_table, first_widest=False)
             if 8 in widths:
@@ -1920,11 +2057,9 @@ def stream_qwen4_dflash2(
             pending_lat_t0 = None
 
             if use_tree:
-                # Always run full lattice_w = bs (power-of-2 w=16 is faster than w=12 on GPU!)
-                # and allow full depth (bs - 1) so high-acceptance runs hit 14-16 tok/cycle immediately
-                # while calibrated tree_temp=0.75 still forks cleanly on uncertain prose/code positions.
-                lattice_w = max(8, bs)
-                tree_max_depth = bs - 1
+                proactive_on = bool(getattr(chooser, "proactive", False))
+                lattice_w = widths[-1] if proactive_on else max(8, bs)
+                tree_max_depth = (widths[-1] - 1) if proactive_on else (bs - 1)
                 if pending_lat is not None:
                     lat = proposer.finish_tree_lattice(pending_lat)
                     pending_lat = None
@@ -1945,7 +2080,7 @@ def stream_qwen4_dflash2(
                         if lookup is not None
                         else (None, 0)
                     )
-                    tree_tokens, tree_parents, tree_depths = build_dflash2_tree(
+                    tree_tokens, tree_parents, tree_depths, pred_drafts = _build_dflash2_tree_core(
                         tokens[-1],
                         bs,
                         cands,
@@ -1956,6 +2091,9 @@ def stream_qwen4_dflash2(
                         lookup_chain=lk_chain,
                         lookup_match_len=lk_mlen,
                         max_depth=tree_max_depth,
+                        trained_depth=max(1, int(draft.config.block_size) - 1),
+                        candidate_widths=(widths if proactive_on else None),
+                        width_selector=(chooser.select_proactive_width if proactive_on else None),
                     )
                     tree_size = len(tree_tokens)
                     with mx.stream(runtime.generation_stream):
@@ -2073,11 +2211,12 @@ def stream_qwen4_dflash2(
                             time.perf_counter() - _cycle_t0,
                             after_ar=after_ar,
                             tree_kept_rows=keep_path,
+                            predicted_drafts=(pred_drafts if proactive_on else None),
                         )
                         after_ar = False
                         next_action = chooser.next_action()
                         if next_action[0] != "ar" and use_tree:
-                            next_lw = max(8, int(chooser.width))
+                            next_lw = widths[-1] if proactive_on else max(8, int(chooser.width))
                             pending_lat_t0 = time.perf_counter()
                             with mx.stream(runtime.generation_stream):
                                 pending_lat = proposer.launch_tree_lattice(
@@ -2372,6 +2511,19 @@ def warmup_qwen4_dflash2(
             draft_base = int(draft_cache[0].offset)
             hidden_1 = hidden_p[:, -1:, :]
             mx.eval(hidden_1)
+            # Compile multi-token context drafter shapes (e.g. after 8-15 accepted tokens on easy code)
+            # so Request #1 never hits a mid-generation Metal PSO compile spike!
+            for _ctx_n in (8, min(15, int(hidden_p.shape[1]))):
+                if _ctx_n > 1:
+                    with mx.stream(runtime.generation_stream):
+                        _h_c = hidden_p[:, -_ctx_n:, :]
+                        _lat_c = proposer.propose_tree_lattice(
+                            anchor_id, mask_id, widths[-1], _h_c, draft_cache, 0.7
+                        )
+                        del _lat_c
+                        _tr_c = int(draft_cache[0].offset) - draft_base
+                        if _tr_c > 0:
+                            runtime._trim_recent_cache(draft_cache, _tr_c)
 
             base_arr = target.snapshot_arrays_caches(target_cache)
             base_offsets = [
@@ -2411,7 +2563,7 @@ def warmup_qwen4_dflash2(
             n_rounds = max(2, int(rounds))
             for r_idx in range(n_rounds):
                 for w in widths:
-                    lw = max(8, int(w))
+                    lw = widths[-1] if _proactive_tree_enabled() else max(8, int(w))
                     tree_tokens = [anchor_id] + [anchor_id + 1 + j for j in range(w - 1)]
                     if r_idx == 0 and w >= 4:
                         # Branching tree + non-contiguous branch commit compiles fork snapshots,

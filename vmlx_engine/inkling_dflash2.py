@@ -1169,7 +1169,16 @@ def stream_inkling_dflash2(
     from mlx_lm.tokenizer_utils import TokenizerWrapper
     from .utils.prefill_step import DEFAULT_PREFILL_STEP_SIZE, prefill_step_size
 
-    tw = tokenizer if isinstance(tokenizer, TokenizerWrapper) else TokenizerWrapper(tokenizer)
+    if isinstance(tokenizer, TokenizerWrapper):
+        tw = tokenizer
+    else:
+        tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+        if tw is None:
+            tw = TokenizerWrapper(tokenizer)
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", tw)
+            except Exception:
+                pass
     if prompt_tokens is None:
         bos = getattr(tw, "bos_token", None)
         add_special = not (bos and prompt.startswith(bos))

@@ -1193,7 +1193,14 @@ def _stream_generate_resumable(
     sampler = runtime.make_sampler(temperature, top_p, top_k)
 
     if not isinstance(tokenizer, runtime.TokenizerWrapper):
-        tokenizer = runtime.TokenizerWrapper(tokenizer)
+        cached_tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+        if cached_tw is None:
+            cached_tw = runtime.TokenizerWrapper(tokenizer)
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", cached_tw)
+            except Exception:
+                pass
+        tokenizer = cached_tw
 
     add_special_tokens = tokenizer.bos_token is None or not prompt.startswith(
         tokenizer.bos_token
@@ -1574,10 +1581,21 @@ def _stream_generate_resumable(
         first_logits = logits[:, -1:]
         if sampling_controls is not None:
             first_logits = sampling_controls.process(first_logits, prompt_list)
-        if sampling_controls is not None and temperature > 0:
-            token = runtime._sample_probs(sampling_controls.probabilities(
-                runtime, first_logits, temperature, top_p, top_k
-            ))[0, 0].item()
+        if temperature > 0:
+            from .metal.dflash2_gpu_accept import sample_sparse_topk_token
+
+            min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+            first_tok_arr = sample_sparse_topk_token(
+                first_logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
+            )
+            if first_tok_arr is not None:
+                token = int(first_tok_arr[0, 0].item())
+            elif sampling_controls is not None:
+                token = runtime._sample_probs(sampling_controls.probabilities(
+                    runtime, first_logits, temperature, top_p, top_k
+                ))[0, 0].item()
+            else:
+                token = sampler(first_logits)[0, 0].item()
         else:
             token = sampler(first_logits)[0, 0].item()
         tokens.append(token)
@@ -1695,12 +1713,19 @@ def _stream_generate_resumable(
                 if sampling_controls is not None:
                     last = sampling_controls.process(last, history)
                 if temperature > 0:
-                    probs = (
-                        sampling_controls.probabilities(runtime, last, temperature, top_p, top_k)
-                        if sampling_controls is not None
-                        else runtime._sampling_probs(last, temperature, top_p, top_k)
+                    from .metal.dflash2_gpu_accept import sample_sparse_topk_token
+
+                    min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+                    nxt = sample_sparse_topk_token(
+                        last, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
                     )
-                    nxt = runtime._sample_probs(probs)
+                    if nxt is None:
+                        probs = (
+                            sampling_controls.probabilities(runtime, last, temperature, top_p, top_k)
+                            if sampling_controls is not None
+                            else runtime._sampling_probs(last, temperature, top_p, top_k)
+                        )
+                        nxt = runtime._sample_probs(probs)
                 else:
                     nxt = mx.argmax(last, axis=-1)
             return nxt, h
@@ -2568,8 +2593,25 @@ _PREWARM_FAMILIES = DENSE_SPEED_FIRST_FAMILIES | frozenset({
     "qwen4_moe_text",
     "qwen3",
     "qwen3_moe",
+    "qwen3_next",
+    "qwen3_5",
+    "qwen3_5_text",
+    "qwen3_5_moe",
+    "qwen3_5_moe_text",
+    "ricursive",
     "glm5_next",
     "mimo_v2",
+    "lfm2",
+    "lfm2_moe",
+    "ergo",
+    "bailing_moe",
+    "gemma4",
+    "gemma4_text",
+    "deepseek_v3",
+    "deepseek_v41",
+    "minimax_m3",
+    "minimax_m3_vl",
+    "ernie5_5_moe",
 })
 
 
@@ -2600,6 +2642,13 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
     if is_inkling2(model):
         return None
 
+    if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
+        if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", runtime.TokenizerWrapper(tokenizer))
+            except Exception:
+                pass
+
     adapter = _adapter_for(model)
     widths: tuple = ()
     try:
@@ -2616,7 +2665,7 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
         mask_id = int(draft.config.mask_token_id)
         t_start = time.perf_counter()
         target_cache, draft_cache = runtime.make_prompt_cache(adapter), draft.make_cache()
-        ids = [(17 * i + 3) % 1000 + 100 for i in range(64)]
+        ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
         with mx.stream(runtime.generation_stream):
             adapter.last_row_logits = True
             try:
@@ -2629,6 +2678,15 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
             first = draft.propose(mx.array([[ids[-1], mask_id]]), hidden, draft_cache, 0, logits_start=1)[0]
         mx.eval(first)
         draft_base = draft_cache[0].offset
+        # Warm multi-token drafter context shape so high-acceptance cycles never compile mid-request.
+        _ctx_w = min(8, int(hidden.shape[1]))
+        if _ctx_w > 1 and widths:
+            with mx.stream(runtime.generation_stream):
+                _blk_c = mx.array([[ids[-1]] + [mask_id] * (int(widths[-1]) - 1)])
+                _dc = draft.propose(_blk_c, hidden[:, -_ctx_w:], draft_cache, 0, logits_start=1)[0]
+            mx.eval(_dc)
+            if (excess := draft_cache[0].offset - draft_base) > 0:
+                runtime._trim_recent_cache(draft_cache, excess)
         # Snapshot non-trimmable recurrent/GDN caches (e.g. Qwen3.5/3.8 ArraysCache) so
         # prewarm resets cleanly on hybrid GDN targets that do not expose rollback_recent().
         base_non_trimmable = [
@@ -2641,7 +2699,9 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
             for c in target_cache
         ]
 
-        def cycle(w: int) -> float:
+        from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
+
+        def cycle(w: int, *, warm_sampled: bool = False) -> float:
             t0 = time.perf_counter()
             with mx.stream(runtime.generation_stream):
                 drafted = None
@@ -2649,7 +2709,17 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
                     block = mx.array([[ids[-1]] + [mask_id] * (w - 1)])
                     drafted = draft.propose(block, hidden[:, -1:], draft_cache, 0, logits_start=1)[0]
                 rows = mx.array([[ids[-1]]]) if drafted is None else mx.concatenate([mx.array([[ids[-1]]]), drafted], axis=1)
-                out = mx.argmax(adapter(rows, target_cache), axis=-1)
+                lg = adapter(rows, target_cache)
+                if warm_sampled:
+                    if w == 1:
+                        out = sample_sparse_topk_token(lg[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                        if out is None:
+                            out = mx.argmax(lg, axis=-1)
+                    else:
+                        sp = sparse_topk_target_probs(lg, 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                        out = sp[0] if sp is not None else mx.argmax(lg, axis=-1)
+                else:
+                    out = mx.argmax(lg, axis=-1)
                 tapped = mx.concatenate(adapter._hidden_states, axis=-1)
             mx.eval(out, tapped)
             seconds = time.perf_counter() - t0
@@ -2667,9 +2737,9 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
             return seconds
 
         seen: dict = {}
-        for _ in range(rounds):
+        for r_i in range(rounds):
             for w in (1, *widths):
-                seen.setdefault(w, []).append(cycle(w))
+                seen.setdefault(w, []).append(cycle(w, warm_sampled=(r_i == 0)))
         cost = _width_costs(adapter, widths)
         warm = cost.setdefault("warm", set())
         for w, times in seen.items():

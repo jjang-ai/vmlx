@@ -1338,8 +1338,13 @@ class LanguageModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(B * L)
         for layer, layer_cache in zip(self.layers, cache):
             h = layer(h, position_embeddings=pos_emb, mask=mask, cache=layer_cache)
+            if _early:
+                early_submit_layer(h)
 
         # BailingMoeV3MTPLayer consumes POST-norm trunk hidden states (`modeling_bailing_moe_v3_vl.py:1954`)
         h_norm = self.model.norm(h)

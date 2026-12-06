@@ -692,7 +692,16 @@ def stream_mimo_dflash(model, tokenizer, draft, prompt: str, *, max_tokens: int,
     import os
 
     drafter, mask_vec = draft
-    tw = tokenizer if isinstance(tokenizer, TokenizerWrapper) else TokenizerWrapper(tokenizer)
+    if isinstance(tokenizer, TokenizerWrapper):
+        tw = tokenizer
+    else:
+        tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+        if tw is None:
+            tw = TokenizerWrapper(tokenizer)
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", tw)
+            except Exception:
+                pass
     if prompt_tokens is None:
         prompt_tokens = tw.encode(prompt, add_special_tokens=False)
     eos = set(getattr(tw, "eos_token_ids", None) or ()) | {151643, 151645, 151672}

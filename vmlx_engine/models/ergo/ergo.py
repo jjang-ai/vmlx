@@ -1068,6 +1068,9 @@ class ErgoModel(nn.Module):
         tap_set = set(tap_ids) if tap_ids else None
         taps_by_id: dict[int, mx.array] = {}
 
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             m = full_mask if layer.self_attn.is_full else swa_mask
             h = layer(h, mask=m, cache=c)
@@ -1075,6 +1078,8 @@ class ErgoModel(nn.Module):
                 key = (idx + 1) if tap_one_based else idx
                 if key in tap_set:
                     taps_by_id[key] = h.astype(mx.bfloat16)
+            if _early:
+                early_submit_layer(h)
 
         normed = self.norm(h)
         if tap_ids is not None:

@@ -818,7 +818,11 @@ def q8_multirow_matmul(
         return None
     m = int(x.size) // k
     min_m = 1 if q8_single_row_enabled() else 2
-    max_m = q8_multirow_max_rows() if max_rows_override is None else min(q8_multirow_max_rows(), int(max_rows_override))
+    max_m = (
+        q8_multirow_max_rows()
+        if max_rows_override is None
+        else min(8, max(1, int(max_rows_override)))
+    )
     if not (min_m <= m <= max_m):
         return None
     from .row_exact_qmv import row_exact_scope_active
@@ -938,7 +942,11 @@ def q8_multirow_gate_up_swiglu_tensors(
         return None
     m = int(x.size) // k
     min_m = 1 if q8_single_row_enabled() else 2
-    max_m = q8_multirow_max_rows() if max_rows_override is None else min(q8_multirow_max_rows(), int(max_rows_override))
+    max_m = (
+        q8_multirow_max_rows()
+        if max_rows_override is None
+        else min(8, max(1, int(max_rows_override)))
+    )
     if not (min_m <= m <= max_m):
         return None
     from .row_exact_qmv import row_exact_scope_active

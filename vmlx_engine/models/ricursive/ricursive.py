@@ -431,6 +431,9 @@ class RicursiveModel(nn.Module):
         residual = h if self.args.use_valres else None
         h_normed = self.layers[0].input_layernorm(h)
         n_layers = len(self.layers)
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+
+        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for i, (layer, c, kind) in enumerate(zip(self.layers, cache, self.args.layer_types)):
             mask = full if kind == "full_attention" else swa
             next_norm = (
@@ -440,8 +443,12 @@ class RicursiveModel(nn.Module):
             )
             if next_norm is not None:
                 h, h_normed = layer(h, residual, mask, c, x_normed=h_normed, next_norm=next_norm)
+                if _early:
+                    early_submit_layer(h, h_normed)
             else:
                 h = layer(h, residual, mask, c, x_normed=h_normed)
+                if _early:
+                    early_submit_layer(h)
         return h if return_unnormed else h_normed
 
 

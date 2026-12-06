@@ -936,11 +936,17 @@ SOURCE_COMMIT_PATH = r"""
 """
 
 
-def compute_tree_fork_plan(tree_parents: list[int] | tuple[int, ...]) -> tuple[list[int], int]:
-    """Assign compact fork buffer slots to ONLY branch parents (+ final node).
+def compute_tree_fork_plan(
+    tree_parents: list[int] | tuple[int, ...],
+    *,
+    checkpoint_stride: int = 4,
+) -> tuple[list[int], int]:
+    """Assign compact fork/checkpoint buffer slots to branch parents, stride-K trunk checkpoints, and final node.
 
     Returns ``(write_slots, n_slots)`` where ``write_slots[t] == -1`` means node ``t``
-    performs ZERO HBM snapshot writes during tree verify.
+    performs ZERO HBM snapshot writes during tree verify. Stride-4 trunk checkpoints bound
+    post-accept ``gdn_commit_path`` suffix replay to at most 3 steps even on long 15-16
+    token chains while keeping total snapshot traffic tiny (<= 3-5 slots vs 16).
     """
     n = len(tree_parents)
     if n <= 0:
@@ -955,10 +961,18 @@ def compute_tree_fork_plan(tree_parents: list[int] | tuple[int, ...]) -> tuple[l
                 non_contig_parent[p] = True
     write_slots = [-1] * n
     slot = 0
+    dist_since_ckpt = [0] * n
+    stride = max(0, int(checkpoint_stride))
     for t in range(n):
-        if child_cnt[t] >= 2 or non_contig_parent[t] or t == n - 1:
+        p = int(tree_parents[t]) if t > 0 else -1
+        d = (dist_since_ckpt[p] + 1) if (0 <= p < t) else 1
+        is_stride_ckpt = stride > 0 and d >= stride and t < n - 1
+        if child_cnt[t] >= 2 or non_contig_parent[t] or t == n - 1 or is_stride_ckpt:
             write_slots[t] = slot
             slot += 1
+            dist_since_ckpt[t] = 0
+        else:
+            dist_since_ckpt[t] = d
     return write_slots, max(1, slot)
 
 
