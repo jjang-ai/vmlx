@@ -1213,6 +1213,10 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
     mask_id = int(draft.config.mask_token_id)
     prompt = mx.array(prompt_ids); st = stats if stats is not None else SpecStats()
     dcache = draft.make_cache(); draft.bind(target)
+    if isinstance(draft, DFlash2DraftModel):
+        from .metal.dflash2_fast_draft import prepare_dflash2_draft
+
+        prepare_dflash2_draft(draft)
     _ctx_win = getattr(draft, "_vmlx_context_window", None)
     if all(t == "sliding_attention" for t in draft.config.layer_types):
         hidden_limit = draft.config.sliding_window - 1

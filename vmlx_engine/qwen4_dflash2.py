@@ -210,7 +210,12 @@ class _ActiveVocabProposer:
         sampling_controls: Any = None,
         history: Optional[list[int]] = None,
     ) -> Optional[mx.array]:
+        from .metal.dflash2_fast_draft import module_weight_dtype
+
         head = self.draft.lm_head
+        head_dt = module_weight_dtype(head)
+        if head_dt is not None and hidden.dtype != head_dt:
+            hidden = hidden.astype(head_dt)
         if isinstance(head, nn.QuantizedLinear) and "bias" not in head:
             row_slice = getattr(head, "call_row_slice", None)
             p0 = row_slice(hidden, 0, self.prefix) if callable(row_slice) else None
@@ -400,7 +405,11 @@ class _ActiveVocabProposer:
                 unary = mx.take_along_axis(full_logits, candidates, axis=-1)
 
         # Compute exact Markov transition scores on GPU in ONE batched matmul!
-        h_proj = sel.hidden_projection(hidden)[0]          # [L-1, D_sel]
+        from .metal.dflash2_fast_draft import module_weight_dtype
+
+        sel_dt = module_weight_dtype(sel.hidden_projection)
+        h_for_sel = hidden.astype(sel_dt) if (sel_dt is not None and hidden.dtype != sel_dt) else hidden
+        h_proj = sel.hidden_projection(h_for_sel)[0]       # [L-1, D_sel]
         u0 = unary[0].astype(mx.float32)                   # [L-1, K]
         cand0 = candidates[0]                              # [L-1, K]
         succ_all = sel.successor_codebook(cand0)           # [L-1, K, D_sel]
@@ -854,13 +863,16 @@ class Qwen4DFlashTarget:
         pos_ids = (
             mx.array(tree_depths, dtype=mx.int32)[None, :] + (offset + int(self.rope_delta))
         )
-        # Determine compute dtype from model embeddings for zero-cast attention mask
+        # Determine compute dtype from model embeddings (scales first for QuantizedEmbedding!)
+        # so QSA tree masks match native FP16/BF16 with zero FP32 attention promotion.
+        embed_s = getattr(self.inner.embed_tokens, "scales", None)
         embed_w = getattr(self.inner.embed_tokens, "weight", None)
-        mask_dtype = (
-            embed_w.dtype
-            if embed_w is not None and embed_w.dtype in (mx.float16, mx.bfloat16, mx.float32)
-            else mx.bfloat16
-        )
+        if embed_s is not None and embed_s.dtype in (mx.float16, mx.bfloat16, mx.float32):
+            mask_dtype = embed_s.dtype
+        elif embed_w is not None and embed_w.dtype in (mx.float16, mx.bfloat16, mx.float32):
+            mask_dtype = embed_w.dtype
+        else:
+            mask_dtype = mx.bfloat16
         tree_mask = _build_tree_attention_mask(tree_parents, offset, mask_dtype)
         tree_parents_arr = mx.array(tree_parents, dtype=mx.int32)
         sink: list[mx.array] = []
@@ -1060,23 +1072,25 @@ class _TreeWidthChooser:
             len(self.widths) > 1
             and os.environ.get("VMLX_DFLASH2_AR_FALLBACK", "1") != "0"
         )
-        # Start at 12 (or widest <= 12) for high initial throughput + depth observation
+        # Start at 12 (or 8 if prewarmed cost[12] is much heavier than cost[8]) for high
+        # immediate throughput + full counterfactual depth observation on Cycle 1.
         if 12 in self.widths:
-            self.width = 12
+            c8, c12 = self.cost.get(8), self.cost.get(12)
+            if 8 in self.widths and c8 and c12 and (c12 / c8) > 1.35:
+                self.width = 8
+            else:
+                self.width = 12
         elif 8 in self.widths:
             self.width = 8
         else:
             self.width = self.widths[-1]
         self.ema_tok: dict[int, float] = {}
         self.obs_n: dict[int, int] = {}
-        self.tree_tok_sum: dict[int, float] = {}
-        self.tree_tok_wt: dict[int, float] = {}
-        self.tree_last_cycle: dict[int, int] = {}
-        self.tree_cycle_counter = 0
         self.cycles = 0
         self.ar_tokens = 0
         self.ar_since_probe = 0
         self.spec_since_ar = 0
+        self.spec_probe_rem = 0
         self.ar_burst = 8
         self._last_tried: dict[int, int] = {}
 
@@ -1092,26 +1106,26 @@ class _TreeWidthChooser:
         return self.cost[near] * (14.0 + w) / (14.0 + near)
 
     def _expected_tokens(self, w: int) -> float:
-        wt = self.tree_tok_wt.get(w, 0.0)
-        if wt > 0.0 and w in self.tree_tok_sum:
-            avg = self.tree_tok_sum[w] / wt
-            if self.tree_last_cycle.get(w, -1) == self.tree_cycle_counter:
-                return avg
-            # Stale wider width not observed on recent narrow-width cycles: blend decayed
-            # evidence with current narrowest-fresh floor so narrow saturation never starves wider rungs.
-            fresh_widths = [
-                fw for fw in self.widths
-                if fw < w and self.tree_last_cycle.get(fw, -1) == self.tree_cycle_counter and self.tree_tok_wt.get(fw, 0.0) > 0.0
-            ]
-            if fresh_widths:
-                fmax = max(fresh_widths)
-                f_avg = self.tree_tok_sum[fmax] / self.tree_tok_wt[fmax]
-                # Extrapolate monotonically when the narrower rung is near saturation
-                extrap = f_avg * (1.0 + 0.35 * max(0.0, (f_avg - 1.0) / max(1.0, float(fmax - 1)))) if f_avg >= 0.7 * fmax else f_avg
-                return max((self.tree_tok_sum[w] + extrap) / (wt + 1.0), extrap)
-            return avg
         et = self.ema_tok.get(w)
-        return 0.0 if et is None else et
+        if et is None:
+            return 0.0
+        # If a strictly narrower rung was tried MORE recently and is near saturation
+        # (>= 72% of its capacity), extrapolate monotonically by width ratio so stale
+        # wider rungs from an earlier prose phase are never starved on easy code!
+        w_last = self._last_tried.get(w, -1)
+        fresher_narrow = [
+            fw for fw in self.widths
+            if fw < w and self._last_tried.get(fw, -1) > w_last and fw in self.ema_tok
+        ]
+        if fresher_narrow:
+            fmax = max(fresher_narrow, key=lambda fw: (self._last_tried.get(fw, -1), fw))
+            f_avg = self.ema_tok[fmax]
+            if f_avg >= 0.72 * fmax:
+                sat = max(0.0, (f_avg - 1.0) / max(1.0, float(fmax - 1)))
+                gain = 0.45 * sat * float(w - fmax) / max(1.0, float(fmax))
+                extrap = min(float(w), f_avg * (1.0 + gain))
+                return max(et, extrap)
+        return et
 
     def _rate_of(self, w: int) -> float:
         c = self._cost_of(w)
@@ -1123,13 +1137,16 @@ class _TreeWidthChooser:
         return et / c
 
     def _best_width(self) -> int:
-        measured = [w for w in self.widths if (w in self.ema_tok or self.tree_tok_wt.get(w, 0.0) > 0.0) and self._cost_of(w)]
+        measured = [w for w in self.widths if w in self.ema_tok and self._cost_of(w)]
         if not measured:
             return self.width
         return max(measured, key=self._rate_of)
 
     def next_action(self) -> tuple[str, int]:
-        if not self.allow_ar or self.cycles < 3:
+        if not self.allow_ar or self.cycles < 6:
+            return ("spec", self.width)
+        if self.spec_probe_rem > 0:
+            self.spec_probe_rem -= 1
             return ("spec", self.width)
         best = self._best_width()
         spec_rate = self._rate_of(best)
@@ -1137,18 +1154,21 @@ class _TreeWidthChooser:
         if t_ar is None:
             # Measure AR whenever acceptance is below saturation (works on every chip speed)
             ema_best = self.ema_tok.get(best, 0.0)
-            if self.cycles >= 4 and (ema_best <= 0.0 or ema_best < 0.65 * best):
+            if self.cycles >= 6 and (ema_best <= 0.0 or ema_best < 0.65 * best):
                 return ("ar", self.ar_burst)
             return ("spec", self.width)
         if self.spec_since_ar >= 256:
             self.spec_since_ar = 0
             return ("ar", self.ar_burst)
         ar_rate = 1.0 / t_ar
-        if spec_rate >= 0.95 * ar_rate:
+        # Require both solid sample depth on the best width and a clear deficit vs AR
+        # so normal prose variance never whipsaws into slow AR bursts.
+        if self.obs_n.get(best, 0) < 4 or spec_rate >= 0.82 * ar_rate:
             self.ar_since_probe = 0
             return ("spec", self.width)
-        if self.ar_since_probe >= 32:
+        if self.ar_since_probe >= 16:
             self.ar_since_probe = 0
+            self.spec_probe_rem = 2
             self.width = best
             return ("spec", self.width)
         return ("ar", self.ar_burst)
@@ -1185,28 +1205,13 @@ class _TreeWidthChooser:
         n_obs = self.obs_n.get(width, 0) + 1
         self.obs_n[width] = n_obs
         prev_et = self.ema_tok.get(width)
-        alpha = 0.55 if (after_ar and prev_et is not None and tokens > prev_et) else 0.25
+        if after_ar and prev_et is not None and tokens > prev_et:
+            alpha = 0.55
+        elif n_obs <= 3:
+            alpha = 0.35
+        else:
+            alpha = 0.16
         self.ema_tok[width] = float(tokens) if prev_et is None else (prev_et + alpha * (float(tokens) - prev_et))
-        if tree_kept_rows is not None and width > 1:
-            decay = 0.85
-            self.tree_cycle_counter += 1
-            for w in self.widths:
-                if w <= 1:
-                    continue
-                if w <= width:
-                    pfx_cnt = 0
-                    for row_idx in tree_kept_rows:
-                        if row_idx < w:
-                            pfx_cnt += 1
-                        else:
-                            break
-                    emitted_w = float(max(1, min(tokens, pfx_cnt)))
-                    self.tree_tok_sum[w] = self.tree_tok_sum.get(w, 0.0) * decay + emitted_w
-                    self.tree_tok_wt[w] = self.tree_tok_wt.get(w, 0.0) * decay + 1.0
-                    self.tree_last_cycle[w] = self.tree_cycle_counter
-                elif w in self.tree_tok_wt:
-                    self.tree_tok_sum[w] *= decay
-                    self.tree_tok_wt[w] *= decay
 
         warm = self.cost.setdefault("warm", set())
         if width not in warm:
@@ -1244,23 +1249,72 @@ class _TreeWidthChooser:
         if len(self.widths) == 1:
             return
         best = self._best_width()
-        # Controlled exploration of the full ladder (8, 12, 16; 4 only if 8 is weak):
-        # On super-easy runs saturating w=12 (>= 9.5 tok/cyc), jump straight to w=16 immediately!
+        prewarmed = bool(self.cost.get("prewarmed"))
+        # Controlled exploration of the full ladder (4, 8, 12, 16; no hard depth cap):
+        # 1. On high-acceptance runs (easy code), jump straight to w=16 on Cycle 2!
+        # 2. Anytime a narrower rung saturates (>= 72% of width, e.g. thinking -> code transition),
+        #    immediately step up to the next wider rung so easy runs never stall at w=8!
+        # 3. On moderate prose/code, sample w=8 vs w=12 cleanly before ever touching w=4.
+        # 4. Only explore w=4 if w=8 is genuinely low-acceptance (<2.0 tok/cyc over >=4 obs).
+        cur_idx = self.widths.index(width)
+        has_wider = cur_idx + 1 < len(self.widths)
+        next_wider = self.widths[cur_idx + 1] if has_wider else width
         if (
-            self.cycles in (2, 3)
+            self.cycles == 1
             and 16 in self.widths
-            and self.obs_n.get(16, 0) < 2
-            and self.ema_tok.get(12, 0) >= 9.0
+            and self.obs_n.get(16, 0) == 0
+            and tokens >= 8
         ):
             self.width = 16
-        elif self.cycles in (3, 4) and 8 in self.widths and self.obs_n.get(8, 0) < 2 and self.ema_tok.get(12, 0) < 7.0:
+        elif (
+            has_wider
+            and (
+                self.ema_tok.get(width, 0.0) >= 0.72 * width
+                or (tokens >= int(0.85 * width) and self.obs_n.get(next_wider, 0) < 2)
+            )
+            and (
+                self.obs_n.get(next_wider, 0) == 0
+                or self.cycles - self._last_tried.get(next_wider, -99) >= 2
+            )
+        ):
+            self.width = next_wider
+        elif (
+            self.cycles == 1
+            and 8 in self.widths
+            and self.obs_n.get(8, 0) == 0
+            and tokens <= 4
+        ):
             self.width = 8
-        elif self.cycles in (5, 6) and 16 in self.widths and self.obs_n.get(16, 0) < 2 and max(self.ema_tok.values(), default=0) >= 5.0:
+        elif (
+            self.cycles in (2, 3)
+            and 16 in self.widths
+            and self.obs_n.get(16, 0) < (1 if prewarmed else 2)
+            and max(self.ema_tok.get(12, 0.0), self.ema_tok.get(8, 0.0)) >= 5.5
+        ):
             self.width = 16
-        elif self.cycles % 24 == 0:
-            # Periodic probe of neighbor width >= 8 to follow regime changes (prose <-> code)
-            neighbors = [w for w in self.widths if w != best and w >= 8]
-            self.width = min(neighbors, key=lambda w: self._last_tried.get(w, -1)) if neighbors else best
+        elif (
+            self.cycles == 3
+            and 8 in self.widths
+            and self.obs_n.get(8, 0) < (1 if prewarmed else 2)
+            and self.ema_tok.get(12, 0.0) < 7.0
+        ):
+            self.width = 8
+        elif (
+            4 in self.widths
+            and self.obs_n.get(4, 0) == 0
+            and self.obs_n.get(8, 0) >= 4
+            and self.ema_tok.get(8, 9.0) < 2.0
+        ):
+            self.width = 4
+        elif self.cycles % 20 == 0:
+            # Periodic probe of neighbor width to track prose <-> code regime transitions
+            idx = self.widths.index(best)
+            cands = []
+            if idx + 1 < len(self.widths):
+                cands.append(self.widths[idx + 1])
+            if idx - 1 >= 0 and (self.widths[idx - 1] >= 8 or self.ema_tok.get(best, 9.0) < 2.2):
+                cands.append(self.widths[idx - 1])
+            self.width = min(cands, key=lambda w: self._last_tried.get(w, -1)) if cands else best
         else:
             self.width = best
 
@@ -1374,7 +1428,14 @@ def stream_qwen4_dflash2(
     sampler = runtime.make_sampler(temperature, top_p, top_k)
 
     if not isinstance(tokenizer, runtime.TokenizerWrapper):
-        tokenizer = runtime.TokenizerWrapper(tokenizer)
+        cached_tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+        if cached_tw is None:
+            cached_tw = runtime.TokenizerWrapper(tokenizer)
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", cached_tw)
+            except Exception:
+                pass
+        tokenizer = cached_tw
 
     add_special_tokens = tokenizer.bos_token is None or not prompt.startswith(
         tokenizer.bos_token
@@ -1389,6 +1450,7 @@ def stream_qwen4_dflash2(
     key_list = [int(t) for t in media["key_tokens"]] if per_item_media else prompt_list
 
     detokenizer = tokenizer.detokenizer
+    detokenizer.reset()
     stop_matcher = None
     if stop:
         from mlx_lm.tokenizer_utils import NaiveStreamingDetokenizer
@@ -1474,9 +1536,12 @@ def stream_qwen4_dflash2(
         return r
 
     draft.bind(target)
+    from .metal.dflash2_fast_draft import prepare_dflash2_draft
+
+    prepare_dflash2_draft(draft)
     # Reuse already-loaded Q4 proposal head (zero extra RAM!) for DFlash2 drafting when available:
-    # full 248K vocab runs in ~3.5ms (zero missed middle-band English tokens) while target verifies
-    # against its exact original lm_head (100% lossless).
+    # full 248K Q4 head runs in ~0.5 ms in native FP16 (zero missed English acronyms or multilingual
+    # tokens in [151936..248000)) while target verifies against its exact original lm_head (100% lossless).
     _q4_head_used = False
     if os.environ.get("VMLX_QWEN4_DFLASH2_Q4_HEAD", "1").strip().lower() not in ("0", "false", "no", "off"):
         _mtp_state = getattr(target.lm, "_mtp_draft_head_state", None)
@@ -1485,8 +1550,9 @@ def stream_qwen4_dflash2(
             draft.lm_head = _q4_head
             _q4_head_used = True
     proposer = _ActiveVocabProposer(draft, int(target.inner.args.vocab_size))
-    if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in ("1", "true", "yes", "on"):
-        # Full 248K Q4 head is ~3.5ms and avoids missing common English tokens in [98304..248032).
+    if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in (
+        "1", "true", "yes", "on"
+    ):
         proposer.enabled = False
     lookup = PromptLookup4Gram(prompt_list) if _prompt_lookup_enabled() else None
 
@@ -1620,14 +1686,25 @@ def stream_qwen4_dflash2(
         first_logits = logits[:, -1:]
         if sampling_controls is not None:
             first_logits = sampling_controls.process(first_logits, prompt_list)
-        if sampling_controls is not None and temperature > 0:
-            token = int(
-                runtime._sample_probs(
-                    sampling_controls.probabilities(runtime, first_logits, temperature, top_p, top_k)
-                )[0, 0].item()
+        if temperature > 0:
+            from .metal.dflash2_gpu_accept import sample_sparse_topk_token
+
+            min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+            first_tok_arr = sample_sparse_topk_token(
+                first_logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
             )
+            if first_tok_arr is not None:
+                token = int(first_tok_arr[0, 0].item())
+            elif sampling_controls is not None:
+                token = int(
+                    runtime._sample_probs(
+                        sampling_controls.probabilities(runtime, first_logits, temperature, top_p, top_k)
+                    )[0, 0].item()
+                )
+            else:
+                token = int(sampler(first_logits)[0, 0].item())
         else:
-            token = int(sampler(first_logits)[0, 0].item())
+            token = int(mx.argmax(first_logits, axis=-1)[0, 0].item())
         proposer.observe_token(token)
         tokens.append(token)
         if lookup is not None:
@@ -1974,9 +2051,12 @@ def stream_qwen4_dflash2(
                     keep_path = path[: len(new_tokens)]
                     with mx.stream(runtime.generation_stream):
                         target.commit_tree(target_cache, keep_path, tree_size)
-                        hidden = mx.take(
-                            hidden_v, mx.array(keep_path, dtype=mx.int32), axis=1
-                        )
+                        if keep_path == list(range(len(keep_path))):
+                            hidden = hidden_v[:, : len(keep_path), :]
+                        else:
+                            hidden = mx.take(
+                                hidden_v, mx.array(keep_path, dtype=mx.int32), axis=1
+                            )
                     if stop_matcher is None:
                         for t in new_tokens:
                             detokenizer.add_token(t)
@@ -2187,9 +2267,234 @@ def stream_qwen4_dflash2(
             logger.info("Qwen4 DFlash2 chooser: %s", chooser.summary())
 
 
+_WARMED_QWEN4_PAIRS: set[tuple[int, int]] = set()
+
+
+def _spec_warmup_disabled() -> bool:
+    for key in ("VMLX_SPEC_LOAD_WARMUP", "VMLX_DFLASH2_PREWARM"):
+        raw = os.environ.get(key, "").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return True
+    return False
+
+
+def warmup_qwen4_dflash2(
+    model: Any,
+    draft: Any,
+    *,
+    rounds: int = 2,
+    force: bool = False,
+    tokenizer: Any = None,
+) -> Optional[dict]:
+    """Compile all Qwen4 DFlash2 Metal PSOs and measure exact per-width costs at load time.
+
+    Eliminates first-request JIT stalls and blind width/AR probing while keeping 0 B of
+    persistent throwaway cache memory. Populates ``dflash2_runtime._WIDTH_COSTS`` so
+    ``_TreeWidthChooser`` starts from measured hardware costs on token #1 (Rule 0: all
+    ladder widths and AR remain open to adaptive selection).
+    """
+    if _spec_warmup_disabled() and not force:
+        return None
+    if model is None or draft is None or not is_qwen4_dflash2_target(model):
+        return None
+
+    import dflash.model_mlx as runtime
+    from . import dflash2_runtime as dr
+    from .metal.dflash2_fast_draft import prepare_dflash2_draft
+    from .metal.dflash2_gpu_accept import (
+        sample_sparse_topk_token,
+        sparse_topk_target_probs,
+        verify_tree_sampled_topk_fast,
+    )
+
+    if not isinstance(draft, runtime.DFlash2DraftModel):
+        return None
+    lm = model.language_model if hasattr(model, "language_model") else model
+    pair_key = (id(lm), id(draft))
+    if not force and pair_key in _WARMED_QWEN4_PAIRS:
+        return None
+
+    t_start = time.perf_counter()
+    if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
+        if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", runtime.TokenizerWrapper(tokenizer))
+            except Exception:
+                pass
+    target = Qwen4DFlashTarget(model, draft.config.target_layer_ids)
+    widths = _qwen4_block_plan(int(draft.config.block_size))
+    use_tree = _tree_mode_enabled()
+    if not use_tree:
+        return None
+
+    try:
+        with runtime.wired_limit(lm, [runtime.generation_stream]):
+            draft.bind(target)
+            prepare_dflash2_draft(draft)
+            _q4_head_used = False
+            if os.environ.get("VMLX_QWEN4_DFLASH2_Q4_HEAD", "1").strip().lower() not in (
+                "0", "false", "no", "off"
+            ):
+                _mtp_state = getattr(target.lm, "_mtp_draft_head_state", None)
+                _q4_head = getattr(_mtp_state, "head", None) if _mtp_state is not None else None
+                if _q4_head is not None:
+                    draft.lm_head = _q4_head
+                    _q4_head_used = True
+            proposer = _ActiveVocabProposer(draft, int(target.inner.args.vocab_size))
+            if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in (
+                "1", "true", "yes", "on"
+            ):
+                proposer.enabled = False
+
+            target_cache = target.make_cache()
+            dr._patch_rotating_cache_resume_math()
+            draft_cache = runtime.make_prompt_cache(draft)
+            mask_id = int(draft.config.mask_token_id)
+            # Non-power-of-2 length > 128 compiles BOTH non-aligned prefill PSOs AND K > 128
+            # QSA SDPA tile shapes across every verify width at load time!
+            n_prefill = 140
+            ids = mx.array([(17 * i + 3) % 1000 + 100 for i in range(n_prefill)], dtype=mx.int32)
+            anchor_id = int(ids[-1].item())
+
+            with mx.stream(runtime.generation_stream):
+                logits_p, hidden_p, _ = _prefill_qwen4(
+                    target, ids, target_cache, draft.config.sliding_window - 1, 256
+                )
+                mx.eval(logits_p, hidden_p, *[c.state for c in target_cache])
+                # Prime drafter KV once with prefill hidden
+                lat0 = proposer.propose_tree_lattice(
+                    anchor_id, mask_id, max(8, widths[-1]), hidden_p, draft_cache, 0.7
+                )
+                del lat0
+                trim0 = int(draft_cache[0].offset) - n_prefill
+                if trim0 > 0:
+                    runtime._trim_recent_cache(draft_cache, trim0)
+            draft_base = int(draft_cache[0].offset)
+            hidden_1 = hidden_p[:, -1:, :]
+            mx.eval(hidden_1)
+
+            base_arr = target.snapshot_arrays_caches(target_cache)
+            base_offsets = [
+                int(getattr(c, "offset", 0)) if not c.is_trimmable() else n_prefill
+                for c in target_cache
+            ]
+
+            def _restore_base(trim_qsa: int) -> None:
+                target.restore_arrays_caches(target_cache, base_arr, trim_qsa=trim_qsa)
+                for c, boff in zip(target_cache, base_offsets):
+                    if not c.is_trimmable() and hasattr(c, "offset"):
+                        c.offset = boff
+                    for attr in ("commit_tree", "commit_aux_tree"):
+                        if hasattr(c, attr):
+                            setattr(c, attr, None)
+
+            # 1. Warm AR step (R=1) + sampled AR kernel & measure warmed cost["ar"]
+            ar_times: list[float] = []
+            ar_tok = mx.array([[anchor_id]], dtype=mx.int32)
+            for ar_i in range(max(3, rounds + 1)):
+                t0 = time.perf_counter()
+                with mx.stream(runtime.generation_stream):
+                    lg = target.forward(ar_tok, target_cache, verify=False, taps=True)
+                    h_a = target.hidden()
+                    if ar_i == 0:
+                        nxt = sample_sparse_topk_token(lg[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                        if nxt is None:
+                            nxt = mx.argmax(lg[:, -1:], axis=-1)
+                    else:
+                        nxt = mx.argmax(lg[:, -1:], axis=-1)
+                mx.eval(nxt, h_a)
+                ar_times.append(time.perf_counter() - t0)
+                _restore_base(trim_qsa=1)
+
+            # 2. Warm every ladder width w in widths (draft lattice + forward_tree + sampled accept + commit_tree)
+            seen: dict[int, list[float]] = {}
+            n_rounds = max(2, int(rounds))
+            for r_idx in range(n_rounds):
+                for w in widths:
+                    lw = max(8, int(w))
+                    tree_tokens = [anchor_id] + [anchor_id + 1 + j for j in range(w - 1)]
+                    if r_idx == 0 and w >= 4:
+                        # Branching tree + non-contiguous branch commit compiles fork snapshots,
+                        # suffix replay (gdn_commit_path), sparse_topk_target_probs, and mx.take!
+                        tree_parents = [-1, 0, 1, 0] + [i - 1 for i in range(4, w)]
+                        tree_depths = [0, 1, 2, 1] + [0] * (w - 4)
+                        for idx_d in range(4, w):
+                            tree_depths[idx_d] = tree_depths[tree_parents[idx_d]] + 1
+                        keep_path = [0, 3]
+                    else:
+                        tree_parents = [-1] + list(range(w - 1))
+                        tree_depths = list(range(w))
+                        keep_path = list(range(w))
+
+                    t0 = time.perf_counter()
+                    with mx.stream(runtime.generation_stream):
+                        lat = proposer.propose_tree_lattice(
+                            anchor_id, mask_id, lw, hidden_1, draft_cache, 0.7
+                        )
+                        trim_d = int(draft_cache[0].offset) - draft_base
+                        if trim_d > 0:
+                            runtime._trim_recent_cache(draft_cache, trim_d)
+                        lg_v = target.forward_tree(tree_tokens, tree_parents, tree_depths, target_cache)
+                        h_v = target.hidden()
+                        if r_idx == 0:
+                            sp = sparse_topk_target_probs(lg_v, 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                            if sp is not None:
+                                mx.eval(sp[0], sp[1], h_v)
+                                verify_tree_sampled_topk_fast(tree_tokens, tree_parents, sp[0], sp[1])
+                            else:
+                                mx.eval(mx.argmax(lg_v, axis=-1), h_v)
+                        else:
+                            mx.eval(mx.argmax(lg_v, axis=-1), h_v)
+                        target.commit_tree(target_cache, keep_path, w)
+                        if keep_path == list(range(len(keep_path))):
+                            h_keep = h_v[:, : len(keep_path), :]
+                        else:
+                            h_keep = mx.take(h_v, mx.array(keep_path, dtype=mx.int32), axis=1)
+                    mx.eval(h_keep)
+                    dt = time.perf_counter() - t0
+                    seen.setdefault(int(w), []).append(dt)
+                    del lat, lg_v, h_v, h_keep
+                    _restore_base(trim_qsa=len(keep_path))
+
+            cost_table = dr._WIDTH_COSTS.setdefault(
+                (id(target.lm), tuple(widths), "qwen4_tree"), {}
+            )
+            warm = cost_table.setdefault("warm", set())
+            best_ar = min(ar_times[1:] or ar_times)
+            cost_table["ar"] = best_ar
+            warm.add("ar")
+            measured: dict[int, float] = {1: round(best_ar * 1000.0, 1)}
+            for w, times in seen.items():
+                best_w = min(times[1:] or times)
+                cost_table[w] = best_w
+                warm.add(w)
+                measured[w] = round(best_w * 1000.0, 1)
+            cost_table["prewarmed"] = True
+            _WARMED_QWEN4_PAIRS.add(pair_key)
+
+            del target_cache, draft_cache, base_arr, logits_p, hidden_p, hidden_1
+    except Exception as exc:  # noqa: BLE001 - advisory; first request still works cleanly
+        logger.warning("Qwen4 DFlash2 warmup skipped: %s", exc)
+        return None
+    finally:
+        target.media_embeds = None
+        target.media_positions = None
+        target.rope_delta = 0
+        target._last_taps = []
+
+    mx.clear_cache()
+    logger.info(
+        "Qwen4 DFlash2 prewarm: %s ms per width (1 = AR) in %.2f s",
+        measured,
+        time.perf_counter() - t_start,
+    )
+    return measured
+
+
 __all__ = [
     "PromptLookup4Gram",
     "Qwen4DFlashTarget",
     "is_qwen4_dflash2_target",
     "stream_qwen4_dflash2",
+    "warmup_qwen4_dflash2",
 ]

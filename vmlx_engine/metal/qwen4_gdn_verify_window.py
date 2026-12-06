@@ -616,6 +616,448 @@ SOURCE_TREE = r"""
 """
 
 
+SOURCE_TREE_COMPACT = r"""
+  constexpr uint D = 128;
+  constexpr uint QK_WIDTH = (uint)HK * D;
+  constexpr uint WIDTH = 2u * QK_WIDTH + (uint)HV * D;
+  constexpr uint WIN = (uint)TAPS - 1u;
+  constexpr uint THREADS = 32u * (uint)RG;
+  constexpr uint ROWS = D / (uint)RG;
+  constexpr uint OWNED = 3u * D;
+
+  const uint head = threadgroup_position_in_grid.z;
+  const uint key_head = head / ((uint)HV / (uint)HK);
+  const uint lane = thread_index_in_simdgroup;
+  const uint group = simdgroup_index_in_threadgroup;
+  const uint flat = thread_index_in_threadgroup;
+  const bool writes_qk = (head % ((uint)HV / (uint)HK)) == 0u;
+
+  threadgroup float q_vec[D];
+  threadgroup float k_vec[D];
+  threadgroup float v_vec[D];
+  threadgroup float y_vec[D];
+  threadgroup float scalars[5];
+
+  #define GDNW_CHANNEL(idx) ((idx) < D ? key_head * D + (idx) \
+      : ((idx) < 2u * D ? QK_WIDTH + key_head * D + (idx) - D \
+                        : 2u * QK_WIDTH + head * D + (idx) - 2u * D))
+
+  float state[ROWS][4];
+  if (HAS_STATE) {
+    const size_t base = (size_t)head * D * D;
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+  } else {
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = 0.0f;
+  }
+  int cur_parent = -1;
+
+  for (uint t = 0; t < (uint)S; ++t) {
+    int anc[TAPS];
+    anc[TAPS - 1] = (int)t;
+    int cur_a = (int)t;
+    int depth_back = 0;
+    for (int hop = (int)TAPS - 2; hop >= 0; --hop) {
+      if (cur_a >= 0) {
+        cur_a = tree_parents[cur_a];
+        if (cur_a >= 0) {
+          anc[hop] = cur_a;
+        } else {
+          depth_back = 1;
+          anc[hop] = -1;
+        }
+      } else {
+        depth_back += 1;
+        anc[hop] = -depth_back;
+      }
+    }
+
+    for (uint idx = flat; idx < OWNED; idx += THREADS) {
+      const uint c = GDNW_CHANNEL(idx);
+      float acc = 0.0f;
+      for (uint tap = 0; tap < (uint)TAPS; ++tap) {
+        const int aidx = anc[tap];
+        const T x = (aidx >= 0)
+            ? qkv[(size_t)aidx * WIDTH + c]
+            : conv_state[(size_t)((int)WIN + aidx) * WIDTH + c];
+        acc += float(x) * float(conv_weight[(size_t)c * (uint)TAPS + tap]);
+        if (tap >= 1u && (idx >= 2u * D || writes_qk)) {
+          conv_snapshots[((size_t)t * WIN + (tap - 1u)) * WIDTH + c] = x;
+        }
+      }
+      const T pre = static_cast<T>(acc);
+      const float act = float(pre * gdnw_sigmoid_fast(pre));
+      if (idx < D) q_vec[idx] = act;
+      else if (idx < 2u * D) k_vec[idx - D] = act;
+      else v_vec[idx - 2u * D] = act;
+    }
+    if (flat == 0u) {
+      const GT shifted = static_cast<GT>(a[t * (uint)HV + head]) + static_cast<GT>(dt_bias[head]);
+      const GT soft = gdnw_softplus(shifted);
+      scalars[0] = metal::precise::exp(-metal::precise::exp(float(A_log[head])) * float(soft));
+      scalars[1] = float(gdnw_sigmoid_precise(b[t * (uint)HV + head]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (group == 0u) {
+      float q_sq = 0.0f, k_sq = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        const float qv = q_vec[4u * lane + i], kv = k_vec[4u * lane + i];
+        q_sq += qv * qv;
+        k_sq += kv * kv;
+      }
+      q_sq = simd_sum(q_sq);
+      k_sq = simd_sum(k_sq);
+      if (lane == 0u) {
+        scalars[2] = metal::precise::rsqrt(q_sq / float(D) + 1.0e-6f);
+        scalars[3] = metal::precise::rsqrt(k_sq / float(D) + 1.0e-6f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const T q_scale = T(0.0078125f);
+      const T k_scale = T(0.08838834764831845f);
+      for (uint d = flat; d < D; d += THREADS) {
+        const T q_unit = T(1) * T(q_vec[d] * scalars[2]);
+        const T k_unit = T(1) * T(k_vec[d] * scalars[3]);
+        q_vec[d] = float(T(q_scale * q_unit));
+        k_vec[d] = float(T(k_scale * k_unit));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Reload parent state ONLY on tree branches from compact fork_states buffer!
+    if (t > 0u) {
+      const int p = tree_parents[t];
+      if (p != cur_parent) {
+        if (p < 0) {
+          if (HAS_STATE) {
+            const size_t base = (size_t)head * D * D;
+            for (uint j = 0; j < ROWS; ++j)
+              for (uint i = 0; i < 4; ++i)
+                state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+          } else {
+            for (uint j = 0; j < ROWS; ++j)
+              for (uint i = 0; i < 4; ++i)
+                state[j][i] = 0.0f;
+          }
+        } else {
+          const int pslot = write_slots[p];
+          device const float* psrc = fork_states + ((size_t)pslot * (uint)HV + head) * D * D;
+          for (uint j = 0; j < ROWS; ++j)
+            for (uint i = 0; i < 4; ++i)
+              state[j][i] = psrc[(size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+        }
+      }
+    }
+
+    {
+      const float decay = scalars[0];
+      const float beta_t = scalars[1];
+      const int wslot = write_slots[t];
+      device float* dst = (wslot >= 0) ? (fork_states + ((size_t)wslot * (uint)HV + head) * D * D) : nullptr;
+      for (uint j = 0; j < ROWS; ++j) {
+        const uint row = group + (uint)RG * j;
+        float kv = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] * decay;
+          kv += state[j][i] * k_vec[4u * lane + i];
+        }
+        kv = simd_sum(kv);
+        const float delta = (v_vec[row] - kv) * beta_t;
+        float out = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] + k_vec[4u * lane + i] * delta;
+          out += state[j][i] * q_vec[4u * lane + i];
+        }
+        out = simd_sum(out);
+        if (lane == 0u) y_vec[row] = float(static_cast<T>(out));
+        if (dst != nullptr) {
+          for (uint i = 0; i < 4; ++i)
+            dst[(size_t)row * D + 4u * lane + i] = state[j][i];
+        }
+      }
+    }
+    cur_parent = (int)t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (group == 0u) {
+      float y_sq = 0.0f;
+      for (uint i = 0; i < 4; ++i) y_sq += y_vec[4u * lane + i] * y_vec[4u * lane + i];
+      y_sq = simd_sum(y_sq);
+      if (lane == 0u) scalars[4] = metal::precise::rsqrt(y_sq / float(D) + norm_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = flat; d < D; d += THREADS) {
+      const T normed_t = static_cast<T>(y_vec[d] * scalars[4]);
+      const float normed_f = (sizeof(NWT) == sizeof(T))
+          ? float(static_cast<T>(norm_weight[d]) * normed_t)
+          : (float(norm_weight[d]) * float(normed_t));
+      const size_t at = (size_t)t * (uint)HV * D + head * D + d;
+      const float zf = float(z[at]);
+      const float gate = GATE_SILU ? (zf * gdnw_sigmoid_precise<float>(zf)) : gdnw_sigmoid_precise<float>(zf);
+      output[at] = static_cast<T>(normed_f * gate);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  #undef GDNW_CHANNEL
+"""
+
+
+SOURCE_COMMIT_PATH = r"""
+  constexpr uint D = 128;
+  constexpr uint QK_WIDTH = (uint)HK * D;
+  constexpr uint WIDTH = 2u * QK_WIDTH + (uint)HV * D;
+  constexpr uint WIN = (uint)TAPS - 1u;
+  constexpr uint THREADS = 32u * (uint)RG;
+  constexpr uint ROWS = D / (uint)RG;
+  constexpr uint OWNED = 2u * D; // only k_vec and v_vec needed for state update!
+
+  const uint head = threadgroup_position_in_grid.z;
+  const uint key_head = head / ((uint)HV / (uint)HK);
+  const uint lane = thread_index_in_simdgroup;
+  const uint group = simdgroup_index_in_threadgroup;
+  const uint flat = thread_index_in_threadgroup;
+
+  threadgroup float k_vec[D];
+  threadgroup float v_vec[D];
+  threadgroup float scalars[3];
+
+  float state[ROWS][4];
+  if (HAS_STATE) {
+    const size_t base = (size_t)head * D * D;
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = recurrent_state[base + (size_t)(group + (uint)RG * j) * D + 4u * lane + i];
+  } else {
+    for (uint j = 0; j < ROWS; ++j)
+      for (uint i = 0; i < 4; ++i)
+        state[j][i] = 0.0f;
+  }
+
+  const uint n_tail = (uint)tail_nodes_shape[0];
+  for (uint step = 0u; step < n_tail; ++step) {
+    const uint t = (uint)tail_nodes[step];
+    int anc[TAPS];
+    anc[TAPS - 1] = (int)t;
+    int cur_a = (int)t;
+    int depth_back = 0;
+    for (int hop = (int)TAPS - 2; hop >= 0; --hop) {
+      if (cur_a >= 0) {
+        cur_a = tree_parents[cur_a];
+        if (cur_a >= 0) {
+          anc[hop] = cur_a;
+        } else {
+          depth_back = 1;
+          anc[hop] = -1;
+        }
+      } else {
+        depth_back += 1;
+        anc[hop] = -depth_back;
+      }
+    }
+
+    for (uint idx = flat; idx < OWNED; idx += THREADS) {
+      const uint c = (idx < D)
+          ? (QK_WIDTH + key_head * D + idx)
+          : (2u * QK_WIDTH + head * D + (idx - D));
+      float acc = 0.0f;
+      for (uint tap = 0; tap < (uint)TAPS; ++tap) {
+        const int aidx = anc[tap];
+        const T x = (aidx >= 0)
+            ? qkv[(size_t)aidx * WIDTH + c]
+            : conv_state[(size_t)((int)WIN + aidx) * WIDTH + c];
+        acc += float(x) * float(conv_weight[(size_t)c * (uint)TAPS + tap]);
+      }
+      const T pre = static_cast<T>(acc);
+      const float act = float(pre * gdnw_sigmoid_fast(pre));
+      if (idx < D) k_vec[idx] = act;
+      else v_vec[idx - D] = act;
+    }
+    if (flat == 0u) {
+      const GT shifted = static_cast<GT>(a[t * (uint)HV + head]) + static_cast<GT>(dt_bias[head]);
+      const GT soft = gdnw_softplus(shifted);
+      scalars[0] = metal::precise::exp(-metal::precise::exp(float(A_log[head])) * float(soft));
+      scalars[1] = float(gdnw_sigmoid_precise(b[t * (uint)HV + head]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (group == 0u) {
+      float k_sq = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        const float kv = k_vec[4u * lane + i];
+        k_sq += kv * kv;
+      }
+      k_sq = simd_sum(k_sq);
+      if (lane == 0u) {
+        scalars[2] = metal::precise::rsqrt(k_sq / float(D) + 1.0e-6f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const T k_scale = T(0.08838834764831845f);
+      for (uint d = flat; d < D; d += THREADS) {
+        const T k_unit = T(1) * T(k_vec[d] * scalars[2]);
+        k_vec[d] = float(T(k_scale * k_unit));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+      const float decay = scalars[0];
+      const float beta_t = scalars[1];
+      for (uint j = 0; j < ROWS; ++j) {
+        const uint row = group + (uint)RG * j;
+        float kv = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] * decay;
+          kv += state[j][i] * k_vec[4u * lane + i];
+        }
+        kv = simd_sum(kv);
+        const float delta = (v_vec[row] - kv) * beta_t;
+        for (uint i = 0; i < 4; ++i) {
+          state[j][i] = state[j][i] + k_vec[4u * lane + i] * delta;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  device float* dst = state_out + (size_t)head * D * D;
+  for (uint j = 0; j < ROWS; ++j) {
+    const uint row = group + (uint)RG * j;
+    for (uint i = 0; i < 4; ++i) {
+      dst[(size_t)row * D + 4u * lane + i] = state[j][i];
+    }
+  }
+"""
+
+
+def compute_tree_fork_plan(tree_parents: list[int] | tuple[int, ...]) -> tuple[list[int], int]:
+    """Assign compact fork buffer slots to ONLY branch parents (+ final node).
+
+    Returns ``(write_slots, n_slots)`` where ``write_slots[t] == -1`` means node ``t``
+    performs ZERO HBM snapshot writes during tree verify.
+    """
+    n = len(tree_parents)
+    if n <= 0:
+        return [], 1
+    child_cnt = [0] * n
+    non_contig_parent = [False] * n
+    for t in range(1, n):
+        p = int(tree_parents[t])
+        if 0 <= p < n:
+            child_cnt[p] += 1
+            if p != t - 1:
+                non_contig_parent[p] = True
+    write_slots = [-1] * n
+    slot = 0
+    for t in range(n):
+        if child_cnt[t] >= 2 or non_contig_parent[t] or t == n - 1:
+            write_slots[t] = slot
+            slot += 1
+    return write_slots, max(1, slot)
+
+
+@cache
+def _kernel_tree_compact():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_gdn_verify_tree_compact_v1",
+        input_names=["qkv", "z", "b", "a", "conv_state", "conv_weight", "A_log",
+                     "dt_bias", "recurrent_state", "norm_weight", "norm_eps",
+                     "tree_parents", "write_slots"],
+        output_names=["output", "fork_states", "conv_snapshots"],
+        header=HEADER,
+        source=SOURCE_TREE_COMPACT,
+        ensure_row_contiguous=True,
+    )
+
+
+@cache
+def _kernel_commit_path():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen_gdn_commit_path_v1",
+        input_names=["qkv", "b", "a", "conv_state", "conv_weight", "A_log",
+                     "dt_bias", "recurrent_state", "tree_parents", "tail_nodes"],
+        output_names=["state_out"],
+        header=HEADER,
+        source=SOURCE_COMMIT_PATH,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_verify_tree_compact(
+    qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
+    recurrent_state, norm_weight, norm_eps: float,
+    tree_parents: mx.array, write_slots: mx.array, n_slots: int,
+    *, threadgroup_y: int = 16,
+    num_k_heads: int = KEY_HEADS, num_v_heads: int = VALUE_HEADS,
+    output_gate: str = "sigmoid",
+):
+    """Compact zero-excess-snapshot tree GDN verify (writes ONLY fork parents + final node)."""
+    steps = int(qkv.shape[1])
+    vw = num_v_heads * HEAD_DIM
+    ch = (2 * num_k_heads + num_v_heads) * HEAD_DIM
+    window = CONV_TAPS - 1
+    has_state = recurrent_state is not None
+    state_in = recurrent_state if has_state else _dummy_state()
+    gate_silu = 1 if output_gate == "silu" else 0
+    ns = max(1, int(n_slots))
+    return tuple(_kernel_tree_compact()(
+        inputs=[qkv, z, b, a, conv_state, conv_weight, A_log, dt_bias,
+                state_in, norm_weight, float(norm_eps),
+                tree_parents.astype(mx.int32), write_slots.astype(mx.int32)],
+        template=[
+            ("T", qkv.dtype),
+            ("BT", b.dtype),
+            ("AT", a.dtype),
+            ("NWT", norm_weight.dtype),
+            ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
+            ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
+            ("S", steps), ("RG", threadgroup_y),
+            ("GATE_SILU", gate_silu), ("HAS_STATE", 1 if has_state else 0),
+        ],
+        grid=(32, threadgroup_y, num_v_heads),
+        threadgroup=(32, threadgroup_y, 1),
+        output_shapes=[
+            (1, steps, vw),
+            (1, ns, num_v_heads, HEAD_DIM, HEAD_DIM),
+            (1, steps, window, ch),
+        ],
+        output_dtypes=[qkv.dtype, mx.float32, qkv.dtype],
+    ))
+
+
+def gdn_commit_path(
+    qkv, b, a, conv_state, conv_weight, A_log, dt_bias,  # noqa: N803
+    base_state, tree_parents: mx.array, tail_nodes: mx.array,
+    *, threadgroup_y: int = 16,
+    num_k_heads: int = KEY_HEADS, num_v_heads: int = VALUE_HEADS,
+) -> mx.array:
+    """1-dispatch register-resident state replay along winning suffix ``tail_nodes``."""
+    has_state = base_state is not None
+    state_in = base_state if has_state else _dummy_state()
+    return _kernel_commit_path()(
+        inputs=[qkv, b, a, conv_state, conv_weight, A_log, dt_bias,
+                state_in, tree_parents.astype(mx.int32), tail_nodes.astype(mx.int32)],
+        template=[
+            ("T", qkv.dtype),
+            ("BT", b.dtype),
+            ("AT", a.dtype),
+            ("GT", mx.result_type(a.dtype, dt_bias.dtype)),
+            ("HK", num_k_heads), ("HV", num_v_heads), ("TAPS", CONV_TAPS),
+            ("RG", threadgroup_y), ("HAS_STATE", 1 if has_state else 0),
+        ],
+        grid=(32, threadgroup_y, num_v_heads),
+        threadgroup=(32, threadgroup_y, 1),
+        output_shapes=[(1, num_v_heads, HEAD_DIM, HEAD_DIM)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 @cache
 def _kernel_tree():
     return mx.fast.metal_kernel(

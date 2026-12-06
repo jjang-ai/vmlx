@@ -1310,6 +1310,9 @@ def _stream_generate_resumable(
 
     draft.bind(adapter)
     if isinstance(draft, runtime.DFlash2DraftModel):
+        from .metal.dflash2_fast_draft import prepare_dflash2_draft
+
+        prepare_dflash2_draft(draft)
         _prepare_dflash2_q4_draft_head(draft, adapter)
     _target_can_trim = runtime.can_trim_prompt_cache(target_cache)
     _capture = None
@@ -2558,17 +2561,30 @@ def _dflash2_block_plan(trained_max: int, lane_flat: bool = False, codebook: boo
     return tuple(sorted({min(5, trained), trained, 2 * trained}))
 
 
+_PREWARM_FAMILIES = DENSE_SPEED_FIRST_FAMILIES | frozenset({
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen3",
+    "qwen3_moe",
+    "glm5_next",
+    "mimo_v2",
+})
+
+
 def prewarm_enabled(model_type: Optional[str] = None) -> bool:
-    """VMLX_DFLASH2_PREWARM=1|0 overrides the default (on for DENSE_SPEED_FIRST_FAMILIES) both ways."""
-    raw = os.environ.get("VMLX_DFLASH2_PREWARM", "").strip().lower()
-    if raw in ("1", "on", "true", "yes"):
-        return True
-    if raw in ("0", "off", "false", "no"):
-        return False
-    return model_type in DENSE_SPEED_FIRST_FAMILIES
+    """VMLX_DFLASH2_PREWARM=1|0 or VMLX_SPEC_LOAD_WARMUP=0 overrides the default (on for DFlash2 target families)."""
+    for env_key in ("VMLX_DFLASH2_PREWARM", "VMLX_SPEC_LOAD_WARMUP"):
+        raw = os.environ.get(env_key, "").strip().lower()
+        if raw in ("0", "off", "false", "no"):
+            return False
+        if env_key == "VMLX_DFLASH2_PREWARM" and raw in ("1", "on", "true", "yes"):
+            return True
+    return model_type in _PREWARM_FAMILIES
 
 
-def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Optional[dict]:
+def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer: Any = None) -> Optional[dict]:
     """Run every candidate width once at load: the Metal kernels compile before the first reply instead of during it, and
     the chooser starts from measured costs instead of an estimate. The estimate prices an untimed width by (w + 4) rows,
     which on a flat verify called width 32 1.8x width 16 when it costs 1.3x, so it was never tried. Costs are shared with
@@ -2576,6 +2592,10 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
     import mlx.core as mx
     import dflash.model_mlx as runtime
     from .inkling_dflash2 import is_inkling2
+    from .qwen4_dflash2 import is_qwen4_dflash2_target, warmup_qwen4_dflash2
+
+    if is_qwen4_dflash2_target(model):
+        return warmup_qwen4_dflash2(model, draft, rounds=rounds, tokenizer=tokenizer)
 
     if is_inkling2(model):
         return None
@@ -2586,6 +2606,9 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
         runtime._patch_model(adapter, draft.config.target_layer_ids)
         draft.bind(adapter)
         if isinstance(draft, runtime.DFlash2DraftModel):
+            from .metal.dflash2_fast_draft import prepare_dflash2_draft
+
+            prepare_dflash2_draft(draft)
             _prepare_dflash2_q4_draft_head(draft, adapter)
         widths = _dflash2_block_plan(int(draft.config.block_size), _lane_flat(adapter), codebook=_codebook_mlp(adapter))
         if len(widths) < 2:
@@ -2606,6 +2629,17 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
             first = draft.propose(mx.array([[ids[-1], mask_id]]), hidden, draft_cache, 0, logits_start=1)[0]
         mx.eval(first)
         draft_base = draft_cache[0].offset
+        # Snapshot non-trimmable recurrent/GDN caches (e.g. Qwen3.5/3.8 ArraysCache) so
+        # prewarm resets cleanly on hybrid GDN targets that do not expose rollback_recent().
+        base_non_trimmable = [
+            (
+                tuple(c.state) if isinstance(c.state, (list, tuple)) else (c.state,),
+                getattr(c, "offset", None),
+            )
+            if (not c.is_trimmable() and not hasattr(c, "rollback_recent") and hasattr(c, "state"))
+            else None
+            for c in target_cache
+        ]
 
         def cycle(w: int) -> float:
             t0 = time.perf_counter()
@@ -2619,8 +2653,15 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 3) -> Option
                 tapped = mx.concatenate(adapter._hidden_states, axis=-1)
             mx.eval(out, tapped)
             seconds = time.perf_counter() - t0
-            for c in target_cache:
-                c.trim(w) if c.is_trimmable() else c.rollback_recent(w)
+            for c, saved in zip(target_cache, base_non_trimmable):
+                if c.is_trimmable():
+                    c.trim(w)
+                elif hasattr(c, "rollback_recent"):
+                    c.rollback_recent(w)
+                elif saved is not None:
+                    c.state = list(saved[0])
+                    if saved[1] is not None and hasattr(c, "offset"):
+                        c.offset = saved[1]
             if w > 1 and (excess := draft_cache[0].offset - draft_base) > 0:
                 runtime._trim_recent_cache(draft_cache, excess)
             return seconds

@@ -5026,6 +5026,24 @@ class MLXMultimodalLM:
             except Exception as exc:  # noqa: BLE001
                 self._dspark = None
                 logger.warning("DSpark drafter not loaded for %s: %s", resolved_name, exc)
+            try:
+                from ..dflash2_runtime import prewarm_dflash2_target, prewarm_enabled
+                from ..speculative import get_draft_model as _get_pw_draft, is_dflash2_enabled as _is_pw_df2
+
+                if _is_pw_df2():
+                    _lm_pw = getattr(self.model, "language_model", self.model)
+                    _mt_pw = getattr(_lm_pw, "model_type", None) or getattr(
+                        getattr(self.model, "config", None), "model_type", None
+                    )
+                    if prewarm_enabled(_mt_pw):
+                        _pw_draft = _get_pw_draft()
+                        if _pw_draft is not None and not isinstance(_pw_draft, tuple):
+                            _pw_tok = getattr(self, "tokenizer", None) or getattr(
+                                getattr(self, "processor", None), "tokenizer", None
+                            )
+                            prewarm_dflash2_target(self.model, _pw_draft, tokenizer=_pw_tok)
+            except Exception as exc:  # noqa: BLE001 - advisory; first request still runs cleanly
+                logger.warning("DFlash2 prewarm skipped: %s", exc)
             self._loaded = True
 
         from .mimo_v26_contract import read_mimo_v26_contract

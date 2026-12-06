@@ -8,14 +8,16 @@ independent float16/bfloat16 scales & biases (zero FP32 metadata promotion):
 1. ``direct_moe_dedup_slots`` / ``direct_moe_dedup_reduced`` (``2 <= rows``,
    ``n_tok <= 256``, ``E <= 512``, ``K % 512 == 0``, ``GS in {64, 128}``):
    - Single-TG zero-atomic TG-SRAM counting sort + ``simd_prefix_exclusive_sum``
-     + ``MAX_RUN = 4`` tile planner (eliminates ``argsort`` / ``invert`` /
-     ``take(x)`` / ``scatter_unsort``).
-   - 2-col/SG ``uint2`` 64-bit fused ``gate + up + SwiGLU`` kernel reading
-     original L1-hot ``X[slot / ROUTES]`` directly and writing ``act[slot, col]``
-     in original ``(row, route)`` order.
-   - 4-col/SG ``uint2`` 64-bit ``down`` kernel writing ``out[slot, col]`` in
-     original ``(row, route)`` order so callers can fuse weighted reduction and
-     shared-expert sigmoid gate addition into a single final dispatch.
+     + 1-tile-per-active-expert planner (eliminates ``argsort`` / ``invert`` /
+     ``take(x)`` / ``scatter_unsort`` and hot-expert weight re-reads).
+   - 8-SG/TG (256-thread) 2-col/SG ``uint2`` 64-bit fused ``gate + up + SwiGLU``
+     kernel reading original L1-hot ``X[slot / ROUTES]`` directly and writing
+     ``act[slot, col]`` in original ``(row, route)`` order.
+   - 8-SG/TG (256-thread) 4-col/SG ``uint2`` 64-bit ``down`` kernel with
+     register-hoisted ``K == 512`` weights and ``vec<T, 4>`` coalesced stores
+     writing ``out[slot, col]`` in original ``(row, route)`` order so callers
+     can fuse weighted reduction and shared-expert sigmoid gate addition into
+     a single final dispatch.
 
 2. ``q4_fast_decode_reduced`` (``rows in {1, 2}``, ``K % 512 == 0``,
    ``GS in {64, 128}``):
@@ -72,7 +74,7 @@ _DIRECT_PLAN_SRC = r"""
     for (uint base = 0u; base < uint(E_MAX); base += 256u) {
       const uint e = base + tid;
       const uint c = uint(tg_cnt[e]);
-      const uint nt = (c + 3u) >> 2u;
+      const uint nt = (c > 0u) ? 1u : 0u;
 
       const uint c_exc = simd_prefix_exclusive_sum(c);
       const uint t_exc = simd_prefix_exclusive_sum(nt);
@@ -117,14 +119,10 @@ _DIRECT_PLAN_SRC = r"""
     for (uint e = tid; e < uint(E_MAX); e += 256u) {
       const uint c = uint(tg_cnt[e]);
       if (c > 0u) {
-        uint tb = uint(tg_tbase[e]);
-        uint ob = uint(tg_off[e]);
-        for (uint k = 0u; k < c; k += 4u) {
-          tile_expert[tb] = e;
-          tile_start[tb] = ob + k;
-          tile_count[tb] = min(4u, c - k);
-          tb++;
-        }
+        const uint tb = uint(tg_tbase[e]);
+        tile_expert[tb] = e;
+        tile_start[tb] = uint(tg_off[e]);
+        tile_count[tb] = c;
       }
     }
 """
@@ -134,7 +132,8 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
     if (tile >= tile_total[0]) return;
     const ushort lane = thread_index_in_simdgroup;
     const ushort sg = simdgroup_index_in_threadgroup;
-    const int col0 = int(threadgroup_position_in_grid.x) * 8 + int(sg) * 2;
+    const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 2;
+    if (col0 >= N) return;
     const uint e = tile_expert[tile];
     const int r0 = int(tile_start[tile]);
     const int cnt = int(tile_count[tile]);
@@ -155,63 +154,59 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
       for (int ks = 0; ks < K_STEPS; ++ks) {
         const int w2_idx = ks * 32 + int(lane);
         const int g_idx = (w2_idx * 16) / GS;
-        const vec<T, 4> a0 = xp_base[w2_idx * 4 + 0];
-        const vec<T, 4> a1 = xp_base[w2_idx * 4 + 1];
-        const vec<T, 4> a2 = xp_base[w2_idx * 4 + 2];
-        const vec<T, 4> a3 = xp_base[w2_idx * 4 + 3];
-        const float x0 = float(a0.x), x1 = float(a0.y), x2 = float(a0.z), x3 = float(a0.w);
-        const float x4 = float(a1.x), x5 = float(a1.y), x6 = float(a1.z), x7 = float(a1.w);
-        const float x8 = float(a2.x), x9 = float(a2.y), x10 = float(a2.z), x11 = float(a2.w);
-        const float x12 = float(a3.x), x13 = float(a3.y), x14 = float(a3.z), x15 = float(a3.w);
-        const float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
-                         + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+        const float4 a0 = float4(xp_base[w2_idx * 4 + 0]);
+        const float4 a1 = float4(xp_base[w2_idx * 4 + 1]);
+        const float4 a2 = float4(xp_base[w2_idx * 4 + 2]);
+        const float4 a3 = float4(xp_base[w2_idx * 4 + 3]);
+        const float xsum = ((a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w))
+                         + ((a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w));
 
         const size_t w0 = e_wbase + (size_t)w2_idx;
         const size_t s0 = e_sbase + (size_t)g_idx;
         {
           const uint2 gww = gw2[w0];
-          const float d0 = fma(float((gww.x >> 0u) & 15u), x0, fma(float((gww.x >> 4u) & 15u), x1,
-                           fma(float((gww.x >> 8u) & 15u), x2, fma(float((gww.x >> 12u) & 15u), x3,
-                           fma(float((gww.x >> 16u) & 15u), x4, fma(float((gww.x >> 20u) & 15u), x5,
-                           fma(float((gww.x >> 24u) & 15u), x6, float((gww.x >> 28u) & 15u) * x7)))))));
-          const float d1 = fma(float((gww.y >> 0u) & 15u), x8, fma(float((gww.y >> 4u) & 15u), x9,
-                           fma(float((gww.y >> 8u) & 15u), x10, fma(float((gww.y >> 12u) & 15u), x11,
-                           fma(float((gww.y >> 16u) & 15u), x12, fma(float((gww.y >> 20u) & 15u), x13,
-                           fma(float((gww.y >> 24u) & 15u), x14, float((gww.y >> 28u) & 15u) * x15)))))));
+          const float d0 = fma(float((gww.x >> 0u) & 15u), a0.x, fma(float((gww.x >> 4u) & 15u), a0.y,
+                           fma(float((gww.x >> 8u) & 15u), a0.z, fma(float((gww.x >> 12u) & 15u), a0.w,
+                           fma(float((gww.x >> 16u) & 15u), a1.x, fma(float((gww.x >> 20u) & 15u), a1.y,
+                           fma(float((gww.x >> 24u) & 15u), a1.z, float((gww.x >> 28u) & 15u) * a1.w)))))));
+          const float d1 = fma(float((gww.y >> 0u) & 15u), a2.x, fma(float((gww.y >> 4u) & 15u), a2.y,
+                           fma(float((gww.y >> 8u) & 15u), a2.z, fma(float((gww.y >> 12u) & 15u), a2.w,
+                           fma(float((gww.y >> 16u) & 15u), a3.x, fma(float((gww.y >> 20u) & 15u), a3.y,
+                           fma(float((gww.y >> 24u) & 15u), a3.z, float((gww.y >> 28u) & 15u) * a3.w)))))));
           g0 = fma(float(gs[s0]), d0 + d1, fma(float(gb[s0]), xsum, g0));
           const uint2 uww = uw2[w0];
-          const float e0 = fma(float((uww.x >> 0u) & 15u), x0, fma(float((uww.x >> 4u) & 15u), x1,
-                           fma(float((uww.x >> 8u) & 15u), x2, fma(float((uww.x >> 12u) & 15u), x3,
-                           fma(float((uww.x >> 16u) & 15u), x4, fma(float((uww.x >> 20u) & 15u), x5,
-                           fma(float((uww.x >> 24u) & 15u), x6, float((uww.x >> 28u) & 15u) * x7)))))));
-          const float e1 = fma(float((uww.y >> 0u) & 15u), x8, fma(float((uww.y >> 4u) & 15u), x9,
-                           fma(float((uww.y >> 8u) & 15u), x10, fma(float((uww.y >> 12u) & 15u), x11,
-                           fma(float((uww.y >> 16u) & 15u), x12, fma(float((uww.y >> 20u) & 15u), x13,
-                           fma(float((uww.y >> 24u) & 15u), x14, float((uww.y >> 28u) & 15u) * x15)))))));
+          const float e0 = fma(float((uww.x >> 0u) & 15u), a0.x, fma(float((uww.x >> 4u) & 15u), a0.y,
+                           fma(float((uww.x >> 8u) & 15u), a0.z, fma(float((uww.x >> 12u) & 15u), a0.w,
+                           fma(float((uww.x >> 16u) & 15u), a1.x, fma(float((uww.x >> 20u) & 15u), a1.y,
+                           fma(float((uww.x >> 24u) & 15u), a1.z, float((uww.x >> 28u) & 15u) * a1.w)))))));
+          const float e1 = fma(float((uww.y >> 0u) & 15u), a2.x, fma(float((uww.y >> 4u) & 15u), a2.y,
+                           fma(float((uww.y >> 8u) & 15u), a2.z, fma(float((uww.y >> 12u) & 15u), a2.w,
+                           fma(float((uww.y >> 16u) & 15u), a3.x, fma(float((uww.y >> 20u) & 15u), a3.y,
+                           fma(float((uww.y >> 24u) & 15u), a3.z, float((uww.y >> 28u) & 15u) * a3.w)))))));
           u0 = fma(float(us[s0]), e0 + e1, fma(float(ub[s0]), xsum, u0));
         }
-        if (col0 + 1 < N) {
+        {
           const size_t w1 = w0 + K_PACKED_2;
           const size_t s1 = s0 + KSG;
           const uint2 gww = gw2[w1];
-          const float d0 = fma(float((gww.x >> 0u) & 15u), x0, fma(float((gww.x >> 4u) & 15u), x1,
-                           fma(float((gww.x >> 8u) & 15u), x2, fma(float((gww.x >> 12u) & 15u), x3,
-                           fma(float((gww.x >> 16u) & 15u), x4, fma(float((gww.x >> 20u) & 15u), x5,
-                           fma(float((gww.x >> 24u) & 15u), x6, float((gww.x >> 28u) & 15u) * x7)))))));
-          const float d1 = fma(float((gww.y >> 0u) & 15u), x8, fma(float((gww.y >> 4u) & 15u), x9,
-                           fma(float((gww.y >> 8u) & 15u), x10, fma(float((gww.y >> 12u) & 15u), x11,
-                           fma(float((gww.y >> 16u) & 15u), x12, fma(float((gww.y >> 20u) & 15u), x13,
-                           fma(float((gww.y >> 24u) & 15u), x14, float((gww.y >> 28u) & 15u) * x15)))))));
+          const float d0 = fma(float((gww.x >> 0u) & 15u), a0.x, fma(float((gww.x >> 4u) & 15u), a0.y,
+                           fma(float((gww.x >> 8u) & 15u), a0.z, fma(float((gww.x >> 12u) & 15u), a0.w,
+                           fma(float((gww.x >> 16u) & 15u), a1.x, fma(float((gww.x >> 20u) & 15u), a1.y,
+                           fma(float((gww.x >> 24u) & 15u), a1.z, float((gww.x >> 28u) & 15u) * a1.w)))))));
+          const float d1 = fma(float((gww.y >> 0u) & 15u), a2.x, fma(float((gww.y >> 4u) & 15u), a2.y,
+                           fma(float((gww.y >> 8u) & 15u), a2.z, fma(float((gww.y >> 12u) & 15u), a2.w,
+                           fma(float((gww.y >> 16u) & 15u), a3.x, fma(float((gww.y >> 20u) & 15u), a3.y,
+                           fma(float((gww.y >> 24u) & 15u), a3.z, float((gww.y >> 28u) & 15u) * a3.w)))))));
           g1 = fma(float(gs[s1]), d0 + d1, fma(float(gb[s1]), xsum, g1));
           const uint2 uww = uw2[w1];
-          const float e0 = fma(float((uww.x >> 0u) & 15u), x0, fma(float((uww.x >> 4u) & 15u), x1,
-                           fma(float((uww.x >> 8u) & 15u), x2, fma(float((uww.x >> 12u) & 15u), x3,
-                           fma(float((uww.x >> 16u) & 15u), x4, fma(float((uww.x >> 20u) & 15u), x5,
-                           fma(float((uww.x >> 24u) & 15u), x6, float((uww.x >> 28u) & 15u) * x7)))))));
-          const float e1 = fma(float((uww.y >> 0u) & 15u), x8, fma(float((uww.y >> 4u) & 15u), x9,
-                           fma(float((uww.y >> 8u) & 15u), x10, fma(float((uww.y >> 12u) & 15u), x11,
-                           fma(float((uww.y >> 16u) & 15u), x12, fma(float((uww.y >> 20u) & 15u), x13,
-                           fma(float((uww.y >> 24u) & 15u), x14, float((uww.y >> 28u) & 15u) * x15)))))));
+          const float e0 = fma(float((uww.x >> 0u) & 15u), a0.x, fma(float((uww.x >> 4u) & 15u), a0.y,
+                           fma(float((uww.x >> 8u) & 15u), a0.z, fma(float((uww.x >> 12u) & 15u), a0.w,
+                           fma(float((uww.x >> 16u) & 15u), a1.x, fma(float((uww.x >> 20u) & 15u), a1.y,
+                           fma(float((uww.x >> 24u) & 15u), a1.z, float((uww.x >> 28u) & 15u) * a1.w)))))));
+          const float e1 = fma(float((uww.y >> 0u) & 15u), a2.x, fma(float((uww.y >> 4u) & 15u), a2.y,
+                           fma(float((uww.y >> 8u) & 15u), a2.z, fma(float((uww.y >> 12u) & 15u), a2.w,
+                           fma(float((uww.y >> 16u) & 15u), a3.x, fma(float((uww.y >> 20u) & 15u), a3.y,
+                           fma(float((uww.y >> 24u) & 15u), a3.z, float((uww.y >> 28u) & 15u) * a3.w)))))));
           u1 = fma(float(us[s1]), e0 + e1, fma(float(ub[s1]), xsum, u1));
         }
       }
@@ -223,12 +218,9 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
           g0 = metal::min(g0, L); u0 = metal::clamp(u0, -L, L);
           g1 = metal::min(g1, L); u1 = metal::clamp(u1, -L, L);
         }
-        act[(size_t)slot0 * N + (size_t)col0] =
-            T((g0 / (1.0f + metal::fast::exp(-g0))) * u0);
-        if (col0 + 1 < N) {
-          act[(size_t)slot0 * N + (size_t)(col0 + 1)] =
-              T((g1 / (1.0f + metal::fast::exp(-g1))) * u1);
-        }
+        const size_t ob = (size_t)slot0 * N + (size_t)col0;
+        act[ob] = T((g0 / (1.0f + metal::fast::exp(-g0))) * u0);
+        act[ob + 1] = T((g1 / (1.0f + metal::fast::exp(-g1))) * u1);
       }
       return;
     }
@@ -243,66 +235,54 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
         const int w2_idx = ks * 32 + int(lane);
         const int k_base = w2_idx * 16;
         const int g_idx = k_base / GS;
-        vec<T, 4> xa[2], xb[2], xc[2], xd[2];
+        float4 xa[2], xb[2], xc[2], xd[2];
         float xsum[2];
         #pragma clang loop unroll(full)
         for (int r = 0; r < 2; ++r) {
           const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)rows2[r] * K + (size_t)k_base);
-          xa[r] = xp[0]; xb[r] = xp[1]; xc[r] = xp[2]; xd[r] = xp[3];
-          xsum[r] = ((float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                   + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w)))
-                  + ((float(xc[r].x) + float(xc[r].y) + float(xc[r].z) + float(xc[r].w))
-                   + (float(xd[r].x) + float(xd[r].y) + float(xd[r].z) + float(xd[r].w)));
+          xa[r] = float4(xp[0]); xb[r] = float4(xp[1]); xc[r] = float4(xp[2]); xd[r] = float4(xp[3]);
+          xsum[r] = ((xa[r].x + xa[r].y + xa[r].z + xa[r].w) + (xb[r].x + xb[r].y + xb[r].z + xb[r].w))
+                  + ((xc[r].x + xc[r].y + xc[r].z + xc[r].w) + (xd[r].x + xd[r].y + xd[r].z + xd[r].w));
         }
         #pragma clang loop unroll(full)
         for (int c = 0; c < 2; ++c) {
-          if (col0 + c < N) {
-            const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
-            const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
-            const uint2 gww = gw2[w_off];
-            const float gsv = float(gs[s_off]), gbv = float(gb[s_off]);
-            const float gx0 = float((gww.x >> 0u) & 15u), gx1 = float((gww.x >> 4u) & 15u);
-            const float gx2 = float((gww.x >> 8u) & 15u), gx3 = float((gww.x >> 12u) & 15u);
-            const float gx4 = float((gww.x >> 16u) & 15u), gx5 = float((gww.x >> 20u) & 15u);
-            const float gx6 = float((gww.x >> 24u) & 15u), gx7 = float((gww.x >> 28u) & 15u);
-            const float gy0 = float((gww.y >> 0u) & 15u), gy1 = float((gww.y >> 4u) & 15u);
-            const float gy2 = float((gww.y >> 8u) & 15u), gy3 = float((gww.y >> 12u) & 15u);
-            const float gy4 = float((gww.y >> 16u) & 15u), gy5 = float((gww.y >> 20u) & 15u);
-            const float gy6 = float((gww.y >> 24u) & 15u), gy7 = float((gww.y >> 28u) & 15u);
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < 2; ++r) {
-              const float d0 = fma(gx0, float(xa[r].x), fma(gx1, float(xa[r].y),
-                               fma(gx2, float(xa[r].z), fma(gx3, float(xa[r].w),
-                               fma(gx4, float(xb[r].x), fma(gx5, float(xb[r].y),
-                               fma(gx6, float(xb[r].z), gx7 * float(xb[r].w))))))));
-              const float d1 = fma(gy0, float(xc[r].x), fma(gy1, float(xc[r].y),
-                               fma(gy2, float(xc[r].z), fma(gy3, float(xc[r].w),
-                               fma(gy4, float(xd[r].x), fma(gy5, float(xd[r].y),
-                               fma(gy6, float(xd[r].z), gy7 * float(xd[r].w))))))));
-              g_acc[c][r] = fma(gsv, d0 + d1, fma(gbv, xsum[r], g_acc[c][r]));
-            }
-            const uint2 uww = uw2[w_off];
-            const float usv = float(us[s_off]), ubv = float(ub[s_off]);
-            const float ux0 = float((uww.x >> 0u) & 15u), ux1 = float((uww.x >> 4u) & 15u);
-            const float ux2 = float((uww.x >> 8u) & 15u), ux3 = float((uww.x >> 12u) & 15u);
-            const float ux4 = float((uww.x >> 16u) & 15u), ux5 = float((uww.x >> 20u) & 15u);
-            const float ux6 = float((uww.x >> 24u) & 15u), ux7 = float((uww.x >> 28u) & 15u);
-            const float uy0 = float((uww.y >> 0u) & 15u), uy1 = float((uww.y >> 4u) & 15u);
-            const float uy2 = float((uww.y >> 8u) & 15u), uy3 = float((uww.y >> 12u) & 15u);
-            const float uy4 = float((uww.y >> 16u) & 15u), uy5 = float((uww.y >> 20u) & 15u);
-            const float uy6 = float((uww.y >> 24u) & 15u), uy7 = float((uww.y >> 28u) & 15u);
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < 2; ++r) {
-              const float d0 = fma(ux0, float(xa[r].x), fma(ux1, float(xa[r].y),
-                               fma(ux2, float(xa[r].z), fma(ux3, float(xa[r].w),
-                               fma(ux4, float(xb[r].x), fma(ux5, float(xb[r].y),
-                               fma(ux6, float(xb[r].z), ux7 * float(xb[r].w))))))));
-              const float d1 = fma(uy0, float(xc[r].x), fma(uy1, float(xc[r].y),
-                               fma(uy2, float(xc[r].z), fma(uy3, float(xc[r].w),
-                               fma(uy4, float(xd[r].x), fma(uy5, float(xd[r].y),
-                               fma(uy6, float(xd[r].z), uy7 * float(xd[r].w))))))));
-              u_acc[c][r] = fma(usv, d0 + d1, fma(ubv, xsum[r], u_acc[c][r]));
-            }
+          const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+          const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+          const uint2 gww = gw2[w_off];
+          const float gsv = float(gs[s_off]), gbv = float(gb[s_off]);
+          const float gx0 = float((gww.x >> 0u) & 15u), gx1 = float((gww.x >> 4u) & 15u);
+          const float gx2 = float((gww.x >> 8u) & 15u), gx3 = float((gww.x >> 12u) & 15u);
+          const float gx4 = float((gww.x >> 16u) & 15u), gx5 = float((gww.x >> 20u) & 15u);
+          const float gx6 = float((gww.x >> 24u) & 15u), gx7 = float((gww.x >> 28u) & 15u);
+          const float gy0 = float((gww.y >> 0u) & 15u), gy1 = float((gww.y >> 4u) & 15u);
+          const float gy2 = float((gww.y >> 8u) & 15u), gy3 = float((gww.y >> 12u) & 15u);
+          const float gy4 = float((gww.y >> 16u) & 15u), gy5 = float((gww.y >> 20u) & 15u);
+          const float gy6 = float((gww.y >> 24u) & 15u), gy7 = float((gww.y >> 28u) & 15u);
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 2; ++r) {
+            const float d0 = fma(gx0, xa[r].x, fma(gx1, xa[r].y, fma(gx2, xa[r].z, fma(gx3, xa[r].w,
+                             fma(gx4, xb[r].x, fma(gx5, xb[r].y, fma(gx6, xb[r].z, gx7 * xb[r].w)))))));
+            const float d1 = fma(gy0, xc[r].x, fma(gy1, xc[r].y, fma(gy2, xc[r].z, fma(gy3, xc[r].w,
+                             fma(gy4, xd[r].x, fma(gy5, xd[r].y, fma(gy6, xd[r].z, gy7 * xd[r].w)))))));
+            g_acc[c][r] = fma(gsv, d0 + d1, fma(gbv, xsum[r], g_acc[c][r]));
+          }
+          const uint2 uww = uw2[w_off];
+          const float usv = float(us[s_off]), ubv = float(ub[s_off]);
+          const float ux0 = float((uww.x >> 0u) & 15u), ux1 = float((uww.x >> 4u) & 15u);
+          const float ux2 = float((uww.x >> 8u) & 15u), ux3 = float((uww.x >> 12u) & 15u);
+          const float ux4 = float((uww.x >> 16u) & 15u), ux5 = float((uww.x >> 20u) & 15u);
+          const float ux6 = float((uww.x >> 24u) & 15u), ux7 = float((uww.x >> 28u) & 15u);
+          const float uy0 = float((uww.y >> 0u) & 15u), uy1 = float((uww.y >> 4u) & 15u);
+          const float uy2 = float((uww.y >> 8u) & 15u), uy3 = float((uww.y >> 12u) & 15u);
+          const float uy4 = float((uww.y >> 16u) & 15u), uy5 = float((uww.y >> 20u) & 15u);
+          const float uy6 = float((uww.y >> 24u) & 15u), uy7 = float((uww.y >> 28u) & 15u);
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 2; ++r) {
+            const float d0 = fma(ux0, xa[r].x, fma(ux1, xa[r].y, fma(ux2, xa[r].z, fma(ux3, xa[r].w,
+                             fma(ux4, xb[r].x, fma(ux5, xb[r].y, fma(ux6, xb[r].z, ux7 * xb[r].w)))))));
+            const float d1 = fma(uy0, xc[r].x, fma(uy1, xc[r].y, fma(uy2, xc[r].z, fma(uy3, xc[r].w,
+                             fma(uy4, xd[r].x, fma(uy5, xd[r].y, fma(uy6, xd[r].z, uy7 * xd[r].w)))))));
+            u_acc[c][r] = fma(usv, d0 + d1, fma(ubv, xsum[r], u_acc[c][r]));
           }
         }
       }
@@ -310,7 +290,6 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
       #pragma clang loop unroll(full)
       for (int c = 0; c < 2; ++c) {
         const int col = col0 + c;
-        if (col >= N) continue;
         #pragma clang loop unroll(full)
         for (int r = 0; r < 2; ++r) {
           float gv = simd_sum(g_acc[c][r]);
@@ -329,52 +308,50 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
       return;
     }
 
-    float g_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-    float u_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-    const uint s0 = sorted_slots[r0];
-    const uint s1 = sorted_slots[r0 + 1];
-    const uint s2 = sorted_slots[r0 + 2];
-    const uint s3 = (cnt >= 4) ? sorted_slots[r0 + 3] : s2;
-    const uint rows4[4] = {
-      s0 / uint(ROUTES), s1 / uint(ROUTES), s2 / uint(ROUTES), s3 / uint(ROUTES)
-    };
+    // cnt >= 3: loop over 4-slot batches; expert weights stay L1-resident across chunks.
+    for (int base = 0; base < cnt; base += 4) {
+      const int rem = min(4, cnt - base);
+      float g_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+      float u_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+      const uint s0 = sorted_slots[r0 + base];
+      const uint s1 = (rem > 1) ? sorted_slots[r0 + base + 1] : s0;
+      const uint s2 = (rem > 2) ? sorted_slots[r0 + base + 2] : s1;
+      const uint s3 = (rem > 3) ? sorted_slots[r0 + base + 3] : s2;
+      const uint slots4[4] = {s0, s1, s2, s3};
+      const uint rows4[4] = {
+        s0 / uint(ROUTES), s1 / uint(ROUTES), s2 / uint(ROUTES), s3 / uint(ROUTES)
+      };
 
-    for (int ks = 0; ks < K_STEPS; ++ks) {
-      const int w2_idx = ks * 32 + int(lane);
-      const int k_base = w2_idx * 16;
-      const int g_idx = k_base / GS;
+      for (int ks = 0; ks < K_STEPS; ++ks) {
+        const int w2_idx = ks * 32 + int(lane);
+        const int k_base = w2_idx * 16;
+        const int g_idx = k_base / GS;
 
-      uint2 gw_c[2], uw_c[2];
-      float gs_c[2], gb_c[2], us_c[2], ub_c[2];
-      #pragma clang loop unroll(full)
-      for (int c = 0; c < 2; ++c) {
-        if (col0 + c < N) {
+        uint2 gw_c[2], uw_c[2];
+        float gs_c[2], gb_c[2], us_c[2], ub_c[2];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 2; ++c) {
           const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
           const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
           gw_c[c] = gw2[w_off]; uw_c[c] = uw2[w_off];
           gs_c[c] = float(gs[s_off]); gb_c[c] = float(gb[s_off]);
           us_c[c] = float(us[s_off]); ub_c[c] = float(ub[s_off]);
-        } else {
-          gw_c[c] = uint2(0u); uw_c[c] = uint2(0u);
-          gs_c[c] = 0.0f; gb_c[c] = 0.0f; us_c[c] = 0.0f; ub_c[c] = 0.0f;
         }
-      }
 
-      #pragma clang loop unroll(full)
-      for (int half_idx = 0; half_idx < 2; ++half_idx) {
-        vec<T, 4> xa[4], xb[4];
-        float xsum[4];
         #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) {
-          const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
-              X + (size_t)rows4[r] * K + (size_t)(k_base + half_idx * 8));
-          xa[r] = xp[0]; xb[r] = xp[1];
-          xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                  + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
-        }
-        #pragma clang loop unroll(full)
-        for (int c = 0; c < 2; ++c) {
-          if (col0 + c < N) {
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+          float4 fx0[4], fx1[4];
+          float xsum[4];
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 4; ++r) {
+            const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
+                X + (size_t)rows4[r] * K + (size_t)(k_base + half_idx * 8));
+            fx0[r] = float4(xp[0]); fx1[r] = float4(xp[1]);
+            xsum[r] = (fx0[r].x + fx0[r].y + fx0[r].z + fx0[r].w)
+                    + (fx1[r].x + fx1[r].y + fx1[r].z + fx1[r].w);
+          }
+          #pragma clang loop unroll(full)
+          for (int c = 0; c < 2; ++c) {
             const uint32_t gww = (half_idx == 0) ? gw_c[c].x : gw_c[c].y;
             const float gw0 = float((gww >>  0u) & 15u), gw1 = float((gww >>  4u) & 15u);
             const float gw2_ = float((gww >>  8u) & 15u), gw3 = float((gww >> 12u) & 15u);
@@ -382,10 +359,10 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
             const float gw6 = float((gww >> 24u) & 15u), gw7 = float((gww >> 28u) & 15u);
             #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
-              const float dot = fma(gw0, float(xa[r].x), fma(gw1, float(xa[r].y),
-                                fma(gw2_, float(xa[r].z), fma(gw3, float(xa[r].w),
-                                fma(gw4, float(xb[r].x), fma(gw5, float(xb[r].y),
-                                fma(gw6, float(xb[r].z), gw7 * float(xb[r].w))))))));
+              const float dot = fma(gw0, fx0[r].x, fma(gw1, fx0[r].y,
+                                fma(gw2_, fx0[r].z, fma(gw3, fx0[r].w,
+                                fma(gw4, fx1[r].x, fma(gw5, fx1[r].y,
+                                fma(gw6, fx1[r].z, gw7 * fx1[r].w)))))));
               g_acc[c][r] = fma(gs_c[c], dot, fma(gb_c[c], xsum[r], g_acc[c][r]));
             }
             const uint32_t uww = (half_idx == 0) ? uw_c[c].x : uw_c[c].y;
@@ -395,35 +372,33 @@ _DEDUP_PAIR_SWIGLU_Q4_V3_SRC = r"""
             const float uw6 = float((uww >> 24u) & 15u), uw7 = float((uww >> 28u) & 15u);
             #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
-              const float dot = fma(uw0, float(xa[r].x), fma(uw1, float(xa[r].y),
-                                fma(uw2_, float(xa[r].z), fma(uw3, float(xa[r].w),
-                                fma(uw4, float(xb[r].x), fma(uw5, float(xb[r].y),
-                                fma(uw6, float(xb[r].z), uw7 * float(xb[r].w))))))));
+              const float dot = fma(uw0, fx0[r].x, fma(uw1, fx0[r].y,
+                                fma(uw2_, fx0[r].z, fma(uw3, fx0[r].w,
+                                fma(uw4, fx1[r].x, fma(uw5, fx1[r].y,
+                                fma(uw6, fx1[r].z, uw7 * fx1[r].w)))))));
               u_acc[c][r] = fma(us_c[c], dot, fma(ub_c[c], xsum[r], u_acc[c][r]));
             }
           }
         }
       }
-    }
 
-    const uint slots4[4] = {s0, s1, s2, s3};
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 2; ++c) {
-      const int col = col0 + c;
-      if (col >= N) continue;
       #pragma clang loop unroll(full)
-      for (int r = 0; r < 4; ++r) {
-        if (r < cnt) {
-          float gv = simd_sum(g_acc[c][r]);
-          float uv = simd_sum(u_acc[c][r]);
-          if (lane == 0u) {
-            if (CLAMP) {
-              const float L = lim[0];
-              gv = metal::min(gv, L);
-              uv = metal::clamp(uv, -L, L);
+      for (int c = 0; c < 2; ++c) {
+        const int col = col0 + c;
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+          if (r < rem) {
+            float gv = simd_sum(g_acc[c][r]);
+            float uv = simd_sum(u_acc[c][r]);
+            if (lane == 0u) {
+              if (CLAMP) {
+                const float L = lim[0];
+                gv = metal::min(gv, L);
+                uv = metal::clamp(uv, -L, L);
+              }
+              act[(size_t)slots4[r] * N + (size_t)col] =
+                  T((gv / (1.0f + metal::fast::exp(-gv))) * uv);
             }
-            act[(size_t)slots4[r] * N + (size_t)col] =
-                T((gv / (1.0f + metal::fast::exp(-gv))) * uv);
           }
         }
       }
@@ -435,7 +410,8 @@ _DEDUP_DOWN_Q4_V3_SRC = r"""
     if (tile >= tile_total[0]) return;
     const ushort lane = thread_index_in_simdgroup;
     const ushort sg = simdgroup_index_in_threadgroup;
-    const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+    const int col0 = int(threadgroup_position_in_grid.x) * 32 + int(sg) * 4;
+    if (col0 >= N) return;
     const uint e = tile_expert[tile];
     const int r0 = int(tile_start[tile]);
     const int cnt = int(tile_count[tile]);
@@ -454,43 +430,34 @@ _DEDUP_DOWN_Q4_V3_SRC = r"""
       for (int ks = 0; ks < K_STEPS; ++ks) {
         const int w2_idx = ks * 32 + int(lane);
         const int g_idx = (w2_idx * 16) / GS;
-        const vec<T, 4> v0 = xp_base[w2_idx * 4 + 0];
-        const vec<T, 4> v1 = xp_base[w2_idx * 4 + 1];
-        const vec<T, 4> v2 = xp_base[w2_idx * 4 + 2];
-        const vec<T, 4> v3 = xp_base[w2_idx * 4 + 3];
-        const float x0 = float(v0.x), x1 = float(v0.y), x2 = float(v0.z), x3 = float(v0.w);
-        const float x4 = float(v1.x), x5 = float(v1.y), x6 = float(v1.z), x7 = float(v1.w);
-        const float x8 = float(v2.x), x9 = float(v2.y), x10 = float(v2.z), x11 = float(v2.w);
-        const float x12 = float(v3.x), x13 = float(v3.y), x14 = float(v3.z), x15 = float(v3.w);
-        const float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
-                         + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+        const float4 a0 = float4(xp_base[w2_idx * 4 + 0]);
+        const float4 a1 = float4(xp_base[w2_idx * 4 + 1]);
+        const float4 a2 = float4(xp_base[w2_idx * 4 + 2]);
+        const float4 a3 = float4(xp_base[w2_idx * 4 + 3]);
+        const float xsum = ((a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w))
+                         + ((a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w));
 
         #pragma clang loop unroll(full)
         for (int c = 0; c < 4; ++c) {
-          if (col0 + c < N) {
-            const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
-            const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
-            const uint2 dww = dw2[w_off];
-            const float d0 = fma(float((dww.x >> 0u) & 15u), x0, fma(float((dww.x >> 4u) & 15u), x1,
-                             fma(float((dww.x >> 8u) & 15u), x2, fma(float((dww.x >> 12u) & 15u), x3,
-                             fma(float((dww.x >> 16u) & 15u), x4, fma(float((dww.x >> 20u) & 15u), x5,
-                             fma(float((dww.x >> 24u) & 15u), x6, float((dww.x >> 28u) & 15u) * x7)))))));
-            const float d1 = fma(float((dww.y >> 0u) & 15u), x8, fma(float((dww.y >> 4u) & 15u), x9,
-                             fma(float((dww.y >> 8u) & 15u), x10, fma(float((dww.y >> 12u) & 15u), x11,
-                             fma(float((dww.y >> 16u) & 15u), x12, fma(float((dww.y >> 20u) & 15u), x13,
-                             fma(float((dww.y >> 24u) & 15u), x14, float((dww.y >> 28u) & 15u) * x15)))))));
-            vals[c] = fma(float(ds[s_off]), d0 + d1, fma(float(db[s_off]), xsum, vals[c]));
-          }
+          const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+          const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+          const uint2 dww = dw2[w_off];
+          const float d0 = fma(float((dww.x >> 0u) & 15u), a0.x, fma(float((dww.x >> 4u) & 15u), a0.y,
+                           fma(float((dww.x >> 8u) & 15u), a0.z, fma(float((dww.x >> 12u) & 15u), a0.w,
+                           fma(float((dww.x >> 16u) & 15u), a1.x, fma(float((dww.x >> 20u) & 15u), a1.y,
+                           fma(float((dww.x >> 24u) & 15u), a1.z, float((dww.x >> 28u) & 15u) * a1.w)))))));
+          const float d1 = fma(float((dww.y >> 0u) & 15u), a2.x, fma(float((dww.y >> 4u) & 15u), a2.y,
+                           fma(float((dww.y >> 8u) & 15u), a2.z, fma(float((dww.y >> 12u) & 15u), a2.w,
+                           fma(float((dww.y >> 16u) & 15u), a3.x, fma(float((dww.y >> 20u) & 15u), a3.y,
+                           fma(float((dww.y >> 24u) & 15u), a3.z, float((dww.y >> 28u) & 15u) * a3.w)))))));
+          vals[c] = fma(float(ds[s_off]), d0 + d1, fma(float(db[s_off]), xsum, vals[c]));
         }
       }
       #pragma clang loop unroll(full)
       for (int c = 0; c < 4; ++c) vals[c] = simd_sum(vals[c]);
       if (lane == 0u) {
-        const size_t ob = (size_t)slot0 * N + (size_t)col0;
-        if (col0 + 0 < N) out[ob + 0] = T(vals[0]);
-        if (col0 + 1 < N) out[ob + 1] = T(vals[1]);
-        if (col0 + 2 < N) out[ob + 2] = T(vals[2]);
-        if (col0 + 3 < N) out[ob + 3] = T(vals[3]);
+        reinterpret_cast<device vec<T, 4>*>(out + (size_t)slot0 * N + (size_t)col0)[0] =
+            vec<T, 4>(T(vals[0]), T(vals[1]), T(vals[2]), T(vals[3]));
       }
       return;
     }
@@ -504,107 +471,92 @@ _DEDUP_DOWN_Q4_V3_SRC = r"""
         const int w2_idx = ks * 32 + int(lane);
         const int k_base = w2_idx * 16;
         const int g_idx = k_base / GS;
-        vec<T, 4> xa[2], xb[2], xc[2], xd[2];
+        float4 xa[2], xb[2], xc[2], xd[2];
         float xsum[2];
         #pragma clang loop unroll(full)
         for (int r = 0; r < 2; ++r) {
           const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(act + (size_t)slots2[r] * K + (size_t)k_base);
-          xa[r] = xp[0]; xb[r] = xp[1]; xc[r] = xp[2]; xd[r] = xp[3];
-          xsum[r] = ((float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                   + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w)))
-                  + ((float(xc[r].x) + float(xc[r].y) + float(xc[r].z) + float(xc[r].w))
-                   + (float(xd[r].x) + float(xd[r].y) + float(xd[r].z) + float(xd[r].w)));
+          xa[r] = float4(xp[0]); xb[r] = float4(xp[1]); xc[r] = float4(xp[2]); xd[r] = float4(xp[3]);
+          xsum[r] = ((xa[r].x + xa[r].y + xa[r].z + xa[r].w) + (xb[r].x + xb[r].y + xb[r].z + xb[r].w))
+                  + ((xc[r].x + xc[r].y + xc[r].z + xc[r].w) + (xd[r].x + xd[r].y + xd[r].z + xd[r].w));
         }
         #pragma clang loop unroll(full)
         for (int c = 0; c < 4; ++c) {
-          if (col0 + c < N) {
-            const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
-            const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
-            const uint2 dww = dw2[w_off];
-            const float dsv = float(ds[s_off]), dbv = float(db[s_off]);
-            const float dx0 = float((dww.x >> 0u) & 15u), dx1 = float((dww.x >> 4u) & 15u);
-            const float dx2 = float((dww.x >> 8u) & 15u), dx3 = float((dww.x >> 12u) & 15u);
-            const float dx4 = float((dww.x >> 16u) & 15u), dx5 = float((dww.x >> 20u) & 15u);
-            const float dx6 = float((dww.x >> 24u) & 15u), dx7 = float((dww.x >> 28u) & 15u);
-            const float dy0 = float((dww.y >> 0u) & 15u), dy1 = float((dww.y >> 4u) & 15u);
-            const float dy2 = float((dww.y >> 8u) & 15u), dy3 = float((dww.y >> 12u) & 15u);
-            const float dy4 = float((dww.y >> 16u) & 15u), dy5 = float((dww.y >> 20u) & 15u);
-            const float dy6 = float((dww.y >> 24u) & 15u), dy7 = float((dww.y >> 28u) & 15u);
-            #pragma clang loop unroll(full)
-            for (int r = 0; r < 2; ++r) {
-              const float d0 = fma(dx0, float(xa[r].x), fma(dx1, float(xa[r].y),
-                               fma(dx2, float(xa[r].z), fma(dx3, float(xa[r].w),
-                               fma(dx4, float(xb[r].x), fma(dx5, float(xb[r].y),
-                               fma(dx6, float(xb[r].z), dx7 * float(xb[r].w))))))));
-              const float d1 = fma(dy0, float(xc[r].x), fma(dy1, float(xc[r].y),
-                               fma(dy2, float(xc[r].z), fma(dy3, float(xc[r].w),
-                               fma(dy4, float(xd[r].x), fma(dy5, float(xd[r].y),
-                               fma(dy6, float(xd[r].z), dy7 * float(xd[r].w))))))));
-              acc[c][r] = fma(dsv, d0 + d1, fma(dbv, xsum[r], acc[c][r]));
-            }
+          const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+          const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+          const uint2 dww = dw2[w_off];
+          const float dsv = float(ds[s_off]), dbv = float(db[s_off]);
+          const float dx0 = float((dww.x >> 0u) & 15u), dx1 = float((dww.x >> 4u) & 15u);
+          const float dx2 = float((dww.x >> 8u) & 15u), dx3 = float((dww.x >> 12u) & 15u);
+          const float dx4 = float((dww.x >> 16u) & 15u), dx5 = float((dww.x >> 20u) & 15u);
+          const float dx6 = float((dww.x >> 24u) & 15u), dx7 = float((dww.x >> 28u) & 15u);
+          const float dy0 = float((dww.y >> 0u) & 15u), dy1 = float((dww.y >> 4u) & 15u);
+          const float dy2 = float((dww.y >> 8u) & 15u), dy3 = float((dww.y >> 12u) & 15u);
+          const float dy4 = float((dww.y >> 16u) & 15u), dy5 = float((dww.y >> 20u) & 15u);
+          const float dy6 = float((dww.y >> 24u) & 15u), dy7 = float((dww.y >> 28u) & 15u);
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 2; ++r) {
+            const float d0 = fma(dx0, xa[r].x, fma(dx1, xa[r].y, fma(dx2, xa[r].z, fma(dx3, xa[r].w,
+                             fma(dx4, xb[r].x, fma(dx5, xb[r].y, fma(dx6, xb[r].z, dx7 * xb[r].w)))))));
+            const float d1 = fma(dy0, xc[r].x, fma(dy1, xc[r].y, fma(dy2, xc[r].z, fma(dy3, xc[r].w,
+                             fma(dy4, xd[r].x, fma(dy5, xd[r].y, fma(dy6, xd[r].z, dy7 * xd[r].w)))))));
+            acc[c][r] = fma(dsv, d0 + d1, fma(dbv, xsum[r], acc[c][r]));
           }
         }
       }
       #pragma clang loop unroll(full)
-      for (int c = 0; c < 4; ++c) {
-        const int col = col0 + c;
-        if (col >= N) continue;
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < 2; ++r) {
-          const float v = simd_sum(acc[c][r]);
-          if (lane == 0u) out[(size_t)slots2[r] * N + (size_t)col] = T(v);
+      for (int r = 0; r < 2; ++r) {
+        const float v0 = simd_sum(acc[0][r]), v1 = simd_sum(acc[1][r]);
+        const float v2 = simd_sum(acc[2][r]), v3 = simd_sum(acc[3][r]);
+        if (lane == 0u) {
+          reinterpret_cast<device vec<T, 4>*>(out + (size_t)slots2[r] * N + (size_t)col0)[0] =
+              vec<T, 4>(T(v0), T(v1), T(v2), T(v3));
         }
       }
       return;
     }
 
-    float acc[4][4];
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 4; ++c) {
-      #pragma clang loop unroll(full)
-      for (int r = 0; r < 4; ++r) acc[c][r] = 0.0f;
-    }
-    const uint s0 = sorted_slots[r0];
-    const uint s1 = sorted_slots[r0 + 1];
-    const uint s2 = sorted_slots[r0 + 2];
-    const uint s3 = (cnt >= 4) ? sorted_slots[r0 + 3] : s2;
-    const uint slots4[4] = {s0, s1, s2, s3};
-
-    for (int ks = 0; ks < K_STEPS; ++ks) {
-      const int w2_idx = ks * 32 + int(lane);
-      const int k_base = w2_idx * 16;
-      const int g_idx = k_base / GS;
-
+    // cnt >= 3 with K_STEPS == 1 (K == 512): hoist all 4 weight columns into registers ONCE!
+    if (K_STEPS == 1) {
+      const int w2_idx = int(lane);
+      const int g_idx = (w2_idx * 16) / GS;
       uint2 dw_c[4];
       float ds_c[4], db_c[4];
       #pragma clang loop unroll(full)
       for (int c = 0; c < 4; ++c) {
-        if (col0 + c < N) {
-          const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
-          const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
-          dw_c[c] = dw2[w_off];
-          ds_c[c] = float(ds[s_off]);
-          db_c[c] = float(db[s_off]);
-        } else {
-          dw_c[c] = uint2(0u); ds_c[c] = 0.0f; db_c[c] = 0.0f;
-        }
+        const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+        const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+        dw_c[c] = dw2[w_off];
+        ds_c[c] = float(ds[s_off]);
+        db_c[c] = float(db[s_off]);
       }
-
-      #pragma clang loop unroll(full)
-      for (int half_idx = 0; half_idx < 2; ++half_idx) {
-        vec<T, 4> xa[4], xb[4];
-        float xsum[4];
-        #pragma clang loop unroll(full)
-        for (int r = 0; r < 4; ++r) {
-          const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
-              act + (size_t)slots4[r] * K + (size_t)(k_base + half_idx * 8));
-          xa[r] = xp[0]; xb[r] = xp[1];
-          xsum[r] = (float(xa[r].x) + float(xa[r].y) + float(xa[r].z) + float(xa[r].w))
-                  + (float(xb[r].x) + float(xb[r].y) + float(xb[r].z) + float(xb[r].w));
-        }
+      for (int base = 0; base < cnt; base += 4) {
+        const int rem = min(4, cnt - base);
+        const uint s0 = sorted_slots[r0 + base];
+        const uint s1 = (rem > 1) ? sorted_slots[r0 + base + 1] : s0;
+        const uint s2 = (rem > 2) ? sorted_slots[r0 + base + 2] : s1;
+        const uint s3 = (rem > 3) ? sorted_slots[r0 + base + 3] : s2;
+        const uint slots4[4] = {s0, s1, s2, s3};
+        float acc[4][4];
         #pragma clang loop unroll(full)
         for (int c = 0; c < 4; ++c) {
-          if (col0 + c < N) {
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 4; ++r) acc[c][r] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+          float4 fx0[4], fx1[4];
+          float xsum[4];
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 4; ++r) {
+            const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
+                act + (size_t)slots4[r] * K + (size_t)(w2_idx * 16 + half_idx * 8));
+            fx0[r] = float4(xp[0]); fx1[r] = float4(xp[1]);
+            xsum[r] = (fx0[r].x + fx0[r].y + fx0[r].z + fx0[r].w)
+                    + (fx1[r].x + fx1[r].y + fx1[r].z + fx1[r].w);
+          }
+          #pragma clang loop unroll(full)
+          for (int c = 0; c < 4; ++c) {
             const uint32_t dww = (half_idx == 0) ? dw_c[c].x : dw_c[c].y;
             const float dw0 = float((dww >>  0u) & 15u), dw1 = float((dww >>  4u) & 15u);
             const float dw2_ = float((dww >>  8u) & 15u), dw3 = float((dww >> 12u) & 15u);
@@ -612,27 +564,99 @@ _DEDUP_DOWN_Q4_V3_SRC = r"""
             const float dw6 = float((dww >> 24u) & 15u), dw7 = float((dww >> 28u) & 15u);
             #pragma clang loop unroll(full)
             for (int r = 0; r < 4; ++r) {
-              const float dot = fma(dw0, float(xa[r].x), fma(dw1, float(xa[r].y),
-                                fma(dw2_, float(xa[r].z), fma(dw3, float(xa[r].w),
-                                fma(dw4, float(xb[r].x), fma(dw5, float(xb[r].y),
-                                fma(dw6, float(xb[r].z), dw7 * float(xb[r].w))))))));
+              const float dot = fma(dw0, fx0[r].x, fma(dw1, fx0[r].y,
+                                fma(dw2_, fx0[r].z, fma(dw3, fx0[r].w,
+                                fma(dw4, fx1[r].x, fma(dw5, fx1[r].y,
+                                fma(dw6, fx1[r].z, dw7 * fx1[r].w)))))));
+              acc[c][r] = fma(ds_c[c], dot, fma(db_c[c], xsum[r], acc[c][r]));
+            }
+          }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) {
+          if (r < rem) {
+            const float v0 = simd_sum(acc[0][r]), v1 = simd_sum(acc[1][r]);
+            const float v2 = simd_sum(acc[2][r]), v3 = simd_sum(acc[3][r]);
+            if (lane == 0u) {
+              reinterpret_cast<device vec<T, 4>*>(out + (size_t)slots4[r] * N + (size_t)col0)[0] =
+                  vec<T, 4>(T(v0), T(v1), T(v2), T(v3));
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // cnt >= 3 with K_STEPS > 1: loop 4-slot batches; weights stay L1-resident across chunks.
+    for (int base = 0; base < cnt; base += 4) {
+      const int rem = min(4, cnt - base);
+      float acc[4][4];
+      #pragma clang loop unroll(full)
+      for (int c = 0; c < 4; ++c) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < 4; ++r) acc[c][r] = 0.0f;
+      }
+      const uint s0 = sorted_slots[r0 + base];
+      const uint s1 = (rem > 1) ? sorted_slots[r0 + base + 1] : s0;
+      const uint s2 = (rem > 2) ? sorted_slots[r0 + base + 2] : s1;
+      const uint s3 = (rem > 3) ? sorted_slots[r0 + base + 3] : s2;
+      const uint slots4[4] = {s0, s1, s2, s3};
+
+      for (int ks = 0; ks < K_STEPS; ++ks) {
+        const int w2_idx = ks * 32 + int(lane);
+        const int k_base = w2_idx * 16;
+        const int g_idx = k_base / GS;
+
+        uint2 dw_c[4];
+        float ds_c[4], db_c[4];
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) {
+          const size_t w_off = e_wbase + (size_t)c * K_PACKED_2 + (size_t)w2_idx;
+          const size_t s_off = e_sbase + (size_t)c * KSG + (size_t)g_idx;
+          dw_c[c] = dw2[w_off];
+          ds_c[c] = float(ds[s_off]);
+          db_c[c] = float(db[s_off]);
+        }
+
+        #pragma clang loop unroll(full)
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+          float4 fx0[4], fx1[4];
+          float xsum[4];
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < 4; ++r) {
+            const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(
+                act + (size_t)slots4[r] * K + (size_t)(k_base + half_idx * 8));
+            fx0[r] = float4(xp[0]); fx1[r] = float4(xp[1]);
+            xsum[r] = (fx0[r].x + fx0[r].y + fx0[r].z + fx0[r].w)
+                    + (fx1[r].x + fx1[r].y + fx1[r].z + fx1[r].w);
+          }
+          #pragma clang loop unroll(full)
+          for (int c = 0; c < 4; ++c) {
+            const uint32_t dww = (half_idx == 0) ? dw_c[c].x : dw_c[c].y;
+            const float dw0 = float((dww >>  0u) & 15u), dw1 = float((dww >>  4u) & 15u);
+            const float dw2_ = float((dww >>  8u) & 15u), dw3 = float((dww >> 12u) & 15u);
+            const float dw4 = float((dww >> 16u) & 15u), dw5 = float((dww >> 20u) & 15u);
+            const float dw6 = float((dww >> 24u) & 15u), dw7 = float((dww >> 28u) & 15u);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < 4; ++r) {
+              const float dot = fma(dw0, fx0[r].x, fma(dw1, fx0[r].y,
+                                fma(dw2_, fx0[r].z, fma(dw3, fx0[r].w,
+                                fma(dw4, fx1[r].x, fma(dw5, fx1[r].y,
+                                fma(dw6, fx1[r].z, dw7 * fx1[r].w)))))));
               acc[c][r] = fma(ds_c[c], dot, fma(db_c[c], xsum[r], acc[c][r]));
             }
           }
         }
       }
-    }
 
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < 4; ++c) {
-      const int col = col0 + c;
-      if (col >= N) continue;
       #pragma clang loop unroll(full)
       for (int r = 0; r < 4; ++r) {
-        if (r < cnt) {
-          const float v = simd_sum(acc[c][r]);
+        if (r < rem) {
+          const float v0 = simd_sum(acc[0][r]), v1 = simd_sum(acc[1][r]);
+          const float v2 = simd_sum(acc[2][r]), v3 = simd_sum(acc[3][r]);
           if (lane == 0u) {
-            out[(size_t)slots4[r] * N + (size_t)col] = T(v);
+            reinterpret_cast<device vec<T, 4>*>(out + (size_t)slots4[r] * N + (size_t)col0)[0] =
+                vec<T, 4>(T(v0), T(v1), T(v2), T(v3));
           }
         }
       }
@@ -1029,7 +1053,8 @@ def direct_moe_dedup_slots(
     )
 
     lim_arr = _lim_buf(0.0 if lim is None else lim)
-    pair_grid_x = ((expert_dim + 7) // 8) * 128
+    grid_y = min(n_tok, num_experts)
+    pair_grid_x = ((expert_dim + 15) // 16) * 256
     act = _dedup_pair_kernel()(
         inputs=[
             x2, gate.weight, gate.scales, gate.biases,
@@ -1044,13 +1069,13 @@ def direct_moe_dedup_slots(
             ("ROUTES", routes),
             ("CLAMP", 1 if lim is not None else 0),
         ],
-        grid=(pair_grid_x, n_tok, 1),
-        threadgroup=(128, 1, 1),
+        grid=(pair_grid_x, grid_y, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(n_tok, expert_dim)],
         output_dtypes=[x.dtype],
     )[0]
 
-    down_grid_x = ((input_dim + 15) // 16) * 128
+    down_grid_x = ((input_dim + 31) // 32) * 256
     down_slots = _dedup_down_kernel()(
         inputs=[
             act, down.weight, down.scales, down.biases,
@@ -1062,8 +1087,8 @@ def direct_moe_dedup_slots(
             ("N", input_dim),
             ("GS", int(down.group_size)),
         ],
-        grid=(down_grid_x, n_tok, 1),
-        threadgroup=(128, 1, 1),
+        grid=(down_grid_x, grid_y, 1),
+        threadgroup=(256, 1, 1),
         output_shapes=[(n_tok, input_dim)],
         output_dtypes=[x.dtype],
     )[0]

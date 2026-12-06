@@ -107,10 +107,13 @@ from vmlx_engine.metal.gdn_conv_decode import (
     qwen4_gdn_conv_decode,
 )
 from vmlx_engine.metal.qwen4_gdn_verify_window import (
+    compute_tree_fork_plan,
+    gdn_commit_path,
     gdn_fused_step,
     gdn_fused_step_eligible,
     gdn_fused_step_requested,
     gdn_verify_tree,
+    gdn_verify_tree_compact,
     gdn_verify_window,
     gdn_verify_window_eligible,
     gdn_verify_window_requested,
@@ -1597,6 +1600,7 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
         n_confirmed: int = 0,
         prefill_checkpoint_steps: tuple[int, ...] = (),
         tree_parents_arr: Optional[mx.array] = None,
+        tree_fork_plan: Optional[tuple] = None,
     ) -> mx.array:
         batch_size, seq_len, _ = inputs.shape
         # A mask discarded by the existing incompatible-batch handling below
@@ -1668,6 +1672,63 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
         ):
+            if tree_fork_plan is not None:
+                _tp_list, _ws_list, _ws_arr, _n_slots, _tail_cache = tree_fork_plan
+                out_flat, fork_states, conv_snaps = gdn_verify_tree_compact(
+                    qkv, z.reshape(batch_size, seq_len, -1), b, a, conv_state,
+                    self.conv1d.weight, self.A_log, self.dt_bias, ssm_state,
+                    self.norm.weight, self.norm.eps, tree_parents_arr, _ws_arr, _n_slots,
+                    threadgroup_y=16,
+                    num_k_heads=self.num_k_heads, num_v_heads=self.num_v_heads,
+                    output_gate="sigmoid",
+                )
+
+                def commit_tree(
+                    node_idx,
+                    _convs=conv_snaps,
+                    _forks=fork_states,
+                    _ws=_ws_list,
+                    _tp=_tp_list,
+                    _tp_arr=tree_parents_arr,
+                    _tcache=_tail_cache,
+                    _qkv=qkv,
+                    _b=b,
+                    _a=a,
+                    _cs=conv_state,
+                    _st0=ssm_state,
+                    _self=self,
+                ):
+                    ni = int(node_idx)
+                    ws_i = _ws[ni]
+                    if ws_i >= 0:
+                        return _convs[:, ni], _forks[:, ws_i]
+                    entry = _tcache.get(ni)
+                    if entry is None:
+                        tail = []
+                        cur = ni
+                        anc_slot = -1
+                        while cur >= 0:
+                            if _ws[cur] >= 0:
+                                anc_slot = _ws[cur]
+                                break
+                            tail.append(cur)
+                            cur = _tp[cur]
+                        tail.reverse()
+                        entry = (anc_slot, mx.array(tail, dtype=mx.int32))
+                        _tcache[ni] = entry
+                    anc_slot, tail_arr = entry
+                    base_st = _forks[:, anc_slot] if anc_slot >= 0 else _st0
+                    next_st = gdn_commit_path(
+                        _qkv, _b, _a, _cs, _self.conv1d.weight, _self.A_log, _self.dt_bias,
+                        base_st, _tp_arr, tail_arr,
+                        threadgroup_y=16,
+                        num_k_heads=_self.num_k_heads, num_v_heads=_self.num_v_heads,
+                    )
+                    return _convs[:, ni], next_st
+
+                cache.commit_tree = commit_tree
+                return self.out_proj(out_flat)
+
             out_flat, state_snaps, conv_snaps = gdn_verify_tree(
                 qkv, z.reshape(batch_size, seq_len, -1), b, a, conv_state,
                 self.conv1d.weight, self.A_log, self.dt_bias, ssm_state,
@@ -3342,6 +3403,7 @@ class DecoderLayer(nn.Module):
         tap_attn_in_sink: Optional[list] = None,
         tree_parents: Optional[list[int]] = None,
         tree_parents_arr: Optional[mx.array] = None,
+        tree_fork_plan: Optional[tuple] = None,
         tree_mask: Optional[mx.array] = None,
         kv_cache_only: bool = False,
     ):
@@ -3414,6 +3476,7 @@ class DecoderLayer(nn.Module):
                 x, mask=mask, cache=cache, n_confirmed=n_confirmed,
                 prefill_checkpoint_steps=prefill_checkpoint_steps,
                 tree_parents_arr=tree_parents_arr,
+                tree_fork_plan=tree_fork_plan,
             )
         else:
             r = self.self_attn(
@@ -3667,6 +3730,16 @@ class Qwen4ExpTextModel(nn.Module):
                             prepared_reads[index] = ticket
             prenormed = None
             n_layers = len(self.layers)
+            tree_fork_plan = None
+            if tree_parents is not None and tree_parents_arr is not None and len(tree_parents) >= 2:
+                _ws_list, _n_slots = compute_tree_fork_plan(tree_parents)
+                tree_fork_plan = (
+                    tree_parents,
+                    _ws_list,
+                    mx.array(_ws_list, dtype=mx.int32),
+                    _n_slots,
+                    {},
+                )
             for layer_index, (layer, c) in enumerate(zip(self.layers, cache)):
                 if _layer_fp and layer_index < 2:
                     _log_layer_fingerprint(-10 - layer_index, h, c)  # PRE: state before this layer runs
@@ -3699,6 +3772,7 @@ class Qwen4ExpTextModel(nn.Module):
                     tap_attn_in_sink=tap_sink,
                     tree_parents=tree_parents,
                     tree_parents_arr=tree_parents_arr,
+                    tree_fork_plan=tree_fork_plan,
                     tree_mask=tree_mask,
                 )
                 if next_norm is not None:

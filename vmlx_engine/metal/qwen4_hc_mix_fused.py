@@ -198,6 +198,86 @@ _Q_SOURCE = r"""
 """
 
 
+_PROLOGUE_SRC = r"""
+    const uint idx = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint rows = (uint)combined_shape[0];
+    if (r >= rows) return;
+    constexpr uint Z_STRIDE = HAS_INJ ? ((uint)R + (uint)C) : (uint)R;
+    if (idx < (uint)R) {
+        T t = T(combined[(size_t)r * Z_STRIDE + idx] / T(C));
+        T sg = T(1.0f / (1.0f + metal::precise::exp(-float(t))));
+        s_out[(size_t)r * (uint)R + idx] = T(t * sg);
+    } else if (HAS_INJ && idx < (uint)R + (uint)C) {
+        uint c = idx - (uint)R;
+        T t = T(combined[(size_t)r * Z_STRIDE + (uint)R + c] / T(C));
+        T sg = T(1.0f / (1.0f + metal::precise::exp(-float(t))));
+        inject[(size_t)r * (uint)C + c] = T(T(2.0f) * sg);
+    }
+"""
+
+_EPILOGUE_SRC = r"""
+    const uint d4 = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint rows = (uint)up_shape[0];
+    constexpr uint H4 = (uint)H / 4u;
+    if (d4 >= H4 || r >= rows) return;
+    const size_t row_ch = (size_t)r * ((uint)C * H4);
+    const device vec<T, 4>* up4 = reinterpret_cast<const device vec<T, 4>*>(up) + row_ch;
+    const device vec<T, 4>* nr4 = reinterpret_cast<const device vec<T, 4>*>(normed) + row_ch;
+    float4 acc = float4(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < (uint)C; ++g) {
+        const size_t off = (size_t)g * H4 + d4;
+        const vec<T, 4> uv = up4[off];
+        const vec<T, 4> nv = nr4[off];
+        const float4 uf = float4(uv);
+        const float4 sg = float4(
+            float(T(1.0f / (1.0f + metal::precise::exp(-uf.x)))),
+            float(T(1.0f / (1.0f + metal::precise::exp(-uf.y)))),
+            float(T(1.0f / (1.0f + metal::precise::exp(-uf.z)))),
+            float(T(1.0f / (1.0f + metal::precise::exp(-uf.w))))
+        );
+        const vec<T, 4> prod = vec<T, 4>(
+            T(T(sg.x) * nv.x),
+            T(T(sg.y) * nv.y),
+            T(T(sg.z) * nv.z),
+            T(T(sg.w) * nv.w)
+        );
+        acc += float4(prod);
+    }
+    const float inv_c = 1.0f / float(C);
+    device vec<T, 4>* out4 = reinterpret_cast<device vec<T, 4>*>(mixed);
+    out4[(size_t)r * H4 + d4] = vec<T, 4>(
+        T(acc.x * inv_c), T(acc.y * inv_c), T(acc.z * inv_c), T(acc.w * inv_c)
+    );
+"""
+
+
+@lru_cache(maxsize=4)
+def _prologue_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_mix_prologue_v1",
+        input_names=["combined"],
+        output_names=["s_out", "inject"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_PROLOGUE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=4)
+def _epilogue_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_mix_epilogue_v1",
+        input_names=["up", "normed"],
+        output_names=["mixed"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_EPILOGUE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=4)
 def _kernel():
     return mx.fast.metal_kernel(
@@ -304,6 +384,34 @@ def hc_mix_fused(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
+    if rows >= 10 and (hidden % 4) == 0:
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            c2d = combined.reshape(rows, z_width)
+            n2d = normed.reshape(rows, hc_count * hidden)
+            s_out, inject = _prologue_kernel()(
+                inputs=[c2d],
+                template=[("T", normed.dtype), ("R", lowrank), ("C", hc_count), ("HAS_INJ", 1 if use_combine else 0)],
+                grid=(z_width, rows, 1),
+                threadgroup=(min(256, max(32, z_width)), 1, 1),
+                output_shapes=[(rows, lowrank), (rows, hc_count)],
+                output_dtypes=[normed.dtype, normed.dtype],
+            )
+            up = mx.matmul(s_out, w_up.T)
+            mixed = _epilogue_kernel()(
+                inputs=[up, n2d],
+                template=[("T", normed.dtype), ("H", hidden), ("C", hc_count)],
+                grid=(hidden // 4, rows, 1),
+                threadgroup=(min(256, hidden // 4), 1, 1),
+                output_shapes=[(rows, hidden)],
+                output_dtypes=[normed.dtype],
+            )[0]
+            _STATUS["calls"] += 1
+            return (
+                mixed.reshape(*lead, hidden),
+                inject.reshape(*lead, hc_count) if use_combine else None,
+            )
     mixed, inject = _kernel()(
         inputs=[combined.reshape(rows, z_width), normed.reshape(rows, hc_count * hidden), w_up],
         template=[
@@ -351,6 +459,36 @@ def hc_mix_fused_quantized(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
+    if rows >= 10 and (hidden % 4) == 0:
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            c2d = combined.reshape(rows, z_width)
+            n2d = normed.reshape(rows, hc_count * hidden)
+            s_out, inject = _prologue_kernel()(
+                inputs=[c2d],
+                template=[("T", normed.dtype), ("R", lowrank), ("C", hc_count), ("HAS_INJ", 1 if use_combine else 0)],
+                grid=(z_width, rows, 1),
+                threadgroup=(min(256, max(32, z_width)), 1, 1),
+                output_shapes=[(rows, lowrank), (rows, hc_count)],
+                output_dtypes=[normed.dtype, normed.dtype],
+            )
+            up = w_up_mod(s_out)
+            if up.dtype != normed.dtype:
+                up = up.astype(normed.dtype)
+            mixed = _epilogue_kernel()(
+                inputs=[up, n2d],
+                template=[("T", normed.dtype), ("H", hidden), ("C", hc_count)],
+                grid=(hidden // 4, rows, 1),
+                threadgroup=(min(256, hidden // 4), 1, 1),
+                output_shapes=[(rows, hidden)],
+                output_dtypes=[normed.dtype],
+            )[0]
+            _STATUS["q_calls"] += 1
+            return (
+                mixed.reshape(*lead, hidden),
+                inject.reshape(*lead, hc_count) if use_combine else None,
+            )
     bits = int(w_up_mod.bits)
     gs = int(w_up_mod.group_size)
     mixed, inject = _q_kernel()(
