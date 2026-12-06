@@ -1418,15 +1418,6 @@ def serve_command(args):
     from .server import RateLimiter, app, load_model
 
     logger = logging.getLogger(__name__)
-    has_session_encoders = any(
-        getattr(args, flag, None) is not None
-        for flag in ("session_embedding", "session_embedding_name", "session_reranker", "session_reranker_name")
-    )
-    if has_session_encoders and (
-        not getattr(args, "systemone", False) or getattr(args, "embedding_model", None)
-    ):
-        logger.error("Session encoder flags require --systemone without --embedding-model")
-        sys.exit(2)
     _is_image = _is_image_serve_request(args)
     _is_lyber_dfly = False
 
@@ -1438,6 +1429,16 @@ def serve_command(args):
     _lifecycle_progress.begin_attempt(_lifecycle_progress.PHASE_STARTING)
 
     server._raise_nofile_soft_limit()
+
+    has_session_encoders = any(
+        getattr(args, flag, None) is not None
+        for flag in ("session_embedding", "session_embedding_name", "session_reranker", "session_reranker_name")
+    )
+    if has_session_encoders and (
+        not getattr(args, "systemone", False) or getattr(args, "embedding_model", None)
+    ):
+        logger.error("Session encoder flags require --systemone without --embedding-model")
+        sys.exit(2)
 
     # --text-only: set the server-global sentinel BEFORE any model-load routing so
     # EVERY is_mllm_model() caller (incl. argless server-side VL routing) forces a
