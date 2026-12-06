@@ -154,7 +154,11 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 prewarm_costs=_pw_costs,
             )
         else:
-            policy = ARFallback(prewarm_costs=_pw_costs)
+            policy = ARFallback(
+                probe_burst=2,
+                ar_switch_streak=2,
+                prewarm_costs=_pw_costs,
+            )
         eos = {t for t in self.stop_tokens if isinstance(t, int)}
         req._dspark_policy = policy
         req._dspark_session = session

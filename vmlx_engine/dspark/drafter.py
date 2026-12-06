@@ -243,11 +243,37 @@ class DSparkDrafter(nn.Module):
     def _rope(self, x: mx.array, offset: int) -> mx.array:
         return mx.fast.rope(x, self.rope_dims, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
 
+    def _native_dtype(self) -> Optional[mx.Dtype]:
+        cached = getattr(self, "_vmlx_native_dtype", None)
+        if cached is not None:
+            return cached
+        dt = None
+        norm = getattr(self, "hidden_norm", None)
+        if norm is not None and getattr(norm, "weight", None) is not None:
+            wdt = norm.weight.dtype
+            if wdt in (mx.float16, mx.bfloat16, mx.float32):
+                dt = wdt
+        if dt is None:
+            fc = getattr(self, "fc", None)
+            if fc is not None:
+                sc = getattr(fc, "scales", None)
+                w = getattr(fc, "weight", None)
+                for cand_arr in (sc, w):
+                    if cand_arr is not None and cand_arr.dtype in (mx.float16, mx.bfloat16, mx.float32):
+                        dt = cand_arr.dtype
+                        break
+        if dt is not None:
+            self._vmlx_native_dtype = dt
+        return dt
+
     def add_context(self, features: mx.array) -> None:
         """Append target tap features (1, C, n_taps * H) at positions [ctx_len, ctx_len + C)."""
         count = int(features.shape[1])
         if count == 0:
             return
+        native_dt = self._native_dtype()
+        if native_dt is not None and features.dtype != native_dt:
+            features = features.astype(native_dt)
         ctx = self.hidden_norm(self.fc(features))
         for li, layer in enumerate(self.layers):
             attn = layer.self_attn
@@ -260,7 +286,8 @@ class DSparkDrafter(nn.Module):
     # -------------------------------------------------------------- block
     def __call__(self, block_embeds: mx.array) -> mx.array:
         """block_embeds: (1, block, H) = [anchor, mask...]; positions start at ctx_len."""
-        h = block_embeds
+        native_dt = self._native_dtype()
+        h = block_embeds.astype(native_dt) if (native_dt is not None and block_embeds.dtype != native_dt) else block_embeds
         length = int(h.shape[1])
         start = self.ctx_len
         window = _draft_window()
@@ -305,7 +332,15 @@ class DSparkDrafter(nn.Module):
         k = _markov_candidates() if candidates is None else int(candidates)
         if 0 < k < int(self.markov_head.markov_w2.weight.shape[0]):
             return self._draft_candidates(block_hidden, anchor, lm_head, count, sampler, k)
-        raw_logits = lm_head(block_hidden[:, :count, :])[0]
+        from ..metal.dflash2_fast_draft import module_weight_dtype
+        from ..spec_prewarm_guard import get_or_create_q4_proposal_head
+
+        prop_head = get_or_create_q4_proposal_head(lm_head) or lm_head
+        h_in = block_hidden[:, :count, :]
+        head_dt = module_weight_dtype(prop_head)
+        if head_dt is not None and h_in.dtype != head_dt:
+            h_in = h_in.astype(head_dt)
+        raw_logits = prop_head(h_in)[0]
         w1 = self.markov_head.markov_w1
         w2 = self.markov_head.markov_w2
         proj = self.confidence_head.proj
@@ -345,6 +380,8 @@ class DSparkDrafter(nn.Module):
             confs.append(mx.sigmoid(feat @ conf_w[0] + conf_b[0]))
             if sampler is None:
                 tok = mx.argmax(row).reshape(1)
+            elif getattr(sampler, "_vmlx_accepts_logits", False):
+                tok = sampler(row[None]).reshape(1)
             else:
                 lp = row - mx.logsumexp(row)
                 tok = sampler(lp[None]).reshape(1)
@@ -354,14 +391,24 @@ class DSparkDrafter(nn.Module):
 
 
     def _draft_candidates(self, block_hidden, anchor, lm_head, count: int, sampler, k: int):
-        raw_logits = lm_head(block_hidden[:, :count, :])[0]                           # (count, V)
+        from ..metal.dflash2_fast_draft import module_weight_dtype
+        from ..spec_prewarm_guard import get_or_create_q4_proposal_head
+
+        prop_head = get_or_create_q4_proposal_head(lm_head) or lm_head
+        h_in = block_hidden[:, :count, :]
+        head_dt = module_weight_dtype(prop_head)
+        if head_dt is not None and h_in.dtype != head_dt:
+            h_in = h_in.astype(head_dt)
+        raw_logits = prop_head(h_in)[0]                                               # (count, V)
         base = None
         cand = None
         if 1 <= k <= 64 and raw_logits.dtype in (mx.float16, mx.bfloat16, mx.float32):
             try:
                 from ..models.inkling2.dflash2_kernels import dflash2_topk
 
-                base, cand = dflash2_topk(raw_logits, top_k=k)
+                tk = dflash2_topk(raw_logits[None], top_k=k)
+                if tk is not None:
+                    base, cand = tk[0][0], tk[1][0]
             except Exception:
                 base, cand = None, None
         if base is None or cand is None:
@@ -404,6 +451,8 @@ class DSparkDrafter(nn.Module):
             confs.append(mx.sigmoid(feat @ conf_w[0] + conf_b[0]))
             if sampler is None:
                 pick = mx.argmax(row)
+            elif getattr(sampler, "_vmlx_accepts_logits", False):
+                pick = sampler(row[None]).reshape(())
             else:
                 pick = sampler((row - mx.logsumexp(row))[None]).reshape(())
             tok = cand[i][pick]

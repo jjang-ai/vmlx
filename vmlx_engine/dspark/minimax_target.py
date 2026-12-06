@@ -158,7 +158,7 @@ class MiniMaxM3DSparkTarget:
             return int(offset.reshape(-1)[0].item())
         return int(offset)
 
-    def _stock(self, tokens: mx.array, cache, taps: Sequence[int], logits: bool):
+    def _stock(self, tokens: mx.array, cache, taps: Sequence[int], logits: bool, *, last_row_only: bool = False):
         """The model's own forward (Model.__call__ ops) on these rows; taps in the drafter's order."""
         taps = tuple(int(t) for t in taps)
         if taps:
@@ -170,6 +170,8 @@ class MiniMaxM3DSparkTarget:
             out, feats = self.nm(tokens, cache), None
         if not logits:
             return None, feats
+        if last_row_only and out.ndim >= 2 and int(out.shape[1]) > 1:
+            out = out[:, -1:]
         return self.lm_head(out), feats
 
     # ------------------------------------------------------------------ prefill / AR
@@ -246,7 +248,7 @@ class MiniMaxM3DSparkTarget:
                           for j, (a, b) in enumerate(group)]
             if len(group) == 1:
                 a, b = group[0]
-                lg, f = self._stock(ids[:, a:b], cache, piece_taps[0], logits=last)
+                lg, f = self._stock(ids[:, a:b], cache, piece_taps[0], logits=last, last_row_only=last)
                 fs = [f]
             else:
                 aux_pieces = [j for j, t in enumerate(piece_taps) if t]
@@ -259,7 +261,13 @@ class MiniMaxM3DSparkTarget:
                         fs.append(mx.concatenate([by_layer[int(t)] for t in taps], axis=-1))
                     else:
                         fs.append(None)
-                lg = self.lm_head(outs[-1]) if last else None
+                if last:
+                    last_h = outs[-1]
+                    if last_h.ndim >= 2 and int(last_h.shape[1]) > 1:
+                        last_h = last_h[:, -1:]
+                    lg = self.lm_head(last_h)
+                else:
+                    lg = None
             if last:
                 logits = lg
                 for f in fs:

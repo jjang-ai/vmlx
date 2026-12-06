@@ -559,6 +559,10 @@ def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module) -> Optiona
     m = int(x2.shape[0])
     if not (2 <= m <= 16):
         return None
+    from .row_exact_qmv import row_exact_scope_active
+
+    if row_exact_scope_active():
+        return None
     if m >= 5 and gate["scales"].dtype == mx.float16:
         g_out = lazy_matched_quantized_matmul(
             x, gate["weight"], gate["scales"], gate["biases"],
@@ -619,6 +623,10 @@ def fused_dual(x: mx.array, first: nn.Module, second: nn.Module) -> Optional[tup
     x2 = x.reshape(-1, k)
     m = int(x2.shape[0])
     if not (2 <= m <= 16):
+        return None
+    from .row_exact_qmv import row_exact_scope_active
+
+    if row_exact_scope_active():
         return None
     if m >= 5 and first["scales"].dtype == mx.float16:
         y0 = lazy_matched_quantized_matmul(

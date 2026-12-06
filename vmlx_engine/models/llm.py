@@ -487,16 +487,24 @@ class MLXLanguageModel:
         try:
             from ..speculative import is_dflash2_enabled
 
-            if not (is_dflash2_enabled() and hasattr(self.model, "language_model")):
+            has_lm_attr = getattr(self.model, "language_model", None) is not None
+            lm = getattr(self.model, "language_model", None) or self.model
+            if not (is_dflash2_enabled() and lm is not None and (has_lm_attr or (hasattr(lm, "model") and hasattr(lm, "lm_head")))):
                 return
             from .mllm import _dflash_target_lane_qmm
 
-            lm_type = str(getattr(getattr(self.model, "args", None), "model_type", "") or getattr(self.model, "model_type", "") or "")
+            lm_type = str(
+                getattr(lm, "model_type", "")
+                or getattr(getattr(lm, "args", None), "model_type", "")
+                or getattr(getattr(self.model, "args", None), "model_type", "")
+                or getattr(self.model, "model_type", "")
+                or ""
+            )
             _has_cb_mlp = any(
                 getattr(_m, "is_jangtq2_dense", False)
                 for _n, _m in (
-                    self.model.language_model.named_modules()
-                    if callable(getattr(self.model.language_model, "named_modules", None))
+                    lm.named_modules()
+                    if callable(getattr(lm, "named_modules", None))
                     else ()
                 )
             )
@@ -511,7 +519,7 @@ class MLXLanguageModel:
 
             t0 = time.perf_counter()
             counts = lane_qmm.install(
-                self.model.language_model,
+                lm,
                 tile=os.environ.get("VMLX_LANE_QMM_TILED", "1").strip() not in ("0", "off", "false", "no"),
             )
             logger.info("DFlash2 target lane matmul: %d projections (%d tiled), kept on MLX: %s (%.1fs)",
@@ -525,12 +533,20 @@ class MLXLanguageModel:
             from ..dflash2_runtime import prewarm_dflash2_target, prewarm_enabled
             from ..speculative import get_draft_model, is_dflash2_enabled
 
-            lm = getattr(self.model, "language_model", None)
-            if lm is None or not is_dflash2_enabled() or not prewarm_enabled(getattr(lm, "model_type", None)):
+            lm = getattr(self.model, "language_model", None) or self.model
+            if lm is None or not is_dflash2_enabled():
+                return
+            model_type = (
+                getattr(lm, "model_type", None)
+                or getattr(getattr(lm, "args", None), "model_type", None)
+                or getattr(getattr(self.model, "args", None), "model_type", None)
+                or getattr(getattr(self.model, "config", None), "model_type", None)
+            )
+            if not prewarm_enabled(model_type):
                 return
             draft = get_draft_model()
-            if draft is not None and not isinstance(draft, tuple):
-                prewarm_dflash2_target(self.model, draft)
+            if draft is not None:
+                prewarm_dflash2_target(self.model, draft, tokenizer=self.tokenizer)
         except Exception as exc:  # noqa: BLE001 - advisory, the first request does the same work
             logger.warning("DFlash2 prewarm skipped: %s", exc)
 
@@ -548,7 +564,9 @@ class MLXLanguageModel:
         drafter: the generic speculative path cannot drive a DFlash2 drafter)."""
         from ..speculative import is_dflash2_enabled
 
-        if not (is_dflash2_enabled() and self.model is not None and hasattr(self.model, "language_model")):
+        has_lm_attr = getattr(self.model, "language_model", None) is not None
+        lm = getattr(self.model, "language_model", None) or self.model
+        if not (is_dflash2_enabled() and lm is not None and (has_lm_attr or (hasattr(lm, "model") and hasattr(lm, "lm_head")))):
             return False
         kw = kwargs or {}
         return not (kw.get("logprobs") or kw.get("_vmlx_response_format"))

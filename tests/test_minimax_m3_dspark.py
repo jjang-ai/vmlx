@@ -276,7 +276,15 @@ def test_verify_with_jangt_experts_equals_decode_steps(jangt_model):
         tgt.prefill(prompt, ref, (), 16)
         ref_logits = [tgt.decode(rows[0, r:r + 1], ref) for r in range(width)]
         assert all(_eq(logits[r], ref_logits[r]) for r in range(width)), width
-        per_row = width * TJ.TOPK >= SORT_THRESHOLD and nax_prefill()
+        import os
+
+        steel_ok = (
+            not nax_prefill()
+            and os.environ.get("JANGT_STEEL_PREFILL", "1") != "0"
+            and TJ.D % 32 == 0
+            and TJ.I % 32 == 0
+        )
+        per_row = width * TJ.TOPK >= SORT_THRESHOLD and (nax_prefill() or steel_ok)
         assert (tgt.verify_paths["routed_rows"] > 0) == per_row, (width, tgt.verify_paths)
 
 

@@ -697,15 +697,29 @@ def verify_and_redraft(batch: Any, lane: LaneState) -> None:
             [run_processors(processors, histories[i], logits[:, i, :]) for i in range(drafts + 1)],
             axis=0,
         )
-    target_lps = verify_logits - mx.logsumexp(verify_logits, axis=-1, keepdims=True)
-    # Row-by-row sampling keeps a stochastic sampler's RNG sequence identical
-    # to AR decode; one eval resolves forward, samples and the draft chain.
-    sampled = [sampler(target_lps[i : i + 1]) for i in range(drafts + 1)]
-    mx.eval(*sampled, *lane.draft_toks)
-    sampled_ids = [int(t.tolist()[0]) for t in sampled]
-    if len(lane.draft_ids) != drafts:
-        lane.draft_ids = [int(t.tolist()[0]) for t in lane.draft_toks]
-    accepted = _accepted_prefix(lane, sampler, greedy, target_lps, sampled_ids)
+    if greedy:
+        # Batched native-dtype argmax avoids computing full [drafts+1, V] logsumexp
+        # before sampling; normalize only the accepted+1 emitted row lazily below.
+        sampled_arr = mx.argmax(verify_logits, axis=-1)
+        mx.eval(sampled_arr, *lane.draft_toks)
+        sampled_ids = [int(t) for t in sampled_arr.tolist()]
+        if len(lane.draft_ids) != drafts:
+            lane.draft_ids = [int(t.tolist()[0]) for t in lane.draft_toks]
+        accepted = _accepted_prefix(lane, sampler, True, None, sampled_ids)
+        emit_row = drafts if accepted == drafts else accepted
+        target_lps = None
+        emit_lp = normalize_logits(verify_logits[emit_row : emit_row + 1]).squeeze(0)
+    else:
+        target_lps = verify_logits - mx.logsumexp(verify_logits, axis=-1, keepdims=True)
+        # Row-by-row sampling keeps a stochastic sampler's RNG sequence identical
+        # to AR decode; one eval resolves forward, samples and the draft chain.
+        sampled = [sampler(target_lps[i : i + 1]) for i in range(drafts + 1)]
+        mx.eval(*sampled, *lane.draft_toks)
+        sampled_ids = [int(t.tolist()[0]) for t in sampled]
+        if len(lane.draft_ids) != drafts:
+            lane.draft_ids = [int(t.tolist()[0]) for t in lane.draft_toks]
+        accepted = _accepted_prefix(lane, sampler, greedy, target_lps, sampled_ids)
+        emit_lp = None
     stats.sample_ms += (time.perf_counter() - started) * 1000
 
     stats.cycles += 1
@@ -746,9 +760,11 @@ def verify_and_redraft(batch: Any, lane: LaneState) -> None:
     for index in range(accepted):
         lane.queue.append((lane.draft_ids[index], lane.draft_lps[index], "draft"))
     if full:
-        last = (sampled_ids[drafts], target_lps[drafts : drafts + 1].squeeze(0), "bonus")
+        lp_row = emit_lp if emit_lp is not None else target_lps[drafts : drafts + 1].squeeze(0)
+        last = (sampled_ids[drafts], lp_row, "bonus")
     elif greedy:
-        last = (sampled_ids[accepted], target_lps[accepted : accepted + 1].squeeze(0), "verify")
+        lp_row = emit_lp if emit_lp is not None else target_lps[accepted : accepted + 1].squeeze(0)
+        last = (sampled_ids[accepted], lp_row, "verify")
     else:
         # Correction from max(p_target - p_draft, 0) over the sampler's view;
         # the reported logprobs stay the raw verify row like every other path.

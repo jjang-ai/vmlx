@@ -3016,9 +3016,9 @@ class SharedExpertMLP(nn.Module):
                     return self.down_proj(activated)
             gate, up = self.gate_up_group(x)
         else:
-            from vmlx_engine.metal.q8_multirow_gemv import q8_multirow_gate_up_swiglu
+            from vmlx_engine.metal.lane_qmm import fused_gate_up_swiglu
 
-            activated = q8_multirow_gate_up_swiglu(x, self.gate_proj, self.up_proj)
+            activated = fused_gate_up_swiglu(x, self.gate_proj, self.up_proj)
             if activated is not None:
                 return self.down_proj(activated)
             gate, up = self.gate_proj(x), self.up_proj(x)

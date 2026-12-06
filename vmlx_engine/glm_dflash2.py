@@ -124,12 +124,16 @@ def load_glm_drafter(path: str, quantize_bits: int = 8, group_size: int = 64):
 
 
 def quantize_draft(draft, bits: int = 8, group_size: int = 64) -> int:
-    """Affine-quantize the drafter's Linear layers (attention, MLP, fc, selector projection) in place; the selector
-    codebooks (embeddings) and the dynamic-conv parameters stay BF16. Returns the number of quantized modules."""
+    """Affine-quantize the drafter's Linear layers (attention, MLP, fc) in place; the selector
+    (codebooks + hidden_projection) and dynamic-conv parameters stay BF16. Returns the number of quantized modules."""
+    from .spec_prewarm_guard import preserve_dflash2_sensitive_predicate
+
     count = {"n": 0}
 
     def pred(path, m):
-        ok = isinstance(m, nn.Linear) and m.weight.shape[-1] % group_size == 0
+        ok = isinstance(m, nn.Linear) and preserve_dflash2_sensitive_predicate(
+            path, m, group_size=group_size
+        )
         count["n"] += int(ok)
         return ok
     nn.quantize(draft, group_size=group_size, bits=bits, class_predicate=pred)
@@ -1215,8 +1219,12 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
     dcache = draft.make_cache(); draft.bind(target)
     if isinstance(draft, DFlash2DraftModel):
         from .metal.dflash2_fast_draft import prepare_dflash2_draft
+        from .spec_prewarm_guard import get_or_create_q4_proposal_head
 
         prepare_dflash2_draft(draft)
+        q4_head = get_or_create_q4_proposal_head(draft.lm_head, model=target.lm)
+        if q4_head is not None:
+            draft.lm_head = q4_head
     _ctx_win = getattr(draft, "_vmlx_context_window", None)
     if all(t == "sliding_attention" for t in draft.config.layer_types):
         hidden_limit = draft.config.sliding_window - 1
@@ -1296,16 +1304,30 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
     if prefix_store is not None and store_limit is None:
         mx.eval(logits, hidden, [c.state for c in cache])
         prefix_store.put(lookup_ids, cache, hidden, logits[:, -1:])
-    for c in dcache:
-        c.offset = prompt.size - hidden.shape[1]
+    from .dflash2_runtime import _rebase_drafter_cache
+    from .metal.dflash2_gpu_accept import (
+        gpu_accept_enabled,
+        sample_sparse_topk_token,
+        sparse_topk_target_probs,
+        verify_chain_sampled_with_draft_probs_fast,
+        verify_chain_sampled_with_draft_probs_sparse_fast,
+    )
+
+    _rebase_drafter_cache(dcache, int(prompt.size) - int(hidden.shape[1]))
     history = list(prompt_ids)
     first = logits[:, -1:]
     if controls is not None:
         first = controls.process(first, history)
-        tok = runtime._sample_probs(controls.probabilities(runtime, first, temperature, top_p, top_k)) if temperature > 0 \
-            else mx.argmax(first, axis=-1)
+    if temperature > 0:
+        min_p_v = float(controls.min_p) if controls is not None else 0.0
+        tok = sample_sparse_topk_token(first, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v)
+        if tok is None:
+            if controls is not None:
+                tok = runtime._sample_probs(controls.probabilities(runtime, first, temperature, top_p, top_k))
+            else:
+                tok = sampler(first)
     else:
-        tok = sampler(first)
+        tok = mx.argmax(first, axis=-1)
     mx.eval(tok, hidden)
     st.prompt_tokens, st.prefill_s = prompt.size, time.perf_counter() - t0
     st.prefill_compute_s = time.perf_counter() - compute_t0
@@ -1331,9 +1353,15 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
             last = lg[:, -1:]
             if controls is not None:
                 last = controls.process(last, hist)
-                return (runtime._sample_probs(controls.probabilities(runtime, last, temperature, top_p, top_k))
-                        if temperature > 0 else mx.argmax(last, axis=-1))
-            return sampler(last)
+            if temperature > 0:
+                min_p_v = float(controls.min_p) if controls is not None else 0.0
+                fast_t = sample_sparse_topk_token(last, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v)
+                if fast_t is not None:
+                    return fast_t
+                if controls is not None:
+                    return runtime._sample_probs(controls.probabilities(runtime, last, temperature, top_p, top_k))
+                return sampler(last)
+            return mx.argmax(last, axis=-1)
 
         def ar_step(tok_arr):
             from vmlx_engine.metal.affine_moe_pair_decode import affine_moe_ar_scope
@@ -1411,20 +1439,31 @@ def _dflash2_rounds(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int,
             hidden = target.hidden()
             if controls is not None:
                 logits = controls.process(logits, history + tokens, d_tok)
+            sparse_tk = None
             if temperature > 0:
-                t_prob = controls.probabilities(runtime, logits, temperature, top_p, top_k) if controls is not None else \
-                    _sampling_probs(logits, temperature, top_p, top_k)
-                mx.async_eval(t_prob, hidden)
+                if (
+                    gpu_accept_enabled()
+                    and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+                ):
+                    min_p_v = float(controls.min_p) if controls is not None else 0.0
+                    sparse_tk = sparse_topk_target_probs(
+                        logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
+                    )
+                if sparse_tk is not None:
+                    mx.async_eval(sparse_tk[0], sparse_tk[1], hidden)
+                else:
+                    t_prob = controls.probabilities(runtime, logits, temperature, top_p, top_k) if controls is not None else \
+                        _sampling_probs(logits, temperature, top_p, top_k)
+                    mx.async_eval(t_prob, hidden)
             else:
                 t_tok = mx.argmax(logits, axis=-1); mx.async_eval(t_tok, hidden)
             dl_ = d_tok[0].tolist()
             if temperature > 0:
-                from vmlx_engine.metal.dflash2_gpu_accept import (
-                    gpu_accept_enabled,
-                    verify_chain_sampled_with_draft_probs_fast,
-                )
-
-                if (
+                if sparse_tk is not None:
+                    accepted, bonus = verify_chain_sampled_with_draft_probs_sparse_fast(
+                        dl_, sparse_tk[0], sparse_tk[1], d_prob, d_idx
+                    )
+                elif (
                     gpu_accept_enabled()
                     and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
                 ):
@@ -1466,6 +1505,127 @@ def generate_dflash2(target: GLMDFlashTarget, draft, prompt_ids, max_tokens: int
                                   prefill_step, stats, adaptive=adaptive, prefix_store=prefix_store,
                                   key_ids=key_ids, media=media, stable_root=stable_root):
         yield from new
+
+
+_WARMED_GLM_PAIRS: set[tuple[int, int]] = set()
+
+
+def prewarm_glm_dflash2(model, draft, *, tokenizer=None) -> dict | None:
+    """Zero-ramp load-time prewarm for GLM-5.3 DFlash2 (memory-gated, 0 B persistent KV)."""
+    import dflash.model_mlx as runtime
+    from .metal.dflash2_fast_draft import prepare_dflash2_draft
+    from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
+    from .spec_prewarm_guard import get_or_create_q4_proposal_head, prewarm_memory_budget_ok
+
+    if model is None or draft is None or not is_glm5_next(model):
+        return None
+    if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
+        if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", runtime.TokenizerWrapper(tokenizer))
+            except Exception:
+                pass
+    lm = getattr(model, "language_model", model)
+    pair_key = (id(lm), id(draft))
+    if pair_key in _WARMED_GLM_PAIRS:
+        return None
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    if not mem_ok:
+        logger.info(
+            "GLM DFlash2 prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
+        return None
+    t0 = time.perf_counter()
+    try:
+        target = target_for(model, draft.config.target_layer_ids)
+        bs0 = int(draft.config.block_size)
+        bmax = max(bs0, 2 * bs0)
+        mask_id = int(draft.config.mask_token_id)
+        widths = sorted({w for w in (4, min(8, bmax), min(12, bmax), min(16, bmax)) if 2 <= w <= bmax})
+        with runtime.wired_limit(lm, [runtime.generation_stream]):
+            draft.bind(target)
+            if isinstance(draft, runtime.DFlash2DraftModel):
+                prepare_dflash2_draft(draft)
+                q4_head = get_or_create_q4_proposal_head(draft.lm_head, model=target.lm)
+                if q4_head is not None:
+                    draft.lm_head = q4_head
+            dcache = draft.make_cache()
+            cache = target.make_cache()
+            ids = mx.array([(17 * i + 3) % 1000 + 100 for i in range(140)], dtype=mx.int32)
+            logits, hidden = _prefill(target, ids, cache, 256, draft.config.sliding_window - 1)
+            mx.eval(logits, hidden, [c.state for c in cache])
+            anchor = int(ids[-1].item())
+            # Prime drafter KV with S > 0, then warm S == 0 cached-context pass.
+            d0 = draft.propose(mx.array([[anchor, mask_id]]), hidden, dcache, 0, logits_start=1)[0]
+            mx.eval(d0)
+            dbase = int(dcache[0].offset)
+            d_s0 = draft.propose(
+                mx.array([[anchor] + [mask_id] * (widths[-1] - 1)]),
+                hidden[:, :0, :],
+                dcache,
+                0.7,
+                logits_start=1,
+            )[0]
+            mx.eval(d_s0)
+            # Warm S = 1 AR (3 steps: step 0 compiles, steps 1..2 measure warmed AR).
+            ar_times = []
+            tok_arr = mx.array([[anchor]], dtype=mx.int32)
+            for ar_i in range(3):
+                c_ar = _clone_caches(cache)
+                ta = time.perf_counter()
+                lg_a = target.forward(tok_arr, c_ar, verify=False, taps=True)
+                ha = target.hidden()
+                out_a = (
+                    sample_sparse_topk_token(lg_a[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                    if ar_i == 0
+                    else mx.argmax(lg_a[:, -1:], axis=-1)
+                )
+                if out_a is None:
+                    out_a = mx.argmax(lg_a[:, -1:], axis=-1)
+                mx.eval(out_a, ha)
+                ar_times.append(time.perf_counter() - ta)
+                del c_ar
+            # Warm each verify width x2 rounds (round 0 compiles + sampled topK, round 1 measures).
+            seen: dict[int, list[float]] = {}
+            h1 = hidden[:, -1:, :]
+            for r_i in range(2):
+                for w in widths:
+                    c_v = _clone_caches(cache)
+                    tv = time.perf_counter()
+                    blk = mx.array([[anchor] + [mask_id] * (w - 1)], dtype=mx.int32)
+                    dt_v = draft.propose(blk, h1, dcache, 0, logits_start=1)[0]
+                    if (ex := int(dcache[0].offset) - dbase) > 0:
+                        runtime._trim_recent_cache(dcache, ex)
+                    vin = mx.concatenate([mx.array([[anchor]], dtype=mx.int32), dt_v], axis=1)
+                    lg_v = target.forward(vin, c_v, verify=True)
+                    hv = target.hidden()
+                    if r_i == 0:
+                        sp = sparse_topk_target_probs(lg_v, 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                        out_v = sp[0] if sp is not None else mx.argmax(lg_v, axis=-1)
+                    else:
+                        out_v = mx.argmax(lg_v, axis=-1)
+                    mx.eval(out_v, hv)
+                    seen.setdefault(w, []).append(time.perf_counter() - tv)
+                    del c_v
+            costs = adaptive_costs(target, bmax)
+            costs["ar_warm"] = True
+            costs["t_ar"] = min(ar_times[1:] or ar_times)
+            t_round = costs.setdefault("t_round", {})
+            warm_r = costs.setdefault("warm_rounds", set())
+            for w, ts in seen.items():
+                t_round[int(w)] = min(ts[1:] or ts)
+                warm_r.add(int(w))
+            _WARMED_GLM_PAIRS.add(pair_key)
+            del cache, dcache, logits, hidden, h1
+        mx.clear_cache()
+        measured = {1: round(costs["t_ar"] * 1000.0, 1), **{w: round(costs["t_round"][w] * 1000.0, 1) for w in widths}}
+        logger.info("GLM DFlash2 prewarm: %s ms per width (1 = AR) in %.2fs", measured, time.perf_counter() - t0)
+        return measured
+    except Exception as exc:  # noqa: BLE001 - advisory
+        logger.warning("GLM DFlash2 prewarm skipped: %s", exc)
+        return None
 
 
 _TARGETS: dict = {}

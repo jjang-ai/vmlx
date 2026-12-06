@@ -358,11 +358,21 @@ def load_draft_model(config: SpeculativeConfig) -> tuple[Any, Any]:
             _window = apply_draft_context_window(draft_model, target_type)
             if _window:
                 logger.info("DFlash2 drafter context window: %d tokens (full-attention layers rotate past it)", _window)
-            # All drafter weights 4-bit, selector codebooks included: keeping
-            # the two 248,320 x 256 codebooks bf16 (+190 MB) was measured with
-            # no acceptance change (R2-21 §4), so it is not done.
+            # Preserve candidate_selector.* (codebooks + hidden_projection) and
+            # {attention,mlp}_conv.* in native BF16 when quantizing drafters at load
+            # so 4-bit drafters keep full acceptance and float-weight Markov kernels
+            # stay active across all families.
             if not stored_quant and draft_bits in (4, 8):
-                nn.quantize(draft_model, group_size=64, bits=draft_bits)
+                from .spec_prewarm_guard import preserve_dflash2_sensitive_predicate
+
+                nn.quantize(
+                    draft_model,
+                    group_size=64,
+                    bits=draft_bits,
+                    class_predicate=lambda p, m: preserve_dflash2_sensitive_predicate(
+                        p, m, group_size=64
+                    ),
+                )
             mx.eval(draft_model.parameters())
             mx.clear_cache()
             if draft_lane_enabled(target_type):

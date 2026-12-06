@@ -340,18 +340,56 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
         return dspark_rt.get("prewarm_costs")
     import time
     import mlx.core as mx
+    from ..spec_prewarm_guard import prewarm_memory_budget_ok
     from .generate import ARFallback, iter_dspark
+
+    owner_model = getattr(target, "model", None) or getattr(target, "_model", None) or target
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(owner_model, factor=2.0)
+    if not mem_ok:
+        logger.info(
+            "DSpark prewarm (%s) skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            dspark_rt.get("model_type", "?"),
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
+        return None
 
     t0 = time.perf_counter()
     try:
         max_d = max(1, int(dspark_rt.get("max_draft", 4)))
-        # Non-aligned prompt length compiles arbitrary-length prefill PSOs before Request #1!
-        prompt_ids = [(17 * i + 3) % 1000 + 100 for i in range(45)]
+        # Non-aligned prompt length > 128 compiles arbitrary-length prefill & K>128
+        # attention tiles before Request #1!
+        prompt_ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
         probe_widths = sorted({w for w in (2, 4, 5, min(7, max_d)) if 1 <= w <= max_d})
-        # Run 2 quick passes through iter_dspark: pass 1 compiles Metal PSOs across AR + verify,
-        # pass 2 captures clean warmed AR and draft-round timings.
-        costs_widths: dict[int, float] = {}
+
+        # 1. Warm S = 1 AR path explicitly (iter_dspark with fixed_width skips AR!) so
+        #    both the 1-row Metal PSOs compile and prewarm_costs["ar"] is seeded accurately.
         best_ar: Optional[float] = None
+        if hasattr(target, "prefill") and hasattr(target, "ar_step"):
+            taps = tuple(getattr(drafter, "target_layer_ids", ()) or ())
+            ar_cache = target.make_cache() if hasattr(target, "make_cache") else None
+            pf_res = target.prefill(mx.array([prompt_ids], dtype=mx.int32), ar_cache, taps, None)
+            if isinstance(pf_res, tuple) and len(pf_res) >= 1:
+                lg0 = pf_res[0]
+            else:
+                lg0 = pf_res
+            tok_id = int(mx.argmax(lg0.reshape(-1)).item())
+            ar_times: list[float] = []
+            for _ in range(3):
+                ta = time.perf_counter()
+                step_out = target.ar_step(mx.array([tok_id], dtype=mx.int32), ar_cache, taps)
+                lg_s = step_out[0] if isinstance(step_out, tuple) else step_out
+                tok_id = int(mx.argmax(lg_s.reshape(-1)).item())
+                ar_times.append(time.perf_counter() - ta)
+            if len(ar_times) >= 2:
+                best_ar = min(ar_times[1:])
+            elif ar_times:
+                best_ar = ar_times[0]
+            del ar_cache, pf_res
+
+        # 2. Run 2 quick passes through iter_dspark across probe widths: pass 1 compiles
+        #    verify + drafter Metal PSOs, pass 2 captures clean warmed width timings.
+        costs_widths: dict[int, float] = {}
         for r_idx in range(2):
             for pw in probe_widths:
                 fb = ARFallback(burst=3, probe_every=32)

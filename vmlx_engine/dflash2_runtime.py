@@ -654,7 +654,7 @@ def install_draft_vocab_cut(draft: Any, segments) -> bool:
 
 
 def _adapter_for(model: Any) -> _TargetAdapter:
-    language_model = model.language_model
+    language_model = getattr(model, "language_model", None) or model
     adapter = getattr(language_model, "_vmlx_dflash2_adapter", None)
     if adapter is None:
         language_model._vmlx_force_text_rope_1d = True
@@ -1092,60 +1092,19 @@ def _checkpoint_correction(cycle_committed: int, cycle_kept: int):
 
 
 def _prepare_dflash2_q4_draft_head(draft: Any, adapter: Any) -> None:
-    """Optionally bind a proposal-only Q4/g64 lm_head onto a DFlash2DraftModel.
+    """Optionally bind a weak-keyed, chunk-quantized proposal-only Q4/g64 lm_head onto a DFlash2DraftModel.
 
-    When the target's lm_head is 8-bit QuantizedLinear with a large vocabulary
-    (>= 100k, e.g. Qwen3.8-27B's 1.27 GB q8/g64 head) and the Mac has >= 32 GiB RAM,
-    requantizing a proposal-only Q4 copy cuts draft head DRAM reads in half (~1.4 ms/cycle)
-    while target verification still uses the exact full-precision target lm_head (100% lossless).
+    Target verification continues to use the untouched full-precision target ``lm_head``,
+    keeping speculation 100% lossless while cutting draft head DRAM reads ~2x on V >= 100K models.
     Set VMLX_DFLASH2_Q4_DRAFT_HEAD=0 to disable.
     """
-    if os.environ.get("VMLX_DFLASH2_Q4_DRAFT_HEAD", "1").strip().lower() in ("0", "off", "false", "no"):
-        return
-    try:
-        import mlx.core as mx
-        import mlx.nn as nn
-    except Exception:
-        return
+    from .spec_prewarm_guard import get_or_create_q4_proposal_head
+
     src = getattr(draft, "lm_head", None)
-    if not isinstance(src, nn.QuantizedLinear):
-        return
-    if int(getattr(src, "bits", 0) or 0) < 8:
-        return
-    if int(getattr(src, "weight", None).shape[0] if getattr(src, "weight", None) is not None else 0) < 100_000:
-        return
-    cached = getattr(adapter, "_vmlx_dflash2_q4_head", None)
-    if cached is not None:
-        draft.lm_head = cached
-        return
-    # Skip on constrained (< 32 GiB) Macs so we don't spend ~640 MiB on a proposal head.
-    try:
-        info = mx.device_info()
-        if int(info.get("memory_size", 0) or 0) < 30 * (1024 ** 3):
-            return
-    except Exception:
-        return
-    try:
-        dense = mx.dequantize(
-            src.weight, src.scales, src.biases,
-            group_size=src.group_size, bits=src.bits, mode=src.mode,
-        )
-        qw, qs, qb = mx.quantize(dense, group_size=src.group_size, bits=4, mode=src.mode)
-        q4_head = nn.QuantizedLinear(
-            max(64, int(src.group_size)), 64, bias=False,
-            group_size=src.group_size, bits=4, mode=src.mode,
-        )
-        q4_head.weight, q4_head.scales, q4_head.biases = qw, qs, qb
-        mx.eval(q4_head.weight, q4_head.scales, q4_head.biases)
-        del dense
-        adapter._vmlx_dflash2_q4_head = q4_head
+    owner = getattr(adapter, "_target", adapter)
+    q4_head = get_or_create_q4_proposal_head(src, model=owner)
+    if q4_head is not None:
         draft.lm_head = q4_head
-        logger.info(
-            "DFlash2 proposal-only Q4 draft lm_head ready (q%d/g%d -> q4/g%d, vocab=%d)",
-            src.bits, src.group_size, src.group_size, int(src.weight.shape[0]),
-        )
-    except Exception as exc:  # noqa: BLE001 - optional optimization must fail closed
-        logger.debug("DFlash2 Q4 draft head skipped: %s", exc)
 
 
 def _stream_generate_resumable(
@@ -2600,7 +2559,11 @@ _PREWARM_FAMILIES = DENSE_SPEED_FIRST_FAMILIES | frozenset({
     "qwen3_5_moe_text",
     "ricursive",
     "glm5_next",
+    "inkling2",
+    "inkling2_loop",
+    "kimi_k2",
     "mimo_v2",
+    "mimo_v26",
     "lfm2",
     "lfm2_moe",
     "ergo",
@@ -2633,13 +2596,40 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
     the requests and keep moving with what they measure (context length, clock). Advisory: a failure only logs."""
     import mlx.core as mx
     import dflash.model_mlx as runtime
+    from .glm_dflash2 import is_glm5_next
     from .inkling_dflash2 import is_inkling2
+    from .mimo_dflash import is_mimo_v2
     from .qwen4_dflash2 import is_qwen4_dflash2_target, warmup_qwen4_dflash2
+    from .spec_prewarm_guard import prewarm_memory_budget_ok
 
     if is_qwen4_dflash2_target(model):
         return warmup_qwen4_dflash2(model, draft, rounds=rounds, tokenizer=tokenizer)
 
+    if is_glm5_next(model):
+        from .glm_dflash2 import prewarm_glm_dflash2
+
+        return prewarm_glm_dflash2(model, draft, tokenizer=tokenizer)
+
     if is_inkling2(model):
+        from .inkling_dflash2 import prewarm_inkling_dflash2
+
+        return prewarm_inkling_dflash2(model, draft, tokenizer=tokenizer)
+
+    if is_mimo_v2(model) and isinstance(draft, tuple):
+        from .mimo_dflash import prewarm_mimo_dflash
+
+        return prewarm_mimo_dflash(model, draft, tokenizer=tokenizer)
+
+    if isinstance(draft, tuple):
+        return None
+
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    if not mem_ok:
+        logger.info(
+            "DFlash2 prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
         return None
 
     if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
@@ -2652,106 +2642,112 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
     adapter = _adapter_for(model)
     widths: tuple = ()
     try:
-        runtime._patch_model(adapter, draft.config.target_layer_ids)
-        draft.bind(adapter)
-        if isinstance(draft, runtime.DFlash2DraftModel):
-            from .metal.dflash2_fast_draft import prepare_dflash2_draft
+        with runtime.wired_limit(adapter, [runtime.generation_stream]):
+            runtime._patch_model(adapter, draft.config.target_layer_ids)
+            draft.bind(adapter)
+            if isinstance(draft, runtime.DFlash2DraftModel):
+                from .metal.dflash2_fast_draft import prepare_dflash2_draft
 
-            prepare_dflash2_draft(draft)
-            _prepare_dflash2_q4_draft_head(draft, adapter)
-        widths = _dflash2_block_plan(int(draft.config.block_size), _lane_flat(adapter), codebook=_codebook_mlp(adapter))
-        if len(widths) < 2:
-            return None                    # a pinned width has nothing to choose
-        mask_id = int(draft.config.mask_token_id)
-        t_start = time.perf_counter()
-        target_cache, draft_cache = runtime.make_prompt_cache(adapter), draft.make_cache()
-        ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
-        with mx.stream(runtime.generation_stream):
-            adapter.last_row_logits = True
-            try:
-                logits = adapter(mx.array([ids]), target_cache)
-            finally:
-                adapter.last_row_logits = False
-            hidden = mx.concatenate(adapter._hidden_states, axis=-1)
-        mx.eval(logits, hidden, [c.state for c in target_cache])
-        with mx.stream(runtime.generation_stream):
-            first = draft.propose(mx.array([[ids[-1], mask_id]]), hidden, draft_cache, 0, logits_start=1)[0]
-        mx.eval(first)
-        draft_base = draft_cache[0].offset
-        # Warm multi-token drafter context shape so high-acceptance cycles never compile mid-request.
-        _ctx_w = min(8, int(hidden.shape[1]))
-        if _ctx_w > 1 and widths:
+                prepare_dflash2_draft(draft)
+                _prepare_dflash2_q4_draft_head(draft, adapter)
+            widths = _dflash2_block_plan(int(draft.config.block_size), _lane_flat(adapter), codebook=_codebook_mlp(adapter))
+            if len(widths) < 2:
+                return None                    # a pinned width has nothing to choose
+            mask_id = int(draft.config.mask_token_id)
+            t_start = time.perf_counter()
+            target_cache, draft_cache = runtime.make_prompt_cache(adapter), draft.make_cache()
+            ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
             with mx.stream(runtime.generation_stream):
-                _blk_c = mx.array([[ids[-1]] + [mask_id] * (int(widths[-1]) - 1)])
-                _dc = draft.propose(_blk_c, hidden[:, -_ctx_w:], draft_cache, 0, logits_start=1)[0]
-            mx.eval(_dc)
-            if (excess := draft_cache[0].offset - draft_base) > 0:
-                runtime._trim_recent_cache(draft_cache, excess)
-        # Snapshot non-trimmable recurrent/GDN caches (e.g. Qwen3.5/3.8 ArraysCache) so
-        # prewarm resets cleanly on hybrid GDN targets that do not expose rollback_recent().
-        base_non_trimmable = [
-            (
-                tuple(c.state) if isinstance(c.state, (list, tuple)) else (c.state,),
-                getattr(c, "offset", None),
-            )
-            if (not c.is_trimmable() and not hasattr(c, "rollback_recent") and hasattr(c, "state"))
-            else None
-            for c in target_cache
-        ]
-
-        from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
-
-        def cycle(w: int, *, warm_sampled: bool = False) -> float:
-            t0 = time.perf_counter()
+                adapter.last_row_logits = True
+                try:
+                    logits = adapter(mx.array([ids]), target_cache)
+                finally:
+                    adapter.last_row_logits = False
+                hidden = mx.concatenate(adapter._hidden_states, axis=-1)
+            mx.eval(logits, hidden, [c.state for c in target_cache])
             with mx.stream(runtime.generation_stream):
-                drafted = None
-                if w > 1:
-                    block = mx.array([[ids[-1]] + [mask_id] * (w - 1)])
-                    drafted = draft.propose(block, hidden[:, -1:], draft_cache, 0, logits_start=1)[0]
-                rows = mx.array([[ids[-1]]]) if drafted is None else mx.concatenate([mx.array([[ids[-1]]]), drafted], axis=1)
-                lg = adapter(rows, target_cache)
-                if warm_sampled:
-                    if w == 1:
-                        out = sample_sparse_topk_token(lg[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
-                        if out is None:
-                            out = mx.argmax(lg, axis=-1)
+                first = draft.propose(mx.array([[ids[-1], mask_id]]), hidden, draft_cache, 0, logits_start=1)[0]
+            mx.eval(first)
+            draft_base = draft_cache[0].offset
+            # Warm both S == 0 (cached-context) and S > 0 (multi-token) drafter shapes
+            # plus sampled CandidateSelector before Request #1.
+            with mx.stream(runtime.generation_stream):
+                _blk_s0 = mx.array([[ids[-1]] + [mask_id] * (int(widths[-1]) - 1)])
+                _d0 = draft.propose(_blk_s0, hidden[:, :0, :], draft_cache, 0.7, logits_start=1)[0]
+            mx.eval(_d0)
+            _ctx_w = min(8, int(hidden.shape[1]))
+            if _ctx_w > 1 and widths:
+                with mx.stream(runtime.generation_stream):
+                    _blk_c = mx.array([[ids[-1]] + [mask_id] * (int(widths[-1]) - 1)])
+                    _dc = draft.propose(_blk_c, hidden[:, -_ctx_w:], draft_cache, 0, logits_start=1)[0]
+                mx.eval(_dc)
+                if (excess := draft_cache[0].offset - draft_base) > 0:
+                    runtime._trim_recent_cache(draft_cache, excess)
+            # Snapshot non-trimmable recurrent/GDN caches (e.g. Qwen3.5/3.8 ArraysCache) so
+            # prewarm resets cleanly on hybrid GDN targets that do not expose rollback_recent().
+            base_non_trimmable = [
+                (
+                    tuple(c.state) if isinstance(c.state, (list, tuple)) else (c.state,),
+                    getattr(c, "offset", None),
+                )
+                if (not c.is_trimmable() and not hasattr(c, "rollback_recent") and hasattr(c, "state"))
+                else None
+                for c in target_cache
+            ]
+
+            from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
+
+            def cycle(w: int, *, warm_sampled: bool = False) -> float:
+                t0 = time.perf_counter()
+                with mx.stream(runtime.generation_stream):
+                    drafted = None
+                    if w > 1:
+                        block = mx.array([[ids[-1]] + [mask_id] * (w - 1)])
+                        drafted = draft.propose(block, hidden[:, -1:], draft_cache, 0, logits_start=1)[0]
+                    rows = mx.array([[ids[-1]]]) if drafted is None else mx.concatenate([mx.array([[ids[-1]]]), drafted], axis=1)
+                    lg = adapter(rows, target_cache)
+                    if warm_sampled:
+                        if w == 1:
+                            out = sample_sparse_topk_token(lg[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                            if out is None:
+                                out = mx.argmax(lg, axis=-1)
+                        else:
+                            sp = sparse_topk_target_probs(lg, 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                            out = sp[0] if sp is not None else mx.argmax(lg, axis=-1)
                     else:
-                        sp = sparse_topk_target_probs(lg, 0.7, top_p=0.95, top_k=20, min_p=0.0)
-                        out = sp[0] if sp is not None else mx.argmax(lg, axis=-1)
-                else:
-                    out = mx.argmax(lg, axis=-1)
-                tapped = mx.concatenate(adapter._hidden_states, axis=-1)
-            mx.eval(out, tapped)
-            seconds = time.perf_counter() - t0
-            for c, saved in zip(target_cache, base_non_trimmable):
-                if c.is_trimmable():
-                    c.trim(w)
-                elif hasattr(c, "rollback_recent"):
-                    c.rollback_recent(w)
-                elif saved is not None:
-                    c.state = list(saved[0])
-                    if saved[1] is not None and hasattr(c, "offset"):
-                        c.offset = saved[1]
-            if w > 1 and (excess := draft_cache[0].offset - draft_base) > 0:
-                runtime._trim_recent_cache(draft_cache, excess)
-            return seconds
+                        out = mx.argmax(lg, axis=-1)
+                    tapped = mx.concatenate(adapter._hidden_states, axis=-1)
+                mx.eval(out, tapped)
+                seconds = time.perf_counter() - t0
+                for c, saved in zip(target_cache, base_non_trimmable):
+                    if c.is_trimmable():
+                        c.trim(w)
+                    elif hasattr(c, "rollback_recent"):
+                        c.rollback_recent(w)
+                    elif saved is not None:
+                        c.state = list(saved[0])
+                        if saved[1] is not None and hasattr(c, "offset"):
+                            c.offset = saved[1]
+                if w > 1 and (excess := draft_cache[0].offset - draft_base) > 0:
+                    runtime._trim_recent_cache(draft_cache, excess)
+                return seconds
 
-        seen: dict = {}
-        for r_i in range(rounds):
-            for w in (1, *widths):
-                seen.setdefault(w, []).append(cycle(w, warm_sampled=(r_i == 0)))
-        cost = _width_costs(adapter, widths)
-        warm = cost.setdefault("warm", set())
-        for w, times in seen.items():
-            best = min(times[1:] or times)   # the first run of each width compiles its kernels
-            if w == 1:
-                cost["ar"] = best
-                warm.add("ar")
-            else:
-                cost[w] = best
-                warm.add(w)
-        del target_cache, draft_cache, logits, hidden, first
-        measured = {w: round(min(t[1:] or t) * 1000.0, 1) for w, t in seen.items()}
+            seen: dict = {}
+            for r_i in range(rounds):
+                for w in (1, *widths):
+                    seen.setdefault(w, []).append(cycle(w, warm_sampled=(r_i == 0)))
+            cost = _width_costs(adapter, widths)
+            warm = cost.setdefault("warm", set())
+            for w, times in seen.items():
+                best = min(times[1:] or times)   # the first run of each width compiles its kernels
+                if w == 1:
+                    cost["ar"] = best
+                    warm.add("ar")
+                else:
+                    cost[w] = best
+                    warm.add(w)
+            del target_cache, draft_cache, logits, hidden, first
+            measured = {w: round(min(t[1:] or t) * 1000.0, 1) for w, t in seen.items()}
     except Exception as exc:  # noqa: BLE001 - requests still measure their own costs and compile on first use
         logger.warning("DFlash2 prewarm skipped: %s", exc)
         return None

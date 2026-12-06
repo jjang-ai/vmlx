@@ -644,6 +644,10 @@ def _build_dflash2_tree_core(
                     cur = nid
                     cur_depth += 1
                 else:
+                    # Protect high-confidence neural leaves (cum_logp > -0.65) from
+                    # being evicted by short/moderate lookup matches so repeated
+                    # boilerplate keys never clobber confident neural branches.
+                    min_protect = -0.65 if lookup_match_len < 8 else -0.25
                     has_child = {int(nd[1]) for nd in nodes if int(nd[1]) >= 0}
                     victim = -1
                     victim_lp = lscore
@@ -652,6 +656,7 @@ def _build_dflash2_tree_core(
                             idx_n != cur
                             and idx_n not in has_child
                             and not nodes[idx_n][4]
+                            and nodes[idx_n][3] <= min_protect
                             and nodes[idx_n][3] < victim_lp
                         ):
                             victim_lp = nodes[idx_n][3]
@@ -2325,27 +2330,53 @@ def stream_qwen4_dflash2(
                 hidden_v = target.hidden()
                 if sampling_controls is not None:
                     logits_v = sampling_controls.process(logits_v, prompt_list + tokens, draft_tokens)
+                sparse_tk_lin = None
                 if temperature > 0:
-                    if sampling_controls is not None:
-                        target_probs = sampling_controls.probabilities(
-                            runtime, logits_v, temperature, top_p, top_k
+                    from .metal.dflash2_gpu_accept import (
+                        gpu_accept_enabled,
+                        sparse_topk_target_probs,
+                        verify_chain_sampled_topk_fast,
+                        verify_chain_sampled_with_draft_probs_fast,
+                        verify_chain_sampled_with_draft_probs_sparse_fast,
+                    )
+
+                    if (
+                        gpu_accept_enabled()
+                        and getattr(runtime._rejection_sample, "__module__", "") == "dflash.model_mlx"
+                    ):
+                        min_p_v = float(sampling_controls.min_p) if sampling_controls is not None else 0.0
+                        sparse_tk_lin = sparse_topk_target_probs(
+                            logits_v, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
                         )
-                    else:
-                        target_probs = runtime._sampling_probs(logits_v, temperature, top_p, top_k)
+                    if sparse_tk_lin is None:
+                        if sampling_controls is not None:
+                            target_probs = sampling_controls.probabilities(
+                                runtime, logits_v, temperature, top_p, top_k
+                            )
+                        else:
+                            target_probs = runtime._sampling_probs(logits_v, temperature, top_p, top_k)
                 else:
                     target_tokens = mx.argmax(logits_v, axis=-1)
-            mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
+            if sparse_tk_lin is not None:
+                mx.async_eval(sparse_tk_lin[0], sparse_tk_lin[1], hidden_v)
+            else:
+                mx.async_eval(target_probs if temperature > 0 else target_tokens, hidden_v)
 
             d_list = lookup_chain if used_lookup else draft_tokens[0].tolist()
             if temperature > 0:
-                if used_lookup:
+                if sparse_tk_lin is not None:
+                    if used_lookup:
+                        accepted, _em_lin = verify_chain_sampled_topk_fast(
+                            d_list, sparse_tk_lin[0], sparse_tk_lin[1]
+                        )
+                        bonus = int(_em_lin[-1])
+                    else:
+                        accepted, bonus = verify_chain_sampled_with_draft_probs_sparse_fast(
+                            d_list, sparse_tk_lin[0], sparse_tk_lin[1], draft_probs, draft_indices
+                        )
+                elif used_lookup:
                     accepted, bonus = _rejection_sample_deterministic(d_list, target_probs)
                 else:
-                    from .metal.dflash2_gpu_accept import (
-                        gpu_accept_enabled,
-                        verify_chain_sampled_with_draft_probs_fast,
-                    )
-
                     if (
                         gpu_accept_enabled()
                         and getattr(runtime._rejection_sample, "__module__", "") == "dflash.model_mlx"
@@ -2500,6 +2531,17 @@ def warmup_qwen4_dflash2(
     pair_key = (id(lm), id(draft))
     if not force and pair_key in _WARMED_QWEN4_PAIRS:
         return None
+    if not force:
+        from .spec_prewarm_guard import prewarm_memory_budget_ok
+
+        mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+        if not mem_ok:
+            logger.info(
+                "Qwen4 DFlash2 warmup skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+                w_bytes / (1024 ** 3),
+                phys_mem / (1024 ** 3),
+            )
+            return None
 
     t_start = time.perf_counter()
     if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
@@ -2559,8 +2601,13 @@ def warmup_qwen4_dflash2(
             draft_base = int(draft_cache[0].offset)
             hidden_1 = hidden_p[:, -1:, :]
             mx.eval(hidden_1)
-            # Compile multi-token context drafter shapes (e.g. after 8-15 accepted tokens on easy code)
+            # Warm S == 0 (cached-context) drafter pass + multi-token context shapes
             # so Request #1 never hits a mid-generation Metal PSO compile spike!
+            with mx.stream(runtime.generation_stream):
+                _lat_s0 = proposer.propose_tree_lattice(
+                    anchor_id, mask_id, max(8, widths[-1]), hidden_p[:, :0, :], draft_cache, 0.7
+                )
+                del _lat_s0
             for _lw_c, _ctx_n in (
                 (min(int(draft.config.block_size), widths[-1]), 3),
                 (widths[-1], 8),

@@ -301,10 +301,10 @@ def prepare_dflash2_draft(draft: Any) -> bool:
             return mlp.down_proj(nn.silu(g) * u)
         return mlp(x)
 
-    def _fast_attn(attn, x: mx.array, x_ctx: mx.array, rope, cache, shared_mask_box: list):
+    def _fast_attn(attn, x: mx.array, x_ctx: Optional[mx.array], rope, cache, shared_mask_box: list):
         B, L, _ = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
-        S = int(x_ctx.shape[1])
-        if attn.is_sliding and getattr(attn, "sliding_window", None):
+        S = int(x_ctx.shape[1]) if x_ctx is not None else 0
+        if S > 0 and attn.is_sliding and getattr(attn, "sliding_window", None):
             keep_ctx = int(attn.sliding_window) - 1
             if S > keep_ctx:
                 skip = S - keep_ctx
@@ -314,50 +314,48 @@ def prepare_dflash2_draft(draft: Any) -> bool:
 
         queries = attn.q_proj(x)
         kv_packed = getattr(attn, "_vmlx_kv_packed", None)
-        if kv_packed is not None:
-            x_both = mx.concatenate([x_ctx, x], axis=1)
-            kind, mod, split_dim = kv_packed
-            if kind == "qgroup":
-                k_all, v_all = mod(x_both)
+        if S == 0:
+            # Zero-context fast path: skip empty concat/k_norm/RoPE and avoid
+            # RotatingKVCache._update_concat full-buffer copies on S == 0.
+            if kv_packed is not None:
+                kind, mod, split_dim = kv_packed
+                if kind == "qgroup":
+                    prop_keys, prop_values = mod(x)
+                else:
+                    kv = mod(x)
+                    prop_keys, prop_values = mx.split(kv, [split_dim], axis=-1)
             else:
-                kv = mod(x_both)
-                k_all, v_all = mx.split(kv, [split_dim], axis=-1)
-            ctx_keys, prop_keys = k_all[:, :S], k_all[:, S:]
-            ctx_values, prop_values = v_all[:, :S], v_all[:, S:]
-        else:
-            ctx_keys = attn.k_proj(x_ctx)
-            ctx_values = attn.v_proj(x_ctx)
-            prop_keys = attn.k_proj(x)
-            prop_values = attn.v_proj(x)
+                prop_keys = attn.k_proj(x)
+                prop_values = attn.v_proj(x)
+            queries = attn.q_norm(queries.reshape(B, L, attn.n_heads, -1)).transpose(0, 2, 1, 3)
+            prop_keys = attn.k_norm(prop_keys.reshape(B, L, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            prop_values = prop_values.reshape(B, L, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            if not getattr(attn, "_vmlx_is_no_rope", False):
+                off = int(cache.offset)
+                queries = rope(queries, offset=off)
+                prop_keys = rope(prop_keys, offset=off)
+            if getattr(attn, "_vmlx_use_ring_attn", False) and B == 1 and 1 <= L <= 16 and x.dtype in (mx.float16, mx.bfloat16):
+                from mlx_lm.models.cache import RotatingKVCache
+                from .dflash2_ring_attn import (
+                    dflash2_ring_attention,
+                    dflash2_ring_attn_enabled,
+                )
 
-        queries = attn.q_norm(queries.reshape(B, L, attn.n_heads, -1)).transpose(0, 2, 1, 3)
-        ctx_keys = attn.k_norm(ctx_keys.reshape(B, S, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
-        ctx_values = ctx_values.reshape(B, S, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        prop_keys = attn.k_norm(prop_keys.reshape(B, L, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
-        prop_values = prop_values.reshape(B, L, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
-
-        if not getattr(attn, "_vmlx_is_no_rope", False):
-            off = int(cache.offset)
-            queries = rope(queries, offset=off + S)
-            ctx_keys = rope(ctx_keys, offset=off)
-            prop_keys = rope(prop_keys, offset=off + S)
-
-        if getattr(attn, "_vmlx_use_ring_attn", False) and B == 1 and 1 <= L <= 16 and x.dtype in (mx.float16, mx.bfloat16):
-            from mlx_lm.models.cache import RotatingKVCache
-            from .dflash2_ring_attn import (
-                dflash2_ring_attention,
-                dflash2_ring_attn_enabled,
-                update_rotating_ring_in_place,
-            )
-
-            if dflash2_ring_attn_enabled() and isinstance(cache, RotatingKVCache) and getattr(cache, "keep", 1) == 0:
-                ring_view = update_rotating_ring_in_place(cache, ctx_keys, ctx_values)
-                if ring_view is not None:
-                    k_ring, v_ring, ring_len, ring_pos = ring_view
+                if (
+                    dflash2_ring_attn_enabled()
+                    and isinstance(cache, RotatingKVCache)
+                    and getattr(cache, "keep", 1) == 0
+                    and cache.keys is not None
+                ):
+                    cap = int(cache.keys.shape[2])
+                    base = int(cache.__dict__.get("_vmlx_base", 0))
+                    phys_off = max(0, int(cache.offset) - base)
+                    ring_len = min(phys_off, cap)
+                    ring_pos = int(getattr(cache, "_idx", 0)) % cap
                     ring_out = dflash2_ring_attention(
                         queries,
-                        k_ring,
-                        v_ring,
+                        cache.keys,
+                        cache.values,
                         prop_keys,
                         prop_values,
                         ring_len=ring_len,
@@ -368,11 +366,87 @@ def prepare_dflash2_draft(draft: Any) -> bool:
                     )
                     if ring_out is not None:
                         return attn.o_proj(ring_out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+            # Read existing cached KV directly when cache already has rows, else attend over prop only.
+            cached_k = getattr(cache, "keys", None)
+            cached_v = getattr(cache, "values", None)
+            if cached_k is not None and cached_v is not None:
+                from mlx_lm.models.cache import RotatingKVCache
 
-        keys, values = cache.update_and_fetch(ctx_keys, ctx_values)
-        ctx_len = int(keys.shape[2])
-        keys = mx.concatenate([keys, prop_keys], axis=2)
-        values = mx.concatenate([values, prop_values], axis=2)
+                if isinstance(cache, RotatingKVCache):
+                    st = cache.state
+                    keys, values = st[0], st[1]
+                else:
+                    off_c = int(cache.offset)
+                    keys, values = cached_k[..., :off_c, :], cached_v[..., :off_c, :]
+                ctx_len = int(keys.shape[2])
+                if ctx_len > 0:
+                    keys = mx.concatenate([keys, prop_keys], axis=2)
+                    values = mx.concatenate([values, prop_values], axis=2)
+                else:
+                    keys, values = prop_keys, prop_values
+            else:
+                ctx_len = 0
+                keys, values = prop_keys, prop_values
+        else:
+            if kv_packed is not None:
+                x_both = mx.concatenate([x_ctx, x], axis=1)
+                kind, mod, split_dim = kv_packed
+                if kind == "qgroup":
+                    k_all, v_all = mod(x_both)
+                else:
+                    kv = mod(x_both)
+                    k_all, v_all = mx.split(kv, [split_dim], axis=-1)
+                ctx_keys, prop_keys = k_all[:, :S], k_all[:, S:]
+                ctx_values, prop_values = v_all[:, :S], v_all[:, S:]
+            else:
+                ctx_keys = attn.k_proj(x_ctx)
+                ctx_values = attn.v_proj(x_ctx)
+                prop_keys = attn.k_proj(x)
+                prop_values = attn.v_proj(x)
+
+            queries = attn.q_norm(queries.reshape(B, L, attn.n_heads, -1)).transpose(0, 2, 1, 3)
+            ctx_keys = attn.k_norm(ctx_keys.reshape(B, S, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            ctx_values = ctx_values.reshape(B, S, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            prop_keys = attn.k_norm(prop_keys.reshape(B, L, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            prop_values = prop_values.reshape(B, L, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+
+            if not getattr(attn, "_vmlx_is_no_rope", False):
+                off = int(cache.offset)
+                queries = rope(queries, offset=off + S)
+                ctx_keys = rope(ctx_keys, offset=off)
+                prop_keys = rope(prop_keys, offset=off + S)
+
+            if getattr(attn, "_vmlx_use_ring_attn", False) and B == 1 and 1 <= L <= 16 and x.dtype in (mx.float16, mx.bfloat16):
+                from mlx_lm.models.cache import RotatingKVCache
+                from .dflash2_ring_attn import (
+                    dflash2_ring_attention,
+                    dflash2_ring_attn_enabled,
+                    update_rotating_ring_in_place,
+                )
+
+                if dflash2_ring_attn_enabled() and isinstance(cache, RotatingKVCache) and getattr(cache, "keep", 1) == 0:
+                    ring_view = update_rotating_ring_in_place(cache, ctx_keys, ctx_values)
+                    if ring_view is not None:
+                        k_ring, v_ring, ring_len, ring_pos = ring_view
+                        ring_out = dflash2_ring_attention(
+                            queries,
+                            k_ring,
+                            v_ring,
+                            prop_keys,
+                            prop_values,
+                            ring_len=ring_len,
+                            ring_pos=ring_pos,
+                            scale=float(attn.scale),
+                            causal_cur=bool(attn.is_causal),
+                            sliding_window=int(attn.sliding_window or 0) if attn.is_sliding else 0,
+                        )
+                        if ring_out is not None:
+                            return attn.o_proj(ring_out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+            keys, values = cache.update_and_fetch(ctx_keys, ctx_values)
+            ctx_len = int(keys.shape[2])
+            keys = mx.concatenate([keys, prop_keys], axis=2)
+            values = mx.concatenate([values, prop_values], axis=2)
 
         mask = None
         if attn.is_sliding:
@@ -397,12 +471,14 @@ def prepare_dflash2_draft(draft: Any) -> bool:
         h = draft.embed_tokens(inputs)
         if draft.embed_scale != 1.0:
             h = h * draft.embed_scale
-        if native_dt is not None:
-            if h.dtype != native_dt:
-                h = h.astype(native_dt)
-            if target_hidden.dtype != native_dt:
+        if native_dt is not None and h.dtype != native_dt:
+            h = h.astype(native_dt)
+        if target_hidden is None or int(target_hidden.shape[1]) == 0:
+            h_ctx = None
+        else:
+            if native_dt is not None and target_hidden.dtype != native_dt:
                 target_hidden = target_hidden.astype(native_dt)
-        h_ctx = draft.hidden_norm(draft.fc(target_hidden))
+            h_ctx = draft.hidden_norm(draft.fc(target_hidden))
         shared_mask_box = [None, None]
         for layer, c in zip(draft.layers, cache):
             attn_conv = getattr(layer, "attention_conv", None)

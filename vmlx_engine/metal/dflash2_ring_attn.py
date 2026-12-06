@@ -369,6 +369,15 @@ def update_rotating_ring_in_place(cache, ctx_keys: mx.array, ctx_values: mx.arra
         ctx_values = ctx_values[..., -max_size:, :]
         cache.offset += S - max_size
         S = max_size
+    if S == 0:
+        if cache.keys is None:
+            return None
+        cap = int(cache.keys.shape[2])
+        base = int(cache.__dict__.get("_vmlx_base", 0))
+        phys_off = max(0, int(cache.offset) - base)
+        ring_len = min(phys_off, cap)
+        ring_pos = int(getattr(cache, "_idx", 0)) % cap
+        return cache.keys, cache.values, ring_len, ring_pos
     # If existing buffer was oversized by a prior _update_concat, fall back once to let stock trim.
     if cache.keys is not None and int(cache.keys.shape[2]) > max_size:
         return None
@@ -435,8 +444,8 @@ def install_dflash2_ring_attention(draft_model) -> int:
                     and getattr(cache, "keep", 1) == 0
                     and x.dtype in (mx.float16, mx.bfloat16)
                 ):
-                    S = int(x_ctx.shape[1])
-                    if self.is_sliding and self.sliding_window:
+                    S = int(x_ctx.shape[1]) if x_ctx is not None else 0
+                    if S > 0 and self.is_sliding and self.sliding_window:
                         keep_ctx = int(self.sliding_window) - 1
                         if S > keep_ctx:
                             skip = S - keep_ctx
@@ -444,40 +453,71 @@ def install_dflash2_ring_attention(draft_model) -> int:
                             S = int(x_ctx.shape[1])
                             cache.offset += skip
                     queries = self.q_proj(x)
-                    ctx_keys = self.k_proj(x_ctx)
-                    ctx_values = self.v_proj(x_ctx)
                     prop_keys = self.k_proj(x)
                     prop_values = self.v_proj(x)
                     queries = self.q_norm(queries.reshape(B, L, self.n_heads, -1)).transpose(0, 2, 1, 3)
-                    ctx_keys = self.k_norm(ctx_keys.reshape(B, S, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
-                    ctx_values = ctx_values.reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
                     prop_keys = self.k_norm(prop_keys.reshape(B, L, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
                     prop_values = prop_values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-                    queries = rope(queries, offset=cache.offset + S)
-                    ctx_keys = rope(ctx_keys, offset=cache.offset)
-                    prop_keys = rope(prop_keys, offset=cache.offset + S)
-                    ring_view = update_rotating_ring_in_place(cache, ctx_keys, ctx_values)
-                    if ring_view is not None:
-                        k_ring, v_ring, ring_len, ring_pos = ring_view
-                        out = dflash2_ring_attention(
-                            queries,
-                            k_ring,
-                            v_ring,
-                            prop_keys,
-                            prop_values,
-                            ring_len=ring_len,
-                            ring_pos=ring_pos,
-                            scale=float(self.scale),
-                            causal_cur=bool(self.is_causal),
-                            sliding_window=int(self.sliding_window or 0) if self.is_sliding else 0,
-                        )
-                        if out is not None:
-                            return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
-                    # Fallback if ring_view declined (e.g. non-standard head_dim): reuse already projected KV
-                    keys, values = cache.update_and_fetch(ctx_keys, ctx_values)
-                    ctx_len = keys.shape[2]
-                    keys = mx.concatenate([keys, prop_keys], axis=2)
-                    values = mx.concatenate([values, prop_values], axis=2)
+                    if S == 0:
+                        queries = rope(queries, offset=cache.offset)
+                        prop_keys = rope(prop_keys, offset=cache.offset)
+                        if cache.keys is not None and int(cache.keys.shape[2]) <= int(getattr(cache, "max_size", 0) or 0):
+                            cap = int(cache.keys.shape[2])
+                            base = int(cache.__dict__.get("_vmlx_base", 0))
+                            phys_off = max(0, int(cache.offset) - base)
+                            out = dflash2_ring_attention(
+                                queries,
+                                cache.keys,
+                                cache.values,
+                                prop_keys,
+                                prop_values,
+                                ring_len=min(phys_off, cap),
+                                ring_pos=int(getattr(cache, "_idx", 0)) % cap,
+                                scale=float(self.scale),
+                                causal_cur=bool(self.is_causal),
+                                sliding_window=int(self.sliding_window or 0) if self.is_sliding else 0,
+                            )
+                            if out is not None:
+                                return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+                        if cache.keys is not None and cache.values is not None:
+                            st = cache.state
+                            keys, values = st[0], st[1]
+                            ctx_len = int(keys.shape[2])
+                            keys = mx.concatenate([keys, prop_keys], axis=2) if ctx_len > 0 else prop_keys
+                            values = mx.concatenate([values, prop_values], axis=2) if ctx_len > 0 else prop_values
+                        else:
+                            ctx_len = 0
+                            keys, values = prop_keys, prop_values
+                    else:
+                        ctx_keys = self.k_proj(x_ctx)
+                        ctx_values = self.v_proj(x_ctx)
+                        ctx_keys = self.k_norm(ctx_keys.reshape(B, S, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+                        ctx_values = ctx_values.reshape(B, S, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+                        queries = rope(queries, offset=cache.offset + S)
+                        ctx_keys = rope(ctx_keys, offset=cache.offset)
+                        prop_keys = rope(prop_keys, offset=cache.offset + S)
+                        ring_view = update_rotating_ring_in_place(cache, ctx_keys, ctx_values)
+                        if ring_view is not None:
+                            k_ring, v_ring, ring_len, ring_pos = ring_view
+                            out = dflash2_ring_attention(
+                                queries,
+                                k_ring,
+                                v_ring,
+                                prop_keys,
+                                prop_values,
+                                ring_len=ring_len,
+                                ring_pos=ring_pos,
+                                scale=float(self.scale),
+                                causal_cur=bool(self.is_causal),
+                                sliding_window=int(self.sliding_window or 0) if self.is_sliding else 0,
+                            )
+                            if out is not None:
+                                return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+                        # Fallback if ring_view declined (e.g. non-standard head_dim): reuse already projected KV
+                        keys, values = cache.update_and_fetch(ctx_keys, ctx_values)
+                        ctx_len = keys.shape[2]
+                        keys = mx.concatenate([keys, prop_keys], axis=2)
+                        values = mx.concatenate([values, prop_values], axis=2)
                     mask = None
                     if self.is_sliding:
                         query = ctx_len + mx.arange(L)[:, None]

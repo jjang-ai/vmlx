@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
-  "version": "0.33.1.dev20261201+ef8d893c",
+  "version": "0.33.1.dev20261206+2c8c576c",
   "source": {
     "kind": "git",
     "repository": "https://github.com/osaurus-ai/mlx.git",
-    "commit": "ef8d893c3881584b17bbc61c873b87333ddf939a",
+    "commit": "2c8c576c2e89ab73010a30e3c45102dd01b53596",
     "upstream_repository": "https://github.com/ml-explore/mlx.git",
-    "upstream_commit": "6a4891e5bc7e26dbe992a552eeffc9f0e397e5e3",
-    "epoch": 1796122724
+    "upstream_commit": "7666ea5718970a65111a454d6d8319868af4b0ea",
+    "epoch": 1796587225
   },
-  "upstream_prs": [4734, 4712, 4709, 4682, 3161, 4640, 4596, 4802, 4893, 4941, 4961, 5017],
+  "upstream_prs": [4734, 4712, 4709, 4682, 3161, 4640, 4596, 4802, 4893, 4922, 4941, 4961, 5017, 5024, 5028, 5039, 5074],
   "build_requirements": [
     "setuptools==84.2.1",
     "build==1.6.1",

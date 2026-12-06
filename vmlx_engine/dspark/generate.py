@@ -403,6 +403,8 @@ class ARFallback:
 def _pick(logits: mx.array, sampler: Optional[Callable]) -> mx.array:
     if sampler is None:
         return mx.argmax(logits, axis=-1)
+    if getattr(sampler, "_vmlx_accepts_logits", False):
+        return sampler(logits).reshape(-1)
     lp = logits.astype(mx.float32)
     return sampler(lp - mx.logsumexp(lp, axis=-1, keepdims=True)).reshape(-1)
 

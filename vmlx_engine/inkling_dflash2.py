@@ -348,6 +348,13 @@ def configure_inkling_dflash2(draft: Any, target_lm: Any) -> None:
     draft.embed_tokens = target_lm.model.embed
     draft.embed_scale = float(getattr(draft.config, "input_embedding_scale", 1.0) or 1.0)
     draft.lm_head = target_lm.lm_head
+    from .metal.dflash2_fast_draft import module_weight_dtype, prepare_dflash2_draft
+    from .spec_prewarm_guard import get_or_create_q4_proposal_head
+
+    prepare_dflash2_draft(draft)
+    _q4_head = get_or_create_q4_proposal_head(target_lm.lm_head, model=target_lm)
+    if _q4_head is not None:
+        draft.lm_head = _q4_head
 
     # 2. Unary logits: raw lm_head sliced to valid_vocab_size (200,058), NO pre-softcap!
     #    Use fused multi-vector affine-8 GEMV when lm_head is affine-8 g=64 (3.5 ms -> 1.0 ms!).
@@ -355,6 +362,9 @@ def configure_inkling_dflash2(draft: Any, target_lm: Any) -> None:
         from .models.inkling2.jangh import is_affine_decode_projection
         from .models.inkling2.kernels import affine8_g64_multi_gemv
 
+        head_dt = module_weight_dtype(self_d.lm_head)
+        if head_dt is not None and hidden.dtype != head_dt:
+            hidden = hidden.astype(head_dt)
         if (
             is_affine_decode_projection(self_d.lm_head)
             and hidden.ndim == 3
@@ -363,7 +373,7 @@ def configure_inkling_dflash2(draft: Any, target_lm: Any) -> None:
         ):
             logits = affine8_g64_multi_gemv(
                 hidden, self_d.lm_head.weight, self_d.lm_head.scales, self_d.lm_head.biases,
-                out_dtype=mx.float32, softcap=0.0, out_cols=valid_vocab,
+                out_dtype=hidden.dtype, softcap=0.0, out_cols=valid_vocab,
             )
             if logits is not None:
                 return logits * out_mult if out_mult != 1.0 else logits
@@ -393,7 +403,9 @@ def configure_inkling_dflash2(draft: Any, target_lm: Any) -> None:
             else:
                 candidates = mx.argpartition(logits, -self_s.top_k, axis=-1)[..., -self_s.top_k:]
                 unary = mx.take_along_axis(logits, candidates, axis=-1)
-            hidden_proj = self_s.hidden_projection(hidden)
+            sel_dt = module_weight_dtype(self_s.hidden_projection)
+            h_sel = hidden.astype(sel_dt) if (sel_dt is not None and hidden.dtype != sel_dt) else hidden
+            hidden_proj = self_s.hidden_projection(h_sel)
             if temperature <= 0:
                 fast_path = dflash2_markov_select_greedy(
                     unary,
@@ -922,20 +934,31 @@ def _inkling_dflash2_rounds(
         mx.eval(*to_eval)
         prefix_store.put(lookup_ids, cache, hidden, logits[:, -1:])
 
-    for c in dcache:
-        c.offset = int(prompt.size) - int(hidden.shape[1])
+    from .dflash2_runtime import _rebase_drafter_cache
+    from .metal.dflash2_gpu_accept import (
+        gpu_accept_enabled,
+        sample_sparse_topk_token,
+        sparse_topk_target_probs,
+        verify_chain_sampled_with_draft_probs_fast,
+        verify_chain_sampled_with_draft_probs_sparse_fast,
+    )
+
+    _rebase_drafter_cache(dcache, int(prompt.size) - int(hidden.shape[1]))
 
     history = list(prompt_ids)
     first = logits[:, -1:]
     if controls is not None:
         first = controls.process(first, history)
-        tok = (
-            _sample_probs(controls.probabilities(runtime, first, temperature, top_p, top_k))
-            if temperature > 0
-            else mx.argmax(first, axis=-1)
-        )
+    if temperature > 0:
+        min_p_v = float(controls.min_p) if controls is not None else 0.0
+        tok = sample_sparse_topk_token(first, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v)
+        if tok is None:
+            if controls is not None:
+                tok = _sample_probs(controls.probabilities(runtime, first, temperature, top_p, top_k))
+            else:
+                tok = sampler(first)
     else:
-        tok = sampler(first)
+        tok = mx.argmax(first, axis=-1)
     mx.eval(tok, hidden)
 
     st.prompt_tokens = int(prompt.size)
@@ -973,12 +996,15 @@ def _inkling_dflash2_rounds(
             last = lg[:, -1:]
             if controls is not None:
                 last = controls.process(last, hist)
-                return (
-                    _sample_probs(controls.probabilities(runtime, last, temperature, top_p, top_k))
-                    if temperature > 0
-                    else mx.argmax(last, axis=-1)
-                )
-            return sampler(last)
+            if temperature > 0:
+                min_p_v = float(controls.min_p) if controls is not None else 0.0
+                fast_t = sample_sparse_topk_token(last, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v)
+                if fast_t is not None:
+                    return fast_t
+                if controls is not None:
+                    return _sample_probs(controls.probabilities(runtime, last, temperature, top_p, top_k))
+                return sampler(last)
+            return mx.argmax(last, axis=-1)
 
         def ar_burst(k: int):
             emitted, rows = [], []
@@ -1067,25 +1093,36 @@ def _inkling_dflash2_rounds(
             hidden = target.hidden()
             if controls is not None:
                 logits = controls.process(logits, history + tokens, d_tok)
+            sparse_tk = None
             if temperature > 0:
-                t_prob = (
-                    controls.probabilities(runtime, logits, temperature, top_p, top_k)
-                    if controls is not None
-                    else _sampling_probs(logits, temperature, top_p, top_k)
-                )
-                mx.async_eval(t_prob, hidden)
+                if (
+                    gpu_accept_enabled()
+                    and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+                ):
+                    min_p_v = float(controls.min_p) if controls is not None else 0.0
+                    sparse_tk = sparse_topk_target_probs(
+                        logits, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
+                    )
+                if sparse_tk is not None:
+                    mx.async_eval(sparse_tk[0], sparse_tk[1], hidden)
+                else:
+                    t_prob = (
+                        controls.probabilities(runtime, logits, temperature, top_p, top_k)
+                        if controls is not None
+                        else _sampling_probs(logits, temperature, top_p, top_k)
+                    )
+                    mx.async_eval(t_prob, hidden)
             else:
                 t_tok = mx.argmax(logits, axis=-1)
                 mx.async_eval(t_tok, hidden)
 
             dl_ = d_tok[0].tolist()
             if temperature > 0:
-                from .metal.dflash2_gpu_accept import (
-                    gpu_accept_enabled,
-                    verify_chain_sampled_with_draft_probs_fast,
-                )
-
-                if (
+                if sparse_tk is not None:
+                    accepted, bonus = verify_chain_sampled_with_draft_probs_sparse_fast(
+                        dl_, sparse_tk[0], sparse_tk[1], d_prob, d_idx
+                    )
+                elif (
                     gpu_accept_enabled()
                     and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
                 ):
@@ -1265,3 +1302,118 @@ def stream_inkling_dflash2(
         yield r
         if finished:
             return
+
+
+_WARMED_INKLING_PAIRS: set[tuple[int, int]] = set()
+
+
+def prewarm_inkling_dflash2(model, draft, *, tokenizer=None) -> dict | None:
+    """Zero-ramp load-time prewarm for Inkling-2 DFlash2 (memory-gated, 0 B persistent KV)."""
+    import dflash.model_mlx as runtime
+    from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
+    from .spec_prewarm_guard import prewarm_memory_budget_ok
+
+    if model is None or draft is None or not is_inkling2(model):
+        return None
+    if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
+        if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", runtime.TokenizerWrapper(tokenizer))
+            except Exception:
+                pass
+    lm = getattr(model, "language_model", model)
+    pair_key = (id(lm), id(draft))
+    if pair_key in _WARMED_INKLING_PAIRS:
+        return None
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    if not mem_ok:
+        logger.info(
+            "Inkling DFlash2 prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
+        return None
+    t0 = time.perf_counter()
+    try:
+        target = target_for(model, draft.config.target_layer_ids)
+        bs0 = int(draft.config.block_size)
+        bmax = max(bs0, 16)
+        mask_id = int(draft.config.mask_token_id)
+        widths = sorted({w for w in (4, min(8, bmax), min(12, bmax), min(16, bmax)) if 2 <= w <= bmax})
+        with runtime.wired_limit(lm, [runtime.generation_stream]):
+            bind_inkling_draft(draft, target.lm)
+            dcache = draft.make_cache()
+            cache = target.make_cache()
+            ids = mx.array([(17 * i + 3) % 1000 + 100 for i in range(140)], dtype=mx.int32)
+            logits, hidden = _prefill(target, ids, cache, 256, draft.config.sliding_window - 1)
+            mx.eval(logits, hidden)
+            anchor = int(ids[-1].item())
+            d0 = draft.propose(mx.array([[anchor, mask_id]], dtype=mx.int32), hidden, dcache, 0, logits_start=1)[0]
+            mx.eval(d0)
+            dbase = int(dcache[0].offset)
+            # Warm S == 0 cached-context drafter pass + sampled selector
+            d_s0 = draft.propose(
+                mx.array([[anchor] + [mask_id] * (widths[-1] - 1)], dtype=mx.int32),
+                hidden[:, :0, :],
+                dcache,
+                0.7,
+                logits_start=1,
+            )[0]
+            mx.eval(d_s0)
+            # Warm S = 1 AR (3 steps)
+            ar_times = []
+            tok_arr = mx.array([[anchor]], dtype=mx.int32)
+            for ar_i in range(3):
+                c_ar = _clone_caches(cache)
+                ta = time.perf_counter()
+                lg_a = target.forward(tok_arr, c_ar, verify=False, taps=True)
+                ha = target.hidden()
+                out_a = (
+                    sample_sparse_topk_token(lg_a[:, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                    if ar_i == 0
+                    else mx.argmax(lg_a[:, -1:], axis=-1)
+                )
+                if out_a is None:
+                    out_a = mx.argmax(lg_a[:, -1:], axis=-1)
+                mx.eval(out_a, ha)
+                ar_times.append(time.perf_counter() - ta)
+                del c_ar
+            # Warm verify widths x2 rounds
+            seen: dict[int, list[float]] = {}
+            h1 = hidden[:, -1:, :]
+            for r_i in range(2):
+                for w in widths:
+                    c_v = _clone_caches(cache)
+                    tv = time.perf_counter()
+                    blk = mx.array([[anchor] + [mask_id] * (w - 1)], dtype=mx.int32)
+                    dt_v = draft.propose(blk, h1, dcache, 0, logits_start=1)[0]
+                    if (ex := int(dcache[0].offset) - dbase) > 0:
+                        runtime._trim_recent_cache(dcache, ex)
+                    vin = mx.concatenate([mx.array([[anchor]], dtype=mx.int32), dt_v], axis=1)
+                    lg_v = target.forward(vin, c_v, verify=True, taps=True)
+                    hv = target.hidden()
+                    if r_i == 0:
+                        sp = sparse_topk_target_probs(lg_v, 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                        out_v = sp[0] if sp is not None else mx.argmax(lg_v, axis=-1)
+                    else:
+                        out_v = mx.argmax(lg_v, axis=-1)
+                    mx.eval(out_v, hv)
+                    seen.setdefault(w, []).append(time.perf_counter() - tv)
+                    del c_v
+            costs = _adaptive_costs_for(target)
+            costs["ar_warm"] = True
+            costs["t_ar"] = min(ar_times[1:] or ar_times)
+            t_round = costs.setdefault("t_round", {})
+            warm_r = costs.setdefault("warm_rounds", set())
+            for w, ts in seen.items():
+                t_round[int(w)] = min(ts[1:] or ts)
+                warm_r.add(int(w))
+            _WARMED_INKLING_PAIRS.add(pair_key)
+            del cache, dcache, logits, hidden, h1
+        mx.clear_cache()
+        measured = {1: round(costs["t_ar"] * 1000.0, 1), **{w: round(costs["t_round"][w] * 1000.0, 1) for w in widths}}
+        logger.info("Inkling DFlash2 prewarm: %s ms per width (1 = AR) in %.2fs", measured, time.perf_counter() - t0)
+        return measured
+    except Exception as exc:  # noqa: BLE001 - advisory
+        logger.warning("Inkling DFlash2 prewarm skipped: %s", exc)
+        return None

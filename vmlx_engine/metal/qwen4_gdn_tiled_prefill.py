@@ -214,16 +214,33 @@ def gated_delta_tiled(q, k, v, g, beta, state=None, block_t=None):
     return y, state_out
 
 
+_FAST_GDN_NAX_SHAPES = frozenset({
+    (16, 16),
+    (16, 32),
+    (16, 48),
+    (16, 64),
+    (24, 24),
+    (32, 32),
+})
+
+
+def _fast_gdn_nax_prefill_enabled() -> bool:
+    return os.environ.get("VMLX_GDN_NAX_PREFILL", "1").strip().lower() not in (
+        "0", "off", "false", "no",
+    )
+
+
 def qwen4_gated_delta_prefill(
     q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=True  # noqa: N803
 ) -> Tuple[mx.array, mx.array]:
-    """mlx-lm ``gated_delta_update`` with register-packed / staged prefill for unmasked chunks.
+    """mlx-lm ``gated_delta_update`` with NAX chunked prefill / register-packed recurrence.
 
-    Benchmarked on M5 Max (T=2048/4096, FP16 & BF16):
-      - ``gdn_packed`` is 1.9-2.05x faster than stock mlx-lm AND 1.5x faster
-        than ``tiled32`` while staying BITWISE IDENTICAL to stock mlx-lm.
-      - Explicit ``VMLX_QWEN4_GDN_BLOCKED_PREFILL=1`` selects the token-tiled
-        kernel; ``VMLX_GDN_PACKED=0`` restores the stock mlx-lm kernel.
+    On Apple10+ Metal 4 NAX hardware (``has_nax``), routes unmasked prefill chunks
+    (``T >= 16``, supported ``Dk == Dv == 128`` head ratios, outside ``row_exact``)
+    through MLX's native ``mx.fast.gated_delta_update`` chunked NAX kernel
+    (1.65x-2.10x faster than scalar ``gdn_packed`` on Qwen4 & Qwen3.5/Bonsai prefill).
+    Falls back cleanly to bitwise-exact ``gdn_packed`` on M1-M4 Metal 3, small T, or
+    when ``VMLX_GDN_NAX_PREFILL=0``.
     """
     from mlx_lm.models.gated_delta import compute_g, gated_delta_update
 
@@ -246,6 +263,29 @@ def qwen4_gated_delta_prefill(
             ):
                 return gated_delta_tiled(q, k, v, g, mx.sigmoid(b), state)
         else:
+            if (
+                _fast_gdn_nax_prefill_enabled()
+                and int(q.shape[1]) >= 16
+                and int(q.shape[3]) == 128
+                and int(v.shape[3]) == 128
+                and (int(q.shape[2]), int(v.shape[2])) in _FAST_GDN_NAX_SHAPES
+                and q.dtype in (mx.float16, mx.bfloat16)
+                and hasattr(mx.fast, "gated_delta_update")
+            ):
+                from ..chip_caps import get_chip_caps
+                from .row_exact_qmv import row_exact_scope_active
+
+                if get_chip_caps().has_nax and not row_exact_scope_active():
+                    g = compute_g(A_log, a, dt_bias)
+                    beta = mx.sigmoid(b)
+                    s_in = state
+                    if s_in is None:
+                        s_in = mx.zeros(
+                            (int(q.shape[0]), int(v.shape[2]), 128, 128), dtype=mx.float32
+                        )
+                    if s_in.dtype == mx.float32 and g.ndim == 3:
+                        return mx.fast.gated_delta_update(q, k, v, g, beta, s_in)
+
             from .gdn_packed import gated_delta_update as packed_gated_delta_update
 
             return packed_gated_delta_update(

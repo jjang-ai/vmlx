@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Shared memory-safety gating, selective BF16 predicates, and Q4 proposal head cache.
+
+Used across DFlash2, DSpark, DFly2, and Native MTP runtime lanes to guarantee:
+  1. Load-time prewarm never triggers swap thrash or OOM on large models
+     (``gpu_resident_weight_bytes * 2 < physical_memory``).
+  2. Sensitive drafter modules (``candidate_selector.*``, ``attention_conv.*``,
+     ``mlp_conv.*``) remain in native BF16 when quantizing drafters at load time.
+  3. Large-vocabulary (>= 100K) Q8 / dense FP16 / BF16 target heads can share a
+     weak-keyed, chunk-quantized proposal-only Q4/g64 head (target verification
+     still uses the exact original head so speculation stays 100% lossless).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import weakref
+from typing import Any, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+
+logger = logging.getLogger(__name__)
+
+_Q4_PROPOSAL_HEAD_CACHE: dict[int, tuple[weakref.ref, nn.QuantizedLinear]] = {}
+
+
+def _evict_q4_proposal_head(key: int, ref: weakref.ref) -> None:
+    entry = _Q4_PROPOSAL_HEAD_CACHE.get(key)
+    if entry is not None and entry[0] is ref:
+        _Q4_PROPOSAL_HEAD_CACHE.pop(key, None)
+
+
+def physical_memory_bytes() -> int:
+    """Return total unified physical memory in bytes (0 if unavailable)."""
+    try:
+        info = mx.device_info()
+        mem = int(info.get("memory_size", 0) or 0)
+        if mem > 0:
+            return mem
+    except Exception:
+        pass
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().total)
+    except Exception:
+        return 0
+
+
+def model_resident_weight_bytes(model: Any) -> int:
+    """Compute resident parameter byte footprint of ``model`` (cached on the instance)."""
+    if model is None:
+        return 0
+    cached = getattr(model, "_vmlx_resident_weight_bytes", None)
+    if isinstance(cached, int) and cached > 0:
+        return cached
+    total = 0
+    seen_ids: set[int] = set()
+    try:
+        from mlx.utils import tree_flatten
+
+        params_fn = getattr(model, "parameters", None)
+        if callable(params_fn):
+            for _, arr in tree_flatten(params_fn()):
+                if isinstance(arr, mx.array):
+                    aid = id(arr)
+                    if aid not in seen_ids:
+                        seen_ids.add(aid)
+                        total += int(arr.nbytes)
+    except Exception:
+        total = 0
+    if total > 0:
+        try:
+            setattr(model, "_vmlx_resident_weight_bytes", total)
+        except Exception:
+            pass
+    return total
+
+
+def prewarm_memory_budget_ok(
+    model: Any, *, factor: float = 2.0
+) -> tuple[bool, int, int]:
+    """Return ``(ok, weight_bytes, physical_memory)`` enforcing ``weights * factor < RAM``."""
+    phys = physical_memory_bytes()
+    weights = model_resident_weight_bytes(model)
+    if os.environ.get("VMLX_SPEC_PREWARM_IGNORE_MEM", "0").strip().lower() in (
+        "1", "true", "on", "yes",
+    ):
+        return True, weights, phys
+    if weights <= 0 or phys <= 0:
+        return True, weights, phys
+    return (float(weights) * float(factor) < float(phys)), weights, phys
+
+
+def preserve_dflash2_sensitive_predicate(
+    path: str, module: Any, *, group_size: int = 64
+) -> bool:
+    """Predicate for runtime DFlash2 quantization that keeps selectors & convs in BF16.
+
+    Preserving ``candidate_selector.*`` (codebooks + hidden projection) and
+    ``{attention,mlp}_conv.*`` in native BF16 avoids acceptance degradation under
+    4-bit quantization and keeps float-weight fused Markov kernels active.
+    """
+    if not hasattr(module, "to_quantized"):
+        return False
+    p = str(path or "")
+    if (
+        p in ("lm_head", "embed_tokens", "candidate_selector")
+        or p.endswith((".lm_head", ".embed_tokens", ".candidate_selector", ".conv1d"))
+        or p.startswith(("candidate_selector.", "attention_conv", "mlp_conv"))
+        or ".candidate_selector." in p
+        or ".attention_conv" in p
+        or ".mlp_conv" in p
+    ):
+        return False
+    w = getattr(module, "weight", None)
+    if not isinstance(w, mx.array) or w.ndim < 2:
+        return False
+    return int(w.shape[-1]) % int(group_size) == 0
+
+
+def get_or_create_q4_proposal_head(
+    lm_head: Any,
+    *,
+    model: Any = None,
+    group_size: int = 64,
+    min_vocab: int = 100_000,
+    min_ram_gib: int = 30,
+    chunk_rows: int = 32768,
+) -> Optional[nn.QuantizedLinear]:
+    """Return a weak-keyed proposal-only Q4/g64 copy of a large Q8 or dense ``lm_head``.
+
+    Chunked row conversion caps peak transient memory at ~250-350 MiB instead of
+    dequantizing the entire [vocab, hidden] matrix at once. Target verification
+    continues to use the untouched ``lm_head``, keeping speculation 100% lossless.
+    """
+    if os.environ.get("VMLX_DFLASH2_Q4_DRAFT_HEAD", "1").strip().lower() in (
+        "0", "off", "false", "no",
+    ):
+        return None
+    if lm_head is None or "bias" in lm_head:
+        return None
+
+    is_q = isinstance(lm_head, nn.QuantizedLinear)
+    is_dense = type(lm_head) is nn.Linear
+    if not (is_q or is_dense):
+        return None
+    if is_q and int(getattr(lm_head, "bits", 0) or 0) < 8:
+        return None
+
+    w = getattr(lm_head, "weight", None)
+    if not isinstance(w, mx.array) or w.ndim != 2:
+        return None
+    vocab = int(w.shape[0])
+    if vocab < int(min_vocab):
+        return None
+    if is_dense and w.dtype not in (mx.float16, mx.bfloat16):
+        return None
+
+    key = id(lm_head)
+    entry = _Q4_PROPOSAL_HEAD_CACHE.get(key)
+    if entry is not None and entry[0]() is lm_head:
+        return entry[1]
+
+    phys = physical_memory_bytes()
+    if phys > 0 and phys < int(min_ram_gib) * (1024 ** 3):
+        return None
+    if model is not None:
+        ok, _, _ = prewarm_memory_budget_ok(model, factor=2.0)
+        if not ok:
+            return None
+
+    try:
+        gs = int(group_size)
+        if is_q:
+            src_gs = int(getattr(lm_head, "group_size", gs) or gs)
+            src_bits = int(getattr(lm_head, "bits", 8) or 8)
+            src_mode = str(getattr(lm_head, "mode", "affine") or "affine")
+            src_s = getattr(lm_head, "scales", None)
+            src_b = getattr(lm_head, "biases", None)
+            if src_s is None:
+                return None
+            hidden = int(src_s.shape[-1]) * src_gs
+            if hidden % gs != 0:
+                return None
+            qw_parts, qs_parts, qb_parts = [], [], []
+            step = max(1024, int(chunk_rows))
+            for r0 in range(0, vocab, step):
+                r1 = min(vocab, r0 + step)
+                dense_c = mx.dequantize(
+                    w[r0:r1],
+                    src_s[r0:r1],
+                    src_b[r0:r1] if src_b is not None else None,
+                    group_size=src_gs,
+                    bits=src_bits,
+                    mode=src_mode,
+                )
+                if dense_c.dtype not in (mx.float16, mx.bfloat16):
+                    dense_c = dense_c.astype(mx.bfloat16)
+                qw_c, qs_c, qb_c = mx.quantize(
+                    dense_c, group_size=gs, bits=4, mode="affine"
+                )
+                mx.eval(qw_c, qs_c, qb_c)
+                del dense_c
+                qw_parts.append(qw_c)
+                qs_parts.append(qs_c)
+                qb_parts.append(qb_c)
+            qw = qw_parts[0] if len(qw_parts) == 1 else mx.concatenate(qw_parts, axis=0)
+            qs = qs_parts[0] if len(qs_parts) == 1 else mx.concatenate(qs_parts, axis=0)
+            qb = qb_parts[0] if len(qb_parts) == 1 else mx.concatenate(qb_parts, axis=0)
+        else:
+            hidden = int(w.shape[1])
+            if hidden % gs != 0:
+                return None
+            qw_parts, qs_parts, qb_parts = [], [], []
+            step = max(1024, int(chunk_rows))
+            for r0 in range(0, vocab, step):
+                r1 = min(vocab, r0 + step)
+                qw_c, qs_c, qb_c = mx.quantize(
+                    w[r0:r1], group_size=gs, bits=4, mode="affine"
+                )
+                mx.eval(qw_c, qs_c, qb_c)
+                qw_parts.append(qw_c)
+                qs_parts.append(qs_c)
+                qb_parts.append(qb_c)
+            qw = qw_parts[0] if len(qw_parts) == 1 else mx.concatenate(qw_parts, axis=0)
+            qs = qs_parts[0] if len(qs_parts) == 1 else mx.concatenate(qs_parts, axis=0)
+            qb = qb_parts[0] if len(qb_parts) == 1 else mx.concatenate(qb_parts, axis=0)
+
+        q4_head = nn.QuantizedLinear(
+            max(gs, 64), 64, bias=False, group_size=gs, bits=4, mode="affine"
+        )
+        q4_head.weight, q4_head.scales, q4_head.biases = qw, qs, qb
+        mx.eval(q4_head.weight, q4_head.scales, q4_head.biases)
+        try:
+            ref = weakref.ref(lm_head)
+            _Q4_PROPOSAL_HEAD_CACHE[key] = (ref, q4_head)
+            weakref.finalize(lm_head, _evict_q4_proposal_head, key, ref)
+        except TypeError:
+            pass
+        logger.info(
+            "SpecDec proposal-only Q4 draft lm_head ready (vocab=%d, hidden=%d, g%d)",
+            vocab,
+            hidden,
+            gs,
+        )
+        return q4_head
+    except Exception as exc:  # noqa: BLE001 - optional optimization must fail closed
+        logger.debug("SpecDec Q4 proposal head skipped: %s", exc)
+        return None
+
+
+__all__ = [
+    "get_or_create_q4_proposal_head",
+    "model_resident_weight_bytes",
+    "physical_memory_bytes",
+    "preserve_dflash2_sensitive_predicate",
+    "prewarm_memory_budget_ok",
+]

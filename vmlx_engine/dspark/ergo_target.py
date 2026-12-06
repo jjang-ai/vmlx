@@ -292,7 +292,7 @@ def attach_ergo_dspark(model: Any, model_path: str | Path, *, tap_one_based: boo
     if not (dspark_dir / "config.json").is_file():
         return None
 
-    from .runtime import _env_int, ladder_top
+    from .runtime import _env_int, ladder_top, prewarm_dspark_runtime
 
     inner = model.model if hasattr(model, "model") and hasattr(model.model, "model") else model
     drafter_bits = _env_int("VMLX_DSPARK_DRAFTER_BITS") or 8
@@ -313,6 +313,7 @@ def attach_ergo_dspark(model: Any, model_path: str | Path, *, tap_one_based: boo
         "fixed_width": fixed_width,
         "grow_draft_ladder": pinned_max is None,
     }
+    prewarm_dspark_runtime(runtime)
     object.__setattr__(model, "_vmlx_dspark_runtime", runtime)
     if inner is not model:
         object.__setattr__(inner, "_vmlx_dspark_runtime", runtime)

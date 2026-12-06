@@ -273,7 +273,15 @@ class Qwen3_5Attention(nn.Module):
             q_proj_output, keys, values = qkv_group(x)
         else:
             q_proj_output = self.q_proj(x)
-            keys, values = self.k_proj(x), self.v_proj(x)
+            kv_fused = None
+            if B * L >= 2:
+                from vmlx_engine.metal.lane_qmm import fused_dual
+
+                kv_fused = fused_dual(x, self.k_proj, self.v_proj)
+            if kv_fused is not None:
+                keys, values = kv_fused
+            else:
+                keys, values = self.k_proj(x), self.v_proj(x)
         queries, gate = mx.split(
             q_proj_output.reshape(B, L, self.num_attention_heads, -1), 2, axis=-1
         )
@@ -345,6 +353,12 @@ class Qwen3_5MLP(nn.Module):
             fused = gp.fused_mlp(gp, self.up_proj, self.down_proj, x)
             if fused is not None:
                 return fused
+        if x.ndim >= 2 and int(x.shape[-1]) > 0 and (int(x.size) // int(x.shape[-1])) >= 2:
+            from vmlx_engine.metal.lane_qmm import fused_gate_up_swiglu
+
+            activated = fused_gate_up_swiglu(x, self.gate_proj, self.up_proj)
+            if activated is not None:
+                return self.down_proj(activated)
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 

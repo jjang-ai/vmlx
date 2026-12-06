@@ -113,13 +113,31 @@ class MiMoDFlashDrafter(nn.Module):
         self.kv = [(None, None) for _ in self.layers]     # context K/V per layer (1, KV, n, hd), last `window` positions
         self.ctx_end = 0                                    # positions [ctx_end - n, ctx_end) are in the context cache
 
+    def _native_dtype(self):
+        cached = getattr(self, "_vmlx_native_dtype", None)
+        if cached is not None:
+            return cached
+        dt = None
+        norm = getattr(self, "hidden_norm", None)
+        if norm is not None and getattr(norm, "weight", None) is not None:
+            if norm.weight.dtype in (mx.float16, mx.bfloat16, mx.float32):
+                dt = norm.weight.dtype
+        if dt is None:
+            dt = mx.bfloat16
+        self._vmlx_native_dtype = dt
+        return dt
+
     def add_context(self, taps: mx.array, pos0: int):
         """taps (n, n_layers*D) of target positions pos0..pos0+n-1 (consecutive, appended after the current context)."""
+        if int(taps.shape[0]) == 0:
+            return
         assert pos0 == self.ctx_end, (pos0, self.ctx_end)
         if taps.shape[0] > self.window:
             pos0 += taps.shape[0] - self.window; taps = taps[-self.window:]
             self.kv = [(None, None) for _ in self.layers]
-        ctx = self.hidden_norm(self.fc(taps[None].astype(mx.bfloat16)))
+        ndt = self._native_dtype()
+        t_in = taps[None] if taps.dtype == ndt else taps[None].astype(ndt)
+        ctx = self.hidden_norm(self.fc(t_in))
         new = []
         for L, (kc, vc) in zip(self.layers, self.kv):
             k, v = L.self_attn.ctx_kv(ctx, pos0)
@@ -143,7 +161,8 @@ class MiMoDFlashDrafter(nn.Module):
         qpos = np.arange(pos0, pos0 + B)
         ok = kpos[None, :] > qpos[:, None] - self.window                  # non-causal, left window
         mask = mx.array(ok)[None, None]
-        h = block_emb
+        ndt = self._native_dtype()
+        h = block_emb if block_emb.dtype == ndt else block_emb.astype(ndt)
         for L, (kc, vc) in zip(self.layers, self.kv):
             h = h + L.self_attn(L.input_layernorm(h), kc, vc, pos0, mask)
             h = h + L.mlp(L.post_attention_layernorm(h))
@@ -228,7 +247,7 @@ class Target:
         h = self.model.model(ids if isinstance(ids, mx.array) else mx.array(ids)[None], cache, embeds)
         if last_only:
             h = h[:, -1:]
-        lg = self.model.lm_head(h)[0].astype(mx.float32)
+        lg = self.model.lm_head(h)[0]
         if not self.layer_ids:
             return lg, None
         taps = mx.concatenate([self.store[i][0] for i in self.layer_ids], axis=-1)
@@ -275,12 +294,21 @@ def _draft_p_min(sampled: bool = False) -> float:
 
 
 def _confident_drafts(dl: mx.array, d_tok: mx.array, d_prob, p_min: float) -> int:
-    """Number of leading drafts whose running drafter-probability product stays >= p_min. dl (1, n, V) fp32 drafter
-    logits; d_prob (1, n, V) the sampling distribution the drafts were drawn from (None for greedy: the softmax)."""
+    """Number of leading drafts whose running drafter-probability product stays >= p_min. dl (1, n, V) native drafter
+    logits; d_prob (1, n, V) the sampling distribution the drafts were drawn from (None for greedy: top-1 softmax prob)."""
     if int(d_tok.shape[1]) == 0:
         return 0
     if d_prob is None:
-        q = mx.take_along_axis(mx.softmax(dl[0], axis=-1), d_tok[0][:, None], axis=-1)[:, 0]
+        q = None
+        if int(dl.shape[-1]) >= 256:
+            from .models.inkling2.dflash2_kernels import dflash2_topk_lse
+
+            tk = dflash2_topk_lse(dl[0], 1, 1.0)
+            if tk is not None:
+                _, lps = tk
+                q = mx.exp(lps[:, 0])
+        if q is None:
+            q = mx.take_along_axis(mx.softmax(dl[0].astype(mx.float32), axis=-1), d_tok[0][:, None], axis=-1)[:, 0]
     else:
         q = mx.take_along_axis(d_prob[0], d_tok[0][:, None], axis=-1)[:, 0]
     return int(mx.sum(mx.cumprod(q, axis=-1) >= p_min).item())
@@ -500,6 +528,19 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
                    _sample_probs, AdaptiveSpec, cache, bmax_adaptive=None):
     fwd = len(prompt_ids)
 
+    from .metal.dflash2_fast_draft import module_weight_dtype
+    from .metal.dflash2_gpu_accept import (
+        gpu_accept_enabled,
+        sample_sparse_topk_token,
+        sparse_topk_target_probs,
+        verify_chain_sampled_with_draft_probs_fast,
+        verify_chain_sampled_with_draft_probs_sparse_fast,
+    )
+    from .spec_prewarm_guard import get_or_create_q4_proposal_head
+
+    _draft_head = get_or_create_q4_proposal_head(target.model.lm_head, model=target.model) or target.model.lm_head
+    _draft_head_dt = module_weight_dtype(_draft_head)
+
     def proc(lg, hist, d_tok=None):                     # (S, V) -> (1, S, V), the requested TARGET distribution
         L = lg[None]
         return controls.process(L, hist, d_tok) if controls is not None else L
@@ -509,7 +550,13 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
             _sampling_probs(L, temperature, top_p, top_k)
 
     def pick(L):                                        # (1, S, V) -> (S,)
-        return mx.argmax(L[0], axis=-1) if temperature <= 0 else _sample_probs(probs_of(L))[0]
+        if temperature <= 0:
+            return mx.argmax(L[0], axis=-1)
+        min_p_v = float(controls.min_p) if controls is not None else 0.0
+        fast_t = sample_sparse_topk_token(L, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v)
+        if fast_t is not None:
+            return fast_t[0]
+        return _sample_probs(probs_of(L))[0]
 
     tokens = [int(pick(proc(logits[-1:], prompt_ids))[-1].item())]
     st.prefill_s = time.perf_counter() - t0
@@ -608,7 +655,10 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
         emb = target.embed(mx.array([tokens[-1]] + [drafter.mask_id] * (bs - 1)))[None]
         if mask_vec is not None:
             emb = mx.concatenate([emb[:, :1], mx.broadcast_to(mask_vec.astype(emb.dtype), (1, bs - 1, emb.shape[-1]))], axis=1)
-        dl = target.model.lm_head(drafter.draft(emb, fwd))[:, 1:].astype(mx.float32)          # (1, bs-1, V)
+        dh = drafter.draft(emb, fwd)
+        if _draft_head_dt is not None and dh.dtype != _draft_head_dt:
+            dh = dh.astype(_draft_head_dt)
+        dl = _draft_head(dh)[:, 1:]                                                           # (1, bs-1, V) native dtype
         if propose is not None:                         # tests: externally chosen drafts (greedy only)
             d_prob, d_tok = None, mx.array([propose(len(tokens), bs - 1)])
         elif temperature > 0:
@@ -632,23 +682,34 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
         lg, tp = target.forward(mx.concatenate([mx.array([[tokens[-1]]], dtype=mx.int32), d_tok], axis=1), cache)
         L = proc(lg, prompt_ids + tokens, d_tok)
         if temperature > 0:
-            t_prob = probs_of(L)
-            mx.async_eval(t_prob, tp)
-            drafts = d_tok[0].tolist()
-            from .metal.dflash2_gpu_accept import (
-                gpu_accept_enabled,
-                verify_chain_sampled_with_draft_probs_fast,
-            )
-
+            sparse_tk = None
             if (
                 gpu_accept_enabled()
                 and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
             ):
-                accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
-                    drafts, t_prob, d_prob
+                min_p_v = float(controls.min_p) if controls is not None else 0.0
+                sparse_tk = sparse_topk_target_probs(
+                    L, temperature, top_p=top_p, top_k=top_k, min_p=min_p_v
+                )
+            if sparse_tk is not None:
+                mx.async_eval(sparse_tk[0], sparse_tk[1], tp)
+                drafts = d_tok[0].tolist()
+                accepted, bonus = verify_chain_sampled_with_draft_probs_sparse_fast(
+                    drafts, sparse_tk[0], sparse_tk[1], d_prob
                 )
             else:
-                accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob)
+                t_prob = probs_of(L)
+                mx.async_eval(t_prob, tp)
+                drafts = d_tok[0].tolist()
+                if (
+                    gpu_accept_enabled()
+                    and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+                ):
+                    accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
+                        drafts, t_prob, d_prob
+                    )
+                else:
+                    accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob)
             bonus = int(bonus)
         else:
             t_tok = mx.argmax(L[0], axis=-1)
@@ -740,6 +801,125 @@ def stream_mimo_dflash(model, tokenizer, draft, prompt: str, *, max_tokens: int,
         yield r
         if finished:
             return
+
+
+_WARMED_MIMO_PAIRS: set[tuple[int, int]] = set()
+
+
+def prewarm_mimo_dflash(model, draft_tuple, *, tokenizer=None) -> dict | None:
+    """Zero-ramp load-time prewarm for MiMo-V2.6 native DFlash (memory-gated, 0 B persistent KV)."""
+    import logging
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from .glm_dflash2 import adaptive_costs
+    from .metal.dflash2_fast_draft import module_weight_dtype
+    from .metal.dflash2_gpu_accept import sample_sparse_topk_token, sparse_topk_target_probs
+    from .spec_prewarm_guard import get_or_create_q4_proposal_head, prewarm_memory_budget_ok
+
+    _log = logging.getLogger(__name__)
+    if model is None or not isinstance(draft_tuple, tuple) or len(draft_tuple) < 1:
+        return None
+    drafter = draft_tuple[0]
+    mask_vec = draft_tuple[1] if len(draft_tuple) > 1 else None
+    if drafter is None:
+        return None
+    if tokenizer is not None and not isinstance(tokenizer, TokenizerWrapper):
+        if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
+            try:
+                setattr(tokenizer, "_vmlx_dflash_tw", TokenizerWrapper(tokenizer))
+            except Exception:
+                pass
+    pair_key = (id(model), id(drafter))
+    if pair_key in _WARMED_MIMO_PAIRS:
+        return None
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    if not mem_ok:
+        _log.info(
+            "MiMo DFlash prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
+            w_bytes / (1024 ** 3),
+            phys_mem / (1024 ** 3),
+        )
+        return None
+    t0 = time.perf_counter()
+    try:
+        lane = _lane_for(model, drafter)
+        target = lane["target"]
+        bs0 = int(drafter.block)
+        bmax = max(bs0, min(16, 2 * bs0))
+        widths = sorted({w for w in (4, min(8, bmax), min(12, bmax), min(16, bmax)) if 2 <= w <= bmax})
+        draft_head = get_or_create_q4_proposal_head(target.model.lm_head, model=target.model) or target.model.lm_head
+        draft_head_dt = module_weight_dtype(draft_head)
+        cache = target.model.make_cache()
+        drafter.reset()
+        ids = [(17 * i + 3) % 1000 + 100 for i in range(140)]
+        lg_p, taps_p = target.forward(ids, cache, last_only=True)
+        mx.eval(lg_p, taps_p)
+        drafter.add_context(taps_p, 0)
+        mx.eval(*[x for kv in drafter.kv for x in kv if x is not None])
+        anchor = int(ids[-1])
+        # Warm S = 1 AR (3 steps)
+        ar_times = []
+        for ar_i in range(3):
+            ta = time.perf_counter()
+            lg_a, tp_a = target.forward(mx.array([[anchor]], dtype=mx.int32), cache)
+            out_a = (
+                sample_sparse_topk_token(lg_a[None, -1:], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                if ar_i == 0
+                else mx.argmax(lg_a[-1:], axis=-1)
+            )
+            if out_a is None:
+                out_a = mx.argmax(lg_a[-1:], axis=-1)
+            mx.eval(out_a, tp_a)
+            ar_times.append(time.perf_counter() - ta)
+            Target.rollback(cache, 1)
+        # Warm verify widths x2 rounds
+        seen: dict[int, list[float]] = {}
+        for r_i in range(2):
+            for w in widths:
+                tv = time.perf_counter()
+                emb = target.embed(mx.array([anchor] + [drafter.mask_id] * (w - 1)))[None]
+                if mask_vec is not None:
+                    emb = mx.concatenate(
+                        [emb[:, :1], mx.broadcast_to(mask_vec.astype(emb.dtype), (1, w - 1, emb.shape[-1]))],
+                        axis=1,
+                    )
+                dh = drafter.draft(emb, len(ids))
+                if draft_head_dt is not None and dh.dtype != draft_head_dt:
+                    dh = dh.astype(draft_head_dt)
+                dl = draft_head(dh)[:, 1:]
+                d_tok = mx.argmax(dl, axis=-1).astype(mx.int32)
+                lg_v, tp_v = target.forward(
+                    mx.concatenate([mx.array([[anchor]], dtype=mx.int32), d_tok], axis=1), cache
+                )
+                if r_i == 0:
+                    sp = sparse_topk_target_probs(lg_v[None], 0.7, top_p=0.95, top_k=20, min_p=0.0)
+                    out_v = sp[0] if sp is not None else mx.argmax(lg_v, axis=-1)
+                else:
+                    out_v = mx.argmax(lg_v, axis=-1)
+                mx.eval(out_v, tp_v)
+                seen.setdefault(w, []).append(time.perf_counter() - tv)
+                Target.rollback(cache, w)
+        costs = adaptive_costs(target, bmax)
+        costs["ar_warm"] = True
+        costs["t_ar"] = min(ar_times[1:] or ar_times)
+        t_round = costs.setdefault("t_round", {})
+        warm_r = costs.setdefault("warm_rounds", set())
+        for w, ts in seen.items():
+            t_round[int(w)] = min(ts[1:] or ts)
+            warm_r.add(int(w))
+        drafter.reset()
+        _WARMED_MIMO_PAIRS.add(pair_key)
+        del cache, lg_p, taps_p
+        mx.clear_cache()
+        measured = {1: round(costs["t_ar"] * 1000.0, 1), **{w: round(costs["t_round"][w] * 1000.0, 1) for w in widths}}
+        _log.info("MiMo DFlash prewarm: %s ms per width (1 = AR) in %.2fs", measured, time.perf_counter() - t0)
+        return measured
+    except Exception as exc:  # noqa: BLE001 - advisory
+        _log.warning("MiMo DFlash prewarm skipped: %s", exc)
+        try:
+            drafter.reset()
+        except Exception:
+            pass
+        return None
 
 # ------------------------------------------------------------------------------------------------------------ bench
 PROMPTS = {

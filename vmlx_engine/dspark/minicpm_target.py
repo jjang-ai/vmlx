@@ -161,7 +161,7 @@ class MiniCPMDSparkTarget:
             base.create_ssm_mask(h, cache[self.nm.ssm_idx]),
         )
 
-    def _stock(self, tokens: mx.array, cache, taps: Sequence[int], logits: bool):
+    def _stock(self, tokens: mx.array, cache, taps: Sequence[int], logits: bool, *, last_row_only: bool = False):
         """Same ops as LanguageModel.__call__ -> Qwen3_5Model.__call__ on text rows."""
         nm = self.nm
         offset = _cache_offset(cache, nm.fa_idx)
@@ -174,7 +174,11 @@ class MiniCPMDSparkTarget:
             h = layer(h, ssm_mask if layer.is_linear else fa_mask, c, pos, position_embeddings=pe)
             if i in taps:
                 feats.append(h)
-        out = self.lm_head(nm.norm(h)) if logits else None
+        if logits:
+            h_out = h[:, -1:] if (last_row_only and h.ndim >= 2 and int(h.shape[1]) > 1) else h
+            out = self.lm_head(nm.norm(h_out))
+        else:
+            out = None
         return out, (mx.concatenate(feats, axis=-1) if feats else None)
 
     def prefill(self, ids: mx.array, cache, taps: Sequence[int], prefill_step: Optional[int]):
@@ -196,9 +200,9 @@ class MiniCPMDSparkTarget:
                     feats.append(f)
                 start += n
             raise_if_generation_cancelled()
-            logits, f = self._stock(ids[:, -1:], cache, taps, logits=True)
+            logits, f = self._stock(ids[:, -1:], cache, taps, logits=True, last_row_only=True)
         else:
-            logits, f = self._stock(ids, cache, taps, logits=True)
+            logits, f = self._stock(ids, cache, taps, logits=True, last_row_only=True)
         raise_if_generation_cancelled()
         if f is not None:
             feats.append(f)

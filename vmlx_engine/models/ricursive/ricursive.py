@@ -255,7 +255,16 @@ class Attention(nn.Module):
 
     def __call__(self, x, value_residual=None, mask=None, cache=None, chunk=None) -> mx.array:
         B, L, _ = x.shape
-        q = self.q_proj(x); k = self.k_proj(x); v = self.v_proj(self.value_states(x, value_residual))
+        qk_fused = None
+        if B * L >= 2 and not _row_exact_window(L):
+            from vmlx_engine.metal.lane_qmm import fused_dual
+
+            qk_fused = fused_dual(x, self.q_proj, self.k_proj)
+        if qk_fused is not None:
+            q, k = qk_fused
+        else:
+            q = self.q_proj(x); k = self.k_proj(x)
+        v = self.v_proj(self.value_states(x, value_residual))
         q = self.q_norm(q.reshape(B, L, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
         k = self.k_norm(k.reshape(B, L, self.n_kv, self.head_dim)).transpose(0, 2, 1, 3)
         v = v.reshape(B, L, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
@@ -323,6 +332,12 @@ class MLP(nn.Module):
             fused_tq = gp.fused_mlp(gp, self.up_proj, self.down_proj, x, limit=float(self.clamp or 0.0))
             if fused_tq is not None:
                 return fused_tq
+        if not self.clamp and x.ndim >= 2 and int(x.shape[-1]) > 0 and (int(x.size) // int(x.shape[-1])) >= 2:
+            from vmlx_engine.metal.lane_qmm import fused_gate_up_swiglu
+
+            activated = fused_gate_up_swiglu(x, self.gate_proj, self.up_proj)
+            if activated is not None:
+                return self.down_proj(activated)
         gate, up = self.gate_proj(x), self.up_proj(x)
         from vmlx_engine.metal.ricursive_megakernels import ricursive_clamped_swiglu
 

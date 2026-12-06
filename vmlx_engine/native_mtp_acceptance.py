@@ -149,10 +149,10 @@ def accepted_count(
     retain_rows = (
         filtered_rows if pure_contract is not None
         and getattr(sampler, "_vmlx_acceptance_batch_contract", None) is pure_contract
-        and len(draft_ids) <= 3 else None
+        and len(draft_ids) <= 8 else None
     )
     pairs = None
-    if _PACKED_ACCEPTANCE and stochastic and len(draft_ids) <= 3:
+    if _PACKED_ACCEPTANCE and stochastic and len(draft_ids) <= 8:
         try:
             # Prose often rejects the first proposal. Do not eagerly filter
             # the whole suffix just to discover that no later row is visited.

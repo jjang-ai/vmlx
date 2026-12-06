@@ -5039,7 +5039,7 @@ class MLXMultimodalLM:
                     )
                     if prewarm_enabled(_mt_pw):
                         _pw_draft = _get_pw_draft()
-                        if _pw_draft is not None and not isinstance(_pw_draft, tuple):
+                        if _pw_draft is not None:
                             _pw_tok = getattr(self, "tokenizer", None) or getattr(
                                 getattr(self, "processor", None), "tokenizer", None
                             )
@@ -7512,8 +7512,15 @@ class MLXMultimodalLM:
             snapshots.append((kind, cut, t_cache, d_cache))
 
         session = {}
-        ar_policy = (None if os.environ.get("VMLX_DSPARK_AR_FALLBACK", "1").strip().lower() in
-                     {"0", "false", "off", "no"} else ARFallback(prewarm_costs=runtime.get("prewarm_costs")))
+        ar_policy = (
+            None
+            if os.environ.get("VMLX_DSPARK_AR_FALLBACK", "1").strip().lower() in {"0", "false", "off", "no"}
+            else ARFallback(
+                probe_burst=2,
+                ar_switch_streak=2,
+                prewarm_costs=runtime.get("prewarm_costs"),
+            )
+        )
         logger.info("DSpark %s chat active for %s (prompt %d tokens, %d restored from %s)",
                     "media (%d image(s), %d video(s))" % (int(media.get("image_count") or 0),
                                                          int(media.get("video_count") or 0))
@@ -7712,7 +7719,16 @@ class MLXMultimodalLM:
 
             controls = DFlash2SamplingControls(min_p=min_p, logit_bias=bias, repetition_penalty=rep,
                                                frequency_penalty=freq, presence_penalty=pres)
-        tw = tokenizer if isinstance(tokenizer, TokenizerWrapper) else TokenizerWrapper(tokenizer)
+        if isinstance(tokenizer, TokenizerWrapper):
+            tw = tokenizer
+        else:
+            tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
+            if tw is None:
+                tw = TokenizerWrapper(tokenizer)
+                try:
+                    setattr(tokenizer, "_vmlx_dflash_tw", tw)
+                except Exception:
+                    pass
         detok = tw.detokenizer
         detok.reset()
         stop = kwargs.get("stop")
