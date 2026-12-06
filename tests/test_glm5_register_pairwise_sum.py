@@ -68,6 +68,8 @@ def test_product_path_chunked_state_and_decode(qualified, monkeypatch, tokens, d
     g = -mx.sigmoid(mx.random.normal(shape))
     beta = mx.sigmoid(mx.random.normal(shape[:-1]))
     initial = mx.random.normal((1, 2, 128, 128)) * .01
+    monkeypatch.setenv("VMLX_GLM5_KDA_PAIRWISE_TRI", "0")
+    monkeypatch.setenv("VMLX_GLM5_KDA_RECURRENCE_NAX", "0")
     monkeypatch.setattr(kda, "_REGISTER_PAIRWISE_REQUESTED", False)
     expected, se = kda.kda_chunked(q, k, v, g, beta, initial)
     mx.eval(expected, se)

@@ -386,6 +386,7 @@ def verify_chain_sampled_with_draft_probs_fast(
             res_p = mx.maximum(res_p, 0.0)
         else:
             res_p = mx.maximum(p_j - q_rows[j].astype(mx.float32), 0.0)
+        res_p = mx.where(mx.sum(res_p) > 0.0, res_p, p_j)
         bonus = sample_residual_probs_gpu(res_p, ())
         return j, int(bonus)
 

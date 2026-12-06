@@ -224,6 +224,12 @@ class MLXLanguageModel:
 
             self._install_dflash2_lane_matmul()
             self._prewarm_dflash2()
+            try:
+                from ..metal.affine_moe_expert_tiles import install_affine_moe_prefill_fast_path
+
+                install_affine_moe_prefill_fast_path()
+            except Exception as _aff_moe_err:
+                logger.debug("Affine MoE prefill fast path install skipped: %s", _aff_moe_err)
             if model_config.family_name == "gemma4":
                 try:
                     from ..metal.gemma4_megakernels import install_gemma4_megakernels

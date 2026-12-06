@@ -4953,6 +4953,12 @@ class MLXMultimodalLM:
                     logger.info("Gemma-4 Metal megakernels installed: %s", _g4_counts)
             except Exception as _g4_err:
                 logger.debug("Gemma-4 megakernel install skipped: %s", _g4_err)
+            try:
+                from ..metal.affine_moe_expert_tiles import install_affine_moe_prefill_fast_path
+
+                install_affine_moe_prefill_fast_path()
+            except Exception as _aff_moe_err:
+                logger.debug("Affine MoE prefill fast path install skipped: %s", _aff_moe_err)
             # DFlash2 decodes ONLY through 5..8-row verify forwards.  MLX's
             # quantized_matmul switches kernels with the row count (27B JANG_4D:
             # 5 rows 53 ms, 8 rows 79 ms); the lane matmul (metal/lane_qmm.py,

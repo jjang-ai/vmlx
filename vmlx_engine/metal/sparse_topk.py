@@ -11,6 +11,7 @@ Shared across ERNIE 5.5 Flash, GLM-5.3, openPangu V2, Naive N0.5, Dots3, and Qwe
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from typing import Optional
 
 import mlx.core as mx
@@ -50,6 +51,7 @@ _SINGLE_TG_TOPK_SRC = r"""
     device uint* o_row = out_ids + size_t(row) * size_t(out_cols);
 
     threadgroup atomic_uint hist[2048];
+    threadgroup uint sg_totals[8];
     threadgroup uint meta_thresh;
     threadgroup uint meta_cum;
     threadgroup atomic_uint write_pos;
@@ -236,13 +238,25 @@ _SINGLE_TG_TOPK_SRC = r"""
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < n_valid; i += 256u) {
-                if (atomic_load_explicit(&write_pos, memory_order_relaxed) >= K_eff) break;
-                uint u = float_to_ord(scores[s_base + i]);
-                if (u == exact_u) {
-                    uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
-                    if (pos < K_eff) o_row[pos] = i;
-                }
+            // Deterministic ascending-index tie-breaking (zero atomics, uniform barriers).
+            uint emitted = atomic_load_explicit(&write_pos, memory_order_relaxed);
+            const uint sg_id = tid >> 5;
+            const uint lane = tid & 31u;
+            for (uint base = 0u; base < n_valid && emitted < K_eff; base += 256u) {
+                const uint idx = base + tid;
+                const bool match = (idx < n_valid) && (float_to_ord(scores[s_base + idx]) == exact_u);
+                const uint sg_off = simd_prefix_exclusive_sum(match ? 1u : 0u);
+                const uint sg_cnt = simd_sum(match ? 1u : 0u);
+                if (lane == 0u) sg_totals[sg_id] = sg_cnt;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint blk_off = 0u;
+                for (uint s = 0u; s < sg_id; ++s) blk_off += sg_totals[s];
+                uint blk_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) blk_tot += sg_totals[s];
+                const uint pos = emitted + blk_off + sg_off;
+                if (match && pos < K_eff) o_row[pos] = idx;
+                emitted += blk_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -479,6 +493,7 @@ _MB_FINISH_COMPACT_SRC = r"""
     if (cum0 >= K_eff) return;
 
     threadgroup atomic_uint hist[2048];
+    threadgroup uint sg_totals[8];
     threadgroup uint sh_b1;
     threadgroup uint sh_cum1;
     threadgroup uint sh_b2;
@@ -551,12 +566,25 @@ _MB_FINISH_COMPACT_SRC = r"""
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint q = tid; q < n_eq; q += 256u) {
-                if (atomic_load_explicit(&write_pos, memory_order_relaxed) >= K_eff) break;
-                if (eq_u[q] == exact_u) {
-                    uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
-                    if (pos < K_eff) o_row[pos] = eq_i[q];
-                }
+            const size_t s_base_tie = size_t(row) * size_t(N);
+            uint emitted = atomic_load_explicit(&write_pos, memory_order_relaxed);
+            const uint sg_id = tid >> 5;
+            const uint lane = tid & 31u;
+            for (uint base = 0u; base < n_valid && emitted < K_eff; base += 256u) {
+                const uint idx = base + tid;
+                const bool match = (idx < n_valid) && (float_to_ord(scores[s_base_tie + idx]) == exact_u);
+                const uint sg_off = simd_prefix_exclusive_sum(match ? 1u : 0u);
+                const uint sg_cnt = simd_sum(match ? 1u : 0u);
+                if (lane == 0u) sg_totals[sg_id] = sg_cnt;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint blk_off = 0u;
+                for (uint s = 0u; s < sg_id; ++s) blk_off += sg_totals[s];
+                uint blk_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) blk_tot += sg_totals[s];
+                const uint pos = emitted + blk_off + sg_off;
+                if (match && pos < K_eff) o_row[pos] = idx;
+                emitted += blk_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     } else {
@@ -621,13 +649,25 @@ _MB_FINISH_COMPACT_SRC = r"""
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint i = tid; i < n_valid; i += 256u) {
-                if (atomic_load_explicit(&write_pos, memory_order_relaxed) >= K_eff) break;
-                uint u = float_to_ord(scores[s_base + i]);
-                if (u == exact_u) {
-                    uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
-                    if (pos < K_eff) o_row[pos] = i;
-                }
+            // Deterministic ascending-index tie-breaking (zero atomics, uniform barriers).
+            uint emitted = atomic_load_explicit(&write_pos, memory_order_relaxed);
+            const uint sg_id = tid >> 5;
+            const uint lane = tid & 31u;
+            for (uint base = 0u; base < n_valid && emitted < K_eff; base += 256u) {
+                const uint idx = base + tid;
+                const bool match = (idx < n_valid) && (float_to_ord(scores[s_base + idx]) == exact_u);
+                const uint sg_off = simd_prefix_exclusive_sum(match ? 1u : 0u);
+                const uint sg_cnt = simd_sum(match ? 1u : 0u);
+                if (lane == 0u) sg_totals[sg_id] = sg_cnt;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint blk_off = 0u;
+                for (uint s = 0u; s < sg_id; ++s) blk_off += sg_totals[s];
+                uint blk_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) blk_tot += sg_totals[s];
+                const uint pos = emitted + blk_off + sg_off;
+                if (match && pos < K_eff) o_row[pos] = idx;
+                emitted += blk_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -717,6 +757,10 @@ def metal_radix_topk(
     Returns:
         ``uint32`` array of shape ``(*lead, k + recent_window)``, or ``None`` if not admitted.
     """
+    if os.environ.get("VMLX_SPARSE_RADIX_TOPK", "1").strip().lower() in {
+        "0", "false", "no", "off",
+    }:
+        return None
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
     if scores.ndim < 1 or scores.dtype != mx.float32:

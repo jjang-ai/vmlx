@@ -1979,6 +1979,14 @@ def ernie_sparse_mla_prefill(
             f"Unsupported ernie_sparse_mla_prefill shapes/dtypes: "
             f"q_nope={q_nope.shape}({q_nope.dtype}), q_pe={q_pe.shape}, kv={kv.shape}"
         )
+    if L >= 2 and H % 32 == 0 and q_nope.dtype in (mx.bfloat16, mx.float16):
+        from vmlx_engine.metal.glm5_sparse_mla_prefill import ernie_sparse_mla_nax_prefill
+
+        nax_out = ernie_sparse_mla_nax_prefill(
+            q_nope, q_pe, kv, k_pe, indices, sinks, float(scale), min_l=2
+        )
+        if nax_out is not None:
+            return nax_out
     dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[q_nope.dtype]
     h_per_sg = 1 if L <= 8 else 2
     n_hb = H // (8 * h_per_sg)
@@ -2096,6 +2104,19 @@ def _mxfp8_multi_gemv_kernel(max_r: int, rps: int, K: int, N: int, x_dn: str, o_
     )
 
 
+def _should_use_mxfp8_multi_gemv() -> bool:
+    """On Apple10+ (M5 NAX), MLX's native quantized_matmul(..., mode='mxfp8') is
+    1.5x-6.9x faster across T=1..16. Keep custom LUT multi-GEMV on non-NAX GPUs
+    (M1-M4, T<=8) or explicit VMLX_ERNIE_FAST_MXFP8=force."""
+    env = os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    if env in ("force", "always"):
+        return True
+    from vmlx_engine.jangh import kernels as _jk
+    return not _jk.nax_available()
+
+
 def ernie_mxfp8_multi_gemv(
     x: mx.array,
     weight: mx.array,
@@ -2104,7 +2125,7 @@ def ernie_mxfp8_multi_gemv(
     grouped: bool = False,
 ) -> mx.array | None:
     """High-bandwidth MXFP8 multi-vector GEMV for 2D (G=1) or 3D grouped (B=1, G, T, K) projections."""
-    if os.environ.get("VMLX_ERNIE_FAST_MXFP8", "1") == "0":
+    if os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower() in ("0", "false", "no", "off"):
         return None
     if (
         not mx.metal.is_available()
@@ -2118,6 +2139,7 @@ def ernie_mxfp8_multi_gemv(
     if K % 256 != 0:
         return None
     min_t = int(os.environ.get("VMLX_ERNIE_FAST_MXFP8_MIN_T", "1"))
+    max_t = 8
     if grouped:
         # x: (B, G, T, K); weight: (G, N, K//4); scales: (G, N, K//32)
         if x.ndim != 4 or weight.ndim != 3:
@@ -2125,7 +2147,7 @@ def ernie_mxfp8_multi_gemv(
         B, G, T_seq = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
         T = B * T_seq
         N = int(weight.shape[1])
-        if not (min_t <= T <= 16):
+        if not (min_t <= T <= max_t):
             return None
         x3 = x.reshape(G, T, K) if B == 1 else x.transpose(1, 0, 2, 3).reshape(G, T, K)
         out_shape = (B, G, T_seq, N)
@@ -2133,7 +2155,7 @@ def ernie_mxfp8_multi_gemv(
         lead = x.shape[:-1]
         T = int(x.size) // K
         N = int(weight.shape[0])
-        if not (min_t <= T <= 16):
+        if not (min_t <= T <= max_t):
             return None
         G = 1
         x3 = x.reshape(1, T, K)
@@ -2165,9 +2187,10 @@ def ernie_mxfp8_multi_gemv(
 
 
 def ernie_mxfp8_linear(module, x: mx.array) -> mx.array:
-    """Dispatch 2D MXFP8 QuantizedLinear to ernie_mxfp8_multi_gemv for T=1..8, else stock module(x)."""
+    """Dispatch 2D MXFP8 QuantizedLinear to ernie_mxfp8_multi_gemv on non-NAX (T=1..8), else stock module(x)."""
     if (
-        getattr(module, "mode", None) == "mxfp8"
+        _should_use_mxfp8_multi_gemv()
+        and getattr(module, "mode", None) == "mxfp8"
         and getattr(module, "bits", None) == 8
         and getattr(module, "group_size", None) == 32
         and "bias" not in module

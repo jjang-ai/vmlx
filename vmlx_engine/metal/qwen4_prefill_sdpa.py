@@ -43,10 +43,24 @@ def qwen4_prefill_sdpa(q, k, v, mask, *, scale, training=False):
     ):
         return None
 
+    from .nax_attention_bdv import nax_attention_bdv
+
+    nax_out = nax_attention_bdv(q, k, v, scale=scale, mask=mask)
+    if nax_out is not None:
+        global _logged_dispatch
+        if not _logged_dispatch:
+            logger.info(
+                "QSA prefill dispatch path=nax_split_head_d256 batch=%d heads=%d "
+                "kv_heads=%d rows=%d context=%d head_dim=%d dtype=%s",
+                q.shape[0], q.shape[1], k.shape[1], q.shape[2], k.shape[2],
+                q.shape[3], q.dtype,
+            )
+            _logged_dispatch = True
+        return nax_out
+
     out = mx.fast.scaled_dot_product_attention(
         q, k, v, scale=scale, mask=mask, force_fused=True
     )
-    global _logged_dispatch
     if not _logged_dispatch:
         logger.info(
             "QSA prefill dispatch path=mlx_fused_masked batch=%d heads=%d "

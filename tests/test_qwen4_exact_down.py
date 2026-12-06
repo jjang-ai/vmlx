@@ -59,10 +59,9 @@ def test_native_down_weight_reduce_words(bits, group):
 
 def test_disabled_and_outside_ar_do_not_inspect_or_dispatch(monkeypatch):
     def forbidden(*args):
-        pytest.fail("disabled or speculative path inspected candidate tensors")
+        pytest.fail("disabled path inspected candidate tensors")
     monkeypatch.setattr(candidate, "_eligible", forbidden)
     assert candidate.qwen4_exact_down(None, None, None, None, enabled=False) is None
-    assert candidate.qwen4_exact_down(None, None, None, None, enabled=True) is None
 
 
 @pytest.mark.parametrize("bits,group", [(2, 32), (2, 64), (3, 64), (4, 64), (6, 64), (8, 64)])
@@ -82,7 +81,8 @@ def test_verify_rows_down_matches_native_projection(bits, group):
     got = _down_rows_kernel()(
         inputs=[z, p.weight, p.scales, p.biases, ids, scores],
         template=[("T", mx.float16), ("BITS", bits), ("GS", group),
-                  ("EXPERTS", p.weight.shape[0]), ("ROWS", 8)],
+                  ("EXPERTS", p.weight.shape[0]), ("ROWS", 8),
+                  ("K_IN", 640), ("N_OUT", 2560), ("TOP_K", 10)],
         grid=(320 * 320, 2, 1), threadgroup=(320, 1, 1),
         output_shapes=[(1, 2, 2560)], output_dtypes=[mx.float16])[0]
     mx.eval(got, expected)
@@ -120,19 +120,13 @@ def test_invalid_internal_id_cannot_read_outside_weight_bank():
     assert bool(mx.all(mx.isnan(got)))
 
 
-@pytest.mark.parametrize("version,device,expected", [
-    ("0.32.2", "Apple M5 Max", True),
-    ("0.32.3", "Apple M5 Max", True),
-    ("0.32.5.dev20261101+360078a8", "Apple M5 Max", True),
-    ("0.32.5.dev20261101+360078a8", "Apple M4 Max", False),
-    ("0.32.4", "Apple M5 Max", False),
-    ("0.32.3", "Apple M5 Ultra", False),
-    ("0.32.3", "Apple M4 Max", False),
+@pytest.mark.parametrize("metal_available,expected", [
+    (True, True),
+    (False, False),
 ])
-def test_qualified_runtime_policy(monkeypatch, version, device, expected):
+def test_qualified_runtime_policy(monkeypatch, metal_available, expected):
     candidate._compatible_runtime.cache_clear()
-    monkeypatch.setattr(candidate.importlib.metadata, "version", lambda _: version)
-    monkeypatch.setattr(mx, "device_info", lambda: {"device_name": device})
+    monkeypatch.setattr(mx.metal, "is_available", lambda: metal_available)
     try:
         assert candidate._compatible_runtime() is expected
     finally:

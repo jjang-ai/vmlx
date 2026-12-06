@@ -19,14 +19,13 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Native-MTP depth ceiling. The product default is 3 and does NOT change: this
-# is a MEASUREMENT lever so a depth sweep can probe D4/D5 on bundles+lanes that
-# can verify them (VLM lane with partial rollback), never a shipped raise.
-# Correctness gates still apply per lane — the text lane hard-caps hybrids at
-# D1 and qwen4_exp sharded-GDN rollback is not implemented, so raising this
-# does not by itself make those lanes run deeper.
+# Adaptive native-MTP depth ceiling. Starting rung is still chosen by bundle
+# metadata, tuning sidecar, family default, or generic D3, while Adaptive may
+# climb up to this ceiling (or higher for a verified block drafter) when
+# wall-clock throughput beats the previous rung. Correctness gates still apply
+# per lane (for example, caches without partial rollback stay capped at D1).
 _NATIVE_MTP_DEPTH_HARD_CEILING = 8
-_NATIVE_MTP_DEFAULT_MAX_DEPTH = 3
+_NATIVE_MTP_DEFAULT_MAX_DEPTH = 5
 
 
 # Depth a loaded BLOCK drafter verified exactly (one drafter pass proposes the whole block), when deeper than the

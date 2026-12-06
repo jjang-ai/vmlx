@@ -164,8 +164,9 @@ def _detect_uncached() -> ChipCapabilities:
         else:
             tier, gpu_cores, bandwidth_gbs, slc_mb = "unknown", 16, 200.0, 24
 
+    min_nax_gen = 18 if architecture.lower().endswith("p") else 17
     has_nax = (
-        gpu_gen >= 17
+        gpu_gen >= min_nax_gen
         and macos >= (26, 2)
         and not emulate_no_nax_enabled()
         and mx.metal.is_available()

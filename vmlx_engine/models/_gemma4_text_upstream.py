@@ -292,9 +292,28 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
-            queries, keys, values, cache=cache, scale=self.scale, mask=mask
-        )
+        output = None
+        if (
+            self.head_dim == 256
+            and L >= 32
+            and not hasattr(cache, "bits")
+            and "quant" not in type(cache).__name__.lower()
+        ):
+            from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+            use_win = bool(self.is_sliding and getattr(self.config, "sliding_window", 0) > 0)
+            output = nax_attention_bdv(
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask="causal" if use_win else mask,
+                window=int(self.config.sliding_window) if use_win else 0,
+            )
+        if output is None:
+            output = scaled_dot_product_attention(
+                queries, keys, values, cache=cache, scale=self.scale, mask=mask
+            )
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
         return self.o_proj(output), (keys, values), offset

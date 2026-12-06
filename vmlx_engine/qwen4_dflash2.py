@@ -1949,9 +1949,22 @@ def stream_qwen4_dflash2(
                 if used_lookup:
                     accepted, bonus = _rejection_sample_deterministic(d_list, target_probs)
                 else:
-                    accepted, bonus = runtime._rejection_sample(
-                        draft_tokens, target_probs, draft_probs, draft_indices
+                    from .metal.dflash2_gpu_accept import (
+                        gpu_accept_enabled,
+                        verify_chain_sampled_with_draft_probs_fast,
                     )
+
+                    if (
+                        gpu_accept_enabled()
+                        and getattr(runtime._rejection_sample, "__module__", "") == "dflash.model_mlx"
+                    ):
+                        accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
+                            d_list, target_probs, draft_probs, draft_indices
+                        )
+                    else:
+                        accepted, bonus = runtime._rejection_sample(
+                            draft_tokens, target_probs, draft_probs, draft_indices
+                        )
             else:
                 t_list = target_tokens[0].tolist()
                 accepted = next(

@@ -659,8 +659,6 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
             result[:] = [ane, gpu, cpu, tot]
         finally:
             done.set()
-            if pin_key:
-                _PINNED_PLAN_CALLBACKS.pop(pin_key[0], None)
 
     desc = _BlockDescriptor(0, ctypes.sizeof(_ObjCBlock))
     blk = _ObjCBlock(
@@ -670,7 +668,8 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
         ctypes.cast(_on_plan, ctypes.c_void_p).value,
         ctypes.pointer(desc),
     )
-    # Keep block + ctypes closure alive even if done.wait() times out (prevents UAF).
+    # Keep block + ctypes closure alive across GCD completion handler return to avoid
+    # freeing the libffi trampoline while it is still on the C call stack.
     key = id(blk)
     pin_key.append(key)
     _PINNED_PLAN_CALLBACKS[key] = (_on_plan, blk, desc)
@@ -682,6 +681,10 @@ def _query_compute_plan(st: dict[str, Any], compiled_url: int, cfg: int) -> tupl
         ctypes.addressof(blk),
     )
     done.wait(timeout=10.0)
+    # Trim old completed entries (keep the most recent 64 alive so GCD epilogues never UAF).
+    if len(_PINNED_PLAN_CALLBACKS) > 64:
+        for old_k in list(_PINNED_PLAN_CALLBACKS.keys())[:-64]:
+            _PINNED_PLAN_CALLBACKS.pop(old_k, None)
     return (result[0], result[1], result[2], result[3])
 
 

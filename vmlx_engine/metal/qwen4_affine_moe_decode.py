@@ -319,12 +319,13 @@ def qwen4_affine_switchglu(
 
     if (
         x.ndim == 3 and x.shape[0] == 1 and 2 <= x.shape[1] <= 16
+        and row_exact_scope_active()
     ):
         from vmlx_engine.metal.qwen4_rows_exact_moe import rows_exact_switchglu
         fused_rows = rows_exact_switchglu(switch, x, indices, scores)
         if fused_rows is not None:
             return fused_rows, True
-        if x.shape[1] <= MAX_ROWS and row_exact_scope_active():
+        if x.shape[1] <= MAX_ROWS:
             pieces = [
                 qwen4_affine_switchglu(
                     switch, x[:, r:r + 1], indices[:, r:r + 1], scores[:, r:r + 1]
@@ -371,12 +372,24 @@ def qwen4_affine_switchglu(
             _STATUS["observed_calls"] = 1
         return output, True
     if not getattr(switch, _OK_ATTR, False):
+        from vmlx_engine.jangh import kernels as _jk
+        if _jk.nax_available():
+            from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
+            expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+            if expert_out is not None:
+                return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
             return reduced, True
         routed = switch(x, indices)
         return (routed * scores[..., None]).sum(axis=-2), False
     if not full_fused_eligible:
+        from vmlx_engine.jangh import kernels as _jk
+        if _jk.nax_available():
+            from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
+            expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+            if expert_out is not None:
+                return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
             return reduced, True

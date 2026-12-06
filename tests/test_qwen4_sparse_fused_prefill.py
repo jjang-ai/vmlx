@@ -53,7 +53,7 @@ def test_failed_preflight_disables_without_retry(monkeypatch):
 
 @pytest.mark.parametrize("rows,total,dtype", [
     (1,32768,mx.float16), (4,32768,mx.float16), (255,32768,mx.float16),
-    (4097,32768,mx.float16), (256,8191,mx.float16),
+    (4097,32768,mx.float16), (256,2048,mx.float16),
     (256,131073,mx.float16), (256,32768,mx.bfloat16),
 ])
 def test_outside_measured_shapes_retains_stock(rows, total, dtype, monkeypatch):
@@ -65,6 +65,7 @@ def test_outside_measured_shapes_retains_stock(rows, total, dtype, monkeypatch):
 
 
 @pytest.mark.parametrize("rows,total", [
+    (256,4096), (2048,4096), (2048,8192),
     (256,32768), (256,32771), (256,65539),
     (1025,32771), (2048,32768), (4096,65539), (4096,131072),
 ])

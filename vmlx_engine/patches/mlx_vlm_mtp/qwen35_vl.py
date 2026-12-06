@@ -635,9 +635,15 @@ def _patch_attention_text_rope(qlang: Any) -> None:
                 if not hasattr(_raw_cache, "bits") and "quant" not in _cname:
                     _use_forced_fused = True
             if _use_forced_fused:
-                output = qlang.mx.fast.scaled_dot_product_attention(
-                    queries, keys, values, scale=self.scale, mask=mask, force_fused=True,
+                from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+                output = nax_attention_bdv(
+                    queries, keys, values, scale=self.scale, mask=mask
                 )
+                if output is None:
+                    output = qlang.mx.fast.scaled_dot_product_attention(
+                        queries, keys, values, scale=self.scale, mask=mask, force_fused=True,
+                    )
             else:
                 output = qlang.scaled_dot_product_attention(
                     queries,

@@ -27,6 +27,7 @@ def _isolate_hc_switch(monkeypatch):
     # bit. The one-dispatch mix (default on, metal/qwen4_hc_mix_fused.py)
     # replaces that graph and has its own tests, so pin it off here.
     monkeypatch.setenv("VMLX_QWEN4_HC_FUSED_MIX", "0")
+    monkeypatch.setenv("VMLX_QWEN4_MHC_PREFILL_FUSED", "0")
 
 
 def _gather_layout(value):

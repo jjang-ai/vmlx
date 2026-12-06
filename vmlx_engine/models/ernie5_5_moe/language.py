@@ -25,6 +25,7 @@ from .kernels import (
     ernie_multi_router_topk,
     ernie_mxfp8_linear,
     ernie_mxfp8_multi_gemv,
+    _should_use_mxfp8_multi_gemv,
     ernie_shared_situ_latent_norm_concat,
     ernie_sparse_mla_prefill,
     fused_situ,
@@ -33,6 +34,12 @@ from .kernels import (
 
 
 def _scaled_dot_product_attention(q, k, v, *, scale: float, mask=None, sinks=None):
+    if q.ndim == 4 and q.shape[2] >= 32 and q.shape[-1] in (192, 256):
+        from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+        nax_out = nax_attention_bdv(q, k, v, scale=float(scale), mask=mask, sinks=sinks)
+        if nax_out is not None:
+            return nax_out
     return mx.fast.scaled_dot_product_attention(
         q, k, v, scale=scale, mask=mask, sinks=sinks
     )
@@ -109,9 +116,10 @@ class MXFP8MultiLinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = ernie_mxfp8_multi_gemv(x, self.weight, self.scales, grouped=True)
-        if y is not None:
-            return y
+        if _should_use_mxfp8_multi_gemv():
+            y = ernie_mxfp8_multi_gemv(x, self.weight, self.scales, grouped=True)
+            if y is not None:
+                return y
         return mx.quantized_matmul(
             x, self.weight, scales=self.scales,
             transpose=True, group_size=32, bits=8, mode="mxfp8",

@@ -1080,7 +1080,20 @@ def _inkling_dflash2_rounds(
 
             dl_ = d_tok[0].tolist()
             if temperature > 0:
-                accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob, d_idx)
+                from .metal.dflash2_gpu_accept import (
+                    gpu_accept_enabled,
+                    verify_chain_sampled_with_draft_probs_fast,
+                )
+
+                if (
+                    gpu_accept_enabled()
+                    and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+                ):
+                    accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
+                        dl_, t_prob, d_prob, d_idx
+                    )
+                else:
+                    accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob, d_idx)
             else:
                 tl_ = t_tok[0].tolist()
                 accepted = next((i for i in range(len(dl_)) if dl_[i] != tl_[i]), len(dl_))

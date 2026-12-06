@@ -1059,12 +1059,28 @@ def install_fp8_sdpa_hook() -> bool:
     # 1. Hook mx.fast.scaled_dot_product_attention for direct callers (VLMs & custom models)
     orig_fast = getattr(mx.fast, "scaled_dot_product_attention", None)
     if callable(orig_fast) and not getattr(orig_fast, "_vmlx_fp8_fast_wrapped", False):
-        def _fp8_fast_sdpa(q, k, v, *, scale: float, mask=None, memory_efficient_threshold=None, sinks=None):
+        def _fp8_fast_sdpa(q, k, v, *, scale: float, mask=None, memory_efficient_threshold=None, sinks=None, **kwargs):
             if getattr(k, "is_fp8_kv_tuple", False) or (isinstance(k, tuple) and len(k) == 2):
                 return _dispatch_fp8_tuple_sdpa(q, k, v, scale=scale, mask=mask, sinks=sinks)
+            if (
+                (not kwargs or set(kwargs.keys()) <= {"force_fused"})
+                and q.ndim == 4
+                and q.shape[-1] == 256
+                and q.shape[-2] >= 64
+                and k.ndim == 4
+                and k.shape[-1] == 256
+                and k.shape[-2] >= 512
+                and v.ndim == 4
+                and v.shape[-1] == 256
+            ):
+                from ..metal.nax_attention_bdv import nax_attention_bdv
+
+                nax_out = nax_attention_bdv(q, k, v, scale=scale, mask=mask, sinks=sinks)
+                if nax_out is not None:
+                    return nax_out
             if sinks is not None:
-                return orig_fast(q, k, v, scale=scale, mask=mask, sinks=sinks)
-            return orig_fast(q, k, v, scale=scale, mask=mask)
+                return orig_fast(q, k, v, scale=scale, mask=mask, sinks=sinks, **kwargs)
+            return orig_fast(q, k, v, scale=scale, mask=mask, **kwargs)
 
         _fp8_fast_sdpa._vmlx_fp8_fast_wrapped = True
         mx.fast.scaled_dot_product_attention = _fp8_fast_sdpa
@@ -1112,6 +1128,7 @@ def install_fp8_sdpa_hook() -> bool:
             try:
                 from ..metal.quantized_flash_decode import (
                     quantized_flash_decode,
+                    quantized_flash_prefill,
                     supports_quantized_flash_decode,
                 )
 
@@ -1134,6 +1151,19 @@ def install_fp8_sdpa_hook() -> bool:
                         bits=bits,
                         sinks=sinks,
                     )
+                prefill_out = quantized_flash_prefill(
+                    queries,
+                    q_keys,
+                    q_values,
+                    scale=scale,
+                    mask=mask,
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                    sinks=sinks,
+                )
+                if prefill_out is not None:
+                    return prefill_out
             except Exception:
                 pass
             _q_kw = {"scale": scale, "mask": mask, "group_size": group_size, "bits": bits}

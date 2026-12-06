@@ -38,9 +38,9 @@ def test_other_families_keep_their_stamp_or_the_4_bit_default(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("raw,model_type,expected", [
-    (None, "ricursive", True), (None, "qwen3_5_text", False), (None, None, False),
-    ("", "ricursive", True), ("nonsense", "ricursive", True), ("nonsense", "qwen3_5_text", False),
-    ("0", "ricursive", False), ("off", "ricursive", False), ("1", "qwen3_5_text", True), ("on", None, True),
+    (None, "ricursive", True), (None, "qwen3_5_text", True), (None, "llama", False), (None, None, False),
+    ("", "ricursive", True), ("nonsense", "ricursive", True), ("nonsense", "qwen3_5_text", True), ("nonsense", "llama", False),
+    ("0", "ricursive", False), ("off", "ricursive", False), ("0", "qwen3_5_text", False), ("1", "llama", True), ("on", None, True),
 ])
 def test_speed_first_defaults_by_family_and_the_env_overrides_both_ways(monkeypatch, raw, model_type, expected):
     if raw is None:
@@ -50,7 +50,7 @@ def test_speed_first_defaults_by_family_and_the_env_overrides_both_ways(monkeypa
     assert jangh_dense_speed_first(model_type) is expected
 
 
-@pytest.mark.parametrize("model_type,row_exact", [("ricursive", False), ("qwen3_5_text", True)])
+@pytest.mark.parametrize("model_type,row_exact", [("ricursive", False), ("qwen3_5_text", False), ("llama", True)])
 def test_the_adapter_routes_dense_projections_from_the_target_family(monkeypatch, model_type, row_exact):
     monkeypatch.delenv("VMLX_DFLASH2_DENSE_SPEED_FIRST", raising=False)
     projection = SimpleNamespace(is_jangtq2_dense=True, row_exact_verify=None)
@@ -95,7 +95,7 @@ def test_the_drafter_lane_env_overrides_both_ways(monkeypatch, raw, expected):
     assert draft_lane_enabled("ricursive") is expected and draft_lane_enabled("qwen3_5_text") is expected
 
 
-@pytest.mark.parametrize("model_type,expected", [("ricursive", False), ("qwen3_5_text", True), (None, True)])
+@pytest.mark.parametrize("model_type,expected", [("ricursive", False), ("qwen3_5_text", False), ("llama", True), (None, True)])
 def test_the_verify_scope_default_follows_the_target_family(monkeypatch, model_type, expected):
     from vmlx_engine.dflash2_runtime import verify_scope_enabled
 
@@ -184,8 +184,8 @@ def test_a_pinned_width_has_nothing_to_prewarm(monkeypatch):
     assert D.prewarm_dflash2_target(_tiny_target(), _FakeDraft()) is None
 
 
-@pytest.mark.parametrize("model_type,raw,expected", [("ricursive", None, True), ("qwen3_5_text", None, False),
-                                                     ("ricursive", "0", False), ("qwen3_5_text", "1", True)])
+@pytest.mark.parametrize("model_type,raw,expected", [("ricursive", None, True), ("qwen3_5_text", None, True), ("llama", None, False),
+                                                     ("ricursive", "0", False), ("qwen3_5_text", "0", False), ("llama", "1", True)])
 def test_prewarm_default_and_env(monkeypatch, model_type, raw, expected):
     from vmlx_engine.dflash2_runtime import prewarm_enabled
 

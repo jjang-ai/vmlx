@@ -26,7 +26,7 @@ import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_HEAD_DIMS = frozenset({(192, 128)})
+SUPPORTED_HEAD_DIMS = frozenset({(192, 128), (256, 256)})
 
 KEY_BLOCK = 32                 # keys per block (the kernel's BK)
 ROW_GROUPS = 4                 # simdgroups per threadgroup
@@ -132,11 +132,15 @@ def _dispatch(q, k, v, scale, mask, sinks, window, edges, wn) -> mx.array:
 
 
 def _run(q, k, v, scale, mask, sinks, window) -> mx.array:
-    B, H, L, _ = q.shape
+    B, H, L, D = q.shape
     nk = -(-int(k.shape[2]) // KEY_BLOCK)
     edges = _pass_edges(B * H * -(-L // 64), nk, window)
-    wn = 2 if len(edges) > 2 else 1
-    if wn == 2 and not passes_check_passed(wn):
+    # D=256 MUST split head dims across 2 simdgroups (WN=2) to keep register pressure
+    # identical to D=128 (~45 TFLOPS vs ~10 TFLOPS in MLX's WN=1 D=256 kernel -> 3.3x-4.9x!).
+    wn = 2 if (D >= 256 or len(edges) > 2) else 1
+    if wn == 2 and not passes_check_passed(wn, D, int(v.shape[-1])):
+        if D >= 256:
+            return None
         edges, wn = [0, nk], 1
     return _dispatch(q, k, v, scale, mask, sinks, window, edges, wn)
 
@@ -166,69 +170,75 @@ def reference_attention(q, k, v, scale, mask=None, sinks=None, window=0):
     return (p.reshape(B, Hk, g, L, T) @ v.astype(mx.float32)[:, :, None]).reshape(B, H, L, -1)
 
 
-def _probe(seed):
+def _probe(seed, qk_dim: int = 192, v_dim: int = 128, dtype=mx.bfloat16):
     kq, kk, kv, ks = mx.random.split(mx.random.key(seed), 4)
-    q = (0.5 * mx.random.normal((1, 4, 100, 192), key=kq)).astype(mx.bfloat16)
-    k = (0.5 * mx.random.normal((1, 2, 300, 192), key=kk)).astype(mx.bfloat16)
-    v = (0.5 * mx.random.normal((1, 2, 300, 128), key=kv)).astype(mx.bfloat16)
-    sinks = mx.random.normal((4,), key=ks).astype(mx.bfloat16)
-    return q, k, v, sinks, 192 ** -0.5
+    q = (0.5 * mx.random.normal((1, 4, 100, qk_dim), key=kq)).astype(dtype)
+    k = (0.5 * mx.random.normal((1, 2, 300, qk_dim), key=kk)).astype(dtype)
+    v = (0.5 * mx.random.normal((1, 2, 300, v_dim), key=kv)).astype(dtype)
+    sinks = mx.random.normal((4,), key=ks).astype(dtype)
+    return q, k, v, sinks, qk_dim ** -0.5
 
 
-@lru_cache(maxsize=1)
-def self_check_passed() -> bool:
-    """Once per process: unaligned causal, window 37 + sinks, and a bool mask, each within 2e-2 of fp32."""
+@lru_cache(maxsize=None)
+def self_check_passed(qk_dim: int = 192, v_dim: int = 128) -> bool:
+    """Once per process per head geometry: unaligned causal, window 37 + sinks, and bool mask within 2e-2 of fp32."""
+    wn = 2 if qk_dim >= 256 else 1
     try:
-        q, k, v, sinks, scale = _probe(192128)
+        q, k, v, sinks, scale = _probe(192128 + qk_dim, qk_dim=qk_dim, v_dim=v_dim)
         bmask = (mx.arange(300)[None, :] % 3 != 1) | (mx.arange(100)[:, None] + 200 == mx.arange(300)[None, :])
         err = 0.0
         for mask, sk, window in (("causal", None, 0), ("causal", sinks, 37), (bmask, None, 0)):
-            out = _dispatch(q, k, v, scale, mask, sk, window, [0, 10], 1)
+            out = _dispatch(q, k, v, scale, mask, sk, window, [0, 10], wn)
             ref = reference_attention(q, k, v, scale, mask, sk, window)
             err = max(err, mx.abs(out.astype(mx.float32) - ref).max().item())
     except Exception as exc:  # noqa: BLE001 - any failure disables the route
-        logger.warning("NAX 192/128 attention disabled: self-check failed (%s)", exc)
+        logger.warning("NAX %d/%d attention disabled: self-check failed (%s)", qk_dim, v_dim, exc)
         return False
     if err >= 2e-2:
-        logger.warning("NAX 192/128 attention disabled: self-check error %.3g vs fp32", err)
+        logger.warning("NAX %d/%d attention disabled: self-check error %.3g vs fp32", qk_dim, v_dim, err)
         return False
-    logger.info("NAX 192/128 attention enabled (self-check max error %.3g vs fp32)", err)
+    logger.info("NAX %d/%d attention enabled (wn=%d, self-check max error %.3g vs fp32)", qk_dim, v_dim, wn, err)
     return True
 
 
 @lru_cache(maxsize=None)
-def passes_check_passed(wn: int) -> bool:
+def passes_check_passed(wn: int, qk_dim: int = 192, v_dim: int = 128) -> bool:
     """Several key-range dispatches must reproduce one dispatch bit for bit and stay within 2e-2 of fp32."""
     try:
-        q, k, v, _, scale = _probe(192129)
+        q, k, v, _, scale = _probe(192129 + qk_dim, qk_dim=qk_dim, v_dim=v_dim)
         one = _dispatch(q, k, v, scale, "causal", None, 0, [0, 10], wn)
         many = _dispatch(q, k, v, scale, "causal", None, 0, [0, 3, 6, 10], wn)
         err = mx.abs(many.astype(mx.float32) - reference_attention(q, k, v, scale, "causal")).max().item()
         ok = err < 2e-2 and bool(mx.array_equal(many, one).item())
     except Exception as exc:  # noqa: BLE001
-        logger.warning("NAX 192/128 attention key-range dispatches disabled (%s)", exc)
+        logger.warning("NAX %d/%d attention key-range dispatches disabled (%s)", qk_dim, v_dim, exc)
         return False
     if not ok:
-        logger.warning("NAX 192/128 attention key-range dispatches disabled: check failed")
+        logger.warning("NAX %d/%d attention key-range dispatches disabled: check failed", qk_dim, v_dim)
     return ok
 
 
 @lru_cache(maxsize=1)
+def _headers_present() -> bool:
+    try:
+        return all((_mlx_kernel_dir() / rel).is_file() for rel in _MLX_TILE_HEADERS)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def available() -> bool:
     try:
         from ..jangh.kernels import nax_available
 
-        return bool(nax_available()) and all((_mlx_kernel_dir() / rel).is_file() for rel in _MLX_TILE_HEADERS)
+        return bool(nax_available()) and _headers_present()
     except Exception:  # noqa: BLE001
         return False
 
 
 def nax_attention_bdv(queries, keys, values, *, scale: float, mask=None, sinks: Optional[mx.array] = None,
                       window: int = 0) -> Optional[mx.array]:
-    """q [B, H, L, 192], k [B, Hk, T, 192], v [B, Hk, T, 128] (bf16/fp16, contiguous head dim, any other strides);
-    mask None, "causal" (bottom-right) or a bool array broadcastable to [B, H, L, T]; window > 0 adds the causal
-    sliding band (row p sees keys p - window < j <= p, bottom-right positions) on top of any mask; sinks [H] or None.
-    Returns [B, H, L, 128] in q's dtype, or None when this kernel does not apply."""
+    """Fused NAX prefill attention for (192, 128) and (256, 256) head dims (WN=2 split-head for D=256)."""
+    import os
     if queries.ndim != 4 or keys.ndim != 4 or values.ndim != 4:
         return None
     B, H, L, qk_dim = queries.shape
@@ -238,6 +248,12 @@ def nax_attention_bdv(queries, keys, values, *, scale: float, mask=None, sinks: 
             or keys.dtype != queries.dtype or values.dtype != queries.dtype or keys.shape[0] != B
             or tuple(values.shape[:3]) != (B, Hk, T) or Hk == 0 or H % Hk or L <= 8 or T < L or window < 0):
         return None
+    if qk_dim == 256:
+        if os.environ.get("VMLX_NAX_PREFILL_ATTN_D256", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        # At very short contexts (L < 32 or T < 512), MLX's low-latency heuristic is fine.
+        if L < 32 or T < 512:
+            return None
     if isinstance(mask, str):
         if mask != "causal":
             return None
@@ -251,6 +267,6 @@ def nax_attention_bdv(queries, keys, values, *, scale: float, mask=None, sinks: 
             return None
     if sinks is not None and (sinks.ndim != 1 or sinks.shape[0] != H):
         return None
-    if not available() or not self_check_passed():
+    if not available() or not self_check_passed(qk_dim, v_dim):
         return None
     return _run(queries, keys, values, scale, mask, sinks, int(window))

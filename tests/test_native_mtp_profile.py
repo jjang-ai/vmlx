@@ -426,7 +426,7 @@ class TestSeedPathIntegration:
             assert state.depth == intended
             assert state.profile_key == key
             assert state.stats.profile_seed == "request_local_reentry"
-            assert f"depth={intended} ceiling=3 seed=request_local_reentry" in caplog.text
+            assert f"depth={intended} ceiling=5 seed=request_local_reentry" in caplog.text
 
     def test_scheduled_reentry_keeps_request_eligibility_gate(self, monkeypatch):
         generator, req, first_token = self._build_generator(monkeypatch)
@@ -444,7 +444,7 @@ class TestSeedPathIntegration:
             req, [object()], first_token, [None])
         assert not hasattr(req, "_native_mtp_state")
         tier = req._native_mtp_ar_tier
-        assert tier.depth == 3
+        assert tier.depth == 5
         assert tier.fallbacks == 0
         assert not tier.probe_due()
         for n in range(tier.next_probe_tokens):
@@ -476,7 +476,7 @@ class TestSeedPathIntegration:
             assert skip["reason"].startswith(
                 "adaptive_profile_ar" if learned else "adaptive_unseen_ar")
             assert skip["profile_key"] == list(key)
-            assert skip["configured_depth"] == 3
+            assert skip["configured_depth"] == 5
             assert snapshot["last_native_mtp"] is None
             assert not hasattr(req, "_native_mtp_state")
 

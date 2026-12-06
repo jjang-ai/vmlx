@@ -406,8 +406,9 @@ class Model(nn.Module):
         if args.jangt:
             # JANGT bundles: every routed stack is a JTMixedSwitchGLU (each group JANGT or JANGH); the jangtq block
             # still declares the JANGH codebooks used by the JANGH groups.
-            from vmlx_engine.jangt.switch import install_jangt
+            from vmlx_engine.jangt.switch import enable_fast_decode_default, install_jangt
             self.jangt_modules = install_jangt(self, {"jangt": args.jangt, "quantization": args.quantization})
+            enable_fast_decode_default(self)
         elif jt:
             if int(jt.get("version", 0)) != 2 or jt.get("codebook_family") != "odd-cubic":
                 raise ValueError(f"JANGH: unsupported jangtq block {jt}")

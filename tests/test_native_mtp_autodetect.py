@@ -3724,8 +3724,8 @@ class TestNativeMtpAutodetect:
             extra_kwargs={},
         )
 
-        assert _native_mtp_depth_ceiling_for_request(tool_req) == 3
-        assert _native_mtp_depth_ceiling_for_request(plain_req) == 3
+        assert _native_mtp_depth_ceiling_for_request(tool_req) == 5
+        assert _native_mtp_depth_ceiling_for_request(plain_req) == 5
 
     def test_native_mtp_terminal_boundary_rewinds_unemitted_drafts(self):
         import mlx.core as mx

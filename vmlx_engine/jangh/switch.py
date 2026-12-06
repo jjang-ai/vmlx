@@ -143,26 +143,23 @@ class TQSwitchGLU(nn.Module):
                 logger.info("JANGH prefill path witness: expert tiles E=%d bits=%d/%d h32_epilogue=%s (rows=%d)",
                             g.num_experts, g.bits, d.bits,
                             (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0, int(x.shape[0]))
-            # Use high-occupancy 32x32 (2x2 SG) NAX tiles for large-expert MoEs (E >= 256)
-            # where 9.2 KB TG memory + 16-reg accumulators deliver ~2x faster gate/up & down prefill
-            # with exact bit identity against the 64x64 tile.
-            compact_tile = (
-                g.num_experts >= 256
-                and g.output_dims % 32 == 0
-                and d.output_dims % 32 == 0
-                and os.environ.get("VMLX_JANGH_EXPERT_TILE_32", "1").strip().lower() not in {"0", "false", "no", "off"}
-            )
-            tile_kw = {"bm": 32, "bn": 32, "wm": 2, "wn": 2} if compact_tile else {}
-            plan = K.expert_tile_plan(idx_s, g.num_experts, bm=32 if compact_tile else K.BM)
+            plan = K.expert_tile_plan(idx_s, g.num_experts)
             # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
             # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
             rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
             h = K.gather_qmm_expert_sorted(
                 xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
                 packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
-                rotate_output=rotate_output, **tile_kw)
+                rotate_output=rotate_output)
+            down_bn128 = (
+                d.bits >= 4
+                and d.output_dims % 128 == 0
+                and d.output_dims >= 128
+                and os.environ.get("VMLX_JANGH_DOWN_BN128", "1").strip().lower() not in {"0", "false", "no", "off"}
+            )
+            down_kw = {"bm": 64, "bn": 128, "wm": 4, "wn": 1} if down_bn128 else {}
             y = K.gather_qmm_expert_sorted(
-                h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **tile_kw)
+                h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **down_kw)
         else:
             if not _PREFILL_PATH_WITNESSED.get("sorted"):
                 _PREFILL_PATH_WITNESSED["sorted"] = True

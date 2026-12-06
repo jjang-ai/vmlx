@@ -377,6 +377,7 @@ METAL_FUNC void tq_gather_qmm_nax(
   wgl += size_t(y_col) * K_w; if (FUSED) wul += size_t(y_col) * K_w;
   constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
   constexpr short TM = SM / 16, TN = SN / 16, TK = SK / 16;
+  static_assert(TN % 2 == 0, "tile_matmad_nax requires even TN to avoid silent no-op");
   const short tm = SM * (simd_group_id / WN); const short tn = SN * (simd_group_id % WN);
   const short sgp_sm = short(min(int(SM), max(0, row_end - (y_row + tm))));
   const short sgp_sn = short(min(int(SN), max(0, N - (y_col + tn))));
@@ -925,6 +926,7 @@ METAL_FUNC void tq_dense_qmm_nax_splitk(
   device float* y = yp + size_t(tid.z) * size_t(M) * size_t(N) + size_t(y_row) * N + y_col;
   constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
   constexpr short TM = SM / 16, TN = SN / 16, TK = SK / 16;
+  static_assert(TN % 2 == 0, "tile_matmad_nax requires even TN to avoid silent no-op");
   const short tm = SM * (simd_group_id / WN); const short tn = SN * (simd_group_id % WN);
   const short sgp_sm = short(min(int(SM), max(0, M - (y_row + tm))));
   NAXTile<float, TM, TN> Gt; Gt.clear();

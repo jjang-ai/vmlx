@@ -51,6 +51,7 @@ using namespace mpp::tensor_ops;
 _ROWSUM_BODY = """
   const int M = rows[0];
   const int RS = rows[1];
+  const int K = rows[3];
   const uint g = thread_position_in_grid.x;
   const uint m = thread_position_in_grid.y;
   if (g >= uint(K / G) || int(m) >= RS) {
@@ -66,12 +67,15 @@ _ROWSUM_BODY = """
   rowsum[g * RS + m] = total;
 """
 
-# Main kernel. Baked constants: N, K, G, BITS, SK (K slices), ROW_BLOCK (16 or 32), TILED.
+# Main kernel. Runtime N, K in rows[2], rows[3] (EDGE=1 unified PSO: compiles 2-4 PSOs per
+# model instead of 30-40 per-(N,K) PSOs, saving ~2s cold TTFT). Baked: G, BITS, SK, ROW_BLOCK, TILED, SCALE_F16.
 _MATMUL_BODY = """
-  constexpr int GROUPS = K / G;
   constexpr int STAGE_WORDS = BITS == 4 ? 0 : (BITS < 4 ? 8 : 16);  // per column: 64 codes as nibbles or bytes
   const int M = rows[0];
   const int RS = rows[1];  // row stride of rowsum (rows padded to whole row blocks)
+  const int N = rows[2];
+  const int K = rows[3];
+  const int GROUPS = K / G;
   const uint lane = thread_index_in_simdgroup;
   const uint slice = simdgroup_index_in_threadgroup;
   const int tile = threadgroup_position_in_grid.x;
@@ -118,7 +122,7 @@ _MATMUL_BODY = """
     for (int r = 0; r < ELEMS / 4; r++) {
       const int col = col0 + run_col[r];
       const int row = row0 + run_row[r];
-      const uint4 raw = (N % COLS == 0 || col < N) ? pairs[(g * N + col) / 4] : uint4(0);
+      const uint4 raw = (col < N) ? pairs[(g * N + col) / 4] : uint4(0);
       const vec<sb_t, 8> sb = as_type<vec<sb_t, 8>>(raw);
       const float rs = rowsum[g * RS + row];
       _Pragma("clang loop unroll(full)")
@@ -156,7 +160,7 @@ _MATMUL_BODY = """
                                       : words + int64_t(col) * (K * BITS / 32) + g * SRC_WORDS;
       _Pragma("clang loop unroll(full)")
       for (int i = 0; i < SRC_WORDS; i++) {
-        src[i] = (N % COLS == 0 || col < N) ? from[i] : 0u;
+        src[i] = (col < N) ? from[i] : 0u;
       }
       _Pragma("clang loop unroll(full)")
       for (int w = 0; w < STAGE_WORDS; w++) {
@@ -239,7 +243,9 @@ _MATMUL_BODY = """
 # a row-sum dispatch. Same weight and pair layouts, no extra memory, K slices as the tile. Not bit-identical to the tile
 # (another summation order), so a one-row step need not equal a verify row at the last bit; families in ONE_ROW_FAMILIES.
 _ONE_ROW_BODY = """
-  constexpr int GROUPS = K / G;
+  const int N = dims[0];
+  const int K = dims[1];
+  const int GROUPS = K / G;
   constexpr int SRC_WORDS = G * BITS / 32;
   constexpr uint MASK = (1u << BITS) - 1u;
   const uint lane = thread_index_in_simdgroup;
@@ -251,7 +257,7 @@ _ONE_ROW_BODY = """
   const device uint* words = (const device uint*)Wq;
   const device ushort* pairs = (const device ushort*)SBt;
   float acc = 0.0f;
-  if (N % COLS == 0 || col < N) {
+  if (col < N) {
     for (int g = g_first; g < g_stop; g++) {
       const device uint* from = TILED ? words + ((int64_t(tile) * GROUPS + g) * COLS + lane) * SRC_WORDS
                                       : words + int64_t(col) * (K * BITS / 32) + g * SRC_WORDS;
@@ -340,7 +346,7 @@ def _compiled(kind: str, consts: dict):
                     kern = mx.fast.metal_kernel(name=f"vmlx_lane_rowsum_{tag}", input_names=["X", "rows"],
                                                 output_names=["rowsum"], source=_source(_ROWSUM_BODY, consts))
                 elif kind == "one_row":
-                    kern = mx.fast.metal_kernel(name=f"vmlx_lane_one_row_{tag}", input_names=["X", "Wq", "SBt"],
+                    kern = mx.fast.metal_kernel(name=f"vmlx_lane_one_row_{tag}", input_names=["X", "Wq", "SBt", "dims"],
                                                 output_names=["Y"], source=_source(_ONE_ROW_BODY, consts))
                 else:
                     kern = mx.fast.metal_kernel(name=f"vmlx_lane_matmul_{tag}",
@@ -427,12 +433,12 @@ class _Launch:
         groups = K // group
         block = min(mp, MAX_ROW_BLOCK)
         rp = block * -(-mp // block)  # rows padded to whole row blocks: the matmul's rowsum reads need no guard
-        self.rows = mx.array([M, rp], dtype=mx.int32)
-        self.rowsum = _compiled("rowsum", {"K": K, "G": group})
+        self.rows = mx.array([M, rp, N, K], dtype=mx.int32)
+        self.rowsum = _compiled("rowsum", {"G": group})
         self.rowsum_kw = dict(grid=(groups, rp, 1), threadgroup=(min(groups, 256), 1, 1),
                               output_shapes=[(groups, rp)], output_dtypes=[mx.float32])
         sk = split_k(N, K)
-        self.matmul = _compiled("matmul", {"N": N, "K": K, "G": group, "BITS": bits, "SK": sk, "COLS": COLS,
+        self.matmul = _compiled("matmul", {"G": group, "BITS": bits, "SK": sk, "COLS": COLS,
                                            "ROW_BLOCK": block, "TILED": int(tiled), "SCALE_F16": int(scale_f16)})
         self.matmul_kw = dict(grid=(-(-N // COLS) * 32 * sk, -(-mp // block), 1), threadgroup=(32 * sk, 1, 1),
                               output_shapes=[(M, N)], output_dtypes=[mx.bfloat16])
@@ -488,10 +494,11 @@ def one_row_matmul(x: mx.array, weight: mx.array, sbt: mx.array, *, bits: int, g
     launch = _LAUNCHES.get(key)
     if launch is None:
         sk = split_k(N, K)
-        kernel = _compiled("one_row", {"N": N, "K": K, "G": group, "BITS": bits, "COLS": COLS, "SK": sk, "TILED": int(tiled), "SCALE_F16": int(scale_f16)})
-        launch = _LAUNCHES[key] = (kernel, dict(grid=(-(-N // COLS) * COLS * sk, 1, 1), threadgroup=(COLS * sk, 1, 1),
+        dims = mx.array([N, K], dtype=mx.int32)
+        kernel = _compiled("one_row", {"G": group, "BITS": bits, "COLS": COLS, "SK": sk, "TILED": int(tiled), "SCALE_F16": int(scale_f16)})
+        launch = _LAUNCHES[key] = (kernel, dims, dict(grid=(-(-N // COLS) * COLS * sk, 1, 1), threadgroup=(COLS * sk, 1, 1),
                                                 output_shapes=[(N,)], output_dtypes=[mx.bfloat16]))
-    y = launch[0](inputs=[x.reshape(K), weight, sbt], **launch[1])[0]
+    y = launch[0](inputs=[x.reshape(K), weight, sbt, launch[1]], **launch[2])[0]
     return y.reshape(*x.shape[:-1], N)
 
 

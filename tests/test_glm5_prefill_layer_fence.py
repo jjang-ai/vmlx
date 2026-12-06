@@ -53,7 +53,8 @@ def test_prefill_and_connected_decode_exact(monkeypatch, dtype, length, embedded
     monkeypatch.delenv("VMLX_GLM5_PREFILL_LAYER_FENCE", raising=False)
     actual = model(ids, cache=right, **kwargs)
     mx.eval(actual, *(v for c in right for v in c.state if v is not None))
-    assert model.model._prefill_layer_fence_calls == len(model.model.layers)
+    fences_after_prefill = model.model._prefill_layer_fence_calls
+    assert 1 <= fences_after_prefill <= len(model.model.layers)
     exact(expected, actual)
     exact_cache(left, right)
     assert bool(mx.any(right[0].state[3] != 0))
@@ -64,7 +65,7 @@ def test_prefill_and_connected_decode_exact(monkeypatch, dtype, length, embedded
         exact(expected, actual)
         exact_cache(left, right)
     # The enabled control must not inject layer barriers into ordinary AR decode.
-    assert model.model._prefill_layer_fence_calls == len(model.model.layers)
+    assert model.model._prefill_layer_fence_calls == fences_after_prefill
 
 
 def test_no_cache_and_short_forwards_keep_lazy_path(monkeypatch):

@@ -12,7 +12,10 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 | Mistral / Devstral | 7B, Mixtral 8x7B | 4-bit, 8-bit |
 | Qwen2/Qwen3 | 0.5B to 72B | Various |
 | DeepSeek V3, R1 | 7B, 33B, 67B | 4-bit |
-| Gemma 2, 3 | 2B, 9B, 27B | 4-bit |
+| Gemma 2, 3, 4 | 2B, 9B, 12B, 26B-A4B, 27B, 31B | 4-bit / JANG_4M / MXFP4 (NAX SWA + GeGLU MoE prefill) |
+| Qwen4 (`qwen4_moe` / `qwen4_exp`) | 35B-A3B, 125B-A6B, Flash-Next | JANG_4M / JANGH4 / JANGHT (O(1) sparse QSA + NVMe PLE + DFlash2 / Adaptive Native MTP) |
+| Ling-3.2-Air (`bailing_moe_v3_vl`) | 16B-A3B / Air | JANGHT2.5 / MXFP4 / FP8 (1-launch KDA + NAX MLA + Adaptive Native MTP) |
+| Ripple (`ricursive`) | 65B | JANGH2 / JANG_4D (Split-K Ring FlashDecode + Adaptive DFlash2) |
 | GLM-4.7 | Flash, Base | 4-bit, 8-bit |
 | Kimi K2 | Various | 4-bit |
 | Phi-3 | 3.8B, 14B | 4-bit |

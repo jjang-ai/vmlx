@@ -668,7 +668,7 @@ class BailingMultiLatentAttention(nn.Module):
         S = int(kv_latent.shape[2])
         w_uk, w_uv = self._ensure_weights_split()
 
-        if L <= 8 or S >= 4 * L:
+        if L <= 16 or (L <= 256 and S >= 4 * L) or S >= 65536:
             # Absorbed MLA: project only L query rows into latent space [B, 32, L, 512],
             # attend directly against 1-head [B, 1, S, 576] / [B, 1, S, 512] in FP32!
             q_abs = q_nope.astype(w_uk.dtype) @ w_uk
@@ -698,7 +698,7 @@ class BailingMultiLatentAttention(nn.Module):
                 )
             out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
         else:
-            # Prefill FlashAttention: expand latent once over S and run fused FlashAttention
+            # Prefill FlashAttention: expand latent once over S and run NAX asymmetric 192/128 FlashAttention
             lat = kv_latent[:, 0, :, :].astype(w_uk.dtype)  # [B, S, 512]
             k_nope = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uk.swapaxes(-1, -2)
             v_full = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uv.swapaxes(-1, -2)
@@ -706,9 +706,16 @@ class BailingMultiLatentAttention(nn.Module):
             queries = mx.concatenate([q_nope.astype(k_nope.dtype), q_pe.astype(k_nope.dtype)], axis=-1)
             keys = mx.concatenate([k_nope, k_pe_rep], axis=-1)
             eff_mask = "causal" if (L > 1 and mask is None) else mask
-            out = mx.fast.scaled_dot_product_attention(
-                queries, keys, v_full, scale=self.scaling, mask=eff_mask
-            ).astype(x.dtype)
+            from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+            nax_out = nax_attention_bdv(
+                queries, keys, v_full, scale=float(self.scaling), mask=eff_mask
+            )
+            if nax_out is not None:
+                out = nax_out.astype(x.dtype)
+            else:
+                out = mx.fast.scaled_dot_product_attention(
+                    queries, keys, v_full, scale=self.scaling, mask=eff_mask
+                ).astype(x.dtype)
 
         out = out.transpose(0, 2, 1, 3)  # [B, L, H, v_head_dim]
         if self.g_proj is not None:

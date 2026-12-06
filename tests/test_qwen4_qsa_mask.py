@@ -74,14 +74,17 @@ def test_consumer_preserves_causal_mask_and_attention(dtype):
 
 
 def test_default_off_and_unsupported_shapes_never_launch(monkeypatch):
+    monkeypatch.delenv("VMLX_QWEN4_QSA_MASK", raising=False)
+    assert mask_module.qsa_mask_requested()
+    monkeypatch.setenv("VMLX_QWEN4_QSA_MASK", "0")
     assert not mask_module.qsa_mask_requested()
     monkeypatch.setenv("VMLX_QWEN4_QSA_MASK", "1")
     assert mask_module.qsa_mask_requested()
     monkeypatch.setattr(mask_module,"_kernel",lambda: pytest.fail("must retain stock path"))
     h,c=inputs(1,1,2053)
     assert mask_module.qsa_block_mask(h,c,ratio=4,key_length=2053,enabled=False) is None
-    for b,s,length,ratio in ((3,1,2053,4),(1,5,2053,4),(1,1,2048,4),
-                             (1,1,131073,4),(1,1,2053,2)):
+    for b,s,length,ratio in ((3,1,2053,4),(1,17,2053,4),(1,1,2048,4),
+                             (1,1,262145,4),(1,1,2053,2)):
         h,c=inputs(b,s,length)
         assert mask_module.qsa_block_mask(h,c,ratio=ratio,key_length=length,enabled=True) is None
     h,c=inputs(1,1,2053)
@@ -118,7 +121,7 @@ def test_real_indexer_masks_and_native_state_unchanged(monkeypatch):
         indexer_head_dim=16,indexer_budget=2048,indexer_compress_ratio=4,
         head_dim=32,rope_theta=10000.0,partial_rotary_factor=.25,mrope_section=[2,1,1])
     ix=QSAIndexer(args)
-    assert not ix._fused_block_mask
+    assert ix._fused_block_mask
     reference_cache,candidate_cache=MiniMaxM3SparseCache(),MiniMaxM3SparseCache()
     for rows in (2049,4,1,3):
         hidden=mx.random.normal((1,rows,32))

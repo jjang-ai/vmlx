@@ -341,9 +341,10 @@ def settle_cycle(label: str, lane: Any, *, completed_depth: int, accepted: int, 
         cycle=cycle,
         minimum_samples=min_samples,
         cooldown_cycles=env_int(8, *_pair("VALUE_COOLDOWN_CYCLES"), minimum=2),
-        probe_interval_cycles=env_int(48, *_pair("VALUE_PROBE_INTERVAL_CYCLES"), minimum=4),
+        probe_interval_cycles=env_int(32, *_pair("VALUE_PROBE_INTERVAL_CYCLES"), minimum=4),
         hysteresis=env_float(0.05, *_pair("VALUE_HYSTERESIS")),
-        raise_min_acceptance=env_float(0.88, *_pair("VALUE_RAISE_MIN_ACCEPT")),
+        raise_min_acceptance=env_float(0.78, *_pair("VALUE_RAISE_MIN_ACCEPT")),
+        initial_probe_cycles=env_int(16, *_pair("VALUE_INITIAL_PROBE_CYCLES"), minimum=2),
     )
     lane.stats.adaptive_depth_value = adaptive_value_snapshot(
         lane.adaptive_value, minimum_samples=min_samples

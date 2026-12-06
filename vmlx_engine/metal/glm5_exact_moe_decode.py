@@ -139,14 +139,38 @@ def _compatible_runtime() -> bool:
 
 
 @lru_cache(maxsize=1)
+def _kernel_header() -> str:
+    try:
+        if importlib.metadata.version("mlx") in ("0.32.2", "0.32.3"):
+            return _HEADER
+    except importlib.metadata.PackageNotFoundError:
+        return _HEADER
+    from .row_exact_qmv import _mlx_qmv_header
+    header = _mlx_qmv_header()
+    if header is None:
+        return _HEADER
+    return "#include <metal_stdlib>\nusing namespace metal;\n" + header + r'''
+template<typename T>
+inline float glm_q2_load(const device T* x, thread float* xt) {
+    return load_vector<T, float, 16, 2>(x, xt);
+}
+inline float glm_q2_dot(const device uint8_t* w, const thread float* xt,
+                       float scale, float bias, float sum) {
+    return qdot<float, 16, 2>(w, xt, scale, bias, sum);
+}
+'''
+
+
+@lru_cache(maxsize=1)
 def _kernels():
+    hdr = _kernel_header()
     pair = mx.fast.metal_kernel(
-        name="vmlx_glm5_exact_q2_pair_v1", header=_HEADER, source=_PAIR,
+        name="vmlx_glm5_exact_q2_pair_v2", header=hdr, source=_PAIR,
         input_names=["x", "gate_weight", "gate_scales", "gate_biases",
                      "up_weight", "up_scales", "up_biases", "expert_ids"],
         output_names=["gate_out", "up_out"], ensure_row_contiguous=True)
     down = mx.fast.metal_kernel(
-        name="vmlx_glm5_exact_q2_down_v1", header=_HEADER, source=_DOWN,
+        name="vmlx_glm5_exact_q2_down_v2", header=hdr, source=_DOWN,
         input_names=["activated", "weight", "scales", "biases",
                      "expert_ids", "route_scores"],
         output_names=["output"], ensure_row_contiguous=True)

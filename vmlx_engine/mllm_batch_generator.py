@@ -6489,11 +6489,15 @@ def _native_mtp_maybe_choose_value_depth(
     adaptive_value = getattr(state, "adaptive_value", None)
     if adaptive_value is None:
         return False
+    from .native_mtp import native_mtp_max_depth
+
+    default_ceiling = native_mtp_max_depth()
+    depth_ceiling = int(getattr(state, "depth_ceiling", default_ceiling) or default_ceiling)
     minimum_samples = _native_mtp_value_min_samples()
     decision = choose_depth_by_value(
         adaptive_value,
         current_depth=current,
-        depth_ceiling=int(getattr(state, "depth_ceiling", 3) or 3),
+        depth_ceiling=depth_ceiling,
         cycle=int(state.stats.cycles),
         minimum_samples=minimum_samples,
         cooldown_cycles=_native_mtp_env_int(
@@ -6503,7 +6507,7 @@ def _native_mtp_maybe_choose_value_depth(
             minimum=2,
         ),
         probe_interval_cycles=_native_mtp_env_int(
-            48,
+            32,
             "VMLINUX_NATIVE_MTP_VALUE_PROBE_INTERVAL_CYCLES",
             "VMLX_NATIVE_MTP_VALUE_PROBE_INTERVAL_CYCLES",
             minimum=4,
@@ -6514,12 +6518,12 @@ def _native_mtp_maybe_choose_value_depth(
             "VMLX_NATIVE_MTP_VALUE_HYSTERESIS",
         ),
         raise_min_acceptance=_native_mtp_env_float(
-            0.88,
+            0.78,
             "VMLINUX_NATIVE_MTP_VALUE_RAISE_MIN_ACCEPT",
             "VMLX_NATIVE_MTP_VALUE_RAISE_MIN_ACCEPT",
         ),
         initial_probe_cycles=_native_mtp_env_int(
-            48,
+            16,
             "VMLINUX_NATIVE_MTP_VALUE_INITIAL_PROBE_CYCLES",
             "VMLX_NATIVE_MTP_VALUE_INITIAL_PROBE_CYCLES",
             minimum=2,
@@ -6534,7 +6538,7 @@ def _native_mtp_maybe_choose_value_depth(
     target = max(
         1,
         min(
-            int(getattr(state, "depth_ceiling", 3) or 3),
+            depth_ceiling,
             int(decision.target_depth),
         ),
     )
@@ -20618,7 +20622,11 @@ class MLLMBatchGenerator:
             if num_to_add > 0 and self.unprocessed_requests:
                 for _req in batch.requests:
                     _st = getattr(_req, "_native_mtp_state", None)
-                    if _st is not None and not _st.ar_fallback_pending:
+                    if (
+                        _st is not None
+                        and hasattr(_st, "ar_fallback_pending")
+                        and not _st.ar_fallback_pending
+                    ):
                         _st.ar_fallback_pending = True
                         _st.ar_fallback_reason = "batch_admission_handoff"
             # Hold admission only until the active solo speculative queue drains cleanly.

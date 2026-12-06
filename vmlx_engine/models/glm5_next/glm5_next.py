@@ -1882,13 +1882,19 @@ class MLAAttention(nn.Module):
             self.qk + self.vd,
         ).transpose(0, 2, 1, 3)
         keys, values = mx.split(kv, [self.qk], axis=-1)
-        attended = mx.fast.scaled_dot_product_attention(
-            q,
-            keys,
-            values,
-            scale=self.scale,
-            mask="causal",
+        from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+        attended = nax_attention_bdv(
+            q, keys, values, scale=float(self.scale), mask="causal"
         )
+        if attended is None:
+            attended = mx.fast.scaled_dot_product_attention(
+                q,
+                keys,
+                values,
+                scale=self.scale,
+                mask="causal",
+            )
         values = attended.transpose(0, 2, 1, 3).reshape(
             B, T, self.n_heads * self.vd
         )
@@ -2007,6 +2013,11 @@ class MLAAttention(nn.Module):
                     rows = [glm5_mla_decode_attn(q_eff[:, :, t:t + 1], latent, self.scale, indices[:, t:t + 1],
                                                  valid[:, t:t + 1], past + t) for t in range(T)]
                     attended = mx.concatenate(rows, axis=2) if all(r_ is not None for r_ in rows) else None
+            if attended is None:
+                from vmlx_engine.metal.glm5_sparse_mla_prefill import glm5_sparse_mla_prefill
+                attended = glm5_sparse_mla_prefill(
+                    q_eff, latent, indices, valid, past=past, scale=float(self.scale),
+                )
             if attended is None:
                 attended = self._gather_absorbed_attention(
                     q_eff,

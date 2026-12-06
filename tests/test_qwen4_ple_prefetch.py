@@ -64,7 +64,7 @@ def test_prefetch_exact_mixed_layouts_only_upload_on_caller(tmp_path, monkeypatc
             np.testing.assert_array_equal(_bits(actual), expected)
             assert len(calls) == 4
             assert len(reads) == 4
-            assert all(thread != caller and use_pread == (pread or parallel == "eligible")
+            assert all(thread != caller and use_pread == pread
                        and preserve_bits for thread, use_pread, preserve_bits in reads)
             assert table._prefetch_ticket is None and ticket.future is None
             assert table.prefetch_stats["consumed"] == 1
@@ -73,7 +73,7 @@ def test_prefetch_exact_mixed_layouts_only_upload_on_caller(tmp_path, monkeypatc
 
 
 def test_prefetch_single_flight_bounds_identity_and_default(tmp_path, monkeypatch):
-    monkeypatch.delenv("VMLX_QWEN4_PLE_PREFETCH", raising=False)
+    monkeypatch.setenv("VMLX_QWEN4_PLE_PREFETCH", "0")
     table = _table(tmp_path, [(3, 32), (4, 32)], mx.float16, 160)
     other_path = tmp_path / "other"
     other_path.mkdir()
@@ -270,7 +270,9 @@ def test_model_error_drains_ticket_and_diagnostics_checkpoint_bypass(tmp_path, m
         with monkeypatch.context() as patch:
             patch.setattr(language, "_layer_fingerprint_enabled", lambda inputs: True)
             mx.eval(model(ids[:, :1], cache=model.make_cache()).logits)
-        mx.eval(model(mx.array([list(range(65))]), cache=model.make_cache()).logits)
+        with monkeypatch.context() as patch:
+            patch.setattr(language, "_PLE_PREFETCH_MAX_TOKENS", 64)
+            mx.eval(model(mx.array([list(range(65))]), cache=model.make_cache()).logits)
         assert table.prefetch_stats == before
     finally:
         table.close()

@@ -107,6 +107,13 @@ def _qwen35_scaled_dot_product_attention(
     if flash is not None:
         return flash
     if _qwen35_force_fused_prefill(queries, keys, values, cache, mask):
+        from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+        nax_out = nax_attention_bdv(
+            queries, keys, values, scale=scale, mask=mask
+        )
+        if nax_out is not None:
+            return nax_out
         return mx.fast.scaled_dot_product_attention(
             queries,
             keys,
@@ -325,6 +332,11 @@ class Qwen3_5MLP(nn.Module):
         group = getattr(self, "_vmlx_hadamard_gate_up_group", None)
         if group is not None:
             gate, up = group(x)
+            fwd_swiglu = getattr(self.down_proj, "forward_from_swiglu", None)
+            if fwd_swiglu is not None:
+                fused = fwd_swiglu(gate, up)
+                if fused is not None:
+                    return fused
             return self.down_proj(swiglu(gate, up))
         # Fused TQLinear MLP (M=1..4 gate+up+SiLU single dispatch,
         # M>=17 fused NAX/Steel gate+up+SiLU+H32 cold prefill epilogue).
@@ -527,6 +539,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads,
                 num_v_heads=self.num_v_heads,
                 output_gate="silu",
+                threadgroup_y=8 if S >= 2 else 16,
             )
             if cache is not None:
                 cache[0] = next_conv
@@ -755,11 +768,10 @@ class Qwen3_5Model(nn.Module):
         fa_mask = create_attention_mask(h, cache[self.fa_idx])
         ssm_mask = create_ssm_mask(h, cache[self.ssm_idx])
 
-        # M-RoPE cos/sin are identical for every full-attention layer; for
-        # media rows (3D position_ids) compute them once per forward instead
-        # of once per layer. Text rows skip the hoist: the serve-path MTP
-        # adapter routes them through a fused RoPE kernel that never reads
-        # cos/sin, so hoisting there would be pure waste.
+        # M-RoPE cos/sin are identical for every full-attention layer; hoist once
+        # per forward across all full-attention layers (both 3D media position_ids
+        # and bulk text prefill L > 16 where position_ids is None, saving 15
+        # redundant arange/tile/matmul/cos/sin dispatches per chunk).
         position_embeddings = None
         if position_ids is not None and getattr(position_ids, "ndim", 0) == 3:
             fa_layer = self.layers[self.fa_idx]

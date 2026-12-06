@@ -24,8 +24,8 @@ def test_advisory_sources_do_not_cap_adaptive(source, monkeypatch):
     monkeypatch.delenv("VMLX_NATIVE_MTP_MAX_DEPTH", raising=False)
     monkeypatch.delenv("VMLINUX_NATIVE_MTP_MAX_DEPTH", raising=False)
     assert not native_mtp_depth_is_explicit(source)
-    for depth in (1, 2, 3):
-        assert native_mtp_adaptive_ceiling(depth, source) == native_mtp_max_depth() == 3
+    for depth in (1, 2, 3, 4, 5):
+        assert native_mtp_adaptive_ceiling(depth, source) == native_mtp_max_depth() == 5
 
 
 @pytest.mark.parametrize("source", ["VMLX_NATIVE_MTP_DEPTH", "VMLINUX_NATIVE_MTP_DEPTH"])
@@ -71,13 +71,13 @@ def test_explicit_max_env_beats_drafter_depth(_no_max_env, monkeypatch):
 def test_drafter_depth_never_lowers_the_default_and_clears_on_reload(_no_max_env):
     native_mtp = _no_max_env
     native_mtp.set_native_mtp_drafter_max_depth(1)
-    assert native_mtp.native_mtp_max_depth() == 3
+    assert native_mtp.native_mtp_max_depth() == 5
     native_mtp.set_native_mtp_drafter_max_depth(7)
     native_mtp.deactivate_native_mtp()
-    assert native_mtp.native_mtp_max_depth() == 3
+    assert native_mtp.native_mtp_max_depth() == 5
     native_mtp.set_native_mtp_drafter_max_depth(7)
     native_mtp.maybe_apply_native_mtp("/nonexistent/bundle", allow_runtime=False)
-    assert native_mtp.native_mtp_max_depth() == 3
+    assert native_mtp.native_mtp_max_depth() == 5
 
 
 def test_drafter_depth_capped_at_hard_ceiling(_no_max_env):

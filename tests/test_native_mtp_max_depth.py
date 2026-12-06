@@ -11,21 +11,21 @@ import mlx.core as mx  # noqa: F401  (ensures engine import graph is intact)
 from vmlx_engine.native_mtp import native_mtp_max_depth
 
 
-def test_default_ceiling_is_three(monkeypatch):
+def test_default_ceiling_is_five(monkeypatch):
     monkeypatch.delenv("VMLX_NATIVE_MTP_MAX_DEPTH", raising=False)
     monkeypatch.delenv("VMLINUX_NATIVE_MTP_MAX_DEPTH", raising=False)
-    assert native_mtp_max_depth() == 3
+    assert native_mtp_max_depth() == 5
 
 
 def test_env_raises_and_clamps(monkeypatch):
-    monkeypatch.setenv("VMLX_NATIVE_MTP_MAX_DEPTH", "5")
-    assert native_mtp_max_depth() == 5
+    monkeypatch.setenv("VMLX_NATIVE_MTP_MAX_DEPTH", "6")
+    assert native_mtp_max_depth() == 6
     monkeypatch.setenv("VMLX_NATIVE_MTP_MAX_DEPTH", "99")
     assert native_mtp_max_depth() == 8  # hard ceiling
     monkeypatch.setenv("VMLX_NATIVE_MTP_MAX_DEPTH", "0")
     assert native_mtp_max_depth() == 1
     monkeypatch.setenv("VMLX_NATIVE_MTP_MAX_DEPTH", "not-a-number")
-    assert native_mtp_max_depth() == 3
+    assert native_mtp_max_depth() == 5
 
 
 def test_adaptive_state_arrays_scale_with_ceiling(monkeypatch):

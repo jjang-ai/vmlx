@@ -397,4 +397,4 @@ class TestRollingValueIntegration:
             now=10.01,
         )
 
-        assert state.adaptive_value.samples_by_depth == [[], [], []]
+        assert state.adaptive_value.samples_by_depth == [[], [], [], [], []]

@@ -658,7 +658,7 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
     ``mlx_lm.models.gemma4_text``, and vendored ``_gemma4_text_upstream``
     without any model-name regex (structural attribute inspection only).
     """
-    counts = {"layers_fused": 0, "mlp_gate_up": 0, "attn_qkv": 0}
+    counts = {"layers_fused": 0, "mlp_gate_up": 0, "attn_qkv": 0, "attn_swa_nax": 0}
     if not gemma4_megakernels_enabled() or not mx.metal.is_available():
         return counts
 
@@ -737,6 +737,93 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
                     mlp.__class__ = mlp_cls
                 except Exception:
                     pass
+
+        # 1b) Route D=256 sliding-window prefill to NAX split-head window kernel (5.05x faster)
+        attn = layer.self_attn
+        if (
+            not getattr(attn, "_vmlx_gemma4_swa_nax", False)
+            and getattr(attn, "head_dim", 0) == 256
+            and getattr(attn, "is_sliding", False)
+            and int(getattr(getattr(attn, "config", None), "sliding_window", 0) or 0) > 0
+            and hasattr(attn, "q_proj")
+            and hasattr(attn, "k_proj")
+            and hasattr(attn, "o_proj")
+        ):
+            orig_attn_cls = type(attn)
+
+            def _swa_nax_attn_call(
+                self_a,
+                x: mx.array,
+                mask=None,
+                cache=None,
+                shared_kv=None,
+                offset=None,
+                _orig=orig_attn_cls,
+            ):
+                B, L, _ = x.shape
+                if (
+                    L < 32
+                    or self_a.training
+                    or not gemma4_megakernels_enabled()
+                    or hasattr(cache, "bits")
+                    or "quant" in type(cache).__name__.lower()
+                ):
+                    return _orig.__call__(
+                        self_a, x, mask=mask, cache=cache, shared_kv=shared_kv, offset=offset
+                    )
+                from .nax_attention_bdv import nax_attention_bdv
+
+                queries = self_a.q_proj(x).reshape(B, L, self_a.n_heads, self_a.head_dim)
+                queries = self_a.q_norm(queries)
+                if shared_kv is not None:
+                    keys, values = shared_kv
+                else:
+                    keys = self_a.k_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                    if self_a.use_k_eq_v:
+                        values = keys
+                    else:
+                        values = self_a.v_proj(x).reshape(B, L, self_a.n_kv_heads, self_a.head_dim)
+                    offset = mx.array(cache.offset) if cache is not None else 0
+                    keys = self_a.k_norm(keys).transpose(0, 2, 1, 3)
+                    keys = self_a.rope(keys, offset=offset)
+                    values = self_a.v_norm(values).transpose(0, 2, 1, 3)
+                    if cache is not None:
+                        keys, values = cache.update_and_fetch(keys, values)
+                queries = self_a.rope(queries.transpose(0, 2, 1, 3), offset=offset)
+                # Standard text SWA mask from _make_masks is "causal" or 2D (L, T);
+                # preserve any higher-rank bidirectional vision mask explicitly.
+                win = int(self_a.config.sliding_window)
+                use_win = (mask is None) or isinstance(mask, str) or (
+                    isinstance(mask, mx.array) and mask.ndim <= 2
+                )
+                output = nax_attention_bdv(
+                    queries,
+                    keys,
+                    values,
+                    scale=self_a.scale,
+                    mask="causal" if use_win else mask,
+                    window=win if use_win else 0,
+                )
+                if output is None:
+                    from mlx_vlm.models.base import scaled_dot_product_attention as _vlm_sdpa
+
+                    output = _vlm_sdpa(
+                        queries, keys, values, cache=cache, scale=self_a.scale, mask=mask
+                    )
+                output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+                return self_a.o_proj(output), (keys, values), offset
+
+            attn_cls = getattr(orig_attn_cls, "_vmlx_gemma4_swa_nax_cls", None)
+            if attn_cls is None:
+                attn_cls = type(
+                    f"_VmlxSwaNax{orig_attn_cls.__name__}",
+                    (orig_attn_cls,),
+                    {"__call__": _swa_nax_attn_call},
+                )
+                orig_attn_cls._vmlx_gemma4_swa_nax_cls = attn_cls
+            attn.__class__ = attn_cls
+            attn._vmlx_gemma4_swa_nax = True
+            counts["attn_swa_nax"] += 1
 
         # 2) Fuse MoE DecoderLayer mid-norms + router top-K + post-MoE epilogue
         if (

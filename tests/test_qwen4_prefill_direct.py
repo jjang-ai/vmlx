@@ -21,6 +21,7 @@ def test_off_by_default(monkeypatch, fresh_lane):
 
 def test_gpu_without_matrix_units_is_unsupported(monkeypatch, fresh_lane):
     monkeypatch.setenv("VMLX_QWEN4_PREFILL_DIRECT", "1")
+    monkeypatch.setenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0")
     monkeypatch.setattr(kernels, "matrix_units_available", lambda: False)
     assert "NAX" in direct.lane_unavailable_reason()
     assert not direct.direct_ready()
@@ -31,8 +32,14 @@ def test_gpu_without_matrix_units_is_unsupported(monkeypatch, fresh_lane):
     ("applegpu_g17p", False), ("applegpu_g16s", False), ("applegpu_g15g", False), ("", False),
 ])
 def test_matrix_unit_architecture_gate(monkeypatch, arch, expected):
+    from vmlx_engine import chip_caps
+    monkeypatch.delenv("VMLX_EMULATE_NO_NAX", raising=False)
     monkeypatch.setattr(mx, "device_info", lambda: {"architecture": arch})
-    assert kernels.matrix_units_available() is expected
+    chip_caps.clear_cache()
+    try:
+        assert kernels.matrix_units_available() is expected
+    finally:
+        chip_caps.clear_cache()
 
 
 def test_preflight_rejects_executable_but_wrong_math(monkeypatch, fresh_lane):
@@ -90,6 +97,7 @@ def test_model_indexer_and_attention_integration(dtype, monkeypatch):
     from vmlx_engine.models.qwen4_exp import language
 
     monkeypatch.setenv("VMLX_QWEN4_PREFILL_DIRECT", "1")
+    monkeypatch.setenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0")
     if not direct.direct_ready():
         pytest.skip("sparse-score lane unavailable on this GPU/runtime")
     mx.random.seed(37)
@@ -105,6 +113,7 @@ def test_model_indexer_and_attention_integration(dtype, monkeypatch):
     ref = attention(x, cache=old)
     mx.eval(ref)
     monkeypatch.setenv("VMLX_QWEN4_PREFILL_DIRECT", "1")
+    monkeypatch.setenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0")
     got = attention(x, cache=new)
     mx.eval(got)
     assert getattr(attention, "_direct_prefill_logged", False)
@@ -126,6 +135,7 @@ def test_model_indexer_and_attention_integration(dtype, monkeypatch):
 )
 def test_sparse_scores_match_dense_sparse_mask(dtype, rows, total, monkeypatch):
     monkeypatch.setenv("VMLX_QWEN4_PREFILL_DIRECT", "1")
+    monkeypatch.setenv("VMLX_QWEN4_SPARSE_FUSED_PREFILL", "0")
     if not direct.direct_ready():
         pytest.skip("sparse-score lane unavailable on this GPU/runtime")
     mx.random.seed(total + rows)

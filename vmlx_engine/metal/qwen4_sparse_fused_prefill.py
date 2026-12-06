@@ -25,11 +25,13 @@ from . import qwen4_qsa_sparse_kernels as kernels
 
 logger = logging.getLogger(__name__)
 MATH_ABI = kernels.MATH_ABI
-MIN_CONTEXT = 8192
+MIN_CONTEXT = 2052
 MAX_CONTEXT = 131072
 MAX_QUERY_ROWS = 4096
 DISPATCH_COUNT = 0
 _state = "unproven"
+_state_nax: bool | None = None
+_proven_geoms: set[tuple[int, int, str, bool]] = set()
 _lock = threading.Lock()
 _first_dispatch = False
 
@@ -61,14 +63,11 @@ def _call(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
     return kernels.sparse_online_attention(q, k, v, selected, pos_start, scale)
 
 
-def _preflight():
+def _preflight(hq: int = 24, hkv: int = 2, dtype: mx.Dtype = mx.float16):
     # Explicit RNG keys leave the model sampling generator untouched. Padded
     # logical views, scattered complete blocks, and 0/1/2/3-token tails.
     rows, total = 256, 8195
     offset = total - rows
-    q = mx.random.normal((1, 24, rows, 256), key=mx.random.key(704)).astype(mx.float16)
-    k = mx.random.normal((1, 2, total + 19, 256), key=mx.random.key(705)).astype(mx.float16)[:, :, :total]
-    v = mx.random.normal((1, 2, total + 19, 256), key=mx.random.key(706)).astype(mx.float16)[:, :, :total]
     positions = mx.arange(offset, total)
     complete = (positions + 1) // 4
     ids = (mx.arange(512)[None] * complete[:, None] // 512).astype(mx.int32)
@@ -78,8 +77,13 @@ def _preflight():
     keep = mx.concatenate([mx.repeat(chosen, 4, axis=-1),
                            mx.zeros((rows, total % 4), dtype=mx.bool_)], axis=-1)
     tokens = mx.arange(total)[None]
-    mask = mx.where((keep | (tokens >= complete[:, None] * 4))
-                    & (tokens <= positions[:, None]), 0, -mx.inf).astype(q.dtype)[None, None]
+    mask_bool = (keep | (tokens >= complete[:, None] * 4)) & (tokens <= positions[:, None])
+    tol = 5e-4 if dtype == mx.float16 else 6e-3
+    seed = 704 if (hq == 24 and dtype == mx.float16) else 714
+    q = mx.random.normal((1, hq, rows, 256), key=mx.random.key(seed)).astype(dtype)
+    k = mx.random.normal((1, hkv, total + 19, 256), key=mx.random.key(seed + 1)).astype(dtype)[:, :, :total]
+    v = mx.random.normal((1, hkv, total + 19, 256), key=mx.random.key(seed + 2)).astype(dtype)[:, :, :total]
+    mask = mx.where(mask_bool, 0, -mx.inf).astype(dtype)[None, None]
     ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.0625, mask=mask, force_fused=True)
     got = _call(q, k, v, ids, valid, pos_start=offset, total_tokens=total, scale=0.0625)
     diff = mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))
@@ -87,40 +91,88 @@ def _preflight():
     finite_arr = mx.all(mx.isfinite(got))
     mx.eval(max_abs_arr, finite_arr)
     max_abs = float(max_abs_arr)
-    if not bool(finite_arr) or max_abs > 5e-4:
-        raise RuntimeError(f"current-SDPA mismatch: finite={bool(finite_arr)} max_abs={max_abs}")
+    if not bool(finite_arr) or max_abs > tol:
+        raise RuntimeError(
+            f"current-SDPA mismatch (hq={hq}, hkv={hkv}, dtype={dtype}): finite={bool(finite_arr)} max_abs={max_abs}"
+        )
 
 
-def ready():
-    global _state
+def _geometry_supported(q, k, v, ids, valid, *, pos_start, total_tokens, scale) -> bool:
+    """Validate shapes/dtypes for both NAX (M5) and Metal 3 (M1-M4) online sparse attention."""
+    if not all(isinstance(t, mx.array) for t in (q, k, v, ids, valid)):
+        return False
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or ids.ndim != 2 or valid.ndim != 2:
+        return False
+    b, hq, rows, d = (int(x) for x in q.shape)
+    kb, hkv, t_k, kd = (int(x) for x in k.shape)
+    if b != 1 or kb != 1 or d != kernels.HEAD_DIM or kd != kernels.HEAD_DIM:
+        return False
+    if hkv <= 0 or hq <= 0 or (hq % hkv) != 0 or not (1 <= (hq // hkv) <= 16):
+        return False
+    if tuple(v.shape) != tuple(k.shape):
+        return False
+    if q.dtype not in (mx.float16, mx.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if ids.dtype != mx.int32 or valid.dtype != mx.bool_:
+        return False
+    if tuple(ids.shape) != (rows, kernels.TOP_K) or tuple(valid.shape) != (rows, kernels.TOP_K):
+        return False
+    if isinstance(pos_start, (bool, mx.array)) or isinstance(total_tokens, (bool, mx.array)):
+        return False
+    start, total = int(pos_start), int(total_tokens)
+    if start < 0 or total <= 0 or start + rows != total or t_k != total:
+        return False
+    if total // kernels.BLOCK <= kernels.TOP_K:
+        return False
+    if isinstance(scale, (bool, mx.array)) or float(scale) != direct.SCALE:
+        return False
+    return True
+
+
+def ready(hq: int = 24, hkv: int = 2, dtype: mx.Dtype = mx.float16):
+    global _state, _state_nax
     if not enabled() or not _hardware_allowed() or mx.default_device() != mx.gpu:
         return False
-    if direct.lane_unavailable_reason(require_enabled=False) is not None:
+    cur_nax = bool(kernels.matrix_units_available())
+    if _state == "failed" and _state_nax == cur_nax:
         return False
-    if _state != "unproven":
-        return _state == "ready"
+    geom = (int(hq), int(hkv), str(dtype), cur_nax)
+    if _state == "ready" and _state_nax == cur_nax and geom in _proven_geoms:
+        return True
     with _lock:
-        if _state == "unproven":
+        if _state == "unproven" or _state_nax != cur_nax:
+            _proven_geoms.clear()
+        if _state == "failed" and _state_nax == cur_nax:
+            return False
+        if geom not in _proven_geoms:
             try:
-                _preflight()
+                if (int(hq), int(hkv), dtype) == (24, 2, mx.float16):
+                    _preflight()
+                else:
+                    _preflight(int(hq), int(hkv), dtype)
+                _proven_geoms.add(geom)
                 _state = "ready"
+                _state_nax = cur_nax
             except Exception:
                 _state = "failed"
+                _state_nax = cur_nax
                 logger.warning("QSA sparse fused prefill disabled after numerical preflight",
                                exc_info=True)
     return _state == "ready"
 
 
 def supported(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
-    if not enabled() or q.dtype != mx.float16 or not 256 <= q.shape[2] <= MAX_QUERY_ROWS:
+    if not enabled() or not isinstance(q, mx.array) or q.dtype not in (mx.float16, mx.bfloat16):
+        return False
+    if not 256 <= q.shape[2] <= MAX_QUERY_ROWS:
         return False
     if not MIN_CONTEXT <= total_tokens <= MAX_CONTEXT:
         return False
-    reason = direct.direct_unsupported_reason(
-        q, k, v, ids, valid, pos_start=pos_start, total_tokens=total_tokens,
-        scale=scale, require_enabled=False,
-    )
-    return reason is None and ready()
+    if not _geometry_supported(
+        q, k, v, ids, valid, pos_start=pos_start, total_tokens=total_tokens, scale=scale
+    ):
+        return False
+    return ready(int(q.shape[1]), int(k.shape[1]), q.dtype)
 
 
 def attention(q, k, v, ids, valid, *, pos_start, total_tokens, scale):

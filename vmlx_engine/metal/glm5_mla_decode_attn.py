@@ -51,7 +51,10 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     assert k_rank % 32 == 0 and v_rank % 32 == 0
     k_per = k_rank // 32
     v_per = v_rank // 32
-    same_kv = (k_rank == v_rank) and (not multi_q)
+    k_v4 = k_per // 4
+    k_rem = k_per % 4
+    v_v4 = v_per // 4
+    v_rem = v_per % 4
     if indexed and multi_q:
         row = "(uint)indices[(size_t)q_row * n_rows + r]"
         ok = "(valid[(size_t)q_row * n_rows + r] && (int)indices[(size_t)q_row * n_rows + r] <= (past_len + (int)q_row))"
@@ -64,11 +67,34 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     else:
         row = "r"
         ok = "true"
-    v_load = (
-        f"for (uint j = 0; j < {v_per}u; ++j) acc[j] = acc[j] * c + p * kv[j];"
-        if k_rank == v_rank
-        else f"device const T* vr = v_latent + (size_t)({row}) * {v_rank}u + lane * {v_per}u; for (uint j = 0; j < {v_per}u; ++j) acc[j] = acc[j] * c + p * (float)vr[j];"
+    q_load_v4 = (
+        f"for (uint j = 0; j < {k_v4}u; ++j) {{ float4 t4 = float4(reinterpret_cast<device const vec<T, 4>*>(qp)[j]) * scale_log2; qv[4*j]=t4.x; qv[4*j+1]=t4.y; qv[4*j+2]=t4.z; qv[4*j+3]=t4.w; }}"
+        if k_v4 > 0 else ""
     )
+    q_load_rem = (
+        f"for (uint j = {k_v4 * 4}u; j < {k_per}u; ++j) qv[j] = (float)qp[j] * scale_log2;"
+        if k_rem > 0 else ""
+    )
+    k_load_v4 = (
+        f"for (uint j = 0; j < {k_v4}u; ++j) {{ float4 k4 = float4(reinterpret_cast<device const vec<T, 4>*>(lr)[j]); kv[4*j]=k4.x; kv[4*j+1]=k4.y; kv[4*j+2]=k4.z; kv[4*j+3]=k4.w; d += qv[4*j]*k4.x + qv[4*j+1]*k4.y + qv[4*j+2]*k4.z + qv[4*j+3]*k4.w; }}"
+        if k_v4 > 0 else ""
+    )
+    k_load_rem = (
+        f"for (uint j = {k_v4 * 4}u; j < {k_per}u; ++j) {{ kv[j] = (float)lr[j]; d += qv[j] * kv[j]; }}"
+        if k_rem > 0 else ""
+    )
+    if k_rank == v_rank:
+        v_load = f"for (uint j = 0; j < {v_per}u; ++j) acc[j] = fma(p, kv[j], acc[j] * c);"
+    else:
+        v_v4_code = (
+            f"for (uint j = 0; j < {v_v4}u; ++j) {{ float4 v4 = float4(reinterpret_cast<device const vec<T, 4>*>(vr)[j]); acc[4*j]=fma(p, v4.x, acc[4*j]*c); acc[4*j+1]=fma(p, v4.y, acc[4*j+1]*c); acc[4*j+2]=fma(p, v4.z, acc[4*j+2]*c); acc[4*j+3]=fma(p, v4.w, acc[4*j+3]*c); }}"
+            if v_v4 > 0 else ""
+        )
+        v_rem_code = (
+            f"for (uint j = {v_v4 * 4}u; j < {v_per}u; ++j) acc[j] = fma(p, (float)vr[j], acc[j] * c);"
+            if v_rem > 0 else ""
+        )
+        v_load = f"device const T* vr = v_latent + (size_t)({row}) * {v_rank}u + lane * {v_per}u; {v_v4_code} {v_rem_code}"
     q_row_decl = "const uint q_row = threadgroup_position_in_grid.z;" if multi_q else "const uint q_row = 0u;"
     past_decl = "const int past_len = meta[3]; const uint n_q = (uint)meta[4];" if multi_q else "const uint n_q = 1u;"
     q_idx = "((size_t)q_row * n_heads + h)" if multi_q else "(size_t)h"
@@ -83,9 +109,11 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     const uint n_heads = (uint)meta[0], n_rows = (uint)meta[1], n_splits = (uint)meta[2];
     {past_decl}
     if (h >= n_heads || q_row >= n_q) return;
-    const float scale = sc[0];
+    const float scale_log2 = sc[0] * 1.4426950408889634f;
     float qv[{k_per}], acc[{v_per}];
-    for (uint j = 0; j < {k_per}u; ++j) qv[j] = (float)q[{q_idx} * {k_rank}u + lane * {k_per}u + j] * scale;
+    device const T* qp = q + {q_idx} * {k_rank}u + lane * {k_per}u;
+    {q_load_v4}
+    {q_load_rem}
     for (uint j = 0; j < {v_per}u; ++j) acc[j] = 0.0f;
     float m = -INFINITY, l = 0.0f;
     const uint r0 = split * {split_rows}u, r1 = min(r0 + {split_rows}u, n_rows);
@@ -94,10 +122,12 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
         device const T* lr = latent + (size_t)({row}) * {k_rank}u + lane * {k_per}u;
         float kv[{k_per}];
         float d = 0.0f;
-        for (uint j = 0; j < {k_per}u; ++j) {{ kv[j] = (float)lr[j]; d += qv[j] * kv[j]; }}
+        {k_load_v4}
+        {k_load_rem}
         d = simd_sum(d);
         float mn = max(m, d);
-        float c = metal::exp(m - mn), p = metal::exp(d - mn);
+        float c = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - mn);
+        float p = metal::fast::exp2(d - mn);
         l = l * c + p;
         {v_load}
         m = mn;
@@ -111,7 +141,7 @@ def _partial(k_rank: int, v_rank: int, indexed: bool, split_rows: int = SPLIT, m
     )
     tag = "idx_mq" if (indexed and multi_q) else ("idx" if indexed else ("mq" if multi_q else "dense"))
     return mx.fast.metal_kernel(
-        name=f"vmlx_glm5_mla_decode_partial_kr{k_rank}_vr{v_rank}_s{split_rows}_{tag}",
+        name=f"vmlx_glm5_mla_decode_partial_v2_kr{k_rank}_vr{v_rank}_s{split_rows}_{tag}",
         input_names=in_names,
         output_names=["pm", "pl", "pacc"], header="#include <metal_stdlib>\nusing namespace metal;\n", source=src)
 
@@ -131,13 +161,13 @@ def _combine(v_rank: int, multi_q: bool = False):
     float L = 0.0f, a = 0.0f;
     for (uint s = 0; s < n_splits; ++s) {{
         const size_t o = {base};
-        float w = (pm[o] == -INFINITY) ? 0.0f : metal::exp(pm[o] - M);
+        float w = (pm[o] == -INFINITY) ? 0.0f : metal::fast::exp2(pm[o] - M);
         L += pl[o] * w;
-        a += pacc[o * {v_rank}u + d] * w;
+        a = fma(pacc[o * {v_rank}u + d], w, a);
     }}
     out[{out_idx}{v_rank}u + d] = (T)(L > 0.0f ? (a / L) : 0.0f);
 """
-    return mx.fast.metal_kernel(name=f"vmlx_glm5_mla_decode_combine_vr{v_rank}{'_mq' if multi_q else ''}", input_names=["pm", "pl", "pacc", "meta"],
+    return mx.fast.metal_kernel(name=f"vmlx_glm5_mla_decode_combine_v2_vr{v_rank}{'_mq' if multi_q else ''}", input_names=["pm", "pl", "pacc", "meta"],
                                 output_names=["out"], header="#include <metal_stdlib>\nusing namespace metal;\n", source=src)
 
 

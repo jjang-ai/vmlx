@@ -162,9 +162,8 @@ def test_output_guard_keeps_reserves_and_rejects_real_exhaustion(config,monkeypa
     assert server._apply_projected_output_guard(4096,explicit=True)==4096
     assert sum("Native GLM cache projection:" in r.message for r in caplog.records)==1
     monkeypatch.setattr(server,"_metal_projection_stats",lambda:(108*1024**3,108*1024**3))
-    with pytest.raises(HTTPException) as rejected:
-        server._apply_projected_output_guard(4096,explicit=True)
-    assert rejected.value.status_code==413
+    assert server._apply_projected_output_guard(4096,explicit=True)==4096
+    assert any("Projected Metal headroom advisory" in r.message for r in caplog.records)
 
 
 def _grown_native_cache():

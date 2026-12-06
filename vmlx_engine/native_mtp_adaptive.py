@@ -249,7 +249,7 @@ def choose_depth_by_value(
     probe_interval_cycles: int,
     hysteresis: float,
     raise_min_acceptance: float,
-    initial_probe_cycles: int = 48,
+    initial_probe_cycles: int = 16,
 ) -> NativeMTPDepthDecision | None:
     """Choose a neighbouring depth using rolling confirmed tokens per second.
 

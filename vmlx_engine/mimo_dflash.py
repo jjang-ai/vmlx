@@ -635,7 +635,20 @@ def _decode_rounds(target, drafter, mask_vec, prompt_ids, logits, max_tokens, eo
             t_prob = probs_of(L)
             mx.async_eval(t_prob, tp)
             drafts = d_tok[0].tolist()
-            accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob)
+            from .metal.dflash2_gpu_accept import (
+                gpu_accept_enabled,
+                verify_chain_sampled_with_draft_probs_fast,
+            )
+
+            if (
+                gpu_accept_enabled()
+                and getattr(_rejection_sample, "__module__", "") == "dflash.model_mlx"
+            ):
+                accepted, bonus = verify_chain_sampled_with_draft_probs_fast(
+                    drafts, t_prob, d_prob
+                )
+            else:
+                accepted, bonus = _rejection_sample(d_tok, t_prob, d_prob)
             bonus = int(bonus)
         else:
             t_tok = mx.argmax(L[0], axis=-1)

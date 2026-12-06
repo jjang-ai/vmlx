@@ -29,5 +29,5 @@ def test_pair_rows_refuses_an_unrecognised_layout():
 
 def test_exact_down_rows_source_builds_from_the_single_row_kernel():
     from vmlx_engine.metal.qwen4_exact_down import _SOURCE
-    assert all(tok in _SOURCE for tok in ("expert_ids[route]", "activated+route*640u+start",
+    assert all(tok in _SOURCE for tok in ("expert_ids[route]", "activated+(size_t)route*(uint)K_IN+start",
                                           "route_scores[route]", "output[first+lane]"))

@@ -62,7 +62,7 @@ def test_bfloat16_supported():
 
 @pytest.mark.parametrize("case", ["too_many_rows", "dtype_mismatch", "bad_geometry"])
 def test_declines_ineligible_inputs(case):
-    combined, normed, w_up = _inputs(9 if case == "too_many_rows" else 1)
+    combined, normed, w_up = _inputs(17 if case == "too_many_rows" else 1)
     kwargs = dict(hc_count=C, lowrank=R, hidden=H)
     if case == "dtype_mismatch":
         w_up = w_up.astype(mx.float32)

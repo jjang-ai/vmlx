@@ -43,7 +43,7 @@ def test_verify_slab_matches_stock(monkeypatch, T):
     from vmlx_engine.metal import glm5_mla_decode_attn as K
     n0 = K._OBSERVED
     got = a(x[:, 50:], cache=cb)
-    assert K._OBSERVED == n0 + T            # fail closed: one kernel call per slab row, not the stock path
+    assert K._OBSERVED == n0 + 1            # fail closed: fused multi-row kernel call for the slab, not stock path
     mx.eval(ref, got)
     r, g = np.array(ref.astype(mx.float32)), np.array(got.astype(mx.float32))
     print("max|diff|", np.max(np.abs(r - g)), "max|ref|", np.max(np.abs(r)))

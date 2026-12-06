@@ -40,7 +40,7 @@ def sparse_packed_qsa_requested() -> bool:
 
 _PARTIALS_SRC = r"""
     // Grid: (32 * G, B * S, H_KV * P), threadgroup: (32 * G, 1, 1)
-    // D = 256 -> 8 floats per lane.
+    // D = 256 -> 8 elements per lane = two vec<T, 4> vectorized loads + 4-token block softmax.
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint bs = threadgroup_position_in_grid.y;
@@ -51,14 +51,20 @@ _PARTIALS_SRC = r"""
     const uint part = z % (uint)P;
     const uint head = kv * (uint)G + sg;
 
-    float query[8];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const float sc = scale_arr[0] * 1.4426950408889634f;
     const size_t q_base = (size_t)b * q_strides[0] + (size_t)head * q_strides[1] + (size_t)s * q_strides[2];
-    for (uint j = 0u; j < 8u; ++j) {
-        query[j] = sc * float(q[q_base + (size_t)(lane * 8u + j) * q_strides[3]]);
+    float4 q0, q1;
+    if (q_strides[3] == 1) {
+        q0 = float4(*(const device metal::vec<T, 4>*)(q + q_base + lane * 8u)) * sc;
+        q1 = float4(*(const device metal::vec<T, 4>*)(q + q_base + lane * 8u + 4u)) * sc;
+    } else {
+        q0 = float4(float(q[q_base + (size_t)(lane*8u+0u)*q_strides[3]]), float(q[q_base + (size_t)(lane*8u+1u)*q_strides[3]]),
+                    float(q[q_base + (size_t)(lane*8u+2u)*q_strides[3]]), float(q[q_base + (size_t)(lane*8u+3u)*q_strides[3]])) * sc;
+        q1 = float4(float(q[q_base + (size_t)(lane*8u+4u)*q_strides[3]]), float(q[q_base + (size_t)(lane*8u+5u)*q_strides[3]]),
+                    float(q[q_base + (size_t)(lane*8u+6u)*q_strides[3]]), float(q[q_base + (size_t)(lane*8u+7u)*q_strides[3]])) * sc;
     }
 
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
     float max_score = -3.402823466e+38f;
     float sum_exp = 0.0f;
 
@@ -69,8 +75,7 @@ _PARTIALS_SRC = r"""
     const size_t kv_h_base_v = (size_t)b * v_strides[0] + (size_t)kv * v_strides[1];
     const size_t k_t_stride = k_strides[2];
     const size_t v_t_stride = v_strides[2];
-    const size_t k_d_stride = k_strides[3];
-    const size_t v_d_stride = v_strides[3];
+    const bool kv_contig = (k_strides[3] == 1 && v_strides[3] == 1);
     const uint tail_start = meta[s * 4u];
     const uint tail_end = meta[s * 4u + 1u];
     const uint tree_offset = meta[s * 4u + 2u];
@@ -82,28 +87,60 @@ _PARTIALS_SRC = r"""
         const uint blk = uint(selected[sel_idx]);
         const uint tok0 = blk * 4u;
         if (HAS_TREE && tok0 >= tail_start) continue;
-        for (uint off = 0u; off < 4u; ++off) {
-            const uint pos = tok0 + off;
-            const size_t ki = kv_h_base_k + (size_t)pos * k_t_stride;
-            const size_t vi = kv_h_base_v + (size_t)pos * v_t_stride;
-            float score = 0.0f;
-            for (uint j = 0u; j < 8u; ++j) {
-                score = fma(query[j], float(k[ki + (size_t)(lane * 8u + j) * k_d_stride]), score);
+
+        float sc4[4];
+        if (kv_contig) {
+            const device T* kb = k + kv_h_base_k + (size_t)tok0 * k_t_stride + lane * 8u;
+            #pragma unroll
+            for (uint off = 0u; off < 4u; ++off) {
+                const device T* kp = kb + (size_t)off * k_t_stride;
+                sc4[off] = simd_sum(
+                    dot(q0, float4(*(const device metal::vec<T, 4>*)(kp)))
+                    + dot(q1, float4(*(const device metal::vec<T, 4>*)(kp + 4u)))
+                );
             }
-            score = simd_sum(score);
-            const float new_max = metal::max(max_score, score);
-            if (new_max > max_score) {
-                const float factor = metal::fast::exp2(max_score - new_max);
-                sum_exp *= factor;
-                for (uint j = 0u; j < 8u; ++j) {
-                    acc[j] *= factor;
-                }
-                max_score = new_max;
+        } else {
+            for (uint off = 0u; off < 4u; ++off) {
+                const size_t ki = kv_h_base_k + (size_t)(tok0 + off) * k_t_stride;
+                float4 kv0 = float4(float(k[ki + (size_t)(lane*8u+0u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+1u)*k_strides[3]]),
+                                    float(k[ki + (size_t)(lane*8u+2u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+3u)*k_strides[3]]));
+                float4 kv1 = float4(float(k[ki + (size_t)(lane*8u+4u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+5u)*k_strides[3]]),
+                                    float(k[ki + (size_t)(lane*8u+6u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+7u)*k_strides[3]]));
+                sc4[off] = simd_sum(dot(q0, kv0) + dot(q1, kv1));
             }
-            const float exp_s = metal::fast::exp2(score - max_score);
-            sum_exp += exp_s;
-            for (uint j = 0u; j < 8u; ++j) {
-                acc[j] = fma(exp_s, float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]), acc[j]);
+        }
+        const float blk_max = metal::max(metal::max(sc4[0], sc4[1]), metal::max(sc4[2], sc4[3]));
+        const float new_max = metal::max(max_score, blk_max);
+        if (new_max > max_score) {
+            const float factor = metal::fast::exp2(max_score - new_max);
+            sum_exp *= factor;
+            acc0 *= factor;
+            acc1 *= factor;
+            max_score = new_max;
+        }
+        const float e0 = metal::fast::exp2(sc4[0] - max_score);
+        const float e1 = metal::fast::exp2(sc4[1] - max_score);
+        const float e2 = metal::fast::exp2(sc4[2] - max_score);
+        const float e3 = metal::fast::exp2(sc4[3] - max_score);
+        sum_exp += (e0 + e1) + (e2 + e3);
+        const float e4[4] = {e0, e1, e2, e3};
+        if (kv_contig) {
+            const device T* vb = v + kv_h_base_v + (size_t)tok0 * v_t_stride + lane * 8u;
+            #pragma unroll
+            for (uint off = 0u; off < 4u; ++off) {
+                const device T* vp = vb + (size_t)off * v_t_stride;
+                acc0 = fma(e4[off], float4(*(const device metal::vec<T, 4>*)(vp)), acc0);
+                acc1 = fma(e4[off], float4(*(const device metal::vec<T, 4>*)(vp + 4u)), acc1);
+            }
+        } else {
+            for (uint off = 0u; off < 4u; ++off) {
+                const size_t vi = kv_h_base_v + (size_t)(tok0 + off) * v_t_stride;
+                float4 vv0 = float4(float(v[vi + (size_t)(lane*8u+0u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+1u)*v_strides[3]]),
+                                    float(v[vi + (size_t)(lane*8u+2u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+3u)*v_strides[3]]));
+                float4 vv1 = float4(float(v[vi + (size_t)(lane*8u+4u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+5u)*v_strides[3]]),
+                                    float(v[vi + (size_t)(lane*8u+6u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+7u)*v_strides[3]]));
+                acc0 = fma(e4[off], vv0, acc0);
+                acc1 = fma(e4[off], vv1, acc1);
             }
         }
     }
@@ -117,25 +154,35 @@ _PARTIALS_SRC = r"""
             }
             const size_t ki = kv_h_base_k + (size_t)pos * k_t_stride;
             const size_t vi = kv_h_base_v + (size_t)pos * v_t_stride;
-            float score = 0.0f;
-            for (uint j = 0u; j < 8u; ++j) {
-                score = fma(query[j], float(k[ki + (size_t)(lane * 8u + j) * k_d_stride]), score);
+            float4 kv0, kv1, vv0, vv1;
+            if (kv_contig) {
+                kv0 = float4(*(const device metal::vec<T, 4>*)(k + ki + lane * 8u));
+                kv1 = float4(*(const device metal::vec<T, 4>*)(k + ki + lane * 8u + 4u));
+                vv0 = float4(*(const device metal::vec<T, 4>*)(v + vi + lane * 8u));
+                vv1 = float4(*(const device metal::vec<T, 4>*)(v + vi + lane * 8u + 4u));
+            } else {
+                kv0 = float4(float(k[ki + (size_t)(lane*8u+0u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+1u)*k_strides[3]]),
+                             float(k[ki + (size_t)(lane*8u+2u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+3u)*k_strides[3]]));
+                kv1 = float4(float(k[ki + (size_t)(lane*8u+4u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+5u)*k_strides[3]]),
+                             float(k[ki + (size_t)(lane*8u+6u)*k_strides[3]]), float(k[ki + (size_t)(lane*8u+7u)*k_strides[3]]));
+                vv0 = float4(float(v[vi + (size_t)(lane*8u+0u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+1u)*v_strides[3]]),
+                             float(v[vi + (size_t)(lane*8u+2u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+3u)*v_strides[3]]));
+                vv1 = float4(float(v[vi + (size_t)(lane*8u+4u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+5u)*v_strides[3]]),
+                             float(v[vi + (size_t)(lane*8u+6u)*v_strides[3]]), float(v[vi + (size_t)(lane*8u+7u)*v_strides[3]]));
             }
-            score = simd_sum(score);
+            const float score = simd_sum(dot(q0, kv0) + dot(q1, kv1));
             const float new_max = metal::max(max_score, score);
             if (new_max > max_score) {
                 const float factor = metal::fast::exp2(max_score - new_max);
                 sum_exp *= factor;
-                for (uint j = 0u; j < 8u; ++j) {
-                    acc[j] *= factor;
-                }
+                acc0 *= factor;
+                acc1 *= factor;
                 max_score = new_max;
             }
             const float exp_s = metal::fast::exp2(score - max_score);
             sum_exp += exp_s;
-            for (uint j = 0u; j < 8u; ++j) {
-                acc[j] = fma(exp_s, float(v[vi + (size_t)(lane * 8u + j) * v_d_stride]), acc[j]);
-            }
+            acc0 = fma(exp_s, vv0, acc0);
+            acc1 = fma(exp_s, vv1, acc1);
         }
     }
 
@@ -144,15 +191,14 @@ _PARTIALS_SRC = r"""
         sums[slot] = sum_exp;
         maxs[slot] = max_score;
     }
-    const size_t pbase = slot * 256u + lane * 8u;
-    for (uint j = 0u; j < 8u; ++j) {
-        partials[pbase + j] = acc[j];
-    }
+    device float4* p4 = (device float4*)(partials + slot * 256u + lane * 8u);
+    p4[0] = acc0;
+    p4[1] = acc1;
 """
 
 
 _FINISH_SRC = r"""
-    // Grid: (32, B * S, H_Q), threadgroup: (32, 1, 1). P <= 32 (here P = 16).
+    // Grid: (32, B * S, H_Q), threadgroup: (32, 1, 1). P <= 32.
     const uint lane = thread_index_in_simdgroup;
     const uint bs = threadgroup_position_in_grid.y;
     const uint b = bs / (uint)S;
@@ -167,27 +213,25 @@ _FINISH_SRC = r"""
     const float denom = simd_sum(my_w * my_s);
     const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
 
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
     for (uint p = 0u; p < (uint)P; ++p) {
         const float wp = simd_shuffle(my_w, ushort(p));
         if (wp == 0.0f) continue;
-        const size_t pbase = (slot0 + p) * 256u + lane * 8u;
-        for (uint j = 0u; j < 8u; ++j) {
-            acc[j] = fma(wp, partials[pbase + j], acc[j]);
-        }
+        const device float4* p4 = (const device float4*)(partials + (slot0 + p) * 256u + lane * 8u);
+        acc0 = fma(wp, p4[0], acc0);
+        acc1 = fma(wp, p4[1], acc1);
     }
     // Output shape [B, H_Q, S, 256]
     const size_t obase = (((size_t)b * (uint)H_Q + head) * (uint)S + s) * 256u + lane * 8u;
-    for (uint j = 0u; j < 8u; ++j) {
-        out[obase + j] = T(acc[j] * inv_denom);
-    }
+    *(device metal::vec<T, 4>*)(out + obase) = metal::vec<T, 4>(acc0 * inv_denom);
+    *(device metal::vec<T, 4>*)(out + obase + 4u) = metal::vec<T, 4>(acc1 * inv_denom);
 """
 
 
 @lru_cache(maxsize=1)
 def _partials_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_sparse_qsa_partials_v2",
+        name="vmlx_qwen4_sparse_qsa_partials_v3",
         input_names=["q", "k", "v", "selected", "valid", "meta", "scale_arr"],
         output_names=["partials", "sums", "maxs"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -199,7 +243,7 @@ def _partials_kernel():
 @lru_cache(maxsize=1)
 def _finish_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_sparse_qsa_finish_v2",
+        name="vmlx_qwen4_sparse_qsa_finish_v3",
         input_names=["partials", "sums", "maxs"],
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -322,6 +366,7 @@ def sparse_packed_qsa_attention(
             _scale_arr(float(scale)),
         ],
         template=[
+            ("T", q.dtype),
             ("G", groups),
             ("H_Q", h_q),
             ("S", s),

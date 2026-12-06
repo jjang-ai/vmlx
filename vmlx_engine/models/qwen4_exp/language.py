@@ -2315,23 +2315,68 @@ class QSAIndexer(nn.Module):
             complete = None
         else:
             # Built on device: no per-call NumPy upload for the query positions.
-            ncb_mx = (mx.arange(offset + 1, offset + S + 1) // self.compress_ratio)  # [S]
-            block_ids = mx.arange(num_blocks)
-            complete = block_ids[None, :] < ncb_mx[:, None]  # [S, NB]
-            masked_scores = mx.where(complete[None], scores, _QSA_NEG_INF)
+            ncb_mx = (mx.arange(offset + 1, offset + S + 1, dtype=mx.int32) // self.compress_ratio)  # [S]
+            # Multi-row 1-dispatch chronological radix selector with inline causal ncb[s] bound:
+            # skips complete mask + mx.where(-inf) + metal_radix_topk + mx.sort for both
+            # return_blocks=True and return_blocks=False (identical tie-breaking across both paths).
+            top_idx = None
+            complete = None
+            if (
+                not self._merge_select
+                and scores.dtype == mx.float32
+                and num_blocks > k_sel
+            ):
+                from vmlx_engine.metal.qwen4_qsa_select import qwen4_qsa_select_rows
 
-        top_idx = None
-        if self._merge_select:
-            top_idx = sparse_merge_topk(-masked_scores, k=k_sel, enabled=True)
-        if top_idx is None and masked_scores.dtype == mx.float32 and num_blocks > k_sel:
-            from vmlx_engine.metal.sparse_topk import metal_radix_topk
-            top_idx = metal_radix_topk(masked_scores, k_sel)
-            if top_idx is not None:
-                top_idx = top_idx.astype(mx.int32)
+                all_complete = ((offset + 1) // self.compress_ratio) >= num_blocks
+                sel_rows = qwen4_qsa_select_rows(
+                    scores, None if all_complete else ncb_mx, k=k_sel, enabled=True
+                )
+                if sel_rows is not None:
+                    if return_blocks:
+                        selected = sel_rows[0] if B == 1 else sel_rows
+                        if all_complete:
+                            valid_ones = getattr(self, "_all_true_valid", None)
+                            if valid_ones is None or int(valid_ones.shape[-1]) != k_sel:
+                                valid_ones = mx.ones((1, k_sel), dtype=mx.bool_)
+                                mx.eval(valid_ones)
+                                self._all_true_valid = valid_ones
+                            valid_mask = (
+                                mx.broadcast_to(valid_ones, (S, k_sel))
+                                if B == 1
+                                else mx.broadcast_to(valid_ones[None], (B, S, k_sel))
+                            )
+                            return selected, valid_mask
+                        valid_mask = (
+                            selected < ncb_mx[:, None]
+                            if B == 1
+                            else selected < ncb_mx[None, :, None]
+                        )
+                        return selected, valid_mask
+                    top_idx = sel_rows
+                    if not all_complete:
+                        block_ids = mx.arange(num_blocks)
+                        complete = block_ids[None, :] < ncb_mx[:, None]
+            if top_idx is None:
+                block_ids = mx.arange(num_blocks)
+                complete = block_ids[None, :] < ncb_mx[:, None]  # [S, NB]
+                masked_scores = mx.where(complete[None], scores, _QSA_NEG_INF)
+        if not (S == 1 and ((offset + 1) // self.compress_ratio) >= num_blocks):
+            pass
+        if "top_idx" not in locals():
+            top_idx = None
         if top_idx is None:
-            top_idx = mx.argpartition(-masked_scores, kth=k_sel - 1, axis=-1)[
-                ..., :k_sel
-            ]  # [B,S,k]
+            if self._merge_select:
+                top_idx = sparse_merge_topk(-masked_scores, k=k_sel, enabled=True)
+            if top_idx is None and masked_scores.dtype == mx.float32 and num_blocks > k_sel:
+                from vmlx_engine.metal.sparse_topk import metal_radix_topk
+                top_idx = metal_radix_topk(masked_scores, k_sel)
+                if top_idx is not None:
+                    top_idx = top_idx.astype(mx.int32)
+            if top_idx is None:
+                top_idx = mx.argpartition(-masked_scores, kth=k_sel - 1, axis=-1)[
+                    ..., :k_sel
+                ]  # [B,S,k]
         if return_blocks:
             # The sparse-score consumer reads a valid chronological prefix.
             # Sorting preserves selection and puts incomplete blocks last.
@@ -2549,7 +2594,7 @@ class QSAAttention(nn.Module):
             # smaller limit here; decode and verification remain excluded.
             and S >= 256 and B == 1 and not self.training
             and self.indexer.compress_ratio == 4 and self.indexer.block_topk == 512
-            and 8192 <= T <= 131072
+            and 2052 <= T <= 131072
         ):
             from vmlx_engine.metal import qwen4_sparse_fused_prefill
             block_shape = mx.zeros((S, 512), dtype=mx.int32)
@@ -2776,61 +2821,90 @@ class SharedExpertMLP(nn.Module):
             gate, up = self.gate_proj(x), self.up_proj(x)
         return self.down_proj(nn.silu(gate) * up)
 
-    def _try_ane_prefill(self, x: mx.array) -> Optional[mx.array]:
-        """Execute shared-expert SwiGLU on ANE when opt-in VMLX_ACCELERATOR is active."""
-        try:
-            from vmlx_engine.ane_hybrid import CoreMLANESharedExpertIsland, ane_island_enabled
+    def _get_ane_island(self, seq_len: int):
+        """Lazily build and cache an ANE-exclusive CoreML SharedExpert island for seq_len."""
+        from vmlx_engine.ane_hybrid import CoreMLANESharedExpertIsland, ane_island_enabled
 
-            if not ane_island_enabled():
-                return None
-            seq_len = int(x.shape[1])
-            islands = getattr(self, "_ane_islands", None)
-            if islands is None:
-                islands = {}
-                object.__setattr__(self, "_ane_islands", islands)
-            island = islands.get(seq_len)
-            if island is False:
-                return None
-            if island is None:
-                def _deq(mod):
-                    if isinstance(mod, nn.QuantizedLinear):
-                        return np.asarray(
-                            mx.dequantize(
-                                mod.weight, mod.scales, mod.biases,
-                                group_size=mod.group_size, bits=mod.bits, mode=mod.mode,
-                                dtype=mx.float16,
-                            ),
-                            dtype=np.float16,
-                        )
-                    return np.asarray(mod.weight.astype(mx.float16), dtype=np.float16)
-
-                if self.gate_up_group is not None:
-                    w_full = np.asarray(
+        if not ane_island_enabled():
+            return None
+        islands = getattr(self, "_ane_islands", None)
+        if islands is None:
+            islands = {}
+            object.__setattr__(self, "_ane_islands", islands)
+        island = islands.get(seq_len)
+        if island is False:
+            return None
+        if island is None:
+            def _deq(mod):
+                if isinstance(mod, nn.QuantizedLinear):
+                    return np.asarray(
                         mx.dequantize(
-                            self.gate_up_group.weight,
-                            self.gate_up_group.scales,
-                            self.gate_up_group.biases,
-                            group_size=self.gate_up_group.group_size,
-                            bits=self.gate_up_group.bits,
-                            mode=self.gate_up_group.mode,
+                            mod.weight, mod.scales, mod.biases,
+                            group_size=mod.group_size, bits=mod.bits, mode=mod.mode,
                             dtype=mx.float16,
                         ),
                         dtype=np.float16,
                     )
-                    split_i = int(self.gate_up_group.split_indices[0])
-                    w_gate, w_up = w_full[:split_i], w_full[split_i:]
-                else:
-                    w_gate, w_up = _deq(self.gate_proj), _deq(self.up_proj)
-                w_down = _deq(self.down_proj)
-                island = CoreMLANESharedExpertIsland(
-                    w_gate=w_gate,
-                    w_up=w_up,
-                    w_down=w_down,
-                    w_shared_gate=None,
-                    seq_len=seq_len,
-                    require_ane_exclusive=True,
+                return np.asarray(mod.weight.astype(mx.float16), dtype=np.float16)
+
+            if self.gate_up_group is not None:
+                w_full = np.asarray(
+                    mx.dequantize(
+                        self.gate_up_group.weight,
+                        self.gate_up_group.scales,
+                        self.gate_up_group.biases,
+                        group_size=self.gate_up_group.group_size,
+                        bits=self.gate_up_group.bits,
+                        mode=self.gate_up_group.mode,
+                        dtype=mx.float16,
+                    ),
+                    dtype=np.float16,
                 )
-                islands[seq_len] = island
+                split_i = int(self.gate_up_group.split_indices[0])
+                w_gate, w_up = w_full[:split_i], w_full[split_i:]
+            else:
+                w_gate, w_up = _deq(self.gate_proj), _deq(self.up_proj)
+            w_down = _deq(self.down_proj)
+            island = CoreMLANESharedExpertIsland(
+                w_gate=w_gate,
+                w_up=w_up,
+                w_down=w_down,
+                w_shared_gate=None,
+                seq_len=seq_len,
+                require_ane_exclusive=True,
+            )
+            islands[seq_len] = island
+        return island
+
+    def submit_ane_prefill_async(self, x: mx.array):
+        """Submit shared-expert prefill asynchronously on ANE so it overlaps GPU routed MoE."""
+        try:
+            seq_len = int(x.shape[1])
+            island = self._get_ane_island(seq_len)
+            if island is None:
+                return None
+            return island.run_mlx_async(x[0])
+        except Exception:
+            islands = getattr(self, "_ane_islands", None)
+            if isinstance(islands, dict):
+                islands[int(x.shape[1])] = False
+            return None
+
+    def finish_ane_prefill(self, future, dtype: mx.Dtype) -> Optional[mx.array]:
+        """Collect async ANE NCHW [1, H, 1, S] result and transpose back to [1, S, H] on GPU."""
+        try:
+            y_nchw = future.result()
+            y_hs = mx.array(y_nchw[0, :, 0, :], dtype=mx.float16)
+            return y_hs.T.astype(dtype)[None, :, :]
+        except Exception:
+            return None
+
+    def _try_ane_prefill(self, x: mx.array) -> Optional[mx.array]:
+        """Execute shared-expert SwiGLU on ANE when opt-in VMLX_ACCELERATOR is active."""
+        try:
+            island = self._get_ane_island(int(x.shape[1]))
+            if island is None:
+                return None
             x_np = np.asarray(x[0].astype(mx.float16), dtype=np.float16)
             y_np = island.run_seq_fp16(x_np)
             return mx.array(y_np, dtype=mx.float16).astype(x.dtype)[None, :, :]
@@ -2936,10 +3010,11 @@ class SparseMoeBlock(nn.Module):
         self._fused_epilogue = fused_moe_epilogue_requested()
 
     def prepare_runtime(self) -> bool:
-        """Fuse dense router gate + shared_expert_gate into one projection (zero extra RAM)."""
+        """Fuse router gate + shared_expert_gate into one projection (zero extra RAM)."""
+        if self.gate_and_shared_gate is not None:
+            return False
         if (
-            self.gate_and_shared_gate is None
-            and type(self.gate) is nn.Linear
+            type(self.gate) is nn.Linear
             and type(self.shared_expert_gate) is nn.Linear
             and "bias" not in self.gate
             and "bias" not in self.shared_expert_gate
@@ -2955,6 +3030,14 @@ class SparseMoeBlock(nn.Module):
             self.gate = None
             self.shared_expert_gate = None
             return True
+        linears = (self.gate, self.shared_expert_gate)
+        if quantized_projection_group_reason(linears) is None:
+            group = QuantizedProjectionGroup(linears)
+            mx.eval(group.weight, group.scales, group.biases)
+            self.gate_and_shared_gate = group
+            self.gate = None
+            self.shared_expert_gate = None
+            return True
         return False
 
     def __call__(
@@ -2965,7 +3048,11 @@ class SparseMoeBlock(nn.Module):
         k = self.top_k
         fused_sg = None
         if self.gate_and_shared_gate is not None:
-            combined_logits = self.gate_and_shared_gate(x)
+            combined_logits = (
+                self.gate_and_shared_gate.raw(x)
+                if isinstance(self.gate_and_shared_gate, QuantizedProjectionGroup)
+                else self.gate_and_shared_gate(x)
+            )
             routed_res = (
                 moe_router_topk(
                     combined_logits,
@@ -3013,6 +3100,17 @@ class SparseMoeBlock(nn.Module):
         if _ROUTE_OVERLAP_PROBE is not None and x.ndim == 3 and x.shape[1] > 1:
             _ROUTE_OVERLAP_PROBE.observe(inds)
 
+        ane_future = None
+        if (
+            profile_phases is None
+            and x.ndim == 3
+            and int(x.shape[0]) == 1
+            and int(x.shape[1]) >= 256
+            and (int(x.shape[1]) % 32) == 0
+            and os.environ.get("VMLX_ACCELERATOR", "metal").strip().lower() in {"ane-coreml", "auto"}
+        ):
+            ane_future = self.shared_expert.submit_ane_prefill_async(x)
+
         if getattr(self.switch_mlp, "is_jangtq2", False) or callable(
             getattr(self.switch_mlp, "routed", None)
         ):
@@ -3021,11 +3119,19 @@ class SparseMoeBlock(nn.Module):
             routed, fused_reduction = qwen4_affine_switchglu(
                 self.switch_mlp, x, inds, scores
             )
+        if ane_future is not None:
+            mx.async_eval(routed)
         if profile_phases is not None:
             profile_phases["moe_routed"] = _profile_eval(routed)
             profile_phases["moe_reduce"] = 0.0 if fused_reduction else 0.0
 
-        shared = self.shared_expert(x)
+        shared = (
+            self.shared_expert.finish_ane_prefill(ane_future, x.dtype)
+            if ane_future is not None
+            else None
+        )
+        if shared is None:
+            shared = self.shared_expert(x)
         if profile_phases is not None:
             profile_phases["moe_shared"] = _profile_eval(shared)
 

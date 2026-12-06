@@ -1,0 +1,813 @@
+"""Expert-aligned affine MoE prefill kernels for Apple Silicon (NAX + Metal 3).
+
+Provides expert-aligned tile dispatch for affine ``QuantizedSwitchLinear``
+projections with fused ``gate + up + SwiGLU`` (supporting independent gate/up bit
+widths and group sizes) and vectorized router-weighted unsort:
+
+* M5+ NAX path:
+  - Fused gate+up+SwiGLU: 64x64x64 (4x1 simdgroups, 128 threads, TM=1, TN=4)
+  - Down projection: 64x128x64 when N >= 128 (halves activation reads), else 64x64x64
+  - Vectorized 16/32/64-element-per-thread affine dequantization into aligned
+    ``ushort4`` threadgroup stores.
+* M1-M4 Metal 3 path:
+  - 16x32x32 (1x2 simdgroups, 64 threads) Steel fused gate+up+SwiGLU and down kernels.
+* Zero extra weight copies, zero host synchronization (GPU-only ``expert_tile_plan``).
+"""
+from __future__ import annotations
+
+import functools
+import logging
+import os
+from typing import Any
+
+import mlx.core as mx
+
+from vmlx_engine.jangh import kernels as JK
+
+logger = logging.getLogger(__name__)
+
+_TNAME = {mx.float16: "half", mx.bfloat16: "bfloat16_t"}
+_SUPPORTED_BITS = (2, 3, 4, 6, 8)
+_SUPPORTED_GS = (32, 64, 128)
+_MIN_PREFILL_ROWS = 33
+_WITNESSED: dict[str, bool] = {}
+
+_AFFINE_LOADER = r'''
+// Coalesced affine dequantizer writing 16-element aligned ushort4 chunks to threadgroup memory.
+// Supports (BROWS=64, BCOLS=64, tgp=128 -> 32 elems/thread),
+//          (BROWS=128, BCOLS=64, tgp=128 -> 64 elems/thread),
+//          (BROWS=32, BCOLS=32, tgp=64 -> 16 elems/thread).
+template <typename T, short bits>
+METAL_FUNC void affine_decode_16(
+    const device uint8_t* src,
+    float s,
+    float b,
+    threadgroup ushort4* dst4) {
+  if constexpr (bits == 2) {
+    const ushort l0 = as_type<ushort>(T(b));
+    const ushort l1 = as_type<ushort>(T(s + b));
+    const ushort l2 = as_type<ushort>(T(fma(2.0f, s, b)));
+    const ushort l3 = as_type<ushort>(T(fma(3.0f, s, b)));
+    const uint pk = *(const device uint*)src;
+    auto p2 = [&](uint q) -> ushort {
+      ushort lo = (q & 1u) ? l1 : l0;
+      ushort hi = (q & 1u) ? l3 : l2;
+      return (q & 2u) ? hi : lo;
+    };
+    dst4[0] = ushort4(p2(pk), p2(pk >> 2), p2(pk >> 4), p2(pk >> 6));
+    dst4[1] = ushort4(p2(pk >> 8), p2(pk >> 10), p2(pk >> 12), p2(pk >> 14));
+    dst4[2] = ushort4(p2(pk >> 16), p2(pk >> 18), p2(pk >> 20), p2(pk >> 22));
+    dst4[3] = ushort4(p2(pk >> 24), p2(pk >> 26), p2(pk >> 28), p2(pk >> 30));
+  } else if constexpr (bits == 3) {
+    const device ushort* p16 = reinterpret_cast<const device ushort*>(src);
+    const ushort s0 = p16[0], s1 = p16[1], s2 = p16[2];
+    const uint g0 = uint(s0) | ((uint(s1) & 0xffu) << 16);
+    const uint g1 = (uint(s1) >> 8) | (uint(s2) << 8);
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q & 7u), s, b))); };
+    dst4[0] = ushort4(dl(g0), dl(g0 >> 3), dl(g0 >> 6), dl(g0 >> 9));
+    dst4[1] = ushort4(dl(g0 >> 12), dl(g0 >> 15), dl(g0 >> 18), dl(g0 >> 21));
+    dst4[2] = ushort4(dl(g1), dl(g1 >> 3), dl(g1 >> 6), dl(g1 >> 9));
+    dst4[3] = ushort4(dl(g1 >> 12), dl(g1 >> 15), dl(g1 >> 18), dl(g1 >> 21));
+  } else if constexpr (bits == 4) {
+    const uint2 pk = *(const device uint2*)src;
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(pk.x & 15u), dl((pk.x >> 4) & 15u), dl((pk.x >> 8) & 15u), dl((pk.x >> 12) & 15u));
+    dst4[1] = ushort4(dl((pk.x >> 16) & 15u), dl((pk.x >> 20) & 15u), dl((pk.x >> 24) & 15u), dl((pk.x >> 28) & 15u));
+    dst4[2] = ushort4(dl(pk.y & 15u), dl((pk.y >> 4) & 15u), dl((pk.y >> 8) & 15u), dl((pk.y >> 12) & 15u));
+    dst4[3] = ushort4(dl((pk.y >> 16) & 15u), dl((pk.y >> 20) & 15u), dl((pk.y >> 24) & 15u), dl((pk.y >> 28) & 15u));
+  } else if constexpr (bits == 6) {
+    const device uint* p32 = reinterpret_cast<const device uint*>(src);
+    const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(w0 & 63u), dl((w0 >> 6) & 63u), dl((w0 >> 12) & 63u), dl((w0 >> 18) & 63u));
+    dst4[1] = ushort4(dl((w0 >> 24) & 63u), dl(((w0 >> 30) | (w1 << 2)) & 63u), dl((w1 >> 4) & 63u), dl((w1 >> 10) & 63u));
+    dst4[2] = ushort4(dl((w1 >> 16) & 63u), dl((w1 >> 22) & 63u), dl(((w1 >> 28) | (w2 << 4)) & 63u), dl((w2 >> 2) & 63u));
+    dst4[3] = ushort4(dl((w2 >> 8) & 63u), dl((w2 >> 14) & 63u), dl((w2 >> 20) & 63u), dl((w2 >> 26) & 63u));
+  } else if constexpr (bits == 8) {
+    const uint4 pk = *(const device uint4*)src;
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(pk.x & 255u), dl((pk.x >> 8) & 255u), dl((pk.x >> 16) & 255u), dl((pk.x >> 24) & 255u));
+    dst4[1] = ushort4(dl(pk.y & 255u), dl((pk.y >> 8) & 255u), dl((pk.y >> 16) & 255u), dl((pk.y >> 24) & 255u));
+    dst4[2] = ushort4(dl(pk.z & 255u), dl((pk.z >> 8) & 255u), dl((pk.z >> 16) & 255u), dl((pk.z >> 24) & 255u));
+    dst4[3] = ushort4(dl(pk.w & 255u), dl((pk.w >> 8) & 255u), dl((pk.w >> 16) & 255u), dl((pk.w >> 24) & 255u));
+  }
+}
+
+template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size, short bits, short group_size>
+struct AffineBlockLoader {
+  static_assert(BCOLS == 32 || BCOLS == 64, "BCOLS must be 32 or 64");
+  static_assert(group_size == 32 || group_size == 64 || group_size == 128, "group_size must be 32, 64, or 128");
+  static_assert(bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8, "unsupported affine bits");
+  static_assert(sizeof(T) == 2, "AffineBlockLoader requires 16-bit T");
+  static_assert((tgp_size % BROWS) == 0, "tgp_size must be divisible by BROWS");
+
+  static constant constexpr const short threads_per_row = tgp_size / BROWS;
+  static constant constexpr const short elems_per_thread = BCOLS / threads_per_row;
+  static_assert(elems_per_thread == 16 || elems_per_thread == 32 || elems_per_thread == 64,
+                "elems_per_thread must be 16, 32, or 64");
+  static constant constexpr const short bytes_per_16 = 2 * bits;
+  static constant constexpr const short bytes_per_thread = (elems_per_thread / 16) * bytes_per_16;
+  static constant constexpr const short tile_stride = (BCOLS / 16) * bytes_per_16;
+  static constant constexpr const short group_steps = (group_size > BCOLS) ? (group_size / BCOLS) : 1;
+  static constant constexpr const short groups_per_tile = (BCOLS >= group_size) ? (BCOLS / group_size) : 1;
+
+  const short bi;
+  short group_step_cnt;
+  threadgroup ushort4* dst4;
+  const device uint8_t* src;
+  const device T* scales;
+  const device T* biases;
+
+  AffineBlockLoader(
+      const device uint8_t* src_,
+      const device T* scales_,
+      const device T* biases_,
+      const int K,
+      threadgroup T* dst_,
+      ushort simd_group_id,
+      ushort simd_lane_id)
+      : bi((simd_group_id * 32 + simd_lane_id) / threads_per_row),
+        group_step_cnt(0) {
+    const short lane = (simd_group_id * 32 + simd_lane_id) % threads_per_row;
+    const int k_bytes = (K * bits) >> 3;
+    const int n_groups = K / group_size;
+    const short col = lane * elems_per_thread;
+    const short g_init = col / group_size;
+    dst4 = reinterpret_cast<threadgroup ushort4*>(dst_ + bi * dst_ld + col);
+    src = src_ + size_t(bi) * size_t(k_bytes) + lane * bytes_per_thread;
+    scales = scales_ + size_t(bi) * size_t(n_groups) + g_init;
+    biases = biases_ + size_t(bi) * size_t(n_groups) + g_init;
+  }
+
+  METAL_FUNC void decode_() const {
+    if constexpr (elems_per_thread == 16) {
+      affine_decode_16<T, bits>(src, float(*scales), float(*biases), dst4);
+    } else if constexpr (elems_per_thread == 32) {
+      const float s = float(*scales);
+      const float b = float(*biases);
+      affine_decode_16<T, bits>(src, s, b, dst4);
+      affine_decode_16<T, bits>(src + bytes_per_16, s, b, dst4 + 4);
+    } else if constexpr (elems_per_thread == 64) {
+      const float s0 = float(scales[0]);
+      const float b0 = float(biases[0]);
+      affine_decode_16<T, bits>(src, s0, b0, dst4);
+      affine_decode_16<T, bits>(src + bytes_per_16, s0, b0, dst4 + 4);
+      const float s1 = (group_size == 32) ? float(scales[1]) : s0;
+      const float b1 = (group_size == 32) ? float(biases[1]) : b0;
+      affine_decode_16<T, bits>(src + 2 * bytes_per_16, s1, b1, dst4 + 8);
+      affine_decode_16<T, bits>(src + 3 * bytes_per_16, s1, b1, dst4 + 12);
+    }
+  }
+
+  METAL_FUNC void load_unsafe() const { decode_(); }
+
+  METAL_FUNC void load_safe(short tgp_bn) const {
+    if (bi >= tgp_bn) {
+      constexpr short n_v4 = elems_per_thread / 4;
+      for (short i = 0; i < n_v4; ++i) dst4[i] = ushort4(0);
+      return;
+    }
+    decode_();
+  }
+
+  METAL_FUNC void next() {
+    src += tile_stride;
+    if constexpr (BCOLS >= group_size) {
+      scales += groups_per_tile;
+      biases += groups_per_tile;
+    } else {
+      group_step_cnt++;
+      if (group_step_cnt == group_steps) {
+        group_step_cnt = 0;
+        scales += 1;
+        biases += 1;
+      }
+    }
+  }
+};
+'''
+
+_AFFINE_NAX_IMPL = r'''
+using namespace mlx::steel;
+
+template <int ACT_MODE>
+METAL_FUNC float affine_gated_act(float g, float u, float lim) {
+  if constexpr (ACT_MODE == 1) {
+    // GeGLU: nn.gelu_approx(g) * u
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    float inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);
+    return (0.5f * g * (1.0f + metal::precise::tanh(inner))) * u;
+  }
+  if (lim > 0.0f) {
+    g = metal::min(g, lim);
+    u = metal::clamp(u, -lim, lim);
+  }
+  return (g / (1.0f + metal::fast::exp(-g))) * u;
+}
+
+template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int BM_, int BN_, int WM_, int WN_, int ACT_MODE = 0>
+METAL_FUNC void affine_expert_qmm_nax(
+    const device T* x,
+    const device uint32_t* wg, const device T* sg, const device T* bg,
+    const device uint32_t* wu, const device T* su, const device T* bu,
+    const device int* expert_offsets, const device int* tile_offsets,
+    device T* y,
+    const int M, const int N, const int K, const int E, const float lim,
+    threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  constexpr int BM = BM_, BN = BN_, BK = 64, WM = WM_, WN = WN_;
+  constexpr int TGP = 32 * WM * WN;
+  constexpr int BK_padded = BK + 16 / sizeof(T);
+  constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
+  constexpr short TM = SM / 16, TN = SN / 16, TK = SK / 16;
+  static_assert(TN % 2 == 0, "tile_matmad_nax requires even TN");
+
+  if (int(tid.y) >= tile_offsets[E]) return;
+  int lo = 0, hi = E;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (tile_offsets[mid + 1] <= int(tid.y)) lo = mid + 1;
+    else hi = mid;
+  }
+  const int expert = lo;
+  const int y_row = expert_offsets[expert] + (int(tid.y) - tile_offsets[expert]) * BM;
+  const int row_end = expert_offsets[expert + 1];
+  const int y_col = int(tid.x) * BN;
+  const short tgp_bn = short(min(BN, N - y_col));
+  if (tgp_bn <= 0 || y_row >= row_end) return;
+
+  const short tm = SM * (simd_group_id / WN);
+  const short tn = SN * (simd_group_id % WN);
+  const short sgp_sm = short(min(int(SM), max(0, row_end - (y_row + tm))));
+  const short sgp_sn = short(min(int(SN), max(0, N - (y_col + tn))));
+  const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
+  const bool full_n = (tgp_bn == BN);
+
+  const int k_bytes_g = (K * bits_g) >> 3;
+  const int n_groups_g = K / gs_g;
+  const device uint8_t* wgl = reinterpret_cast<const device uint8_t*>(wg)
+      + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(k_bytes_g);
+  const device T* sgl = sg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+  const device T* bgl = bg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+
+  using loader_g_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_g, gs_g>;
+  using loader_u_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_u, gs_u>;
+
+  thread loader_g_t lg(wgl, sgl, bgl, K, Wg, simd_group_id, simd_lane_id);
+
+  const int k_bytes_u = (K * bits_u) >> 3;
+  const int n_groups_u = K / gs_u;
+  const device uint8_t* wul = FUSED
+      ? reinterpret_cast<const device uint8_t*>(wu) + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(k_bytes_u)
+      : wgl;
+  const device T* sul = FUSED ? (su + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_u)) : sgl;
+  const device T* bul = FUSED ? (bu + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_u)) : bgl;
+  thread loader_u_t lu(wul, sul, bul, K, FUSED ? Wu : Wg, simd_group_id, simd_lane_id);
+
+  const device T* xn = x + size_t(y_row + tm) * size_t(K);
+  device T* yn = y + size_t(y_row) * size_t(N) + y_col;
+
+  NAXTile<float, TM, TN> Gt;
+  Gt.clear();
+  NAXTile<float, TM, TN> Ut;
+  if constexpr (FUSED) Ut.clear();
+
+  const int K_it = K / BK;
+  dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
+    for (int k = 0; k < K_it; ++k) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (full_n) {
+        lg.load_unsafe();
+        if constexpr (FUSED) lu.load_unsafe();
+      } else {
+        lg.load_safe(tgp_bn);
+        if constexpr (FUSED) lu.load_safe(tgp_bn);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg_active) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+          NAXTile<T, TM, TK> Atile;
+          NAXTile<T, TN, TK> Bg;
+          volatile int compiler_barrier;
+          if constexpr (kAlignedM.value) Atile.load(xn + kk1, K);
+          else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
+          Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
+          tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
+          if constexpr (FUSED) {
+            NAXTile<T, TN, TK> Bu;
+            Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
+            tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+          }
+          (void)compiler_barrier;
+        }
+      }
+      xn += BK;
+      lg.next();
+      if constexpr (FUSED) lu.next();
+    }
+  });
+
+  if (sg_active) {
+    if constexpr (FUSED) {
+      for (short f = 0; f < decltype(Gt)::kNumFrags; ++f)
+        for (short e = 0; e < decltype(Gt)::kElemsPerFrag; ++e)
+          Gt.val_frags[f][e] = affine_gated_act<ACT_MODE>(Gt.val_frags[f][e], Ut.val_frags[f][e], lim);
+    }
+    if (sgp_sm == SM && sgp_sn == SN) Gt.store(yn + tm * N + tn, N);
+    else Gt.store_slice(yn + tm * N + tn, N, short2(0, 0), short2(sgp_sn, sgp_sm));
+  }
+}
+'''
+
+_AFFINE_STEEL_IMPL = r'''
+using namespace mlx::steel;
+
+template <int ACT_MODE>
+METAL_FUNC float affine_gated_act_steel(float g, float u, float lim) {
+  if constexpr (ACT_MODE == 1) {
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    float inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);
+    return (0.5f * g * (1.0f + metal::precise::tanh(inner))) * u;
+  }
+  if (lim > 0.0f) {
+    g = metal::min(g, lim);
+    u = metal::clamp(u, -lim, lim);
+  }
+  return (g / (1.0f + metal::fast::exp(-g))) * u;
+}
+
+template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int ACT_MODE = 0>
+METAL_FUNC void affine_expert_qmm_steel_16x32(
+    const device T* x,
+    const device uint32_t* wg, const device T* sg, const device T* bg,
+    const device uint32_t* wu, const device T* su, const device T* bu,
+    const device int* expert_offsets, const device int* tile_offsets,
+    device T* y,
+    const int M, const int N, const int K, const int E, const float lim,
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  constexpr int BK_padded = BK + 16 / sizeof(T);
+
+  if (int(tid.y) >= tile_offsets[E]) return;
+  int lo = 0, hi = E;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (tile_offsets[mid + 1] <= int(tid.y)) lo = mid + 1;
+    else hi = mid;
+  }
+  const int expert = lo;
+  const int y_row = expert_offsets[expert] + (int(tid.y) - tile_offsets[expert]) * BM;
+  const int row_end = expert_offsets[expert + 1];
+  const int y_col = int(tid.x) * BN;
+  const short tgp_bm = short(min(BM, row_end - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  if (tgp_bm <= 0 || tgp_bn <= 0) return;
+
+  using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, 64>;
+  using loader_g_t = AffineBlockLoader<T, BN, BK, BK_padded, 64, bits_g, gs_g>;
+  using loader_u_t = AffineBlockLoader<T, BN, BK, BK_padded, 64, bits_u, gs_u>;
+
+  const int k_bytes_g = (K * bits_g) >> 3;
+  const int n_groups_g = K / gs_g;
+  const device uint8_t* wgl = reinterpret_cast<const device uint8_t*>(wg)
+      + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(k_bytes_g);
+  const device T* sgl = sg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+  const device T* bgl = bg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+
+  const int k_bytes_u = (K * bits_u) >> 3;
+  const int n_groups_u = K / gs_u;
+  const device uint8_t* wul = FUSED
+      ? reinterpret_cast<const device uint8_t*>(wu) + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(k_bytes_u)
+      : wgl;
+  const device T* sul = FUSED ? (su + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_u)) : sgl;
+  const device T* bul = FUSED ? (bu + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_u)) : bgl;
+
+  thread mma_t mma_g(simd_group_id, simd_lane_id);
+  thread mma_t mma_u(simd_group_id, simd_lane_id);
+  thread loader_x_t lx(x + size_t(y_row) * size_t(K), K, Xs, simd_group_id, simd_lane_id);
+  thread loader_g_t lg(wgl, sgl, bgl, K, Wg, simd_group_id, simd_lane_id);
+  thread loader_u_t lu(wul, sul, bul, K, FUSED ? Wu : Wg, simd_group_id, simd_lane_id);
+
+  const bool full_m = (tgp_bm == BM);
+  const bool full_n = (tgp_bn == BN);
+  const int K_it = K / BK;
+  for (int k = 0; k < K_it; ++k) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (full_m) lx.load_unsafe();
+    else lx.load_safe(short2(BK, tgp_bm));
+    if (full_n) {
+      lg.load_unsafe();
+      if constexpr (FUSED) lu.load_unsafe();
+    } else {
+      lg.load_safe(tgp_bn);
+      if constexpr (FUSED) lu.load_safe(tgp_bn);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_g.mma(Xs, Wg);
+    if constexpr (FUSED) mma_u.mma(Xs, Wu);
+    lx.next();
+    lg.next();
+    if constexpr (FUSED) lu.next();
+  }
+
+  if constexpr (FUSED) {
+    for (short f = 0; f < decltype(mma_g.Ctile)::kNumFrags; ++f) {
+      for (short e = 0; e < decltype(mma_g.Ctile)::kElemsPerFrag; ++e) {
+        mma_g.Ctile.val_frags[f][e] = affine_gated_act_steel<ACT_MODE>(
+            float(mma_g.Ctile.val_frags[f][e]),
+            float(mma_u.Ctile.val_frags[f][e]),
+            lim);
+      }
+    }
+  }
+  device T* yn = y + size_t(y_row) * size_t(N) + y_col;
+  if (full_m && full_n) mma_g.store_result(yn, N);
+  else mma_g.store_result_slice(yn, N, short2(0, 0), short2(tgp_bn, tgp_bm));
+}
+'''
+
+
+@functools.lru_cache(maxsize=1)
+def _nax_header() -> str:
+    return (
+        JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"])
+        + _AFFINE_LOADER
+        + _AFFINE_NAX_IMPL
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _steel_header() -> str:
+    return (
+        JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/loader.h", "quantized_utils.h"])
+        + _AFFINE_LOADER
+        + _AFFINE_STEEL_IMPL
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _expert_nax_kernel(
+    bits_g: int,
+    gs_g: int,
+    bits_u: int,
+    gs_u: int,
+    fused: bool,
+    tname: str,
+    bn: int = 64,
+    bm: int = 64,
+    wm: int = 4,
+    wn: int = 1,
+    act_mode: int = 0,
+):
+    src = f'''
+  constexpr int BK_padded = (64 + 16 / sizeof({tname}));
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
+  affine_expert_qmm_nax<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {bm}, {bn}, {wm}, {wn}, {act_mode}>(
+      x, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
+      meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
+      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+'''
+    act_tag = f"a{act_mode}_" if (fused and act_mode != 0) else ""
+    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"s{bits_g}x{gs_g}"
+    return mx.fast.metal_kernel(
+        name=f"vmlx_affine_expert_nax_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
+        input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
+        output_names=["y"],
+        header=_nax_header(),
+        source=src,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _expert_steel_kernel(bits_g: int, gs_g: int, bits_u: int, gs_u: int, fused: bool, tname: str, act_mode: int = 0):
+    src = f'''
+  constexpr int BK_padded = (32 + 16 / sizeof({tname}));
+  threadgroup {tname} Xs[16 * BK_padded];
+  threadgroup {tname} Wg[32 * BK_padded];
+  threadgroup {tname} Wu[{32 if fused else 1} * BK_padded];
+  affine_expert_qmm_steel_16x32<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {act_mode}>(
+      x, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
+      meta[0], meta[1], meta[2], meta[3], lim[0], Xs, Wg, Wu,
+      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+'''
+    act_tag = f"a{act_mode}_" if (fused and act_mode != 0) else ""
+    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"s{bits_g}x{gs_g}"
+    return mx.fast.metal_kernel(
+        name=f"vmlx_affine_expert_steel16_{tag}_{tname}",
+        input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
+        output_names=["y"],
+        header=_steel_header(),
+        source=src,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _weighted_unsort_vec4_kernel():
+    """Vectorized 4-element-per-thread weighted unsort caching route metadata in threadgroup memory."""
+    return mx.fast.metal_kernel(
+        name="vmlx_weighted_unsort_vec4_v1",
+        input_names=["Y", "INV", "S", "META"],
+        output_names=["OUT"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        compile_options={"math_mode": "safe"},
+        source=r"""
+const uint rows = (uint)META[0];
+const uint H = (uint)META[1];
+const uint top_k = (uint)META[2];
+const uint row = threadgroup_position_in_grid.x;
+const uint tid = thread_index_in_threadgroup;
+const uint tg_size = threads_per_threadgroup.x;
+if (row >= rows) return;
+
+threadgroup uint tg_src[32];
+threadgroup float tg_w[32];
+threadgroup uint tg_oob;
+if (tid == 0u) tg_oob = 0u;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const uint max_src = rows * top_k;
+if (tid < top_k) {
+    uint s_idx = INV[(size_t)row * top_k + tid];
+    tg_src[tid] = s_idx;
+    tg_w[tid] = float(S[(size_t)row * top_k + tid]);
+    if (s_idx >= max_src) tg_oob = 1u;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const uint h4 = H >> 2;
+device vec<T, 4>* out4 = reinterpret_cast<device vec<T, 4>*>(OUT + (size_t)row * H);
+if (tg_oob != 0u) {
+    for (uint c4 = tid; c4 < h4; c4 += tg_size) {
+        out4[c4] = vec<T, 4>(T(NAN));
+    }
+    return;
+}
+
+for (uint c4 = tid; c4 < h4; c4 += tg_size) {
+    float4 acc = float4(0.0f);
+    for (uint r = 0u; r < top_k; ++r) {
+        const device vec<T, 4>* y4 = reinterpret_cast<const device vec<T, 4>*>(Y + (size_t)tg_src[r] * H);
+        acc = fma(float4(y4[c4]), float4(tg_w[r]), acc);
+    }
+    out4[c4] = vec<T, 4>(acc);
+}
+""",
+        ensure_row_contiguous=True,
+    )
+
+
+def weighted_unsort_fast(y: mx.array, inverse: mx.array, scores: mx.array, *, hidden: int, top_k: int) -> mx.array:
+    """Router-weighted unsort with coalesced vec4 loads and per-row metadata caching."""
+    rows = int(scores.size) // top_k
+    if hidden % 4 != 0 or top_k > 32 or y.dtype not in (mx.float16, mx.bfloat16):
+        unsorted = y[inverse].reshape(*scores.shape, hidden)
+        return (unsorted * scores[..., None]).sum(axis=-2)
+    meta = mx.array([rows, hidden, top_k], dtype=mx.int32)
+    tg = 256 if (hidden // 4) >= 256 else 128
+    return _weighted_unsort_vec4_kernel()(
+        inputs=[y, inverse.astype(mx.uint32), scores, meta],
+        template=[("T", scores.dtype)],
+        grid=(rows * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(*scores.shape[:-1], hidden)],
+        output_dtypes=[scores.dtype],
+    )[0]
+
+
+@functools.lru_cache(maxsize=8)
+def _lim_const(val: float) -> mx.array:
+    return mx.array([float(val)], dtype=mx.float32)
+
+
+def enabled() -> bool:
+    return os.environ.get("VMLX_AFFINE_MOE_EXPERT_TILES", "1").strip().lower() not in {
+        "", "0", "false", "no", "off"
+    }
+
+
+def _activation_spec(act: Any) -> tuple[int, float] | None:
+    """Return ``(act_mode, clamp_limit)`` for SwiGLU (0) or GeGLU (1), else None."""
+    if act is None:
+        return None
+    cls_name = type(act).__name__
+    if cls_name == "SwiGLU":
+        lim = getattr(act, "swiglu_limit", None)
+        if lim is None:
+            return (0, 0.0)
+        lim_f = float(lim)
+        return (0, lim_f) if lim_f >= 0.0 else None
+    if cls_name == "GeGLU":
+        return (1, 0.0)
+    return None
+
+
+def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, num_experts: int) -> bool:
+    if proj is None or proj.__class__.__name__ != "QuantizedSwitchLinear":
+        return False
+    if getattr(proj, "mode", "affine") != "affine" or "bias" in proj:
+        return False
+    bits = int(getattr(proj, "bits", -1))
+    gs = int(getattr(proj, "group_size", -1))
+    if bits not in _SUPPORTED_BITS or gs not in _SUPPORTED_GS:
+        return False
+    if int(proj.input_dims) != input_dims or int(proj.output_dims) != output_dims:
+        return False
+    if input_dims % 64 != 0 or input_dims % gs != 0:
+        return False
+    if proj.weight.dtype != mx.uint32 or proj.weight.ndim != 3:
+        return False
+    if int(proj.weight.shape[0]) != num_experts or int(proj.weight.shape[1]) != output_dims:
+        return False
+    if int(proj.weight.shape[2]) != (input_dims * bits) // 32:
+        return False
+    if proj.biases is None or proj.scales.dtype != dtype or proj.biases.dtype != dtype:
+        return False
+    if proj.scales.shape != (num_experts, output_dims, input_dims // gs) or proj.biases.shape != proj.scales.shape:
+        return False
+    return True
+
+
+def _pad_offsets(arr: mx.array) -> mx.array:
+    if int(arr.size) < 8:
+        return mx.concatenate([arr, mx.broadcast_to(arr[-1:], (8 - int(arr.size),))])
+    return arr
+
+
+def affine_switchglu_prefill(
+    switch: Any,
+    x: mx.array,
+    indices: mx.array,
+    scores: mx.array | None = None,
+    *,
+    min_rows: int = _MIN_PREFILL_ROWS,
+) -> mx.array | None:
+    """Execute affine SwitchGLU prefill using expert-aligned fused gate+up+SwiGLU + down.
+
+    Returns weighted output ``[*x.shape[:-1], hidden]`` if ``scores`` is given, or
+    unweighted per-expert output ``[*indices.shape, hidden]`` if ``scores is None``,
+    or ``None`` when the module/input is outside the qualified fast path.
+    """
+    if not enabled() or not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if not isinstance(x, mx.array) or not isinstance(indices, mx.array):
+        return None
+    if scores is not None and not isinstance(scores, mx.array):
+        return None
+    if getattr(switch, "training", False) or x.ndim not in (2, 3):
+        return None
+    if x.dtype not in _TNAME:
+        return None
+    hidden = int(x.shape[-1])
+    if indices.ndim != x.ndim or tuple(indices.shape[:-1]) != tuple(x.shape[:-1]):
+        return None
+    top_k = int(indices.shape[-1])
+    rows = int(x.size) // hidden
+    if rows < min_rows or top_k <= 0 or x.size >= 2**31:
+        return None
+    if indices.dtype not in (mx.int32, mx.uint32):
+        return None
+    if scores is not None and (scores.shape != indices.shape or scores.dtype != x.dtype):
+        return None
+    act_spec = _activation_spec(getattr(switch, "activation", None))
+    if act_spec is None:
+        return None
+    act_mode, lim = act_spec
+
+    gate = getattr(switch, "gate_proj", None)
+    up = getattr(switch, "up_proj", None)
+    down = getattr(switch, "down_proj", None)
+    if gate is None or up is None or down is None:
+        return None
+    inter = int(getattr(gate, "output_dims", 0))
+    num_experts = int(gate.weight.shape[0]) if hasattr(gate, "weight") and gate.weight.ndim == 3 else 0
+    if inter <= 0 or num_experts <= 0:
+        return None
+    if not (
+        _check_proj(gate, hidden, inter, x.dtype, num_experts)
+        and _check_proj(up, hidden, inter, x.dtype, num_experts)
+        and _check_proj(down, inter, hidden, x.dtype, num_experts)
+    ):
+        return None
+
+    use_nax = JK.nax_available()
+    if use_nax:
+        bm = 64
+        bn_gu, wm_gu, wn_gu, tg_gu = 64, 4, 1, 128
+        bn_dn = 128 if (hidden >= 128 and int(down.bits) >= 4) else 64
+        wm_dn, wn_dn, tg_dn = 4, 1, 128
+    else:
+        bm = 16
+        bn_gu = bn_dn = 32
+        tg_gu = tg_dn = 64
+    tname = _TNAME[x.dtype]
+
+    flat_x = mx.contiguous(x.reshape(rows, hidden))
+    flat_ids = indices.reshape(-1).astype(mx.uint32)
+    M = int(flat_ids.size)
+    order = mx.argsort(flat_ids)
+    idx_s = flat_ids[order]
+    inv = JK.invert_permutation(order)
+    xs = flat_x[order // top_k]
+
+    starts, tiles = JK.expert_tile_plan(idx_s, num_experts, bm=bm)
+    starts = _pad_offsets(starts)
+    tiles = _pad_offsets(tiles)
+
+    n_row_tiles = (M + bm - 1) // bm + num_experts
+    lim_arr = _lim_const(lim)
+    meta_gu = mx.array([M, inter, hidden, num_experts], dtype=mx.int32)
+    meta_dn = mx.array([M, hidden, inter, num_experts], dtype=mx.int32)
+
+    if use_nax:
+        gu_kern = _expert_nax_kernel(
+            int(gate.bits), int(gate.group_size), int(up.bits), int(up.group_size),
+            True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode,
+        )
+        dn_kern = _expert_nax_kernel(
+            int(down.bits), int(down.group_size), int(down.bits), int(down.group_size),
+            False, tname, bn_dn, bm, wm_dn, wn_dn, 0,
+        )
+    else:
+        gu_kern = _expert_steel_kernel(
+            int(gate.bits), int(gate.group_size), int(up.bits), int(up.group_size),
+            True, tname, act_mode,
+        )
+        dn_kern = _expert_steel_kernel(
+            int(down.bits), int(down.group_size), int(down.bits), int(down.group_size),
+            False, tname, 0,
+        )
+
+    activated = gu_kern(
+        inputs=[
+            xs,
+            gate.weight, gate.scales, gate.biases,
+            up.weight, up.scales, up.biases,
+            starts, tiles, meta_gu, lim_arr,
+        ],
+        grid=(n_row_tiles * tg_gu, (inter + bn_gu - 1) // bn_gu, 1),
+        threadgroup=(tg_gu, 1, 1),
+        output_shapes=[(M, inter)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+    down_out = dn_kern(
+        inputs=[
+            activated,
+            down.weight, down.scales, down.biases,
+            down.weight, down.scales, down.biases,
+            starts, tiles, meta_dn, lim_arr,
+        ],
+        grid=(n_row_tiles * tg_dn, (hidden + bn_dn - 1) // bn_dn, 1),
+        threadgroup=(tg_dn, 1, 1),
+        output_shapes=[(M, hidden)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+    mode_key = "nax" if use_nax else "steel"
+    if not _WITNESSED.get(mode_key):
+        _WITNESSED[mode_key] = True
+        logger.info(
+            "Affine expert-aligned MoE prefill active (%s): E=%d H=%d I=%d K=%d g=q%d/g%d u=q%d/g%d d=q%d/g%d rows=%d",
+            mode_key, num_experts, hidden, inter, top_k,
+            gate.bits, gate.group_size, up.bits, up.group_size, down.bits, down.group_size, rows,
+        )
+
+    if scores is not None:
+        return weighted_unsort_fast(down_out, inv, scores, hidden=hidden, top_k=top_k)
+    return down_out[inv].reshape(*indices.shape, hidden)
+
+
+def install_affine_moe_prefill_fast_path() -> bool:
+    """Install NAX expert-aligned prefill acceleration on mlx_lm SwitchGLU.__call__."""
+    try:
+        from mlx_lm.models.switch_layers import SwitchGLU
+    except Exception:
+        return False
+    if getattr(SwitchGLU, "_vmlx_affine_expert_prefill_installed", False):
+        return False
+
+    prev_call = SwitchGLU.__call__
+
+    def _prefill_aware_call(self, x, indices):
+        if (
+            enabled()
+            and JK.nax_available()
+            and not getattr(self, "training", False)
+            and getattr(x, "ndim", 0) in (2, 3)
+            and int(x.size) // max(1, int(x.shape[-1])) >= _MIN_PREFILL_ROWS
+        ):
+            out = affine_switchglu_prefill(self, x, indices, None)
+            if out is not None:
+                return out
+        return prev_call(self, x, indices)
+
+    SwitchGLU.__call__ = _prefill_aware_call
+    SwitchGLU._vmlx_affine_expert_prefill_installed = True
+    return True
+

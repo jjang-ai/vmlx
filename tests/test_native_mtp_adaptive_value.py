@@ -88,7 +88,8 @@ def test_armed_interval_rejects_transition_contamination():
         now=10.01,
         window=16,
     )
-    assert state.samples_by_depth == [[], [], []]
+    assert state.samples_by_depth == [[] for _ in range(len(state.samples_by_depth))]
+    assert all(s == [] for s in state.samples_by_depth)
 
     arm_depth_cycle(state, depth=2, now=20.0)
     assert finish_armed_depth_cycle(
@@ -127,7 +128,8 @@ def test_slow_d3_probe_returns_to_d2_even_with_perfect_acceptance():
     assert decision is not None
     assert decision.target_depth == 2
     assert decision.event == "probe_revert"
-    assert state.probe_revert_counts == [0, 0, 1]
+    assert state.probe_revert_counts[:3] == [0, 0, 1]
+    assert all(c == 0 for c in state.probe_revert_counts[3:])
 
 
 def test_reverted_neighbor_uses_exponential_reprobe_backoff():
@@ -243,7 +245,7 @@ def test_acceptance_safety_change_resets_probe_without_lowering_capability():
 
     assert state.active_probe_origin == 0
     assert state.active_probe_target == 0
-    assert state.probe_revert_counts == [0, 0, 0]
+    assert all(c == 0 for c in state.probe_revert_counts)
     assert state.last_change_cycle == 20
     assert state.transitions[-1]["event"] == "safety_change"
 
@@ -260,5 +262,8 @@ def test_snapshot_exposes_value_acceptance_probe_and_transition_history():
     assert snapshot["values_tok_s"]["d2"] == 500.0
     assert snapshot["conditional_acceptance"]["d2"] == 1.0
     assert snapshot["active_probe"] == {"origin": 2, "target": 3}
-    assert snapshot["probe_revert_counts"] == {"d1": 0, "d2": 0, "d3": 0}
+    assert snapshot["probe_revert_counts"]["d1"] == 0
+    assert snapshot["probe_revert_counts"]["d2"] == 0
+    assert snapshot["probe_revert_counts"]["d3"] == 0
+    assert all(v == 0 for v in snapshot["probe_revert_counts"].values())
     assert snapshot["transitions"][-1]["event"] == "probe_start"

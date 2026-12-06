@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""W8E.4 Vectorized ushort4 Metal 3 mHC prefill gate-reduce fusion (Qwen4 / Flash-Next / Allosaurus).
+"""Vectorized ushort4 Metal 3 mHC prefill gate-reduce fusion (Qwen4 / Flash-Next / Allosaurus).
 
 Replaces the unfused prefill tail in ``GatedResidual._forward_normed`` (``S > 16``):
     mix = mx.sigmoid(projected).astype(normed.dtype)

@@ -444,33 +444,50 @@ class HyV4MLAAttention(nn.Module):
                 # expand K/V once and run banded 512-token strips (halves strip launches vs 256 while keeping peak mask RAM <= 32 MB).
                 k_full = c_kv @ self.embed_q  # [B, H, S, 192]
                 v_full = c_kv @ self.unembed_out.swapaxes(-1, -2)  # [B, H, S, 256]
-                strip = 512
-                prefix = S - L
-                outs = []
-                for s0 in range(0, L, strip):
-                    s1 = min(L, s0 + strip)
-                    sl = s1 - s0
-                    k_start = max(0, prefix + s0 - self.sliding_window + 1) if self.sliding_window > 0 else 0
-                    k_end = prefix + s1
-                    qn_s = q_nope[:, :, s0:s1, :]
-                    qp_s = q_pe[:, :, s0:s1, :]
-                    ks = k_full[:, :, k_start:k_end, :]
-                    vs = v_full[:, :, k_start:k_end, :]
-                    kpe_s = k_pe[:, :, k_start:k_end, :]
-                    pe_s = (qp_s * self.scale) @ kpe_s.swapaxes(-1, -2)
-                    q_pos = mx.arange(prefix + s0, prefix + s1, dtype=mx.int32)[:, None]
-                    k_pos = mx.arange(k_start, k_end, dtype=mx.int32)[None, :]
-                    if self.sliding_window > 0:
-                        vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
-                    else:
-                        vis = k_pos <= q_pos
-                    pe_s = mx.where(vis[None, None], pe_s, -mx.inf)
-                    outs.append(
-                        mx.fast.scaled_dot_product_attention(
-                            qn_s, ks, vs, scale=self.scale, mask=pe_s, sinks=sinks
-                        )
+                out = None
+                if q_nope.shape[-1] + q_pe.shape[-1] == 256 and v_full.shape[-1] == 256:
+                    from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+                    k_pe_rep = mx.broadcast_to(k_pe, (B, self.n_heads, S, q_pe.shape[-1]))
+                    q_256 = mx.concatenate([q_nope, q_pe], axis=-1)
+                    k_256 = mx.concatenate([k_full, k_pe_rep], axis=-1)
+                    out = nax_attention_bdv(
+                        q_256,
+                        k_256,
+                        v_full,
+                        scale=float(self.scale),
+                        mask="causal",
+                        sinks=sinks,
+                        window=int(self.sliding_window) if self.sliding_window > 0 else 0,
                     )
-                out = mx.concatenate(outs, axis=2)
+                if out is None:
+                    strip = 512
+                    prefix = S - L
+                    outs = []
+                    for s0 in range(0, L, strip):
+                        s1 = min(L, s0 + strip)
+                        sl = s1 - s0
+                        k_start = max(0, prefix + s0 - self.sliding_window + 1) if self.sliding_window > 0 else 0
+                        k_end = prefix + s1
+                        qn_s = q_nope[:, :, s0:s1, :]
+                        qp_s = q_pe[:, :, s0:s1, :]
+                        ks = k_full[:, :, k_start:k_end, :]
+                        vs = v_full[:, :, k_start:k_end, :]
+                        kpe_s = k_pe[:, :, k_start:k_end, :]
+                        pe_s = (qp_s * self.scale) @ kpe_s.swapaxes(-1, -2)
+                        q_pos = mx.arange(prefix + s0, prefix + s1, dtype=mx.int32)[:, None]
+                        k_pos = mx.arange(k_start, k_end, dtype=mx.int32)[None, :]
+                        if self.sliding_window > 0:
+                            vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
+                        else:
+                            vis = k_pos <= q_pos
+                        pe_s = mx.where(vis[None, None], pe_s, -mx.inf)
+                        outs.append(
+                            mx.fast.scaled_dot_product_attention(
+                                qn_s, ks, vs, scale=self.scale, mask=pe_s, sinks=sinks
+                            )
+                        )
+                    out = mx.concatenate(outs, axis=2)
 
         # Elementwise sigmoid gate + o_proj + sandwich post_proj_norm
         out = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim)
