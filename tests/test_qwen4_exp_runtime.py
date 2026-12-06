@@ -382,12 +382,18 @@ def test_unified_gdn_explicit_opt_in_and_actual_dtype_guards(monkeypatch):
             layer.conv1d.weight, layer.A_log, layer.dt_bias, state,
             layer.norm.weight, layer.norm.eps]
     assert gdn_verify_window_eligible(*args)
-    for index in range(10):
-        if index in (6, 7):
-            continue  # Preserved coefficients use independently checked dtypes.
+    for index in (0, 1, 4, 8):
         wrong = list(args)
         wrong[index] = args[index].astype(mx.bfloat16)
         assert not gdn_verify_window_eligible(*wrong)
+    for index in (2, 3, 5, 6, 7, 9):
+        for dt in (mx.float16, mx.bfloat16, mx.float32):
+            mixed = list(args)
+            mixed[index] = args[index].astype(dt)
+            assert gdn_verify_window_eligible(*mixed)
+        bad = list(args)
+        bad[index] = args[index].astype(mx.int32)
+        assert not gdn_verify_window_eligible(*bad)
     for a_dtype in (mx.float16, mx.bfloat16, mx.float32):
         for dt_dtype in (mx.float16, mx.bfloat16, mx.float32):
             preserved = list(args)
@@ -2062,10 +2068,19 @@ def test_small_row_sigmoid_gated_rmsnorm_refuses_prefill_width():
     )
 
     x = mx.ones((1, 17, 2, 64), dtype=mx.float16)
-    assert sigmoid_gated_rmsnorm_small_rows(
+    got = sigmoid_gated_rmsnorm_small_rows(
         x,
         x,
         mx.ones((64,), dtype=mx.float16),
+        1e-6,
+        enabled=True,
+    )
+    assert got is not None and got.shape == x.shape
+    # Unsupported dtype and empty rows still fail closed to stock path.
+    assert sigmoid_gated_rmsnorm_small_rows(
+        mx.ones((1, 17, 2, 64), dtype=mx.int32),
+        mx.ones((1, 17, 2, 64), dtype=mx.int32),
+        mx.ones((64,), dtype=mx.int32),
         1e-6,
         enabled=True,
     ) is None

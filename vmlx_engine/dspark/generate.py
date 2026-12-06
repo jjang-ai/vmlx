@@ -709,7 +709,8 @@ def iter_dspark(
                         max_draft = width_probe[1]
                         next_horizon_probe = stats.rounds + ARFallback.explore_every
                     stats.draft_horizon = max_draft
-            if (grow_draft_ladder and k == max_draft and accepted == k
+            if (pending_width_probe is None
+                    and grow_draft_ladder and k == max_draft and accepted == k
                     and ar_seconds is not None and round_seconds < len(new) * ar_seconds
                     and stats.rounds >= next_horizon_probe
                     and max_new - produced - len(new) > max_draft + 1):

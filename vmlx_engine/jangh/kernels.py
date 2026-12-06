@@ -808,12 +808,7 @@ def _steel_splitk_kernel(bits: int, tname: str):
 
 
 @functools.lru_cache(maxsize=None)
-def nax_available() -> bool:
-    """Mirror of MLX metal::is_nax_available(): macOS >= 26.2 and GPU generation >= 17 (>= 18 for 'p' parts).
-    VMLX_EMULATE_NO_NAX=1 forces the M1-M4 Metal 3 path on M5 hardware for parity testing.
-    Env override JANGTQ2_PREFILL=steel|nax for A/B tests only (never needed in production)."""
-    if os.environ.get("VMLX_EMULATE_NO_NAX", "").strip().lower() in ("1", "true", "on", "yes"):
-        return False
+def _nax_available_hw() -> bool:
     from .runtime_identity import PREFILL
 
     forced = PREFILL
@@ -831,6 +826,18 @@ def nax_available() -> bool:
         return ver >= (26, 2) and gen >= (18 if kind == "p" else 17)
     except Exception:
         return False
+
+
+def nax_available() -> bool:
+    """Mirror of MLX metal::is_nax_available(): macOS >= 26.2 and GPU generation >= 17 (>= 18 for 'p' parts).
+    VMLX_EMULATE_NO_NAX=1 forces the M1-M4 Metal 3 path on M5 hardware for parity testing.
+    Env override JANGTQ2_PREFILL=steel|nax for A/B tests only (never needed in production)."""
+    if os.environ.get("VMLX_EMULATE_NO_NAX", "").strip().lower() in ("1", "true", "on", "yes"):
+        return False
+    return _nax_available_hw()
+
+
+nax_available.cache_clear = _nax_available_hw.cache_clear  # type: ignore[attr-defined]
 
 
 def _gather_qmm_sorted_steel(x, packed, scales, idx, bits):

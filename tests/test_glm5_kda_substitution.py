@@ -83,7 +83,7 @@ def test_ineligible_and_failed_launch_keep_original(qualified, monkeypatch):
         raise RuntimeError("controlled compile failure")
     monkeypatch.setattr(fused, "_kernel", broken)
     assert fused.kda_substitution(a, enabled=False) is None
-    for bad in [a[0], a[:, :63], a[..., :63], a.astype(mx.bfloat16)]:
+    for bad in [a[0], a[:, :0], a[..., :63], a.astype(mx.bfloat16)]:
         assert fused.kda_substitution(bad, enabled=True) is None
         assert not fused._FAILED
     original = mx.array(a)

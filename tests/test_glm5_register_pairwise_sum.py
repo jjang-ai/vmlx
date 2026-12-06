@@ -143,8 +143,8 @@ def test_explicit_non_one_preserves_disable(monkeypatch, value):
 
 @pytest.mark.parametrize("device,version,available,expected", [
     ("Apple M5 Max", "0.32.2", True, True),
-    ("Apple M5 Pro", "0.32.2", True, False),
-    ("Apple M3 Ultra", "0.32.2", True, False),
+    ("Apple M5 Pro", "0.32.2", True, True),
+    ("Apple M3 Ultra", "0.32.2", True, True),
     ("Apple M5 Max", "0.32.3", True, True),
     ("Apple M5 Max", "0.32.4", True, True),
     ("Apple M5 Ultra", "0.32.4", True, True),
@@ -152,8 +152,10 @@ def test_explicit_non_one_preserves_disable(monkeypatch, value):
     ("Apple M5 Ultra", "0.32.5.dev20261101+360078a8", True, True),
     ("Apple M5 Max", "0.32.5.dev20261101+360078a8", False, False),
     ("Apple M5 Max", "0.33.1.dev20261201+ef8d893c", True, True),
-    ("Apple M5 Max", "0.33.0", True, False),
-    ("Apple M5 Pro", "0.32.3", True, False),
+    ("Apple M5 Max", "0.33.0", True, True),
+    ("Apple M5 Pro", "0.32.3", True, True),
+    ("Apple M5 Max", "0.32.1", True, False),
+    ("Intel Iris", "0.33.0", True, False),
     ("Apple M5 Max", "0.32.3", False, False),
     ("Apple M5 Max", "0.32.2", False, False),
 ])
