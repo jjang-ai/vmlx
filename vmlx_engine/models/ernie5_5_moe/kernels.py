@@ -1261,67 +1261,55 @@ def ernie_multi_router_scores(x: mx.array, w0: mx.array, w1: mx.array) -> mx.arr
 # 5b. Fused MultiRouter Top-K + Normalize + Expert Scale (replaces 7 ops x 42 layers!)
 # ---------------------------------------------------------------------------
 _MULTI_ROUTER_TOPK_SRC = r"""
-  // Exact top-K selection over N=512 experts + optional L1 normalize + routed_scaling_factor_param[id].
-  // 256 threads (8 simdgroups) per token row; each thread holds 2 experts in registers!
-  const uint tid  = thread_position_in_threadgroup.x;
-  const uint sg   = tid >> 5;
-  const uint lane = tid & 31u;
+  // Zero-barrier 1-SG (32-thread) exact top-K selection over N=512 experts + optional L1 normalize
+  // + routed_scaling_factor_param[id]. Uses 4 KB TG SRAM (k_sh[512], r_sh[512]), 0 TG barriers!
+  const uint lane = thread_index_in_simdgroup;
   const uint row  = threadgroup_position_in_grid.y;
 
   const device float* s_row = scores + size_t(row) * 512u;
-  float r0 = s_row[tid];
-  float r1 = s_row[tid + 256u];
-  float v0 = r0 + bias[tid];
-  float v1 = r1 + bias[tid + 256u];
-
-  threadgroup float sg_val[8];
-  threadgroup uint  sg_idx[8];
-  threadgroup uint  win_idx_sh;
+  threadgroup float k_sh[512];
+  threadgroup float r_sh[512];
   threadgroup uint  picked_idx[TOPK];
   threadgroup float picked_raw[TOPK];
 
-  for (uint k = 0u; k < uint(TOPK); k++) {
-    float bv = (v0 >= v1) ? v0 : v1;
-    uint  bi = (v0 >= v1) ? tid : (tid + 256u);
-    float sm = simd_max(bv);
-    uint  si = simd_min((bv == sm) ? bi : 0xFFFFFFFFu);
-    if (lane == 0u) {
-      sg_val[sg] = sm;
-      sg_idx[sg] = si;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      float best_v = sg_val[0];
-      uint  best_i = sg_idx[0];
-      for (uint s = 1u; s < 8u; s++) {
-        if (sg_val[s] > best_v || (sg_val[s] == best_v && sg_idx[s] < best_i)) {
-          best_v = sg_val[s];
-          best_i = sg_idx[s];
-        }
-      }
-      win_idx_sh = best_i;
-      picked_idx[k] = best_i;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint w = win_idx_sh;
-    if (tid == w) {
-      picked_raw[k] = r0;
-      v0 = -INFINITY;
-    } else if (tid + 256u == w) {
-      picked_raw[k] = r1;
-      v1 = -INFINITY;
-    }
+  #pragma clang loop unroll(full)
+  for (uint c = 0u; c < 16u; ++c) {
+    const uint i = lane + c * 32u;
+    float rv = s_row[i];
+    r_sh[i] = rv;
+    k_sh[i] = rv + bias[i];
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0u) {
-    float raw = (lane < uint(TOPK)) ? picked_raw[lane] : 0.0f;
-    float denom = metal::max(simd_sum(raw), 1e-20f);
-    if (lane < uint(TOPK)) {
-      uint id = picked_idx[lane];
-      float w = NORM ? (raw / denom) : raw;
-      out_ids[size_t(row) * uint(TOPK) + lane] = id;
-      out_w[size_t(row) * uint(TOPK) + lane] = w * scale_param[id];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint k = 0u; k < uint(TOPK); ++k) {
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+    #pragma clang loop unroll(full)
+    for (uint c = 0u; c < 16u; ++c) {
+      const uint i = lane + c * 32u;
+      float v = k_sh[i];
+      if (v > best_v) {
+        best_v = v;
+        best_i = i;
+      }
     }
+    float sm = simd_max(best_v);
+    uint win = simd_min((best_v == sm) ? best_i : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      picked_idx[k] = win;
+      picked_raw[k] = r_sh[win];
+      k_sh[win] = -INFINITY;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  float raw = (lane < uint(TOPK)) ? picked_raw[lane] : 0.0f;
+  float denom = metal::max(simd_sum(raw), 1e-20f);
+  if (lane < uint(TOPK)) {
+    uint id = picked_idx[lane];
+    float w = NORM ? (raw / denom) : raw;
+    out_ids[size_t(row) * uint(TOPK) + lane] = id;
+    out_w[size_t(row) * uint(TOPK) + lane] = w * scale_param[id];
   }
 """
 
@@ -1329,7 +1317,7 @@ _MULTI_ROUTER_TOPK_SRC = r"""
 @lru_cache(maxsize=8)
 def _multi_router_topk_kernel(top_k: int, normalize: bool):
     return mx.fast.metal_kernel(
-        name=f"ernie_multi_router_topk_k{top_k}_n{int(normalize)}",
+        name=f"ernie_multi_router_topk1sg_k{top_k}_n{int(normalize)}",
         input_names=["scores", "bias", "scale_param"],
         output_names=["out_ids", "out_w"],
         source=_MULTI_ROUTER_TOPK_SRC,
@@ -1344,7 +1332,7 @@ def ernie_multi_router_topk(
     top_k: int = 10,
     normalize: bool = True,
 ) -> Tuple[mx.array, mx.array]:
-    """Single-dispatch exact top-K + optional L1 normalize + routed scaling factor."""
+    """Single-dispatch zero-barrier 1-SG exact top-K + optional L1 normalize + routed scaling factor."""
     lead = scores.shape[:-1]
     N = scores.shape[-1]
     s2 = scores.reshape(-1, N)
@@ -1353,8 +1341,8 @@ def ernie_multi_router_topk(
         ids, weights = _multi_router_topk_kernel(int(top_k), bool(normalize))(
             inputs=[s2, bias.astype(mx.float32), scale_param.astype(mx.float32)],
             template=[("TOPK", int(top_k)), ("NORM", bool(normalize))],
-            grid=(256, T, 1),
-            threadgroup=(256, 1, 1),
+            grid=(32, T, 1),
+            threadgroup=(32, 1, 1),
             output_shapes=[(T, int(top_k)), (T, int(top_k))],
             output_dtypes=[mx.uint32, mx.float32],
         )
@@ -1365,6 +1353,121 @@ def ernie_multi_router_topk(
     if normalize:
         weights = weights / mx.maximum(weights.sum(axis=-1, keepdims=True), 1e-20)
     return ids, weights * scale_param[ids]
+
+
+# ---------------------------------------------------------------------------
+# 5b2. Single-dispatch HCA QA/KV Dual RMSNorm + Interleaved Trailing-64 RoPE
+#      Replaces q_norm(1024) + kv_norm(512) + ErnieRoPE(kv, 64) (3 ops -> 1!)
+# ---------------------------------------------------------------------------
+_ERNIE_QA_KV_NORM_ROPE_SRC = r"""
+  // Grid: (256, T, 1), TG: (256, 1, 1) -> 8 SGs per token row, 1 single barrier!
+  // qa_kv [T, 1536] -> qr_out [T, 1024] + kv_out [T, 512] (with interleaved RoPE on dims 448..511).
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint row  = threadgroup_position_in_grid.y;
+  const uint offset = params[0];
+  const float eps = fparams[0];
+
+  using T4 = vec<T, 4>;
+  const device T* in_row = qa_kv + size_t(row) * 1536u;
+
+  // All 256 threads handle q_norm (1024 / 4 = 256 float4s)
+  float4 qv = float4(*(const device T4*)(in_row + tid * 4u));
+  float sq_q = dot(qv, qv);
+  float sg_q = simd_sum(sq_q);
+
+  // Threads 0..127 (SGs 0..3) handle kv_norm (512 / 4 = 128 float4s)
+  float4 kvv = float4(0.0f);
+  float sg_k = 0.0f;
+  if (tid < 128u) {
+    kvv = float4(*(const device T4*)(in_row + 1024u + tid * 4u));
+    sg_k = simd_sum(dot(kvv, kvv));
+  }
+
+  threadgroup float red_q[8];
+  threadgroup float red_k[4];
+  if (lane == 0u) {
+    red_q[sg] = sg_q;
+    if (sg < 4u) red_k[sg] = sg_k;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float tot_q = red_q[0] + red_q[1] + red_q[2] + red_q[3] + red_q[4] + red_q[5] + red_q[6] + red_q[7];
+  float inv_q = metal::rsqrt(tot_q * (1.0f / 1024.0f) + eps);
+  float4 qnw = float4(*(const device T4*)(q_nw + tid * 4u));
+  *(device T4*)(qr_out + size_t(row) * 1024u + tid * 4u) = T4(qv * inv_q * qnw);
+
+  if (tid < 128u) {
+    float tot_k = red_k[0] + red_k[1] + red_k[2] + red_k[3];
+    float inv_k = metal::rsqrt(tot_k * (1.0f / 512.0f) + eps);
+    float4 knw = float4(*(const device T4*)(kv_nw + tid * 4u));
+    float4 kn = float4(T4(kvv * inv_k * knw));
+    if (tid >= 112u) {
+      // Trailing 64 dims (448..511): 16 threads x 2 interleaved pairs = 32 RoPE pairs
+      const uint p0 = (tid - 112u) * 2u;
+      const float pf = float(offset + row);
+      float c0, c1;
+      float s0 = metal::sincos(pf * inv_freqs[p0], c0);
+      float s1 = metal::sincos(pf * inv_freqs[p0 + 1u], c1);
+      float a0 = kn.x, b0 = kn.y, a1 = kn.z, b1 = kn.w;
+      kn.x = a0 * c0 - b0 * s0;
+      kn.y = a0 * s0 + b0 * c0;
+      kn.z = a1 * c1 - b1 * s1;
+      kn.w = a1 * s1 + b1 * c1;
+    }
+    *(device T4*)(kv_out + size_t(row) * 512u + tid * 4u) = T4(kn);
+  }
+"""
+
+
+@lru_cache(maxsize=4)
+def _ernie_qa_kv_norm_rope_kernel(dn: str):
+    return mx.fast.metal_kernel(
+        name=f"ernie_qa_kv_norm_rope_{dn}",
+        input_names=["qa_kv", "q_nw", "kv_nw", "inv_freqs", "params", "fparams"],
+        output_names=["qr_out", "kv_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_ERNIE_QA_KV_NORM_ROPE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def ernie_qa_kv_norm_rope(
+    qa_kv: mx.array,
+    q_nw: mx.array,
+    kv_nw: mx.array,
+    inv_freqs_f32: mx.array,
+    offset: int,
+    rms_eps: float,
+) -> Optional[Tuple[mx.array, mx.array]]:
+    """Single-dispatch q_norm(1024) + kv_norm(512) + trailing-64 interleaved ErnieRoPE."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if qa_kv.ndim != 3 or int(qa_kv.shape[0]) != 1 or int(qa_kv.shape[2]) != 1536:
+        return None
+    if qa_kv.dtype not in (mx.bfloat16, mx.float16, mx.float32) or q_nw.shape != (1024,) or kv_nw.shape != (512,):
+        return None
+    if inv_freqs_f32.shape != (32,):
+        return None
+    L = int(qa_kv.shape[1])
+    dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[qa_kv.dtype]
+    qr, kv = _ernie_qa_kv_norm_rope_kernel(dn)(
+        inputs=[
+            qa_kv[0],
+            q_nw.astype(qa_kv.dtype),
+            kv_nw.astype(qa_kv.dtype),
+            inv_freqs_f32,
+            mx.array([int(offset)], dtype=mx.uint32),
+            mx.array([float(rms_eps)], dtype=mx.float32),
+        ],
+        template=[("T", qa_kv.dtype)],
+        grid=(256, L, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(L, 1024), (L, 512)],
+        output_dtypes=[qa_kv.dtype, qa_kv.dtype],
+    )
+    return qr[None, :, :], kv[None, None, :, :]
 
 
 # ---------------------------------------------------------------------------
@@ -2615,6 +2718,121 @@ _MXFP8_MULTI_GEMV_SRC = r"""
 """
 
 
+_E4M3_ALU_HEADER = """#include <metal_stdlib>
+using namespace metal;
+
+static inline float4 e4m3x4_f(uint p, float sc256) {
+  ushort4 b = ushort4(p & 0xFFu, (p >> 8) & 0xFFu, (p >> 16) & 0xFFu, p >> 24);
+  ushort4 v = b & ushort4(0x7Fu);
+  ushort4 sg = (b & ushort4(0x80u)) << 8;
+  ushort4 u = (v << 7) | (((v + ushort4(1u)) >> 7) << 14) | sg;
+  return float4(as_type<half4>(u)) * sc256;
+}
+static inline float e8m0_256(uchar s) {
+  uint u = (s == 0u) ? 0x400000u : (uint(s) << 23);
+  return as_type<float>(u) * 256.0f;
+}
+"""
+
+
+_MXFP8_U4_ALU_SRC = r"""
+  // uint2 (256/step, zero tail branch!) 4-op ALU MXFP8 weight-first multi-GEMV!
+  // Hoists float4*sc weights ONCE outside the R_EXACT loop (zero redundant half->float casts, zero spills!).
+  // Supports optional producer-epilogue sigmoid on [SIG_START, SIG_END) AND optional
+  // grouped output transpose [G, R, N] -> [R, G*N] + elementwise * [sigmoid](gate_sig) on lane==0!
+  const uint sgi  = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint g    = threadgroup_position_in_grid.y;
+  const uint row  = threadgroup_position_in_grid.x * uint(NSG) + sgi;
+  if (row >= uint(N)) return;
+
+  const uint KW2 = uint(K) >> 3;   // K / 8 uint2s per row
+  const uint NG  = uint(K) >> 5;   // K / 32 scales per row
+  const uint lane_g = lane >> 2;   // 8 elems/lane -> 4 lanes share 1 32-elem UE8M0 scale!
+
+  float acc[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint v = 0u; v < uint(R_EXACT); ++v) acc[v] = 0.0f;
+
+  const device XT* x_g = x + size_t(g) * size_t(R_EXACT) * uint(K);
+  const device uint2* w_row = (const device uint2*)(w) + (size_t(g) * uint(N) + row) * KW2;
+  const device uchar* s_row = scales + (size_t(g) * uint(N) + row) * NG;
+
+  for (uint k0 = 0u; k0 < uint(K); k0 += 256u) {
+    const uint k_lane = k0 + lane * 8u;
+    const uint2 p = w_row[(k0 >> 3) + lane];
+    const float sc = e8m0_256(s_row[(k0 >> 5) + lane_g]);
+    const float4 w0 = e4m3x4_f(p.x, sc);
+    const float4 w1 = e4m3x4_f(p.y, sc);
+
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      const device XT* xp = x_g + size_t(v) * uint(K) + k_lane;
+      float4 x0 = float4(*(const device vec<XT, 4>*)(xp + 0u));
+      float4 x1 = float4(*(const device vec<XT, 4>*)(xp + 4u));
+      acc[v] += dot(x0, w0) + dot(x1, w1);
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (uint v = 0u; v < uint(R_EXACT); ++v) {
+    float total = simd_sum(acc[v]);
+    if (lane == 0u) {
+      if (SIG_END > SIG_START && row >= uint(SIG_START) && row < uint(SIG_END)) {
+        total = 1.0f / (1.0f + metal::exp(-total));
+      }
+      __GATE_EPILOGUE__
+      if (TRANSPOSE_GL) {
+        out[size_t(v) * (uint(G_DIM) * uint(N)) + size_t(g) * uint(N) + row] = OT(total);
+      } else {
+        out[(size_t(g) * uint(R_EXACT) + v) * uint(N) + row] = OT(total);
+      }
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=128)
+def _mxfp8_u4_alu_kernel(
+    r_exact: int,
+    nsg: int,
+    K: int,
+    N: int,
+    G: int,
+    x_dn: str,
+    o_dn: str,
+    sig_start: int,
+    sig_end: int,
+    has_gate: bool,
+    gate_apply_sigmoid: bool,
+    transpose_gl: bool,
+):
+    ins = ["x", "w", "scales"] + (["gate_sig"] if has_gate else [])
+    if has_gate:
+        if gate_apply_sigmoid:
+            gate_ep = (
+                "const size_t goff = size_t(v) * (uint(G_DIM) * uint(N)) + size_t(g) * uint(N) + row;\n"
+                "      const float gv = float(gate_sig[goff]);\n"
+                "      total = float(OT(total)) * float(OT(1.0f / (1.0f + metal::exp(-gv))));"
+            )
+        else:
+            gate_ep = (
+                "const size_t goff = size_t(v) * (uint(G_DIM) * uint(N)) + size_t(g) * uint(N) + row;\n"
+                "      total = float(OT(total)) * float(gate_sig[goff]);"
+            )
+    else:
+        gate_ep = ""
+    src = _MXFP8_U4_ALU_SRC.replace("__GATE_EPILOGUE__", gate_ep)
+    return mx.fast.metal_kernel(
+        name=f"ernie_mxfp8_u4alu_r{r_exact}_s{nsg}_k{K}_n{N}_g{G}_{x_dn}_{o_dn}_sg{sig_start}_{sig_end}_gt{int(has_gate)}{int(gate_apply_sigmoid)}_t{int(transpose_gl)}",
+        input_names=ins,
+        output_names=["out"],
+        header=_E4M3_ALU_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=96)
 def _mxfp8_multi_gemv_kernel(r_exact: int, rps: int, K: int, N: int, x_dn: str, o_dn: str):
     return mx.fast.metal_kernel(
@@ -2628,7 +2846,7 @@ def _mxfp8_multi_gemv_kernel(r_exact: int, rps: int, K: int, N: int, x_dn: str, 
 
 
 def _should_use_mxfp8_multi_gemv() -> bool:
-    """Return True when custom LUT multi-GEMV is unconditionally preferred (non-NAX or force)."""
+    """Return True when custom multi-GEMV is unconditionally preferred (non-NAX or force)."""
     env = os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower()
     if env in ("0", "false", "no", "off"):
         return False
@@ -2639,27 +2857,27 @@ def _should_use_mxfp8_multi_gemv() -> bool:
 
 
 def _should_use_mxfp8_multi_gemv_shape(T: int, N: int, K: int, *, grouped: bool = False) -> bool:
-    """Per-shape M5 NAX + M1-M4 Metal 3 MXFP8 dispatch selector.
-
-    On M5 NAX, stock `quantized_matmul` switches from QMV to BM=64 NAX GEMM at T >= 5,
-    hitting a severe tile-padding cliff on tall-N narrow-K projections (qbog 40960x1024,
-    32768x1024) and 3D grouped projections (wo_a 8x1024x4096). Routing those exact shapes
-    to our branchless E4M3 LUT multi-GEMV at 5 <= T <= 8 saves ~3.8 ms per verify round
-    while keeping stock MLX QMV/NAX on every shape where it wins.
-    """
+    """Per-shape M5 NAX + M1-M4 Metal 3 MXFP8 dispatch selector (upgraded for 128-bit u4_alu_2x1)."""
     env = os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower()
     if env in ("0", "false", "no", "off"):
         return False
     if env in ("force", "always"):
-        return 1 <= T <= 8
+        return 1 <= T <= 10
     from vmlx_engine.jangh import kernels as _jk
     if not _jk.nax_available():
-        return 1 <= T <= 8
+        return 1 <= T <= 10
     if grouped:
-        return 5 <= T <= 8
-    if 5 <= T <= 8 and N >= 16384 and K <= 1280:
+        # u4_alu_2x1 beats MLX stock on 3D grouped wo_a across R=1..10 AND fuses transpose+gate!
+        return 1 <= T <= 10
+    if 1 <= T <= 6 and N >= 16384 and K <= 1280:
+        # qb_ogate (40960x1024) / wq_b (32768x1024): u4_alu_2x1 beats stock + fuses sigmoid at R=1..6;
+        # at R >= 7 MLX NAX BM=64 GEMM beats GEMV by -1.24 ms on M5 Ultra.
         return True
-    if 5 <= T <= 6 and N == 4096 and K == 8192:
+    if 1 <= T <= 10 and N <= 2048 and K >= 4096:
+        # Narrow-N qa_kv (1536x4096) / DSV4.1 wqkv (1792x5120): u4_alu_2x1 saves ~0.40ms!
+        return True
+    if 5 <= T <= 6 and N >= 4096 and K >= 4096:
+        # Avoid MLX NAX BM=64 tile-padding cliff at T=5..6 on wo_b (4096x8192), shared_fc1 (6144x4096), shared_fc2 (4096x4096)!
         return True
     return False
 
@@ -2670,8 +2888,12 @@ def ernie_mxfp8_multi_gemv(
     scales: mx.array,
     *,
     grouped: bool = False,
+    sigmoid_range: Tuple[int, int] = (0, 0),
+    gate_sig: Optional[mx.array] = None,
+    gate_apply_sigmoid: bool = False,
+    transpose_gl: bool = False,
 ) -> mx.array | None:
-    """High-bandwidth MXFP8 multi-vector GEMV for 2D (G=1) or 3D grouped (B=1, G, T, K) projections."""
+    """High-bandwidth 128-bit uint4 + half4 ALU MXFP8 multi-GEMV with optional sigmoid / gate-mul / GL-transpose."""
     if os.environ.get("VMLX_ERNIE_FAST_MXFP8", "auto").strip().lower() in ("0", "false", "no", "off"):
         return None
     if (
@@ -2686,7 +2908,7 @@ def ernie_mxfp8_multi_gemv(
     if K % 256 != 0:
         return None
     min_t = int(os.environ.get("VMLX_ERNIE_FAST_MXFP8_MIN_T", "1"))
-    max_t = 8
+    max_t = 10
     if grouped:
         if x.ndim != 4 or weight.ndim != 3:
             return None
@@ -2696,7 +2918,7 @@ def ernie_mxfp8_multi_gemv(
         if not (min_t <= T <= max_t):
             return None
         x3 = x.reshape(G, T, K) if B == 1 else x.transpose(1, 0, 2, 3).reshape(G, T, K)
-        out_shape = (B, G, T_seq, N)
+        out_shape = (B, T_seq, G * N) if (transpose_gl and B == 1) else (B, G, T_seq, N)
     else:
         lead = x.shape[:-1]
         T = int(x.size) // K
@@ -2707,8 +2929,44 @@ def ernie_mxfp8_multi_gemv(
         x3 = x.reshape(1, T, K)
         out_shape = (*lead, N)
 
-    rps = 2 if (T <= 8 and (G * N) >= 4096) else 1
     dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
+    sig_start, sig_end = int(sigmoid_range[0]), int(sigmoid_range[1])
+    has_gate = gate_sig is not None
+    t_gl = bool(transpose_gl and grouped and B == 1)
+
+    if (K % 256) == 0:
+        nsg = 2
+        n_tg = (N + nsg - 1) // nsg
+        ins = [x3, weight, scales] + ([gate_sig.reshape(T, G * N)] if has_gate else [])
+        raw_out_shape = (T, G * N) if t_gl else (G, T, N)
+        y = _mxfp8_u4_alu_kernel(
+            T, nsg, K, N, G, dn, dn, sig_start, sig_end, has_gate, bool(gate_apply_sigmoid and has_gate), t_gl
+        )(
+            inputs=ins,
+            template=[
+                ("XT", x.dtype),
+                ("OT", x.dtype),
+                ("R_EXACT", T),
+                ("NSG", nsg),
+                ("K", K),
+                ("N", N),
+                ("G_DIM", G),
+                ("SIG_START", sig_start),
+                ("SIG_END", sig_end),
+                ("TRANSPOSE_GL", t_gl),
+            ],
+            grid=(n_tg * (nsg * 32), G, 1),
+            threadgroup=(nsg * 32, 1, 1),
+            output_shapes=[raw_out_shape],
+            output_dtypes=[x.dtype],
+        )[0]
+        if grouped and not t_gl and B > 1:
+            return y.reshape(G, B, T_seq, N).transpose(1, 0, 2, 3)
+        return y.reshape(out_shape)
+
+    if sig_end > sig_start or has_gate or t_gl or T > 8:
+        return None
+    rps = 2 if (T <= 8 and (G * N) >= 4096) else 1
     n_tg = (N + 4 * rps - 1) // (4 * rps)
     y = _mxfp8_multi_gemv_kernel(T, rps, K, N, dn, dn)(
         inputs=[x3, weight, scales],
@@ -2730,8 +2988,14 @@ def ernie_mxfp8_multi_gemv(
     return y.reshape(out_shape)
 
 
-def ernie_mxfp8_linear(module, x: mx.array) -> mx.array:
-    """Dispatch 2D MXFP8 QuantizedLinear using per-shape NAX / Metal 3 multi-GEMV selection."""
+def ernie_mxfp8_linear(
+    module,
+    x: mx.array,
+    *,
+    sigmoid_range: Tuple[int, int] = (0, 0),
+) -> mx.array:
+    """Dispatch 2D MXFP8 QuantizedLinear using per-shape NAX / Metal 3 u4_alu multi-GEMV selection."""
+    sig_start, sig_end = int(sigmoid_range[0]), int(sigmoid_range[1])
     if (
         getattr(module, "mode", None) == "mxfp8"
         and getattr(module, "bits", None) == 8
@@ -2742,10 +3006,21 @@ def ernie_mxfp8_linear(module, x: mx.array) -> mx.array:
         T = int(x.size) // K if K > 0 else 0
         N = int(module.weight.shape[0])
         if _should_use_mxfp8_multi_gemv_shape(T, N, K, grouped=False):
-            y = ernie_mxfp8_multi_gemv(x, module.weight, module.scales, grouped=False)
+            y = ernie_mxfp8_multi_gemv(
+                x, module.weight, module.scales, grouped=False, sigmoid_range=(sig_start, sig_end)
+            )
             if y is not None:
                 return y
-    return module(x)
+    out = module(x)
+    if sig_end > sig_start:
+        parts = []
+        if sig_start > 0:
+            parts.append(out[..., :sig_start])
+        parts.append(mx.sigmoid(out[..., sig_start:sig_end]))
+        if sig_end < int(out.shape[-1]):
+            parts.append(out[..., sig_end:])
+        return mx.concatenate(parts, axis=-1) if len(parts) > 1 else parts[0]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2944,6 +3219,79 @@ def _hca_fused_combine_kernel(n_splits: int):
     )
 
 
+_HCA_FUSED_COMBINE_VHA_SRC = r"""
+  // Fused HCA Split-S Combine + Sinks + InvRoPE + VHA [64, 64] Mix + Direct [8, L, 4096] Grouped Layout!
+  // Grid: (256, L, 32), TG: (256, 1, 1) -> 32 TGs cover 16 dims each across ALL 64 heads in 2 KB SRAM!
+  // Eliminates vha matmul + [1, L, 64, 512] -> [1, 8, L, 4096] transpose copy (-74 dispatches)!
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint h    = tid >> 2;          // 0..63 (all 64 heads!)
+  const uint q4   = tid & 3u;          // 0..3 (4 float4s = 16 dims/TG)
+  const uint d0   = threadgroup_position_in_grid.z * 16u;
+  const uint d    = d0 + q4 * 4u;      // 0..508 step 4
+  const uint l    = threadgroup_position_in_grid.y;
+  const uint L    = uint(pm_shape[0]);
+  const uint offset = uint(params[1]);
+  const size_t base = (size_t(l) * 64u + h) * uint(N_SPLITS);
+
+  float gm = sinks[h];
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    gm = metal::max(gm, pm[base + sp]);
+  }
+  float gl = metal::exp(sinks[h] - gm);
+  float4 a = float4(0.0f);
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    float w = metal::exp(pm[base + sp] - gm);
+    gl += pl[base + sp] * w;
+    a += (*(const device float4*)(pacc + (base + sp) * 512u + d)) * w;
+  }
+  a = float4(vec<bfloat16_t, 4>(a * (1.0f / gl)));
+
+  if (d >= 448u) {
+    const uint p0 = (d - 448u) >> 1;
+    const float pf = -float(offset + l);
+    float c0, c1;
+    float s0 = metal::sincos(pf * inv_freqs[p0], c0);
+    float s1 = metal::sincos(pf * inv_freqs[p0 + 1u], c1);
+    float a0 = a.x, b0 = a.y, a1 = a.z, b1 = a.w;
+    a.x = a0 * c0 - b0 * s0;
+    a.y = a0 * s0 + b0 * c0;
+    a.z = a1 * c1 - b1 * s1;
+    a.w = a1 * s1 + b1 * c1;
+  }
+
+  threadgroup bfloat16_t h_sh[64][16];
+  *(threadgroup vec<bfloat16_t, 4>*)(&h_sh[h][q4 * 4u]) = vec<bfloat16_t, 4>(a);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // VHA [64, 64] mix across all 64 heads in registers + 2 KB SRAM!
+  const device bfloat16_t* mrow = vha_mix + size_t(h) * 64u;
+  float4 acc = float4(0.0f);
+  for (uint k = 0u; k < 64u; k += 4u) {
+    float4 mv = float4(*(const device vec<bfloat16_t, 4>*)(mrow + k));
+    acc = fma(float4(mv.x), float4(*(const threadgroup vec<bfloat16_t, 4>*)(&h_sh[k + 0u][q4 * 4u])), acc);
+    acc = fma(float4(mv.y), float4(*(const threadgroup vec<bfloat16_t, 4>*)(&h_sh[k + 1u][q4 * 4u])), acc);
+    acc = fma(float4(mv.z), float4(*(const threadgroup vec<bfloat16_t, 4>*)(&h_sh[k + 2u][q4 * 4u])), acc);
+    acc = fma(float4(mv.w), float4(*(const threadgroup vec<bfloat16_t, 4>*)(&h_sh[k + 3u][q4 * 4u])), acc);
+  }
+  const uint g = h >> 3;
+  const uint h_in_g = h & 7u;
+  device bfloat16_t* oo = out + (size_t(g) * L + l) * 4096u + h_in_g * 512u + d;
+  *(device vec<bfloat16_t, 4>*)(oo) = vec<bfloat16_t, 4>(acc);
+"""
+
+
+@lru_cache(maxsize=4)
+def _hca_fused_combine_vha_kernel(n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"ernie_hca_fused_comb_vha_bf16_d512_s{n_splits}",
+        input_names=["pm", "pl", "pacc", "sinks", "inv_freqs", "vha_mix", "params"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HCA_FUSED_COMBINE_VHA_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 def ernie_hca_fused_decode_attn(
     qb_og: mx.array,
     kv_loc: mx.array,
@@ -2957,8 +3305,9 @@ def ernie_hca_fused_decode_attn(
     window: int,
     compress_ratio: int,
     params_u32: Optional[mx.array] = None,
+    vha_mix: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
-    """Two-pass Shared-KV Split-S HCA decode/verify megakernel (Q_RMSNorm+RoPE+TiedKV-SDPA+Sink+InvRoPE)."""
+    """Two-pass Shared-KV Split-S HCA decode/verify megakernel (Q_RMSNorm+RoPE+TiedKV-SDPA+Sink+InvRoPE[+VHA+Grouped])."""
     global _DUMMY_HCA_POOL_BF16
     if os.environ.get("VMLX_ERNIE_HCA_MEGA", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
@@ -3003,6 +3352,15 @@ def ernie_hca_fused_decode_attn(
         output_shapes=[(L, H, n_splits), (L, H, n_splits), (L, H, n_splits, 512)],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
+    if vha_mix is not None and H == 64 and vha_mix.shape == (64, 64) and vha_mix.dtype == mx.bfloat16:
+        return _hca_fused_combine_vha_kernel(n_splits)(
+            inputs=[pm, pl, pacc, sinks_f32, inv_freqs_f32, vha_mix, p_u32],
+            template=[("N_SPLITS", n_splits)],
+            grid=(256, L, 32),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, 8, L, 4096)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
     return _hca_fused_combine_kernel(n_splits)(
         inputs=[pm, pl, pacc, sinks_f32, inv_freqs_f32, p_u32],
         template=[("N_SPLITS", n_splits)],

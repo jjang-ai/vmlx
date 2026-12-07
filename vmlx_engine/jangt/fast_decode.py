@@ -839,11 +839,49 @@ def down4(packed, h, idx, rw, U, O: int = 4, NOG: int = 2, KSPLIT: int = 1, wloa
 
 
 # ------------------------------------------------------------------------------------------------ one-launch pack
+_E4M3_PACK1_INLINE = """
+          {
+            float local_max = 1e-10f;
+            for (uint i = 0; i < 4u; i++) local_max = metal::max(local_max, metal::abs(w4[i]));
+            float absmax = simd_max(local_max);
+            float exp_f = metal::ceil(metal::log2(absmax * (1.0f / 448.0f)));
+            float sc = metal::exp2(exp_f);
+            float inv_sc = metal::exp2(-exp_f);
+            for (uint i = 0; i < 4u; i++) {
+              float q = metal::clamp(w4[i] * inv_sc, -448.0f, 448.0f);
+              uint bits = as_type<uint>(q);
+              uint sign = bits & 0x80000000u;
+              uint mag = bits & 0x7FFFFFFFu;
+              float rval;
+              if (mag == 0u) {
+                rval = 0.0f;
+              } else {
+                int f32_exp = int((mag >> 23) & 0xFFu) - 127;
+                if (f32_exp >= -6) {
+                  uint keep = (mag >> 20) & 0x7u;
+                  uint rem = mag & 0x000FFFFFu;
+                  uint round_up = (rem > 0x00080000u) || (rem == 0x00080000u && (keep & 1u) != 0u);
+                  uint rounded = (mag & 0xFFF00000u) + (round_up ? 0x00100000u : 0u);
+                  if (rounded > 0x43E00000u) rounded = 0x43E00000u;
+                  rval = as_type<float>(sign | rounded);
+                } else {
+                  rval = (sign ? -1.0f : 1.0f) * (metal::rint(as_type<float>(mag) * 512.0f) * (1.0f / 512.0f));
+                }
+              }
+              X_OUT_T rq = X_OUT_T(rval * sc);
+              x_e4m3[(size_t)r * KIN_U + base + i] = rq;
+              w4[i] = float(rq);
+            }
+          }"""
+
+
 @functools.lru_cache(maxsize=None)
-def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool):
+def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool, e4m3_per128: bool = False):
     """pack_rows in ONE launch: one threadgroup per row, up to 8 simdgroups tiling 512-value blocks
     (plus optional 128/256/384-value tail block for kin % 128 == 0) so threadgroup memory stays
-    <= 16 KiB for any kin (fixes 32 KiB TG overflow at kin >= 8192)."""
+    <= 16 KiB for any kin (fixes 32 KiB TG overflow at kin >= 8192).
+    When ``e4m3_per128=True``, fuses exact per-128 E4M3FN activation rounding right on each 128-value
+    Hadamard sub-block (0 extra barriers, 0 extra memory reads) and emits ``x_e4m3`` for outlier cols."""
     nb = (kin + 511) // 512
     nsg = min(nb, 8)
     n_chunks = kin // 16
@@ -851,6 +889,17 @@ def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool):
     guard_src = ("float xm = 0.0f; " + f"{_UNROLL} for (uint i = 0; i < 16u; i++) xm = metal::max(xm, metal::abs(xt[i]));"
                  " float xs = xm > 1024.0f ? metal::exp2(-metal::ceil(metal::log2(xm * (1.0f / 1024.0f)))) : 1.0f;"
                  if guard else "float xs = 1.0f;")
+    if e4m3_per128:
+        e4m3_block = (
+            _E4M3_PACK1_INLINE.replace("X_OUT_T", xdt).replace("KIN_U", f"{kin}u")
+        )
+        load_and_scale = (
+            f"for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)r * {kin}u + base + i]);"
+            f"{e4m3_block}\n"
+            f"          for (uint i = 0; i < 4u; i++) w4[i] *= sv[base + i];"
+        )
+    else:
+        load_and_scale = f"for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)r * {kin}u + base + i]) * sv[base + i];"
     src = f"""
     uint lane = thread_index_in_simdgroup; uint sgi = simdgroup_index_in_threadgroup; uint r = threadgroup_position_in_grid.y;
     threadgroup float tv[{nsg} * 512];
@@ -862,7 +911,7 @@ def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool):
         const uint base = blk * 512u + hb * 128u + lane * 4u;
         if (base < {kin}u) {{
           float w4[4];
-          for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)r * {kin}u + base + i]) * sv[base + i];
+          {load_and_scale}
           {{ float a = w4[0], b = w4[1]; w4[0] = a + b; w4[1] = a - b; a = w4[2]; b = w4[3]; w4[2] = a + b; w4[3] = a - b; }}
           {{ float a = w4[0], b = w4[2]; w4[0] = a + b; w4[2] = a - b; a = w4[1]; b = w4[3]; w4[1] = a + b; w4[3] = a - b; }}
           for (uint d = 1; d < 32u; d <<= 1) {{
@@ -901,20 +950,23 @@ def _pack1_kernel(kin: int, xdt: str, per_row_signs: bool, guard: bool):
     }}
     """
     ins = ["x", "s"] + (["sidx"] if per_row_signs else [])
-    return mx.fast.metal_kernel(name=f"jtf_pack1_t_k{kin}_{xdt}_r{int(per_row_signs)}_g{int(guard)}",
-                                input_names=ins, output_names=["xq", "xinv", "st"], source=src)
+    outs = ["xq", "xinv", "st"] + (["x_e4m3"] if e4m3_per128 else [])
+    return mx.fast.metal_kernel(name=f"jtf_pack1_t_k{kin}_{xdt}_r{int(per_row_signs)}_g{int(guard)}_e{int(e4m3_per128)}",
+                                input_names=ins, output_names=outs, source=src)
 
 
-def pack_rows1(x, s, sidx=None, guard: bool = True):
-    """As pack_rows (always rotating), in one launch: (xq, xinv, st). Supports kin % 128 == 0."""
+def pack_rows1(x, s, sidx=None, guard: bool = True, *, e4m3_per128: bool = False):
+    """As pack_rows (always rotating), in one launch: (xq, xinv, st) or (xq, xinv, st, x_e4m3) when e4m3_per128=True."""
     R, kin = x.shape
     nb = (kin + 511) // 512
     assert kin % 128 == 0 and nb <= 64, kin
     nsg = min(nb, 8)
     ins = [x, s] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
-    return tuple(_pack1_kernel(kin, MK._dt(x), sidx is not None, guard)(
+    out_shapes = [(R, kin // 2), (R, kin // 16), (R, 2)] + ([(R, kin)] if e4m3_per128 else [])
+    out_dtypes = [mx.uint32, mx.float32, mx.float32] + ([x.dtype] if e4m3_per128 else [])
+    return tuple(_pack1_kernel(kin, MK._dt(x), sidx is not None, guard, e4m3_per128=e4m3_per128)(
         inputs=ins, grid=(32 * nsg, R, 1), threadgroup=(32 * nsg, 1, 1),
-        output_shapes=[(R, kin // 2), (R, kin // 16), (R, 2)], output_dtypes=[mx.uint32, mx.float32, mx.float32]))
+        output_shapes=out_shapes, output_dtypes=out_dtypes))
 
 
 # ------------------------------------------------------------------------------------------------ down, slot-combined in-kernel
@@ -1204,26 +1256,40 @@ def _grouped_verify_enabled() -> bool:
     }
 
 
-def routed_gate_up(x2, idx2, U, limit, act, alpha):
-    """(T * k, I) f32 SwiGLU activations of every (row, slot)."""
-    packed = pack_rows1(x2, U["su_gu"])
+def routed_gate_up(x2, idx2, U, limit, act, alpha, *, out_dtype=mx.float32, e4m3_per128: bool = False):
+    """(T * k, I) out_dtype SwiGLU/SiTU activations of every (row, slot)."""
+    if e4m3_per128:
+        xq, xinv, st, x_in = pack_rows1(x2, U["su_gu"], e4m3_per128=True)
+        packed = (xq, xinv, st)
+    else:
+        packed = pack_rows1(x2, U["su_gu"])
+        x_in = x2
     if idx2.shape[0] >= 2 and _grouped_verify_enabled() and U["gate"]["scale"].shape[1] % 8 == 0:
-        return gate_up4g(packed, x2, idx2, U, out_dtype=mx.float32, limit=limit, act=act, alpha=alpha)
-    return gate_up4(packed, x2, idx2, U, out_dtype=mx.float32, limit=limit, act=act,
+        return gate_up4g(packed, x_in, idx2, U, out_dtype=out_dtype, limit=limit, act=act, alpha=alpha)
+    return gate_up4(packed, x_in, idx2, U, out_dtype=out_dtype, limit=limit, act=act,
                     alpha=alpha, **GU_CFG)
 
 
-def routed_down(h, idx2, w2, U, out_dtype=mx.float32):
+def routed_down(h, idx2, w2, U, out_dtype=mx.float32, *, e4m3_per128: bool = False):
     """(T, D) out_dtype router-weighted down projection of every row."""
-    packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
+    if e4m3_per128:
+        xq, xinv, st, h_in = pack_rows1(h, U["sv_dn"], idx2.reshape(-1), e4m3_per128=True)
+        packed = (xq, xinv, st)
+    else:
+        packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
+        h_in = h
     T, k = int(idx2.shape[0]), int(idx2.shape[1])
     if _grouped_verify_enabled() and T >= 2 and U["down"]["scale"].shape[1] % 8 == 0:
-        return down4g(packed, h, idx2, w2, U, out_dtype=out_dtype)
-    # In-kernel slot combine (down4c) saves 1 launch + (T*k, D) fp32 DRAM round-trip.
-    # Safe whenever threadgroup size 32 * NOG * k <= 1024 (k <= 16 for NOG=2).
-    if T <= 16 and (32 * DN_CFG["NOG"] * k) <= 1024:
-        return down4c(packed, h, idx2, w2, U, out_dtype=out_dtype, **DN_CFG)
-    return down4(packed, h, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype, **DN_CFG)
+        return down4g(packed, h_in, idx2, w2, U, out_dtype=out_dtype)
+    # In-kernel slot combine (down4c) saves 1 launch at T == 1 (using NOG=1, O=2 when k >= 8 to
+    # keep threadgroup size <= 512 and avoid occupancy cliffs). For T >= 2, per-slot down4 + _combine4
+    # eliminates the k-way straggler barrier stall (-0.24 ms at R=5, -0.44 ms at R=9 on 26L M5 Ultra).
+    if T == 1 and (32 * k) <= 1024:
+        if k >= 6 and (U["down"]["scale"].shape[1] % 2) == 0:
+            return down4c(packed, h_in, idx2, w2, U, O=2, NOG=1, wload=DN_CFG["wload"], out_dtype=out_dtype)
+        if (32 * DN_CFG["NOG"] * k) <= 1024:
+            return down4c(packed, h_in, idx2, w2, U, out_dtype=out_dtype, **DN_CFG)
+    return down4(packed, h_in, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype, **DN_CFG)
 
 
 def routed_fast(x2, idx2, w2, U, limit, act, alpha, out_dtype=mx.float32):

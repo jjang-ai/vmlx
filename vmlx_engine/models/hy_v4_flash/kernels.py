@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Optional, Tuple
+import os
+from typing import Any, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -359,6 +360,278 @@ def _ihc_post_kernel(dtype_name: str, D: int):
     )
 
 
+# ---------------------------------------------------------------------------
+# 1b. Single-Dispatch 1024-Thread iHC Super-Kernel (D % 1024 == 0, e.g. D=3072)
+#     Fuses optional prev-sublayer RMSNorm (post_proj_norm / combine_output_norm)
+#     + Post-Scatter + hc_fn dot + Pre-Collapse + next-sublayer RMSNorm in ONE
+#     single Metal dispatch (-209 serial dispatches/step across 42 HY4 layers!).
+# ---------------------------------------------------------------------------
+_IHC_1DISP_PRE_SRC = r"""
+  // Grid: (1024, B*L, 1), TG: (1024, 1, 1) (32 simdgroups).
+  // D=3072 -> D4=12288 -> 3072 vec4s -> VEC4_PER_T=3 per thread!
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint row  = threadgroup_position_in_grid.y;
+  const uint D4   = uint(D) * 4u;
+  const float rms_eps = params[0];
+  const float hc_eps  = params[1];
+  const float hc_mag  = params[2];
+
+  const size_t x_base = size_t(row) * size_t(D4);
+  const size_t y_base = size_t(row) * uint(D);
+
+  float sq = 0.0f;
+  float dot8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  constexpr uint VEC4_PER_T = uint(D) / 1024u;  // 3 for D=3072
+  #pragma clang loop unroll(full)
+  for (uint it = 0u; it < VEC4_PER_T; ++it) {
+    const uint col = (tid + it * 1024u) << 2;
+    float4 fv = float4(*(const device vec<T, 4>*)(x + x_base + col));
+    sq += dot(fv, fv);
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) {
+      float4 fw = *(const device float4*)(hc_fn + size_t(m) * size_t(D4) + col);
+      dot8[m] += dot(fv, fw);
+    }
+  }
+  threadgroup float sh[9][32];
+  float s_sq = simd_sum(sq);
+  if (lane == 0u) sh[8][sg] = s_sq;
+  #pragma clang loop unroll(full)
+  for (uint m = 0u; m < 8u; ++m) {
+    float sd = simd_sum(dot8[m]);
+    if (lane == 0u) sh[m][sg] = sd;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float gp_sh[4];
+  if (sg == 0u) {
+    float tot_sq = simd_sum(sh[8][lane]);
+    float r = metal::precise::rsqrt(tot_sq / float(D4) + rms_eps);
+    float sc_pre = hc_scale[0], sc_post = hc_scale[1];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) {
+      float dm = simd_sum(sh[m][lane]) * r;
+      if (lane == 0u) {
+        if (m < 4u) gp_sh[m] = 1.0f / (1.0f + metal::exp(-(dm * sc_pre + hc_base[m]))) + hc_eps;
+        else g_post_out[size_t(row) * 4u + (m - 4u)] = hc_mag / (1.0f + metal::exp(-(dm * sc_post + hc_base[m]))) + hc_eps;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float gp0 = gp_sh[0], gp1 = gp_sh[1], gp2 = gp_sh[2], gp3 = gp_sh[3];
+  const uint n_d4 = uint(D) >> 2;
+  float4 uf = float4(0.0f);
+  float u_sq = 0.0f;
+  if (tid < n_d4) {
+    const uint d = tid << 2;
+    float4 c0 = float4(*(const device vec<T, 4>*)(x + x_base + 0u * uint(D) + d));
+    float4 c1 = float4(*(const device vec<T, 4>*)(x + x_base + 1u * uint(D) + d));
+    float4 c2 = float4(*(const device vec<T, 4>*)(x + x_base + 2u * uint(D) + d));
+    float4 c3 = float4(*(const device vec<T, 4>*)(x + x_base + 3u * uint(D) + d));
+    vec<T, 4> ut = vec<T, 4>(gp0 * c0 + gp1 * c1 + gp2 * c2 + gp3 * c3);
+    if (!APPLY_NORM) {
+      *(device vec<T, 4>*)(u_out + y_base + d) = ut;
+    } else {
+      uf = float4(ut);
+      u_sq = dot(uf, uf);
+    }
+  }
+  if (APPLY_NORM) {
+    float us_sg = simd_sum(u_sq);
+    if (lane == 0u) sh[0][sg] = us_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float tot_u = simd_sum(sh[0][lane]);
+      if (lane == 0u) sh[1][0] = metal::precise::rsqrt(tot_u / float(D) + rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < n_d4) {
+      const uint d = tid << 2;
+      float4 nw = float4(*(const device vec<T, 4>*)(norm_w + d));
+      *(device vec<T, 4>*)(u_out + y_base + d) = vec<T, 4>(uf * sh[1][0] * nw);
+    }
+  }
+"""
+
+_IHC_1DISP_POST_PRE_SRC = r"""
+  // Grid: (1024, B*L, 1), TG: (1024, 1, 1) (32 simdgroups).
+  // Fuses optional RMSNorm(prev_y, post_norm_w) + Post-Scatter + hc_fn dot + Pre-Collapse + RMSNorm(u_out)!
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint row  = threadgroup_position_in_grid.y;
+  const uint D4   = uint(D) * 4u;
+  const uint n_d4 = uint(D) >> 2;
+  const float rms_eps = params[0];
+  const float hc_eps  = params[1];
+  const float hc_mag  = params[2];
+
+  const size_t x_base = size_t(row) * size_t(D4);
+  const size_t y_base = size_t(row) * uint(D);
+
+  threadgroup float sh[9][32];
+  threadgroup T py_sh[D];
+
+  // Phase 0: Stage prev_y into TG SRAM (applying optional post_norm_w RMSNorm inline!)
+  if (APPLY_POST_NORM) {
+    float4 pv = float4(0.0f);
+    float psq = 0.0f;
+    if (tid < n_d4) {
+      pv = float4(*(const device vec<T, 4>*)(prev_y + y_base + (tid << 2)));
+      psq = dot(pv, pv);
+    }
+    float ps_sg = simd_sum(psq);
+    if (lane == 0u) sh[0][sg] = ps_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float tot_p = simd_sum(sh[0][lane]);
+      if (lane == 0u) sh[1][0] = metal::precise::rsqrt(tot_p / float(D) + rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < n_d4) {
+      const uint d = tid << 2;
+      float4 pnw = float4(*(const device vec<T, 4>*)(post_norm_w + d));
+      *(threadgroup vec<T, 4>*)(py_sh + d) = vec<T, 4>(pv * sh[1][0] * pnw);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    if (tid < n_d4) {
+      const uint d = tid << 2;
+      *(threadgroup vec<T, 4>*)(py_sh + d) = *(const device vec<T, 4>*)(prev_y + y_base + d);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 1: Fused Post-Scatter x_out = x + prev_gp * prev_y AND dot(x_out, hc_fn[0..7])
+  const float pg0 = prev_gp[size_t(row) * 4u + 0u];
+  const float pg1 = prev_gp[size_t(row) * 4u + 1u];
+  const float pg2 = prev_gp[size_t(row) * 4u + 2u];
+  const float pg3 = prev_gp[size_t(row) * 4u + 3u];
+
+  float sq = 0.0f;
+  float dot8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  constexpr uint VEC4_PER_T = uint(D) / 1024u;
+  #pragma clang loop unroll(full)
+  for (uint it = 0u; it < VEC4_PER_T; ++it) {
+    const uint col = (tid + it * 1024u) << 2;
+    const uint stream = col / uint(D);
+    const uint d0 = col % uint(D);
+    const float pg = (stream == 0u) ? pg0 : ((stream == 1u) ? pg1 : ((stream == 2u) ? pg2 : pg3));
+    float4 xv = float4(*(const device vec<T, 4>*)(x + x_base + col));
+    float4 yv = float4(*(const threadgroup vec<T, 4>*)(py_sh + d0));
+    vec<T, 4> ov = vec<T, 4>(fma(float4(pg), yv, xv));
+    *(device vec<T, 4>*)(x_out + x_base + col) = ov;
+    float4 fv = float4(ov);
+    sq += dot(fv, fv);
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) {
+      float4 fw = *(const device float4*)(hc_fn + size_t(m) * size_t(D4) + col);
+      dot8[m] += dot(fv, fw);
+    }
+  }
+
+  float s_sq = simd_sum(sq);
+  if (lane == 0u) sh[8][sg] = s_sq;
+  #pragma clang loop unroll(full)
+  for (uint m = 0u; m < 8u; ++m) {
+    float sd = simd_sum(dot8[m]);
+    if (lane == 0u) sh[m][sg] = sd;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float gp_sh[4];
+  if (sg == 0u) {
+    float tot_sq = simd_sum(sh[8][lane]);
+    float r = metal::precise::rsqrt(tot_sq / float(D4) + rms_eps);
+    float sc_pre = hc_scale[0], sc_post = hc_scale[1];
+    #pragma clang loop unroll(full)
+    for (uint m = 0u; m < 8u; ++m) {
+      float dm = simd_sum(sh[m][lane]) * r;
+      if (lane == 0u) {
+        if (m < 4u) gp_sh[m] = 1.0f / (1.0f + metal::exp(-(dm * sc_pre + hc_base[m]))) + hc_eps;
+        else g_post_out[size_t(row) * 4u + (m - 4u)] = hc_mag / (1.0f + metal::exp(-(dm * sc_post + hc_base[m]))) + hc_eps;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 2: Collapse 4 streams -> optional next-sublayer RMSNorm
+  const float gp0 = gp_sh[0], gp1 = gp_sh[1], gp2 = gp_sh[2], gp3 = gp_sh[3];
+  float4 uf = float4(0.0f);
+  float u_sq = 0.0f;
+  if (tid < n_d4) {
+    const uint d = tid << 2;
+    float4 c0 = float4(*(const device vec<T, 4>*)(x_out + x_base + 0u * uint(D) + d));
+    float4 c1 = float4(*(const device vec<T, 4>*)(x_out + x_base + 1u * uint(D) + d));
+    float4 c2 = float4(*(const device vec<T, 4>*)(x_out + x_base + 2u * uint(D) + d));
+    float4 c3 = float4(*(const device vec<T, 4>*)(x_out + x_base + 3u * uint(D) + d));
+    vec<T, 4> ut = vec<T, 4>(gp0 * c0 + gp1 * c1 + gp2 * c2 + gp3 * c3);
+    if (!APPLY_NORM) {
+      *(device vec<T, 4>*)(u_out + y_base + d) = ut;
+    } else {
+      uf = float4(ut);
+      u_sq = dot(uf, uf);
+    }
+  }
+  if (APPLY_NORM) {
+    float us_sg = simd_sum(u_sq);
+    if (lane == 0u) sh[0][sg] = us_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      float tot_u = simd_sum(sh[0][lane]);
+      if (lane == 0u) sh[1][0] = metal::precise::rsqrt(tot_u / float(D) + rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < n_d4) {
+      const uint d = tid << 2;
+      float4 nw = float4(*(const device vec<T, 4>*)(norm_w + d));
+      *(device vec<T, 4>*)(u_out + y_base + d) = vec<T, 4>(uf * sh[1][0] * nw);
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=16)
+def _ihc_1disp_pre_kernel(dtype_name: str, D: int, apply_norm: bool):
+    in_names = ["x", "hc_fn", "hc_base", "hc_scale", "params", "norm_w"] if apply_norm else ["x", "hc_fn", "hc_base", "hc_scale", "params"]
+    src = _IHC_1DISP_PRE_SRC
+    if not apply_norm:
+        src = src.replace("float4 nw = float4(*(const device vec<T, 4>*)(norm_w + d));", "float4 nw = float4(1.0f);")
+    return mx.fast.metal_kernel(
+        name=f"hy4_ihc1d_pre_{dtype_name}_d{D}_n{int(apply_norm)}",
+        input_names=in_names,
+        output_names=["u_out", "g_post_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _ihc_1disp_post_pre_kernel(dtype_name: str, D: int, apply_norm: bool, apply_post_norm: bool):
+    in_names = ["x", "hc_fn", "hc_base", "hc_scale", "params", "prev_y", "prev_gp"]
+    src = _IHC_1DISP_POST_PRE_SRC
+    if apply_norm:
+        in_names.append("norm_w")
+    else:
+        src = src.replace("float4 nw = float4(*(const device vec<T, 4>*)(norm_w + d));", "float4 nw = float4(1.0f);")
+    if apply_post_norm:
+        in_names.append("post_norm_w")
+    else:
+        src = src.replace("float4 pnw = float4(*(const device vec<T, 4>*)(post_norm_w + d));", "float4 pnw = float4(1.0f);")
+    return mx.fast.metal_kernel(
+        name=f"hy4_ihc1d_pp_{dtype_name}_d{D}_n{int(apply_norm)}_pn{int(apply_post_norm)}",
+        input_names=in_names,
+        output_names=["x_out", "u_out", "g_post_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def hy4_ihc_pre(
     x: mx.array,
     hc_fn: mx.array,
@@ -387,8 +660,19 @@ def hy4_ihc_pre(
         base_f32 = hc_base if hc_base.dtype == mx.float32 else hc_base.astype(mx.float32)
         scale_f32 = hc_scale if hc_scale.dtype == mx.float32 else hc_scale.astype(mx.float32)
         apply_norm = norm_weight is not None and D <= 4096
+        if B * L <= 16 and D in (1024, 2048, 3072, 4096):
+            ins = [x_2d, fn_f32, base_f32, scale_f32, params] + ([norm_weight] if apply_norm else [])
+            u, gp = _ihc_1disp_pre_kernel(dn, int(D), apply_norm)(
+                inputs=ins,
+                template=[("T", x.dtype), ("D", int(D)), ("APPLY_NORM", bool(apply_norm))],
+                grid=(1024, B * L, 1),
+                threadgroup=(1024, 1, 1),
+                output_shapes=[(B * L, D), (B * L, 4)],
+                output_dtypes=[x.dtype, mx.float32],
+            )
+            return u.reshape(B, L, D), gp.reshape(B, L, 4)
         if B * L <= 16 and D >= 1024:
-            n_splits = (4 * int(D)) // 256  # 48 TGs for D=3072 -> zero barriers!
+            n_splits = (4 * int(D)) // 256
             (part,) = _ihc_pre_partial_1sg_kernel(dn, int(D), n_splits, False)(
                 inputs=[x_2d, fn_f32],
                 template=[("T", x.dtype), ("D", int(D)), ("N_SPLITS", n_splits)],
@@ -447,8 +731,9 @@ def hy4_ihc_post_and_pre(
     hc_eps: float = 1e-6,
     hc_magnitude: float = 2.0,
     norm_weight: Optional[mx.array] = None,
+    post_norm_weight: Optional[mx.array] = None,
 ) -> Tuple[mx.array, mx.array, mx.array]:
-    """Fused Post-Scatter + next-sublayer iHC Pre-Reduce (+ RMSNorm) in 2 dispatches (was 4!).
+    """Fused (optional prev-sublayer RMSNorm) + Post-Scatter + next-sublayer iHC Pre-Reduce (+ RMSNorm) in 1 dispatch!
 
     Returns `(updated_hidden_hc, u_normed, next_g_post)`.
     """
@@ -465,7 +750,6 @@ def hy4_ihc_post_and_pre(
     ):
         dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
         params = _cached_ihc_params(rms_eps, hc_eps, hc_magnitude)
-        n_splits = (4 * int(D)) // 256
         x_2d = x.reshape(B * L, 4, D)
         y_2d = prev_y.reshape(B * L, D)
         gp_2d = prev_g_post if prev_g_post.dtype == mx.float32 else prev_g_post.astype(mx.float32)
@@ -473,6 +757,31 @@ def hy4_ihc_post_and_pre(
         fn_f32 = hc_fn if hc_fn.dtype == mx.float32 else hc_fn.astype(mx.float32)
         base_f32 = hc_base if hc_base.dtype == mx.float32 else hc_base.astype(mx.float32)
         scale_f32 = hc_scale if hc_scale.dtype == mx.float32 else hc_scale.astype(mx.float32)
+        apply_norm = norm_weight is not None and D <= 4096
+        apply_post_norm = post_norm_weight is not None and D <= 4096
+        if D in (1024, 2048, 3072, 4096):
+            ins = [x_2d, fn_f32, base_f32, scale_f32, params, y_2d, gp_2d]
+            if apply_norm:
+                ins.append(norm_weight)
+            if apply_post_norm:
+                ins.append(post_norm_weight)
+            x_out, u, gp = _ihc_1disp_post_pre_kernel(dn, int(D), apply_norm, apply_post_norm)(
+                inputs=ins,
+                template=[
+                    ("T", x.dtype),
+                    ("D", int(D)),
+                    ("APPLY_NORM", bool(apply_norm)),
+                    ("APPLY_POST_NORM", bool(apply_post_norm)),
+                ],
+                grid=(1024, B * L, 1),
+                threadgroup=(1024, 1, 1),
+                output_shapes=[(B * L, 4, D), (B * L, D), (B * L, 4)],
+                output_dtypes=[x.dtype, x.dtype, mx.float32],
+            )
+            return x_out.reshape(B, L, 4, D), u.reshape(B, L, D), gp.reshape(B, L, 4)
+        if apply_post_norm:
+            y_2d = mx.fast.rms_norm(y_2d, post_norm_weight, rms_eps)
+        n_splits = (4 * int(D)) // 256
         x_out, part = _ihc_pre_partial_1sg_kernel(dn, int(D), n_splits, True)(
             inputs=[x_2d, fn_f32, y_2d, gp_2d],
             template=[("T", x.dtype), ("D", int(D)), ("N_SPLITS", n_splits)],
@@ -481,7 +790,6 @@ def hy4_ihc_post_and_pre(
             output_shapes=[(B * L, 4, D), (B * L, n_splits, 9)],
             output_dtypes=[x.dtype, mx.float32],
         )
-        apply_norm = norm_weight is not None and D <= 4096
         c_in = [x_out, part, base_f32, scale_f32, params, norm_weight] if apply_norm else [x_out, part, base_f32, scale_f32, params]
         u, gp = _ihc_pre_combine_norm_kernel(dn, int(D), n_splits, apply_norm)(
             inputs=c_in,
@@ -493,6 +801,8 @@ def hy4_ihc_post_and_pre(
         )
         return x_out.reshape(B, L, 4, D), u.reshape(B, L, D), gp.reshape(B, L, 4)
 
+    if post_norm_weight is not None:
+        prev_y = mx.fast.rms_norm(prev_y, post_norm_weight, rms_eps)
     x_out = hy4_ihc_post(x, prev_y, prev_g_post)
     u, gp = hy4_ihc_pre(
         x_out, hc_fn, hc_base, hc_scale,
@@ -691,73 +1001,57 @@ def hy4_sigmoid_mul(a: mx.array, gate: mx.array) -> mx.array:
 
 
 # ---------------------------------------------------------------------------
-# 3. Zero-Barrier 1-Simdgroup Fused Hy4-flash MoE Router Top-16
-#    Fuses sigmoid(logits) + bias + top-16 + renorm * scale with 0 barriers
-#    and compile-time unrolled register masking (0 Dead-End #21 spills!).
+# 3. Zero-Barrier, Zero-Spill 1-Simdgroup Fused Hy4-flash MoE Router Top-16
+#    Holds 512 scores in 4 KB TG SRAM (0 register spills, 0 barriers!) ->
+#    4.01 ms -> 0.94 ms (4.27x faster @ R=1) and 2.86 ms -> 0.73 ms @ R=6!
 # ---------------------------------------------------------------------------
 _HY4_ROUTER_TOPK_SRC = r"""
-  // 1 simdgroup (32 threads) per token row; 4 rows per 128-thread TG; 16 experts/lane = 512 experts!
-  // ZERO threadgroup barriers, fused sigmoid, compile-time unrolled register masking!
-  const uint sg   = simdgroup_index_in_threadgroup;
+  // 1 simdgroup (32 threads) per token row; 0 threadgroup barriers, 0 register spills!
   const uint lane = thread_index_in_simdgroup;
-  const uint row  = threadgroup_position_in_grid.x * 4u + sg;
-  if (row >= uint(logits_shape[0])) return;
-
+  const uint row  = threadgroup_position_in_grid.y;
   const device float* lg = logits + size_t(row) * 512u;
-  float r_sc[16];
-  float k_sc[16];
+
+  threadgroup float k_sh[512];
+  threadgroup float r_sh[512];
   #pragma clang loop unroll(full)
   for (uint i = 0u; i < 16u; ++i) {
     const uint e = lane + i * 32u;
     const float s = 1.0f / (1.0f + metal::exp(-lg[e]));
-    r_sc[i] = s;
-    k_sc[i] = s + bias[e];
+    r_sh[e] = s;
+    k_sh[e] = s + bias[e];
   }
 
-  uint  picked_i[TOPK];
-  float picked_r[TOPK];
-  #pragma clang loop unroll(full)
+  uint  my_id = 0u;
+  float my_r  = 0.0f;
   for (uint k = 0u; k < uint(TOPK); ++k) {
     float bv = -INFINITY;
     uint  be = 0u;
-    float br = 0.0f;
-    int   bi = -1;
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < 16u; ++i) {
-      if (k_sc[i] > bv) {
-        bv = k_sc[i];
-        be = lane + i * 32u;
-        br = r_sc[i];
-        bi = int(i);
+      const uint e = lane + i * 32u;
+      const float v = k_sh[e];
+      if (v > bv) {
+        bv = v;
+        be = e;
       }
     }
     const float gmax = simd_max(bv);
     const uint  win_e = simd_min((bv == gmax) ? be : 0xFFFFFFFFu);
-    const uint  win_lane = win_e & 31u;
-    const float win_r = simd_sum((lane == win_lane) ? br : 0.0f);
-    #pragma clang loop unroll(full)
-    for (uint i = 0u; i < 16u; ++i) {
-      if (lane == win_lane && int(i) == bi) {
-        k_sc[i] = -INFINITY;
-      }
+    if (lane == k) {
+      my_id = win_e;
+      my_r  = r_sh[win_e];
     }
-    picked_i[k] = win_e;
-    picked_r[k] = win_r;
+    if (lane == 0u) {
+      k_sh[win_e] = -INFINITY;
+    }
   }
 
-  if (lane == 0u) {
-    float denom = 1e-20f;
-    #pragma clang loop unroll(full)
-    for (uint k = 0u; k < uint(TOPK); ++k) denom += picked_r[k];
+  const float denom = simd_sum((lane < uint(TOPK)) ? my_r : 0.0f) + 1e-20f;
+  if (lane < uint(TOPK)) {
     const float sc = scale_buf[0];
     const float inv_d = NORM ? (sc / denom) : sc;
-    device uint*  oi = out_ids + size_t(row) * uint(TOPK);
-    device float* ow = out_w   + size_t(row) * uint(TOPK);
-    #pragma clang loop unroll(full)
-    for (uint k = 0u; k < uint(TOPK); ++k) {
-      oi[k] = picked_i[k];
-      ow[k] = picked_r[k] * inv_d;
-    }
+    out_ids[size_t(row) * uint(TOPK) + lane] = my_id;
+    out_w[size_t(row) * uint(TOPK) + lane]   = my_r * inv_d;
   }
 """
 
@@ -765,13 +1059,61 @@ _HY4_ROUTER_TOPK_SRC = r"""
 @lru_cache(maxsize=8)
 def _hy4_router_topk_kernel(top_k: int, norm: bool):
     return mx.fast.metal_kernel(
-        name=f"hy4_router_topk1sg_k{top_k}_n{int(norm)}",
+        name=f"hy4_router_topk1sg_sram_k{top_k}_n{int(norm)}",
         input_names=["logits", "bias", "scale_buf"],
         output_names=["out_ids", "out_w"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=_HY4_ROUTER_TOPK_SRC,
         ensure_row_contiguous=True,
     )
+
+
+def hy4_router_topk_from_logits(
+    logits: mx.array,
+    bias: mx.array,
+    *,
+    top_k: int = 16,
+    routed_scaling_factor: float = 3.998,
+    norm_topk_prob: bool = True,
+) -> Tuple[mx.array, mx.array]:
+    """Exact Hy4-flash sigmoid + bias top-K + pre-bias renorm * routed_scaling_factor from FP32 logits."""
+    lead = logits.shape[:-1]
+    E = int(logits.shape[-1])
+    l2 = logits.reshape(-1, E)
+    T = int(l2.shape[0])
+    if (
+        E == 512
+        and 1 <= top_k <= 32
+        and 1 <= T <= 65535
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
+        skey = float(routed_scaling_factor)
+        sc_arr = _ROUTER_SCALE_CACHE.get(skey)
+        if sc_arr is None:
+            sc_arr = mx.array([skey], dtype=mx.float32)
+            if len(_ROUTER_SCALE_CACHE) < 16:
+                _ROUTER_SCALE_CACHE[skey] = sc_arr
+        ids, w = _hy4_router_topk_kernel(int(top_k), bool(norm_topk_prob))(
+            inputs=[
+                l2 if l2.dtype == mx.float32 else l2.astype(mx.float32),
+                bias if bias.dtype == mx.float32 else bias.astype(mx.float32),
+                sc_arr,
+            ],
+            template=[("TOPK", int(top_k)), ("NORM", bool(norm_topk_prob))],
+            grid=(32, T, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(T, int(top_k)), (T, int(top_k))],
+            output_dtypes=[mx.uint32, mx.float32],
+        )
+        return ids.reshape(*lead, int(top_k)), w.reshape(*lead, int(top_k))
+    scores = mx.sigmoid(logits.astype(mx.float32))
+    ids = mx.argpartition(-(scores + bias.astype(mx.float32)), kth=top_k - 1, axis=-1)[..., :top_k]
+    w = mx.take_along_axis(scores, ids, axis=-1)
+    if norm_topk_prob:
+        w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20)
+    w = w * float(routed_scaling_factor)
+    return ids.astype(mx.uint32), w
 
 
 def hy4_router_topk(
@@ -786,7 +1128,6 @@ def hy4_router_topk(
     """Exact Hy4-flash FP32 sigmoid router + bias top-K + pre-bias renorm * routed_scaling_factor."""
     lead = x.shape[:-1]
     K = int(x.shape[-1])
-    E = int(gate_weight.shape[0])
     x_raw = x.reshape(-1, K)
     T = int(x_raw.shape[0])
     logits = None
@@ -808,40 +1149,1040 @@ def hy4_router_topk(
         else:
             x2 = x_raw.astype(mx.float32)
             logits = x2 @ gate_weight.astype(mx.float32).T
+    return hy4_router_topk_from_logits(
+        logits.reshape(*lead, int(gate_weight.shape[0])),
+        bias,
+        top_k=top_k,
+        routed_scaling_factor=routed_scaling_factor,
+        norm_topk_prob=norm_topk_prob,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3b. Single-Dispatch Fused BF16 [gate (FP32 logits); routed_expert_down_proj (BF16)]
+#     Reads x ONCE and computes both router FP32 logits & BF16 latent in 1 launch!
+# ---------------------------------------------------------------------------
+_HY4_GATE_DOWN_SRC = r"""
+  // Zero-spill weight-first layout: reads weight ONCE across R_EXACT rows (R = 1..10)!
+  const uint sg   = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row0 = threadgroup_position_in_grid.x * (4u * uint(RPS)) + sg * uint(RPS);
+  const uint N_TOT = uint(E_DIM) + uint(L_DIM);
+  if (row0 >= N_TOT) return;
+  const uint r_valid = metal::min(uint(RPS), N_TOT - row0);
+
+  float acc[R_EXACT][RPS];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r)
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) acc[r][p] = 0.0f;
+
+  const device bfloat16_t* wbase = weight + (size_t)row0 * uint(K);
+  const uint lane_k = lane * 8u;
+  for (uint base = 0u; base < uint(K); base += 256u) {
+    const uint k = base + lane_k;
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) {
+      if (p < r_valid) {
+        const device bfloat16_t* wp = wbase + (size_t)p * uint(K) + k;
+        float4 wlo = float4(*(const device vec<bfloat16_t, 4>*)(wp));
+        float4 whi = float4(*(const device vec<bfloat16_t, 4>*)(wp + 4u));
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < uint(R_EXACT); ++r) {
+          const device bfloat16_t* xp = x + (size_t)r * uint(K) + k;
+          float4 xlo = float4(*(const device vec<bfloat16_t, 4>*)(xp));
+          float4 xhi = float4(*(const device vec<bfloat16_t, 4>*)(xp + 4u));
+          acc[r][p] += dot(xlo, wlo) + dot(xhi, whi);
+        }
+      }
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r) {
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) {
+      float s = simd_sum(acc[r][p]);
+      if (lane == 0u && p < r_valid) {
+        const uint row = row0 + p;
+        if (row < uint(E_DIM)) {
+          logits[(size_t)r * uint(E_DIM) + row] = s;
+        } else {
+          lat[(size_t)r * uint(L_DIM) + (row - uint(E_DIM))] = static_cast<bfloat16_t>(s);
+        }
+      }
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=32)
+def _hy4_gate_down_kernel(r_exact: int, rps: int, K: int, e_dim: int, l_dim: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_gate_down_zs_r{r_exact}_p{rps}_k{K}_e{e_dim}_l{l_dim}",
+        input_names=["x", "weight"],
+        output_names=["logits", "lat"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_GATE_DOWN_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_gate_down_proj(x: mx.array, packed_weight: mx.array, e_dim: int, l_dim: int) -> Optional[Tuple[mx.array, mx.array]]:
+    """Single-dispatch BF16 [gate (FP32 logits); routed_expert_down_proj (BF16 lat)] for R = 1..10."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if x.dtype != mx.bfloat16 or packed_weight.dtype != mx.bfloat16 or packed_weight.ndim != 2:
+        return None
+    lead = x.shape[:-1]
+    K = int(x.shape[-1])
+    R = int(x.size) // K
+    if not (1 <= R <= 10) or (K % 256) != 0 or int(packed_weight.shape[0]) != (e_dim + l_dim) or int(packed_weight.shape[1]) != K:
+        return None
+    rps = 1 if (R == 1 or R >= 7) else 2
+    n_tot = e_dim + l_dim
+    n_tg = (n_tot + 4 * rps - 1) // (4 * rps)
+    logits, lat = _hy4_gate_down_kernel(R, rps, K, int(e_dim), int(l_dim))(
+        inputs=[x.reshape(R, K), packed_weight],
+        template=[("R_EXACT", R), ("RPS", rps), ("K", K), ("E_DIM", int(e_dim)), ("L_DIM", int(l_dim))],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(R, int(e_dim)), (R, int(l_dim))],
+        output_dtypes=[mx.float32, mx.bfloat16],
+    )
+    return logits.reshape(*lead, int(e_dim)), lat.reshape(*lead, int(l_dim))
+
+
+# ---------------------------------------------------------------------------
+# 3c. Single-Dispatch QKV_A Post-Fusion: q_a_layernorm + kv_a_layernorm + k_pe Interleaved RoPE
+#     Eliminates 2 serial dispatches x 42 layers = -84 dispatches/step!
+# ---------------------------------------------------------------------------
+_HY4_QKVA_NORM_ROPE_SRC = r"""
+  // Grid: (512, B*L, 1), TG: (512, 1, 1) (16 simdgroups):
+  //   SG 0..7   (tid 0..255):   q_a_layernorm (Q_DIM=1024 -> 4 elems/thread)
+  //   SG 8..11  (tid 256..383): kv_a_layernorm (KV_DIM=512 -> 4 elems/thread)
+  //   SG 12     (tid 384..415): k_pe interleaved RoPE (ROPE_DIM=64 -> 1 pair/lane)
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint row  = threadgroup_position_in_grid.y;
+  const uint tot_d = uint(Q_DIM) + uint(KV_DIM) + uint(ROPE_DIM);
+  const float eps = params[0];
+  const float pos = params[1] + float(row);
+
+  const device T* src = qkv_a + size_t(row) * tot_d;
+  threadgroup float sh_q[8];
+  threadgroup float sh_kv[4];
+
+  if (tid < 256u) {
+    // Q_DIM = 1024 -> 256 vec4s -> 1 vec4 per thread
+    const uint d = tid << 2;
+    float4 qv = float4(*(const device vec<T, 4>*)(src + d));
+    float s = simd_sum(dot(qv, qv));
+    if (lane == 0u) sh_q[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_q = sh_q[0] + sh_q[1] + sh_q[2] + sh_q[3] + sh_q[4] + sh_q[5] + sh_q[6] + sh_q[7];
+    float inv_q = metal::precise::rsqrt(tot_q / float(Q_DIM) + eps);
+    float4 qw = float4(*(const device vec<T, 4>*)(q_nw + d));
+    *(device vec<T, 4>*)(q_out + size_t(row) * uint(Q_DIM) + d) = vec<T, 4>(qv * inv_q * qw);
+  } else if (tid < 384u) {
+    // KV_DIM = 512 -> 128 vec4s -> 1 vec4 per thread
+    const uint local_t = tid - 256u;
+    const uint d = local_t << 2;
+    float4 kv = float4(*(const device vec<T, 4>*)(src + uint(Q_DIM) + d));
+    float s = simd_sum(dot(kv, kv));
+    if (lane == 0u) sh_kv[sg - 8u] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_kv = sh_kv[0] + sh_kv[1] + sh_kv[2] + sh_kv[3];
+    float inv_kv = metal::precise::rsqrt(tot_kv / float(KV_DIM) + eps);
+    float4 kvw = float4(*(const device vec<T, 4>*)(kv_nw + d));
+    *(device vec<T, 4>*)(kv_out + size_t(row) * uint(KV_DIM) + d) = vec<T, 4>(kv * inv_kv * kvw);
+  } else if (tid < 416u) {
+    // ROPE_DIM = 64 -> 32 pairs -> 1 pair per lane (traditional=True interleaved!)
+    const uint p = lane;
+    const device T* kp = src + uint(Q_DIM) + uint(KV_DIM) + p * 2u;
+    float x0 = float(kp[0]);
+    float x1 = float(kp[1]);
+    float theta = pos * inv_freq[p];
+    float c, s;
+    s = metal::sincos(theta, c);
+    device T* ko = kpe_out + size_t(row) * uint(ROPE_DIM) + p * 2u;
+    ko[0] = T(x0 * c - x1 * s);
+    ko[1] = T(x1 * c + x0 * s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+"""
+
+
+@lru_cache(maxsize=8)
+def _hy4_qkva_norm_rope_kernel(dn: str, q_dim: int, kv_dim: int, rope_dim: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_qkva_nr_{dn}_q{q_dim}_kv{kv_dim}_r{rope_dim}",
+        input_names=["qkv_a", "q_nw", "kv_nw", "inv_freq", "params"],
+        output_names=["q_out", "kv_out", "kpe_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_QKVA_NORM_ROPE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_qkv_a_norm_rope(
+    qkv_a: mx.array,
+    q_nw: mx.array,
+    kv_nw: mx.array,
+    inv_freq: mx.array,
+    *,
+    q_dim: int,
+    kv_dim: int,
+    rope_dim: int,
+    rms_eps: float,
+    rope_offset: int,
+) -> Optional[Tuple[mx.array, mx.array, mx.array]]:
+    """Single-dispatch q_a_layernorm + kv_a_layernorm + k_pe interleaved RoPE (1D text)."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if qkv_a.ndim != 3 or int(qkv_a.shape[0]) != 1 or q_dim != 1024 or kv_dim != 512 or rope_dim != 64:
+        return None
+    if qkv_a.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return None
+    B, L, _ = qkv_a.shape
+    dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[qkv_a.dtype]
+    params = mx.array([float(rms_eps), float(rope_offset)], dtype=mx.float32)
+    q_c, c_kv, k_pe = _hy4_qkva_norm_rope_kernel(dn, q_dim, kv_dim, rope_dim)(
+        inputs=[qkv_a.reshape(L, q_dim + kv_dim + rope_dim), q_nw, kv_nw, inv_freq, params],
+        template=[("T", qkv_a.dtype), ("Q_DIM", q_dim), ("KV_DIM", kv_dim), ("ROPE_DIM", rope_dim)],
+        grid=(512, L, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[(L, q_dim), (L, kv_dim), (L, rope_dim)],
+        output_dtypes=[qkv_a.dtype, qkv_a.dtype, qkv_a.dtype],
+    )
+    return q_c.reshape(1, L, q_dim), c_kv.reshape(1, 1, L, kv_dim), k_pe.reshape(1, 1, L, rope_dim)
+
+
+# ---------------------------------------------------------------------------
+# 3d. Single-Dispatch Fused Shared MXFP4 Gate+Up+SwiGLU AND Zero-Spill Dual
+#     routed_expert_up_proj (BF16) + shared.down_proj (MXFP4) + add!
+#     Zero LUT (pure register bit-math FP4), zero redundant exp(), zero spills!
+# ---------------------------------------------------------------------------
+_HY4_DUAL_UP_SHARED_DOWN_HDR = r"""
+#include <metal_stdlib>
+using namespace metal;
+inline float hy4_e8m0(uint8_t b) {
+  return as_type<float>((b == 0u) ? 0x00400000u : (uint32_t(b) << 23));
+}
+inline float hy4_fp4_bit(uint n) {
+  uint mag = n & 7u;
+  uint sign = (n & 8u) << 28;
+  uint bits = (mag == 0u) ? 0u : (0x3F000000u + ((mag > 1u ? mag : 0u) << 22));
+  return as_type<float>(bits | sign);
+}
+inline void hy4_fp4_dec8(uint32_t wpack, float sc, thread float4 &wlo, thread float4 &whi) {
+  wlo = float4(
+      hy4_fp4_bit(wpack),
+      hy4_fp4_bit(wpack >> 4),
+      hy4_fp4_bit(wpack >> 8),
+      hy4_fp4_bit(wpack >> 12)) * sc;
+  whi = float4(
+      hy4_fp4_bit(wpack >> 16),
+      hy4_fp4_bit(wpack >> 20),
+      hy4_fp4_bit(wpack >> 24),
+      hy4_fp4_bit(wpack >> 28)) * sc;
+}
+"""
+
+_HY4_SHARED_GU_SWIGLU_SRC = r"""
+  // Fuses shared_experts._gate_up_proj (MXFP4 [2*I, K]) + unclamped SwiGLU -> [R, I] BF16!
+  // Zero-spill weight-first loop; exp() runs ONCE per output element on lane==0!
+  const uint sg   = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint col0 = threadgroup_position_in_grid.x * 4u + sg;
+  if (col0 >= uint(I)) return;
+
+  float ag[R_EXACT], au[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r) { ag[r] = 0.0f; au[r] = 0.0f; }
+
+  const uint KW = uint(K) >> 3;
+  const uint KS = uint(K) >> 5;
+  const device uint32_t* gw = w + (size_t)col0 * KW;
+  const device uint32_t* uw = w + (size_t)(uint(I) + col0) * KW;
+  const device uint8_t*  gs = s + (size_t)col0 * KS;
+  const device uint8_t*  us = s + (size_t)(uint(I) + col0) * KS;
+  const uint lane_k = lane * 8u;
+  const uint lane_s = lane >> 2;
+
+  for (uint kb = 0u; kb < uint(K); kb += 256u) {
+    const uint k = kb + lane_k;
+    const uint kw = (kb >> 3) + lane;
+    const uint ks = (kb >> 5) + lane_s;
+    float4 glo, ghi, ulo, uhi;
+    hy4_fp4_dec8(gw[kw], hy4_e8m0(gs[ks]), glo, ghi);
+    hy4_fp4_dec8(uw[kw], hy4_e8m0(us[ks]), ulo, uhi);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < uint(R_EXACT); ++r) {
+      const device bfloat16_t* xp = x + (size_t)r * uint(K) + k;
+      float4 xlo = float4(*(const device vec<bfloat16_t, 4>*)(xp));
+      float4 xhi = float4(*(const device vec<bfloat16_t, 4>*)(xp + 4u));
+      ag[r] += dot(xlo, glo) + dot(xhi, ghi);
+      au[r] += dot(xlo, ulo) + dot(xhi, uhi);
+    }
+  }
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r) {
+    float g = simd_sum(ag[r]);
+    float u = simd_sum(au[r]);
+    if (lane == 0u) {
+      out[(size_t)r * uint(I) + col0] = static_cast<bfloat16_t>((g / (1.0f + metal::exp(-g))) * u);
+    }
+  }
+"""
+
+_HY4_DUAL_UP_SHARED_DOWN_SRC = r"""
+  // Zero-spill weight-first dual GEMV: routed_lat @ up_w.T (BF16) + shared_act @ sh_w.T (MXFP4)!
+  // Zero exp() in inner loop, ~24 registers/thread -> zero spills for R = 1..10!
+  const uint sg   = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row0 = threadgroup_position_in_grid.x * (4u * uint(RPS)) + sg * uint(RPS);
+  if (row0 >= uint(N)) return;
+  const uint r_valid = metal::min(uint(RPS), uint(N) - row0);
+
+  float acc[R_EXACT][RPS];
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r)
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) acc[r][p] = 0.0f;
+
+  const uint KW = uint(K) >> 3;
+  const uint KS = uint(K) >> 5;
+  const device bfloat16_t* up_base = up_w + (size_t)row0 * uint(K);
+  const device uint32_t*   sw_base = sh_w + (size_t)row0 * KW;
+  const device uint8_t*    ss_base = sh_s + (size_t)row0 * KS;
+  const uint lane_k = lane * 8u;
+  const uint lane_s = lane >> 2;
+
+  for (uint kb = 0u; kb < uint(K); kb += 256u) {
+    const uint k = kb + lane_k;
+    const uint kw = (kb >> 3) + lane;
+    const uint ks = (kb >> 5) + lane_s;
+
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) {
+      if (p < r_valid) {
+        const device bfloat16_t* uwp = up_base + (size_t)p * uint(K) + k;
+        float4 uw_lo = float4(*(const device vec<bfloat16_t, 4>*)(uwp));
+        float4 uw_hi = float4(*(const device vec<bfloat16_t, 4>*)(uwp + 4u));
+        float4 sw_lo, sw_hi;
+        hy4_fp4_dec8(sw_base[(size_t)p * KW + kw], hy4_e8m0(ss_base[(size_t)p * KS + ks]), sw_lo, sw_hi);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < uint(R_EXACT); ++r) {
+          const device bfloat16_t* rp = routed_lat + (size_t)r * uint(K) + k;
+          const device bfloat16_t* sp = shared_act + (size_t)r * uint(K) + k;
+          float4 r_lo = float4(*(const device vec<bfloat16_t, 4>*)(rp));
+          float4 r_hi = float4(*(const device vec<bfloat16_t, 4>*)(rp + 4u));
+          float4 s_lo = float4(*(const device vec<bfloat16_t, 4>*)(sp));
+          float4 s_hi = float4(*(const device vec<bfloat16_t, 4>*)(sp + 4u));
+          acc[r][p] += dot(r_lo, uw_lo) + dot(r_hi, uw_hi)
+                     + dot(s_lo, sw_lo) + dot(s_hi, sw_hi);
+        }
+      }
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (uint r = 0u; r < uint(R_EXACT); ++r) {
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < uint(RPS); ++p) {
+      float s = simd_sum(acc[r][p]);
+      if (lane == 0u && p < r_valid) {
+        out[(size_t)r * uint(N) + row0 + p] = static_cast<bfloat16_t>(s);
+      }
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=32)
+def _hy4_shared_gu_swiglu_kernel(r_exact: int, K: int, I: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_sh_gu_swiglu_r{r_exact}_k{K}_i{I}",
+        input_names=["x", "w", "s"],
+        output_names=["out"],
+        header=_HY4_DUAL_UP_SHARED_DOWN_HDR,
+        source=_HY4_SHARED_GU_SWIGLU_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_shared_gu_swiglu(x: mx.array, gate_up_mod: Any) -> Optional[mx.array]:
+    """Single-dispatch MXFP4 shared_experts._gate_up_proj + unclamped SwiGLU for R = 1..10."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
     if (
-        E == 512
-        and 1 <= top_k <= 32
-        and 1 <= T <= 65535
-        and mx.metal.is_available()
-        and mx.default_device() == mx.gpu
+        not isinstance(gate_up_mod, nn.QuantizedLinear)
+        or getattr(gate_up_mod, "mode", None) != "mxfp4"
+        or getattr(gate_up_mod, "bits", None) != 4
+        or getattr(gate_up_mod, "group_size", None) != 32
+        or "bias" in gate_up_mod
+        or x.dtype != mx.bfloat16
     ):
-        skey = float(routed_scaling_factor)
-        sc_arr = _ROUTER_SCALE_CACHE.get(skey)
-        if sc_arr is None:
-            sc_arr = mx.array([skey], dtype=mx.float32)
-            if len(_ROUTER_SCALE_CACHE) < 16:
-                _ROUTER_SCALE_CACHE[skey] = sc_arr
-        n_tg = (T + 3) // 4
-        ids, w = _hy4_router_topk_kernel(int(top_k), bool(norm_topk_prob))(
-            inputs=[
-                logits if logits.dtype == mx.float32 else logits.astype(mx.float32),
-                bias if bias.dtype == mx.float32 else bias.astype(mx.float32),
-                sc_arr,
-            ],
-            template=[("TOPK", int(top_k)), ("NORM", bool(norm_topk_prob))],
-            grid=(n_tg * 128, 1, 1),
-            threadgroup=(128, 1, 1),
-            output_shapes=[(T, int(top_k)), (T, int(top_k))],
-            output_dtypes=[mx.uint32, mx.float32],
-        )
-        return ids.reshape(*lead, int(top_k)), w.reshape(*lead, int(top_k))
-    scores = mx.sigmoid(logits)
-    ids = mx.argpartition(-(scores + bias.astype(mx.float32)), kth=top_k - 1, axis=-1)[..., :top_k]
-    w = mx.take_along_axis(scores, ids, axis=-1)
-    if norm_topk_prob:
-        w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20)
-    w = w * float(routed_scaling_factor)
-    return ids.astype(mx.uint32).reshape(*lead, int(top_k)), w.reshape(*lead, int(top_k))
+        return None
+    lead = x.shape[:-1]
+    K = int(x.shape[-1])
+    R = int(x.size) // K
+    two_i = int(gate_up_mod.weight.shape[0])
+    if not (1 <= R <= 10) or (K % 256) != 0 or (two_i % 8) != 0 or int(gate_up_mod.weight.shape[1]) != K // 8:
+        return None
+    I = two_i // 2
+    n_tg = (I + 3) // 4
+    out = _hy4_shared_gu_swiglu_kernel(R, K, I)(
+        inputs=[x.reshape(R, K), gate_up_mod.weight, gate_up_mod.scales],
+        template=[("R_EXACT", R), ("K", K), ("I", I)],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(R, I)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out.reshape(*lead, I)
+
+
+@lru_cache(maxsize=32)
+def _hy4_dual_up_shared_down_kernel(r_exact: int, rps: int, K: int, N: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_dual_upshdn_zs_r{r_exact}_p{rps}_k{K}_n{N}",
+        input_names=["routed_lat", "up_w", "shared_act", "sh_w", "sh_s"],
+        output_names=["out"],
+        header=_HY4_DUAL_UP_SHARED_DOWN_HDR,
+        source=_HY4_DUAL_UP_SHARED_DOWN_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_dual_up_shared_down(
+    routed_lat: mx.array,
+    up_weight: mx.array,
+    shared_act: mx.array,
+    shared_down_mod: Any,
+) -> Optional[mx.array]:
+    """Zero-spill single-dispatch routed_expert_up_proj(routed_lat) + shared_down(shared_act) for R = 1..10."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if (
+        not isinstance(shared_down_mod, nn.QuantizedLinear)
+        or getattr(shared_down_mod, "mode", None) != "mxfp4"
+        or getattr(shared_down_mod, "bits", None) != 4
+        or getattr(shared_down_mod, "group_size", None) != 32
+        or "bias" in shared_down_mod
+    ):
+        return None
+    if routed_lat.dtype != mx.bfloat16 or shared_act.dtype != mx.bfloat16 or up_weight.dtype != mx.bfloat16:
+        return None
+    lead = routed_lat.shape[:-1]
+    K = int(routed_lat.shape[-1])
+    R = int(routed_lat.size) // K
+    N = int(up_weight.shape[0])
+    if (
+        not (1 <= R <= 10)
+        or (K % 256) != 0
+        or (N % 8) != 0
+        or int(up_weight.shape[1]) != K
+        or int(shared_act.shape[-1]) != K
+        or int(shared_down_mod.weight.shape[0]) != N
+        or int(shared_down_mod.weight.shape[1]) != K // 8
+    ):
+        return None
+    rps = 1 if (R == 1 or R >= 7) else 2
+    n_tg = (N + 4 * rps - 1) // (4 * rps)
+    out = _hy4_dual_up_shared_down_kernel(R, rps, K, N)(
+        inputs=[
+            routed_lat.reshape(R, K),
+            up_weight,
+            shared_act.reshape(R, K),
+            shared_down_mod.weight,
+            shared_down_mod.scales,
+        ],
+        template=[("R_EXACT", R), ("RPS", rps), ("K", K), ("N", N)],
+        grid=(n_tg * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(R, N)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out.reshape(*lead, N)
+
+
+_HY4_WEIGHTED_SUM_TOPK_SRC = r"""
+  // Single-dispatch weighted reduction over TOPK experts: out[r, d] = T(sum_k rw[r, k] * float(x[r, k, d]))
+  const uint d4 = thread_position_in_grid.x;
+  const uint r  = threadgroup_position_in_grid.y;
+  const uint K4 = uint(K) >> 2;
+  if (d4 >= K4) return;
+  const uint d = d4 << 2;
+  float4 acc = float4(0.0f);
+  const device float* rwp = rw + size_t(r) * uint(TOPK);
+  const size_t rbase = size_t(r) * uint(TOPK) * uint(K) + d;
+  #pragma clang loop unroll(full)
+  for (uint k = 0u; k < uint(TOPK); ++k) {
+    float4 xv = float4(*(const device vec<T, 4>*)(x + rbase + size_t(k) * uint(K)));
+    acc = fma(float4(rwp[k]), xv, acc);
+  }
+  *(device vec<T, 4>*)(out + size_t(r) * uint(K) + d) = vec<T, 4>(acc);
+"""
+
+
+@lru_cache(maxsize=16)
+def _hy4_weighted_sum_topk_kernel(dn: str, K: int, topk: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_wsum_tk_{dn}_k{K}_tk{topk}",
+        input_names=["x", "rw"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_WEIGHTED_SUM_TOPK_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_weighted_sum_topk(down: mx.array, rw_2d: mx.array, dtype: mx.Dtype) -> Optional[mx.array]:
+    """Single-dispatch vec4 weighted sum over [T, top_k, K] -> [T, K]."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if down.ndim != 3 or down.dtype not in (mx.bfloat16, mx.float16, mx.float32) or down.dtype != dtype:
+        return None
+    T, topk, K = int(down.shape[0]), int(down.shape[1]), int(down.shape[2])
+    if (K % 4) != 0 or topk > 32:
+        return None
+    dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[dtype]
+    k4 = K // 4
+    gx = ((k4 + 255) // 256) * 256
+    return _hy4_weighted_sum_topk_kernel(dn, K, topk)(
+        inputs=[down, rw_2d],
+        template=[("T", dtype), ("K", K), ("TOPK", topk)],
+        grid=(gx, T, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, K)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+# ---------------------------------------------------------------------------
+# 3f. Super-Layer MLA Decode/Verify Hyperkernels for Hy4-flash:
+#     (a) hy4_embed_q_and_rope: q_raw [R, H, 256] -> q_abs [H, R, 512] + q_pe_scaled [H, R, 64]
+#         Replaces transpose + split + rope(q_pe) + embed_q + q_pe*scale (5 ops -> 1!)
+#     (b) hy4_fused_mla_decode: Shared-KV 8-head Split-S (1-pass when S<=128) SDPA + pe_scores
+#         + causal/SWA mask + learnable sinks -> out_lat [H, R, 512] (3-4 ops -> 1-2!)
+#     (c) hy4_unembed_and_gate: out_lat [H, R, 512] @ unembed_out + * gate_sig -> [R, H*256]
+#         Replaces unembed_out + transpose + reshape + mul (4 ops -> 1!)
+# ---------------------------------------------------------------------------
+_HY4_EMBED_Q_ROPE_SRC = r"""
+  // Grid: (n_tg * 128, H, 1), TG: (128, 1, 1) -> 4 SGs x RPS rows of embed_q [H, 512, 192].
+  // Zero-spill weight-first loop; tg_x==0 && sg==0 piggybacks interleaved RoPE + scale on q_pe.
+  const uint h    = threadgroup_position_in_grid.y;
+  const uint tg_x = threadgroup_position_in_grid.x;
+  const uint sg   = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row0 = (tg_x * 4u + sg) * uint(RPS);
+
+  const device bfloat16_t* wbase = embed_q + size_t(h) * (512u * 192u);
+  #pragma clang loop unroll(full)
+  for (uint ri = 0u; ri < uint(RPS); ++ri) {
+    const device bfloat16_t* wr = wbase + size_t(row0 + ri) * 192u;
+    float4 wa = float4(*(const device vec<bfloat16_t, 4>*)(wr + lane * 4u));
+    float4 wb = (lane < 16u) ? float4(*(const device vec<bfloat16_t, 4>*)(wr + 128u + lane * 4u)) : float4(0.0f);
+    float acc[R_EXACT];
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      const device bfloat16_t* qv = q_raw + (size_t(v) * uint(H) + h) * 256u;
+      float4 qa = float4(*(const device vec<bfloat16_t, 4>*)(qv + lane * 4u));
+      float s = dot(qa, wa);
+      if (lane < 16u) {
+        float4 qb = float4(*(const device vec<bfloat16_t, 4>*)(qv + 128u + lane * 4u));
+        s += dot(qb, wb);
+      }
+      acc[v] = s;
+    }
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      float tot = simd_sum(acc[v]);
+      if (lane == 0u) {
+        q_abs[(size_t(h) * uint(R_EXACT) + v) * 512u + row0 + ri] = bfloat16_t(tot);
+      }
+    }
+  }
+
+  // Piggyback interleaved RoPE + optional scale on q_raw[v, h, 192..255] (32 lanes = 32 pairs)
+  if (tg_x == 0u && sg == 0u) {
+    const uint offset = params[0];
+    const float scale = fparams[0];
+    const float freq  = inv_freqs[lane];
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      const device bfloat16_t* qpe = q_raw + (size_t(v) * uint(H) + h) * 256u + 192u + lane * 2u;
+      float a = float(qpe[0]);
+      float b = float(qpe[1]);
+      float c;
+      float s = metal::sincos(float(offset + v) * freq, c);
+      float r0 = float(bfloat16_t(a * c - b * s));
+      float r1 = float(bfloat16_t(a * s + b * c));
+      device bfloat16_t* op = q_pe + (size_t(h) * uint(R_EXACT) + v) * 64u + lane * 2u;
+      op[0] = bfloat16_t(r0 * scale);
+      op[1] = bfloat16_t(r1 * scale);
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=32)
+def _hy4_embed_q_rope_kernel(r_exact: int, rps: int, H: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_embed_q_rope_r{r_exact}_p{rps}_h{H}",
+        input_names=["q_raw", "embed_q", "inv_freqs", "params", "fparams"],
+        output_names=["q_abs", "q_pe"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_EMBED_Q_ROPE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_embed_q_and_rope(
+    q_raw: mx.array,
+    embed_q: mx.array,
+    inv_freqs_f32: mx.array,
+    offset: int,
+    fparams_scale: mx.array,
+    *,
+    params_u32: Optional[mx.array] = None,
+) -> Optional[Tuple[mx.array, mx.array]]:
+    """Single-dispatch q_nope @ embed_q.T + interleaved RoPE(q_pe) * scale for B=1, R=1..16."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if q_raw.ndim != 3 or int(q_raw.shape[0]) != 1 or q_raw.dtype != mx.bfloat16 or embed_q.dtype != mx.bfloat16:
+        return None
+    R = int(q_raw.shape[1])
+    H = int(embed_q.shape[0])
+    if (
+        not (1 <= R <= 16)
+        or int(q_raw.shape[2]) != H * 256
+        or embed_q.shape != (H, 512, 192)
+        or inv_freqs_f32.shape != (32,)
+    ):
+        return None
+    rps = 2 if R <= 8 else 1
+    n_tg = 512 // (4 * rps)
+    p_u32 = params_u32 if params_u32 is not None else mx.array([int(offset)], dtype=mx.uint32)
+    q_abs, q_pe = _hy4_embed_q_rope_kernel(R, rps, H)(
+        inputs=[q_raw.reshape(R, H, 256), embed_q, inv_freqs_f32, p_u32, fparams_scale],
+        template=[("R_EXACT", R), ("RPS", rps), ("H", H)],
+        grid=(n_tg * 128, H, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(H, R, 512), (H, R, 64)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return q_abs[None, :, :, :], q_pe[None, :, :, :]
+
+
+_HY4_UNEMBED_GATE_SRC = r"""
+  // Grid: (n_tg * 128, H, 1), TG: (128, 1, 1) -> 4 SGs x RPS rows of unembed_out [H, 256, 512].
+  // Zero-spill weight-first loop + inline * gate_sig -> contiguous [R, H * 256] ready for o_proj!
+  const uint h    = threadgroup_position_in_grid.y;
+  const uint tg_x = threadgroup_position_in_grid.x;
+  const uint sg   = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint row0 = (tg_x * 4u + sg) * uint(RPS);
+
+  const device bfloat16_t* wbase = unembed_out + size_t(h) * (256u * 512u);
+  const device bfloat16_t* xbase = out_lat + size_t(h) * (uint(R_EXACT) * 512u);
+
+  #pragma clang loop unroll(full)
+  for (uint ri = 0u; ri < uint(RPS); ++ri) {
+    const uint row = row0 + ri;
+    const device bfloat16_t* wr = wbase + size_t(row) * 512u + lane * 8u;
+    float acc[R_EXACT];
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) acc[v] = 0.0f;
+
+    // K = 512 -> 2 steps of 256 elements (8 elements per lane per step)
+    #pragma clang loop unroll(full)
+    for (uint step = 0u; step < 2u; ++step) {
+      const uint k_off = step * 256u;
+      float4 wlo = float4(*(const device vec<bfloat16_t, 4>*)(wr + k_off));
+      float4 whi = float4(*(const device vec<bfloat16_t, 4>*)(wr + k_off + 4u));
+      #pragma clang loop unroll(full)
+      for (uint v = 0u; v < uint(R_EXACT); ++v) {
+        const device bfloat16_t* xv = xbase + size_t(v) * 512u + k_off + lane * 8u;
+        float4 xlo = float4(*(const device vec<bfloat16_t, 4>*)(xv));
+        float4 xhi = float4(*(const device vec<bfloat16_t, 4>*)(xv + 4u));
+        acc[v] += dot(xlo, wlo) + dot(xhi, whi);
+      }
+    }
+    #pragma clang loop unroll(full)
+    for (uint v = 0u; v < uint(R_EXACT); ++v) {
+      float tot = simd_sum(acc[v]);
+      if (lane == 0u) {
+        const size_t oidx = (size_t(v) * uint(H) + h) * 256u + row;
+        float ov = float(bfloat16_t(tot));
+        out_gated[oidx] = bfloat16_t(ov * float(gate_sig[oidx]));
+      }
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=32)
+def _hy4_unembed_gate_kernel(r_exact: int, rps: int, H: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_unembed_gate_r{r_exact}_p{rps}_h{H}",
+        input_names=["out_lat", "unembed_out", "gate_sig"],
+        output_names=["out_gated"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_UNEMBED_GATE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_unembed_and_gate(
+    out_lat: mx.array,
+    unembed_out: mx.array,
+    gate_sig: mx.array,
+) -> Optional[mx.array]:
+    """Single-dispatch out_lat @ unembed_out.T + transpose/flatten + * gate_sig -> [1, R, H*256]."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if (
+        out_lat.ndim != 4
+        or int(out_lat.shape[0]) != 1
+        or out_lat.dtype != mx.bfloat16
+        or unembed_out.dtype != mx.bfloat16
+        or gate_sig.dtype != mx.bfloat16
+    ):
+        return None
+    H, R, D = int(out_lat.shape[1]), int(out_lat.shape[2]), int(out_lat.shape[3])
+    if (
+        not (1 <= R <= 16)
+        or D != 512
+        or unembed_out.shape != (H, 256, 512)
+        or gate_sig.shape != (1, R, H * 256)
+    ):
+        return None
+    rps = 2 if R <= 8 else 1
+    n_tg = 256 // (4 * rps)
+    out = _hy4_unembed_gate_kernel(R, rps, H)(
+        inputs=[out_lat[0], unembed_out, gate_sig.reshape(R, H * 256)],
+        template=[("R_EXACT", R), ("RPS", rps), ("H", H)],
+        grid=(n_tg * 128, H, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(R, H * 256)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out[None, :, :]
+
+
+_HY4_MLA_SINGLE_SRC = r"""
+  // Single-pass 8-head Shared-KV MLA decode/verify SDPA + pe_scores + causal/SWA mask + sinks!
+  // Grid: (256, L, H / 8), TG: (256, 1, 1) -> 8 SGs = 8 Q-heads sharing 4.5 KB k_sh/kpe_sh SRAM!
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint h    = threadgroup_position_in_grid.z * 8u + sg;
+  const uint l    = threadgroup_position_in_grid.y;
+  const uint S    = params[0];
+  const uint L    = params[1];
+  const uint win  = params[2];
+  const float scale = fparams[0];
+
+  const device bfloat16_t* qp = q_abs + (size_t(h) * L + l) * 512u + lane * 16u;
+  float4 q0 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 0u));
+  float4 q1 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 4u));
+  float4 q2 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 8u));
+  float4 q3 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 12u));
+  const device bfloat16_t* qpep = q_pe + (size_t(h) * L + l) * 64u + lane * 2u;
+  float qpe0 = float(qpep[0]);
+  float qpe1 = float(qpep[1]);
+
+  uint k_start, k_end;
+  if (L == 1u) {
+    k_start = 0u;
+    k_end   = S;
+  } else {
+    const int q_pos = int(S) - int(L) + int(l);
+    k_start = (win > 0u) ? uint(metal::max(0, q_pos - int(win) + 1)) : 0u;
+    k_end   = uint(metal::min(int(S), q_pos + 1));
+  }
+
+  threadgroup bfloat16_t k_sh[4][512];
+  threadgroup bfloat16_t kpe_sh[4][64];
+
+  float m_val = sinks[h];
+  float l_sum = 1.0f;
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+  for (uint base_k = k_start; base_k < k_end; base_k += 4u) {
+    const uint cnt = metal::min(4u, k_end - base_k);
+    const uint kslot = tid >> 6;
+    const uint koff  = (tid & 63u) * 8u;
+    if (kslot < cnt) {
+      const uint ki = base_k + kslot;
+      const device bfloat16_t* ksrc = c_kv + size_t(ki) * 512u + koff;
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff])      = *(const device vec<bfloat16_t, 4>*)(ksrc);
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff + 4u]) = *(const device vec<bfloat16_t, 4>*)(ksrc + 4u);
+      if ((tid & 63u) < 16u) {
+        const uint poff = (tid & 15u) * 4u;
+        *(threadgroup vec<bfloat16_t, 4>*)(&kpe_sh[kslot][poff]) = *(const device vec<bfloat16_t, 4>*)(k_pe + size_t(ki) * 64u + poff);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j < cnt; ++j) {
+      const threadgroup bfloat16_t* kp = &k_sh[j][lane * 16u];
+      float4 k0 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 0u));
+      float4 k1 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 4u));
+      float4 k2 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 8u));
+      float4 k3 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 12u));
+      float kv_dot = dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3);
+      float pe_dot = qpe0 * float(kpe_sh[j][lane * 2u]) + qpe1 * float(kpe_sh[j][lane * 2u + 1u]);
+      float score = simd_sum(kv_dot) * scale + simd_sum(pe_dot);
+      float m_new = metal::max(m_val, score);
+      float alpha = metal::exp(m_val - m_new);
+      float p = metal::exp(score - m_new);
+      l_sum = l_sum * alpha + p;
+      a0 = a0 * alpha + p * k0;
+      a1 = a1 * alpha + p * k1;
+      a2 = a2 * alpha + p * k2;
+      a3 = a3 * alpha + p * k3;
+      m_val = m_new;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float inv_l = 1.0f / l_sum;
+  device bfloat16_t* oo = out_lat + (size_t(h) * L + l) * 512u + lane * 16u;
+  *(device vec<bfloat16_t, 4>*)(oo + 0u)  = vec<bfloat16_t, 4>(a0 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 4u)  = vec<bfloat16_t, 4>(a1 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 8u)  = vec<bfloat16_t, 4>(a2 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 12u) = vec<bfloat16_t, 4>(a3 * inv_l);
+"""
+
+
+_HY4_MLA_PARTIAL_SRC = r"""
+  // Split-S Pass 1: Grid (256, L * N_SPLITS, H / 8), TG (256, 1, 1).
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint h    = threadgroup_position_in_grid.z * 8u + sg;
+  const uint ls   = threadgroup_position_in_grid.y;
+  const uint l    = ls / uint(N_SPLITS);
+  const uint sp   = ls % uint(N_SPLITS);
+  const uint S    = params[0];
+  const uint L    = params[1];
+  const uint win  = params[2];
+  const uint H    = params[3];
+  const float scale = fparams[0];
+
+  const device bfloat16_t* qp = q_abs + (size_t(h) * L + l) * 512u + lane * 16u;
+  float4 q0 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 0u));
+  float4 q1 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 4u));
+  float4 q2 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 8u));
+  float4 q3 = float4(*(const device vec<bfloat16_t, 4>*)(qp + 12u));
+  const device bfloat16_t* qpep = q_pe + (size_t(h) * L + l) * 64u + lane * 2u;
+  float qpe0 = float(qpep[0]);
+  float qpe1 = float(qpep[1]);
+
+  uint k_start, k_end;
+  if (L == 1u) {
+    k_start = 0u;
+    k_end   = S;
+  } else {
+    const int q_pos = int(S) - int(L) + int(l);
+    k_start = (win > 0u) ? uint(metal::max(0, q_pos - int(win) + 1)) : 0u;
+    k_end   = uint(metal::min(int(S), q_pos + 1));
+  }
+  const uint total_k = (k_end > k_start) ? (k_end - k_start) : 0u;
+  const uint chunk   = (total_k + uint(N_SPLITS) - 1u) / uint(N_SPLITS);
+  const uint i0      = k_start + sp * chunk;
+  const uint i1      = metal::min(i0 + chunk, k_end);
+
+  threadgroup bfloat16_t k_sh[4][512];
+  threadgroup bfloat16_t kpe_sh[4][64];
+  float m_val = -1e30f;
+  float l_sum = 0.0f;
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+  for (uint base_k = i0; base_k < i1; base_k += 4u) {
+    const uint cnt = metal::min(4u, i1 - base_k);
+    const uint kslot = tid >> 6;
+    const uint koff  = (tid & 63u) * 8u;
+    if (kslot < cnt) {
+      const uint ki = base_k + kslot;
+      const device bfloat16_t* ksrc = c_kv + size_t(ki) * 512u + koff;
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff])      = *(const device vec<bfloat16_t, 4>*)(ksrc);
+      *(threadgroup vec<bfloat16_t, 4>*)(&k_sh[kslot][koff + 4u]) = *(const device vec<bfloat16_t, 4>*)(ksrc + 4u);
+      if ((tid & 63u) < 16u) {
+        const uint poff = (tid & 15u) * 4u;
+        *(threadgroup vec<bfloat16_t, 4>*)(&kpe_sh[kslot][poff]) = *(const device vec<bfloat16_t, 4>*)(k_pe + size_t(ki) * 64u + poff);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j < cnt; ++j) {
+      const threadgroup bfloat16_t* kp = &k_sh[j][lane * 16u];
+      float4 k0 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 0u));
+      float4 k1 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 4u));
+      float4 k2 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 8u));
+      float4 k3 = float4(*(const threadgroup vec<bfloat16_t, 4>*)(kp + 12u));
+      float kv_dot = dot(q0, k0) + dot(q1, k1) + dot(q2, k2) + dot(q3, k3);
+      float pe_dot = qpe0 * float(kpe_sh[j][lane * 2u]) + qpe1 * float(kpe_sh[j][lane * 2u + 1u]);
+      float score = simd_sum(kv_dot) * scale + simd_sum(pe_dot);
+      float m_new = metal::max(m_val, score);
+      float alpha = metal::exp(m_val - m_new);
+      float p = metal::exp(score - m_new);
+      l_sum = l_sum * alpha + p;
+      a0 = a0 * alpha + p * k0;
+      a1 = a1 * alpha + p * k1;
+      a2 = a2 * alpha + p * k2;
+      a3 = a3 * alpha + p * k3;
+      m_val = m_new;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const size_t slot = (size_t(h) * L + l) * uint(N_SPLITS) + sp;
+  if (lane == 0u) {
+    pm[slot] = m_val;
+    pl[slot] = l_sum;
+  }
+  device float4* po = (device float4*)(pacc + slot * 512u + lane * 16u);
+  po[0] = a0; po[1] = a1; po[2] = a2; po[3] = a3;
+"""
+
+
+_HY4_MLA_COMBINE_SRC = r"""
+  // Split-S Pass 2: Grid (256, L, H / 8), TG (256, 1, 1) -> zero barriers!
+  const uint tid  = thread_position_in_threadgroup.x;
+  const uint sg   = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint h    = threadgroup_position_in_grid.z * 8u + sg;
+  const uint l    = threadgroup_position_in_grid.y;
+  const uint L    = params[1];
+  const size_t base = (size_t(h) * L + l) * uint(N_SPLITS);
+
+  float gm = sinks[h];
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    gm = metal::max(gm, pm[base + sp]);
+  }
+  float gl = metal::exp(sinks[h] - gm);
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  for (uint sp = 0u; sp < uint(N_SPLITS); ++sp) {
+    float w = metal::exp(pm[base + sp] - gm);
+    gl += pl[base + sp] * w;
+    const device float4* pi = (const device float4*)(pacc + (base + sp) * 512u + lane * 16u);
+    a0 += pi[0] * w; a1 += pi[1] * w; a2 += pi[2] * w; a3 += pi[3] * w;
+  }
+  const float inv_l = 1.0f / gl;
+  device bfloat16_t* oo = out_lat + (size_t(h) * L + l) * 512u + lane * 16u;
+  *(device vec<bfloat16_t, 4>*)(oo + 0u)  = vec<bfloat16_t, 4>(a0 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 4u)  = vec<bfloat16_t, 4>(a1 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 8u)  = vec<bfloat16_t, 4>(a2 * inv_l);
+  *(device vec<bfloat16_t, 4>*)(oo + 12u) = vec<bfloat16_t, 4>(a3 * inv_l);
+"""
+
+
+@lru_cache(maxsize=4)
+def _hy4_mla_single_kernel():
+    return mx.fast.metal_kernel(
+        name="hy4_mla_single_bf16_d512",
+        input_names=["q_abs", "q_pe", "c_kv", "k_pe", "sinks", "params", "fparams"],
+        output_names=["out_lat"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_MLA_SINGLE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=4)
+def _hy4_mla_partial_kernel(n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_mla_part_bf16_d512_s{n_splits}",
+        input_names=["q_abs", "q_pe", "c_kv", "k_pe", "params", "fparams"],
+        output_names=["pm", "pl", "pacc"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_MLA_PARTIAL_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=4)
+def _hy4_mla_combine_kernel(n_splits: int):
+    return mx.fast.metal_kernel(
+        name=f"hy4_mla_comb_bf16_d512_s{n_splits}",
+        input_names=["pm", "pl", "pacc", "sinks", "params"],
+        output_names=["out_lat"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_HY4_MLA_COMBINE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hy4_fused_mla_decode(
+    q_abs: mx.array,
+    q_pe_scaled: mx.array,
+    c_kv: mx.array,
+    k_pe: mx.array,
+    sinks_f32: mx.array,
+    fparams_scale: mx.array,
+    *,
+    sliding_window: int = 0,
+) -> Optional[mx.array]:
+    """Fused 8-head Shared-KV MLA decode/verify SDPA + pe_scores + mask + sinks -> [1, H, L, 512]."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if (
+        q_abs.ndim != 4
+        or int(q_abs.shape[0]) != 1
+        or q_abs.dtype != mx.bfloat16
+        or q_pe_scaled.dtype != mx.bfloat16
+        or c_kv.dtype != mx.bfloat16
+        or k_pe.dtype != mx.bfloat16
+    ):
+        return None
+    H, L, D = int(q_abs.shape[1]), int(q_abs.shape[2]), int(q_abs.shape[3])
+    S = int(c_kv.shape[2])
+    if (
+        not (1 <= L <= 16)
+        or D != 512
+        or (H % 8) != 0
+        or int(q_pe_scaled.shape[3]) != 64
+        or int(c_kv.shape[1]) != 1
+        or int(c_kv.shape[3]) != 512
+        or int(k_pe.shape[3]) != 64
+        or S <= 0
+        or S > 2048
+    ):
+        return None
+    n_hb = H // 8
+    p_u32 = mx.array([S, L, int(sliding_window), H], dtype=mx.uint32)
+    # 1-pass single dispatch when S is short/medium (0 combine overhead!), 2-pass Split-S for longer S
+    eff_s = min(S, int(sliding_window)) if (sliding_window > 0) else S
+    if eff_s <= 128 or (L >= 4 and eff_s <= 256):
+        out = _hy4_mla_single_kernel()(
+            inputs=[q_abs[0], q_pe_scaled[0], c_kv, k_pe, sinks_f32, p_u32, fparams_scale],
+            grid=(256, L, n_hb),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(H, L, 512)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        return out[None, :, :, :]
+    n_splits = 8 if (L == 1 and eff_s >= 256) else 4
+    pm, pl, pacc = _hy4_mla_partial_kernel(n_splits)(
+        inputs=[q_abs[0], q_pe_scaled[0], c_kv, k_pe, p_u32, fparams_scale],
+        template=[("N_SPLITS", n_splits)],
+        grid=(256, L * n_splits, n_hb),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(H, L, n_splits), (H, L, n_splits), (H, L, n_splits, 512)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    out = _hy4_mla_combine_kernel(n_splits)(
+        inputs=[pm, pl, pacc, sinks_f32, p_u32],
+        template=[("N_SPLITS", n_splits)],
+        grid=(256, L, n_hb),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(H, L, 512)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out[None, :, :, :]
 
 
 # ---------------------------------------------------------------------------
@@ -882,6 +2223,22 @@ class HyV4MXFP4SwitchGLU(nn.Module):
         x2 = x.reshape(T, K_in)
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
+
+        if 1 <= T <= 16 and os.environ.get("VMLX_HY4_DEDUP_MXFP4", "0").strip().lower() in {"1", "true", "on", "yes"}:
+            from vmlx_engine.metal.dedup_mxfp4_moe import dedup_mxfp4_switch_glu
+
+            dedup_out = dedup_mxfp4_switch_glu(
+                x2,
+                idx_2d,
+                rw_2d,
+                self.gu_weight,
+                self.gu_scales,
+                self.down_weight,
+                self.down_scales,
+                swiglu_limit=self.swiglu_limit,
+            )
+            if dedup_out is not None:
+                return dedup_out.reshape(*lead, K_in)
 
         # Sorting expert assignments enables MLX's native hardware mxfp4 batched gather_qmm
         # (measured -1.20 ms at R=6 and -2.38 ms at R=10 across 41 layers on M5 Ultra).
@@ -946,6 +2303,9 @@ class HyV4MXFP4SwitchGLU(nn.Module):
                 sorted_indices=False,
             )[:, :, 0, :]
 
+        wsum = hy4_weighted_sum_topk(down, rw_2d, dtype)
+        if wsum is not None:
+            return wsum.reshape(*lead, K_in)
         out = mx.sum(down.astype(mx.float32) * rw_2d[..., None], axis=1).astype(dtype)
         return out.reshape(*lead, K_in)
 

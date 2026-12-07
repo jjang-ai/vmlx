@@ -252,6 +252,65 @@ def _finish_kernel():
     )
 
 
+_FINISH_GATED_SRC = r"""
+    // Grid: (32, B * S, H_Q), threadgroup: (32, 1, 1). P <= 32.
+    // Fuses Split-P reduction + sigmoid(gate from qkv_raw) + [B, S, H_Q * 256] output layout!
+    const uint lane = thread_index_in_simdgroup;
+    const uint bs = threadgroup_position_in_grid.y;
+    const uint head = threadgroup_position_in_grid.z;
+    const size_t slot0 = ((size_t)bs * (uint)H_Q + head) * (uint)P;
+
+    const float my_m = (lane < (uint)P) ? maxs[slot0 + lane] : -3.402823466e+38f;
+    const float my_s = (lane < (uint)P) ? sums[slot0 + lane] : 0.0f;
+    const float global_max = simd_max(my_m);
+    const float my_w = (lane < (uint)P && my_s > 0.0f) ? metal::exp2(my_m - global_max) : 0.0f;
+    const float denom = simd_sum(my_w * my_s);
+    const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    for (uint p = 0u; p < (uint)P; ++p) {
+        const float wp = simd_shuffle(my_w, ushort(p));
+        if (wp == 0.0f) continue;
+        const device float4* p4 = (const device float4*)(partials + (slot0 + p) * 256u + lane * 8u);
+        acc0 = fma(wp, p4[0], acc0);
+        acc1 = fma(wp, p4[1], acc1);
+    }
+    const uint tot = uint(qkv_raw_shape[2]);
+    const size_t gbase = (size_t)bs * tot + (size_t)head * 512u + 256u + lane * 8u;
+    const metal::vec<T, 4> g0 = *(const device metal::vec<T, 4>*)(qkv_raw + gbase);
+    const metal::vec<T, 4> g1 = *(const device metal::vec<T, 4>*)(qkv_raw + gbase + 4u);
+    const metal::vec<T, 4> o0 = metal::vec<T, 4>(acc0 * inv_denom);
+    const metal::vec<T, 4> o1 = metal::vec<T, 4>(acc1 * inv_denom);
+    const metal::vec<T, 4> s0 = metal::vec<T, 4>(
+        T(1.0f / (1.0f + metal::exp(-float(g0.x)))),
+        T(1.0f / (1.0f + metal::exp(-float(g0.y)))),
+        T(1.0f / (1.0f + metal::exp(-float(g0.z)))),
+        T(1.0f / (1.0f + metal::exp(-float(g0.w))))
+    );
+    const metal::vec<T, 4> s1 = metal::vec<T, 4>(
+        T(1.0f / (1.0f + metal::exp(-float(g1.x)))),
+        T(1.0f / (1.0f + metal::exp(-float(g1.y)))),
+        T(1.0f / (1.0f + metal::exp(-float(g1.z)))),
+        T(1.0f / (1.0f + metal::exp(-float(g1.w))))
+    );
+    const size_t obase = ((size_t)bs * (uint)H_Q + head) * 256u + lane * 8u;
+    *(device metal::vec<T, 4>*)(out + obase) = o0 * s0;
+    *(device metal::vec<T, 4>*)(out + obase + 4u) = o1 * s1;
+"""
+
+
+@lru_cache(maxsize=1)
+def _finish_gated_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_sparse_qsa_finish_gated_v1",
+        input_names=["partials", "sums", "maxs", "qkv_raw"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_FINISH_GATED_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=8)
 def _scale_arr(scale: float) -> mx.array:
     return mx.array([scale], dtype=mx.float32)
@@ -380,6 +439,245 @@ def qwen4_qsa_query_norm_rope(
     )[0]
 
 
+_QSA_QKV_PREP_ROPE_D256_SRC = r"""
+  // Zero-barrier 1-SG-per-head fused Q/K RMSNorm + partial M-RoPE (D=256, R=64) + V transpose
+  // directly from packed qkv_raw [B, S, TOT] -> q [B, H_Q, S, 256], k/v [B, H_KV, S, 256].
+  const uint lane = thread_index_in_simdgroup;
+  const uint u = threadgroup_position_in_grid.x;
+  const uint bs = threadgroup_position_in_grid.y;
+  const uint b = bs / uint(S);
+  const uint s = bs % uint(S);
+  const uint TOT = uint(qkv_raw_shape[2]);
+  const device T* row = qkv_raw + size_t(bs) * TOT;
+
+  if (u < uint(H_Q)) {
+    const uint h = u;
+    const device T* src = row + size_t(h) * 512u;
+    float x0 = float(src[lane]);
+    float x1 = float(src[lane + 32u]);
+    float x2 = float(src[lane + 64u]);
+    float x3 = float(src[lane + 96u]);
+    float x4 = float(src[lane + 128u]);
+    float x5 = float(src[lane + 160u]);
+    float x6 = float(src[lane + 192u]);
+    float x7 = float(src[lane + 224u]);
+    float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+    float inv_rms = metal::rsqrt(simd_sum(sq) * (1.0f / 256.0f) + eps_buf[0]);
+    x0 = float(T(x0 * inv_rms * float(q_nw[lane])));
+    x1 = float(T(x1 * inv_rms * float(q_nw[lane + 32u])));
+    x2 = float(T(x2 * inv_rms * float(q_nw[lane + 64u])));
+    x3 = float(T(x3 * inv_rms * float(q_nw[lane + 96u])));
+    x4 = float(T(x4 * inv_rms * float(q_nw[lane + 128u])));
+    x5 = float(T(x5 * inv_rms * float(q_nw[lane + 160u])));
+    x6 = float(T(x6 * inv_rms * float(q_nw[lane + 192u])));
+    x7 = float(T(x7 * inv_rms * float(q_nw[lane + 224u])));
+
+    const size_t cs_off = size_t(bs) * 64u + lane;
+    float c0 = float(cos_arr[cs_off]);
+    float s0 = float(sin_arr[cs_off]);
+    float c1 = float(cos_arr[cs_off + 32u]);
+    float s1 = float(sin_arr[cs_off + 32u]);
+    float y0 = x0 * c0 - x1 * s0;
+    float y1 = x1 * c1 + x0 * s1;
+
+    device T* dst = q_out + (((size_t)b * uint(H_Q) + h) * uint(S) + s) * 256u;
+    dst[lane]        = T(y0);
+    dst[lane + 32u]  = T(y1);
+    dst[lane + 64u]  = T(x2);
+    dst[lane + 96u]  = T(x3);
+    dst[lane + 128u] = T(x4);
+    dst[lane + 160u] = T(x5);
+    dst[lane + 192u] = T(x6);
+    dst[lane + 224u] = T(x7);
+  } else if (u < uint(H_Q + H_KV)) {
+    const uint kh = u - uint(H_Q);
+    const device T* src = row + size_t(H_Q) * 512u + size_t(kh) * 256u;
+    float x0 = float(src[lane]);
+    float x1 = float(src[lane + 32u]);
+    float x2 = float(src[lane + 64u]);
+    float x3 = float(src[lane + 96u]);
+    float x4 = float(src[lane + 128u]);
+    float x5 = float(src[lane + 160u]);
+    float x6 = float(src[lane + 192u]);
+    float x7 = float(src[lane + 224u]);
+    float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+    float inv_rms = metal::rsqrt(simd_sum(sq) * (1.0f / 256.0f) + eps_buf[0]);
+    x0 = float(T(x0 * inv_rms * float(k_nw[lane])));
+    x1 = float(T(x1 * inv_rms * float(k_nw[lane + 32u])));
+    x2 = float(T(x2 * inv_rms * float(k_nw[lane + 64u])));
+    x3 = float(T(x3 * inv_rms * float(k_nw[lane + 96u])));
+    x4 = float(T(x4 * inv_rms * float(k_nw[lane + 128u])));
+    x5 = float(T(x5 * inv_rms * float(k_nw[lane + 160u])));
+    x6 = float(T(x6 * inv_rms * float(k_nw[lane + 192u])));
+    x7 = float(T(x7 * inv_rms * float(k_nw[lane + 224u])));
+
+    const size_t cs_off = size_t(bs) * 64u + lane;
+    float c0 = float(cos_arr[cs_off]);
+    float s0 = float(sin_arr[cs_off]);
+    float c1 = float(cos_arr[cs_off + 32u]);
+    float s1 = float(sin_arr[cs_off + 32u]);
+    float y0 = x0 * c0 - x1 * s0;
+    float y1 = x1 * c1 + x0 * s1;
+
+    device T* dst = k_out + (((size_t)b * uint(H_KV) + kh) * uint(S) + s) * 256u;
+    dst[lane]        = T(y0);
+    dst[lane + 32u]  = T(y1);
+    dst[lane + 64u]  = T(x2);
+    dst[lane + 96u]  = T(x3);
+    dst[lane + 128u] = T(x4);
+    dst[lane + 160u] = T(x5);
+    dst[lane + 192u] = T(x6);
+    dst[lane + 224u] = T(x7);
+  } else {
+    const uint vh = u - uint(H_Q + H_KV);
+    const device T* src = row + size_t(H_Q) * 512u + size_t(H_KV) * 256u + size_t(vh) * 256u;
+    device T* dst = v_out + (((size_t)b * uint(H_KV) + vh) * uint(S) + s) * 256u;
+    dst[lane]        = src[lane];
+    dst[lane + 32u]  = src[lane + 32u];
+    dst[lane + 64u]  = src[lane + 64u];
+    dst[lane + 96u]  = src[lane + 96u];
+    dst[lane + 128u] = src[lane + 128u];
+    dst[lane + 160u] = src[lane + 160u];
+    dst[lane + 192u] = src[lane + 192u];
+    dst[lane + 224u] = src[lane + 224u];
+  }
+"""
+
+
+@lru_cache(maxsize=4)
+def _qsa_qkv_prep_rope_d256_kernel(dtype_name: str):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qsa_qkv_prep_rope_d256_{dtype_name}",
+        input_names=["qkv_raw", "q_nw", "k_nw", "cos_arr", "sin_arr", "eps_buf"],
+        output_names=["q_out", "k_out", "v_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_QSA_QKV_PREP_ROPE_D256_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def qwen4_qsa_qkv_prep_rope(
+    qkv_raw: mx.array,
+    q_norm_w: mx.array,
+    k_norm_w: mx.array,
+    cos_arr: mx.array,
+    sin_arr: mx.array,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int = 256,
+    eps: float = 1e-6,
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """1-dispatch zero-barrier Q/K RMSNorm + partial M-RoPE(64) + Q/K/V transpose from packed qkv_raw."""
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or head_dim != 256
+        or qkv_raw.ndim != 3
+        or cos_arr.shape[-1] != 64
+        or sin_arr.shape[-1] != 64
+        or qkv_raw.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    B, S, tot = (int(v) for v in qkv_raw.shape)
+    if B < 1 or S < 1 or tot < num_heads * 512 + 2 * num_kv_heads * 256:
+        return None
+    if int(cos_arr.size) != B * S * 64 or int(sin_arr.size) != B * S * 64:
+        return None
+    dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[qkv_raw.dtype]
+    qnw = q_norm_w if q_norm_w.dtype == qkv_raw.dtype else q_norm_w.astype(qkv_raw.dtype)
+    knw = k_norm_w if k_norm_w.dtype == qkv_raw.dtype else k_norm_w.astype(qkv_raw.dtype)
+    c = cos_arr if cos_arr.dtype == qkv_raw.dtype else cos_arr.astype(qkv_raw.dtype)
+    s = sin_arr if sin_arr.dtype == qkv_raw.dtype else sin_arr.astype(qkv_raw.dtype)
+    n_units = num_heads + 2 * num_kv_heads
+    q_out, k_out, v_out = _qsa_qkv_prep_rope_d256_kernel(dname)(
+        inputs=[qkv_raw, qnw, knw, c, s, _eps_arr(eps)],
+        template=[("T", qkv_raw.dtype), ("H_Q", num_heads), ("H_KV", num_kv_heads), ("S", S)],
+        grid=(n_units * 32, B * S, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(B, num_heads, S, 256), (B, num_kv_heads, S, 256), (B, num_kv_heads, S, 256)],
+        output_dtypes=[qkv_raw.dtype, qkv_raw.dtype, qkv_raw.dtype],
+    )
+    return q_out, k_out, v_out
+
+
+_QSA_OUT_GATE_D256_SRC = r"""
+  // Zero-barrier coalesced vec<T,4> transpose + sigmoid(gate from qkv_raw) * out.
+  // out: [B, H_Q, S, 256], qkv_raw: [B, S, TOT] -> y: [B, S, H_Q * 256].
+  const uint tx = thread_position_in_grid.x;
+  const uint bs = thread_position_in_grid.y;
+  const uint h = tx >> 6;
+  const uint d4 = tx & 63u;
+  if (h >= uint(H_Q)) return;
+  const uint b = bs / uint(S);
+  const uint s = bs % uint(S);
+  const uint TOT = uint(qkv_raw_shape[2]);
+
+  const size_t o_off = ((((size_t)b * uint(H_Q) + h) * uint(S) + s) * 256u) + d4 * 4u;
+  const size_t g_off = (size_t)bs * TOT + (size_t)h * 512u + 256u + d4 * 4u;
+  const size_t y_off = ((size_t)bs * uint(H_Q) + h) * 256u + d4 * 4u;
+
+  const metal::vec<T, 4> ov = *(const device metal::vec<T, 4>*)(out + o_off);
+  const metal::vec<T, 4> gv = *(const device metal::vec<T, 4>*)(qkv_raw + g_off);
+  const metal::vec<T, 4> sv = metal::vec<T, 4>(
+      T(1.0f / (1.0f + metal::exp(-float(gv.x)))),
+      T(1.0f / (1.0f + metal::exp(-float(gv.y)))),
+      T(1.0f / (1.0f + metal::exp(-float(gv.z)))),
+      T(1.0f / (1.0f + metal::exp(-float(gv.w))))
+  );
+  *(device metal::vec<T, 4>*)(y + y_off) = ov * sv;
+"""
+
+
+@lru_cache(maxsize=4)
+def _qsa_out_gate_d256_kernel(dtype_name: str):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qsa_out_gate_d256_{dtype_name}",
+        input_names=["out", "qkv_raw"],
+        output_names=["y"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_QSA_OUT_GATE_D256_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def qwen4_qsa_out_gate(
+    out: mx.array,
+    qkv_raw: mx.array,
+    *,
+    num_heads: int,
+    head_dim: int = 256,
+) -> mx.array | None:
+    """1-dispatch coalesced vec4 transpose + sigmoid(gate from qkv_raw) * out -> [B, S, H_Q*256]."""
+    if (
+        not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or head_dim != 256
+        or out.ndim != 4
+        or qkv_raw.ndim != 3
+        or out.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or qkv_raw.dtype != out.dtype
+    ):
+        return None
+    B, H, S, D = (int(v) for v in out.shape)
+    if H != num_heads or D != 256 or int(qkv_raw.shape[0]) != B or int(qkv_raw.shape[1]) != S:
+        return None
+    tot = int(qkv_raw.shape[2])
+    if tot < num_heads * 512 or (tot % 4) != 0:
+        return None
+    dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[out.dtype]
+    nx = num_heads * 64
+    tgx = 256 if (nx % 256) == 0 else 64
+    return _qsa_out_gate_d256_kernel(dname)(
+        inputs=[out, qkv_raw],
+        template=[("T", out.dtype), ("H_Q", num_heads), ("S", S)],
+        grid=(nx, B * S, 1),
+        threadgroup=(tgx, 1, 1),
+        output_shapes=[(B, S, num_heads * 256)],
+        output_dtypes=[out.dtype],
+    )[0]
+
+
 def sparse_packed_qsa_attention(
     q: mx.array,
     k: mx.array,
@@ -391,6 +689,7 @@ def sparse_packed_qsa_attention(
     scale: float,
     tree_mask: mx.array | None = None,
     qsa_shared: dict | None = None,
+    qkv_raw: mx.array | None = None,
 ) -> mx.array:
     """Compute exact sparse QSA attention reading only selected blocks + causal/tree tail.
 
@@ -492,14 +791,32 @@ def sparse_packed_qsa_attention(
         ],
         output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
-    out = _finish_kernel()(
-        inputs=[partials, sums, maxs],
-        template=[("T", q.dtype), ("H_Q", h_q), ("S", s), ("P", partitions)],
-        grid=(32, bs, h_q),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(b, h_q, s, 256)],
-        output_dtypes=[q.dtype],
-    )[0]
+    if (
+        qkv_raw is not None
+        and qkv_raw.ndim == 3
+        and qkv_raw.dtype == q.dtype
+        and int(qkv_raw.shape[0]) == b
+        and int(qkv_raw.shape[1]) == s
+        and int(qkv_raw.shape[2]) >= h_q * 512
+        and (int(qkv_raw.shape[2]) % 4) == 0
+    ):
+        out = _finish_gated_kernel()(
+            inputs=[partials, sums, maxs, qkv_raw],
+            template=[("T", q.dtype), ("H_Q", h_q), ("S", s), ("P", partitions)],
+            grid=(32, bs, h_q),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(b, s, h_q * 256)],
+            output_dtypes=[q.dtype],
+        )[0]
+    else:
+        out = _finish_kernel()(
+            inputs=[partials, sums, maxs],
+            template=[("T", q.dtype), ("H_Q", h_q), ("S", s), ("P", partitions)],
+            grid=(32, bs, h_q),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(b, h_q, s, 256)],
+            output_dtypes=[q.dtype],
+        )[0]
     global _OBSERVED
     if not _OBSERVED:
         _OBSERVED = True
@@ -511,6 +828,8 @@ def sparse_packed_qsa_attention(
 
 
 __all__ = [
+    "qwen4_qsa_out_gate",
+    "qwen4_qsa_qkv_prep_rope",
     "qwen4_qsa_query_norm_rope",
     "sparse_packed_qsa_attention",
     "sparse_packed_qsa_requested",

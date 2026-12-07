@@ -26,6 +26,7 @@ from .kernels import (
     ernie_multi_router_topk,
     ernie_mxfp8_linear,
     ernie_mxfp8_multi_gemv,
+    ernie_qa_kv_norm_rope,
     _should_use_mxfp8_multi_gemv_shape,
     ernie_shared_situ_latent_norm_concat,
     ernie_sparse_mla_prefill,
@@ -126,6 +127,21 @@ class MXFP8MultiLinear(nn.Module):
             x, self.weight, scales=self.scales,
             transpose=True, group_size=32, bits=8, mode="mxfp8",
         )
+
+    def forward_gated(self, x: mx.array, gate: mx.array, *, apply_sigmoid: bool = False) -> Optional[mx.array]:
+        """Single-dispatch grouped MXFP8 GEMV + [1, G, L, N] -> [1, L, G*N] transpose + * [sigmoid](gate)."""
+        T = int(x.shape[0]) * int(x.shape[2]) if x.ndim == 4 else 0
+        if _should_use_mxfp8_multi_gemv_shape(T, self.output_dims, self.input_dims, grouped=True):
+            return ernie_mxfp8_multi_gemv(
+                x,
+                self.weight,
+                self.scales,
+                grouped=True,
+                gate_sig=gate,
+                gate_apply_sigmoid=apply_sigmoid,
+                transpose_gl=True,
+            )
+        return None
 
 
 class ErnieRoPE(nn.Module):
@@ -486,25 +502,55 @@ class HCAAttention(nn.Module):
         pool: Optional[ErniePoolingCache] = cache[1] if cache is not None else None
         offset = int(local.offset) if local is not None else 0
 
+        kv_roped = False
         if self._qa_kv_fused is not None:
             qa_kv = ernie_mxfp8_linear(self._qa_kv_fused, x)
-            qr = self.q_norm(qa_kv[..., : self.config.q_lora_rank])
-            kv_raw = qa_kv[..., self.config.q_lora_rank :]
+            fused_nr = (
+                ernie_qa_kv_norm_rope(
+                    qa_kv,
+                    self.q_norm.weight,
+                    self.kv_norm.weight,
+                    self.rope.inv_freqs_f32(),
+                    offset,
+                    float(self.config.rms_norm_eps),
+                )
+                if (B == 1 and self.rope.freq_scale == 1 and self.rope.dims == 64)
+                else None
+            )
+            if fused_nr is not None:
+                qr, kv = fused_nr
+                kv_roped = True
+            else:
+                qr = self.q_norm(qa_kv[..., : self.config.q_lora_rank])
+                kv_raw = qa_kv[..., self.config.q_lora_rank :]
         else:
             qr = self.q_norm(ernie_mxfp8_linear(self.wq_a, x))
             kv_raw = ernie_mxfp8_linear(self.wkv, x)
 
+        ogate_is_sig = False
         if self._qb_ogate_fused is not None:
-            qb_og = ernie_mxfp8_linear(self._qb_ogate_fused, qr)
+            s_q = self.n_heads * self.head_dim
+            s_og = self.o_groups * self.o_lora_rank
+            if (
+                B == 1
+                and 1 <= L <= 6
+                and getattr(self._qb_ogate_fused, "mode", None) == "mxfp8"
+                and int(self._qb_ogate_fused.weight.shape[0]) == s_q + s_og
+            ):
+                qb_og = ernie_mxfp8_linear(self._qb_ogate_fused, qr, sigmoid_range=(s_q, s_q + s_og))
+                ogate_is_sig = True
+            else:
+                qb_og = ernie_mxfp8_linear(self._qb_ogate_fused, qr)
             q_src = qb_og
-            q_flat = qb_og[..., : self.n_heads * self.head_dim]
-            ogate = qb_og[..., self.n_heads * self.head_dim :]
+            q_flat = qb_og[..., :s_q]
+            ogate = qb_og[..., s_q:]
         else:
             q_flat = ernie_mxfp8_linear(self.wq_b, qr)
             q_src = q_flat
             ogate = ernie_mxfp8_linear(self.o_gate, qr)
 
-        kv = self.rope(self.kv_norm(kv_raw)[:, None], offset)
+        if not kv_roped:
+            kv = self.rope(self.kv_norm(kv_raw)[:, None], offset)
         if local is not None:
             kv, _ = local.update_and_fetch(kv)
 
@@ -512,8 +558,8 @@ class HCAAttention(nn.Module):
         pooled = self.compressor(x, pool, offset)
         has_pool = pooled is not None and pooled.shape[1] > 0
 
-        # Single-dispatch HCA decode/verify megakernel (7 ops -> 1!):
-        # Q_RMSNorm + FwdRoPE + Tied-KV (K===V) SDPA + Sinks + Zero-Sincos InvRoPE -> [1, L, H, 512]
+        # Super-layer HCA decode/verify megakernel (10 ops -> 2!):
+        # Q_RMSNorm + FwdRoPE + Tied-KV (K===V) SDPA + Sinks + InvRoPE + VHA [64,64] + Grouped [1,8,L,4096]
         if B == 1 and 1 <= L <= 16 and self.head_dim == 512 and self.rope.dims == 64:
             if self._hca_fparams is None:
                 self._hca_fparams = mx.array([float(self.scale), float(self.config.rms_norm_eps)], dtype=mx.float32)
@@ -529,6 +575,11 @@ class HCAAttention(nn.Module):
                 )
                 else None
             )
+            vha_mix = (
+                self.vha._folded_mix
+                if (self.n_heads == 64 and self.o_groups == 8 and self.vha._folded_mix is not None)
+                else None
+            )
             mega_out = ernie_hca_fused_decode_attn(
                 q_src,
                 kv,
@@ -541,11 +592,20 @@ class HCAAttention(nn.Module):
                 window=self.config.sliding_window,
                 compress_ratio=self.compress_ratio,
                 params_u32=shared_p,
+                vha_mix=vha_mix,
             )
             if mega_out is not None:
-                out = self.vha(mega_out).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
-                out = self.wo_a(out).transpose(0, 2, 1, 3).flatten(-2)
-                return ernie_mxfp8_linear(self.wo_b, out * mx.sigmoid(ogate))
+                if vha_mix is not None:
+                    # mega_out is already [1, 8, L, 4096] (VHA + InvRoPE + grouped transpose folded in!)
+                    out_grp = mega_out
+                else:
+                    out_grp = self.vha(mega_out).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
+                if isinstance(self.wo_a, MXFP8MultiLinear):
+                    out_gated = self.wo_a.forward_gated(out_grp, ogate, apply_sigmoid=not ogate_is_sig)
+                    if out_gated is not None:
+                        return ernie_mxfp8_linear(self.wo_b, out_gated)
+                out = self.wo_a(out_grp).transpose(0, 2, 1, 3).flatten(-2)
+                return ernie_mxfp8_linear(self.wo_b, out * (ogate if ogate_is_sig else mx.sigmoid(ogate)))
 
         q = q_flat.reshape(B, L, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps).transpose(0, 2, 1, 3)
@@ -616,7 +676,7 @@ class HCAAttention(nn.Module):
         out = self.rope(out, offset, inverse=True).transpose(0, 2, 1, 3)
         out = self.vha(out).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
         out = self.wo_a(out).transpose(0, 2, 1, 3).flatten(-2)
-        return ernie_mxfp8_linear(self.wo_b, out * mx.sigmoid(ogate))
+        return ernie_mxfp8_linear(self.wo_b, out * (ogate if ogate_is_sig else mx.sigmoid(ogate)))
 
 
 class Indexer(nn.Module):

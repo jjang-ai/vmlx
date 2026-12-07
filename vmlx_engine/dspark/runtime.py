@@ -378,6 +378,14 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
                     tok_id = int(nxt.item())
                     if step_i >= 1 and dt_ar > 0.0:
                         best_ar = dt_ar if best_ar is None else min(best_ar, dt_ar)
+                # Compile all R_EXACT Metal shader specializations (R=2..10) on the scratch
+                # cache not covered by pw in (2, 5, 7) (which cover R=3, 6, 8) for zero-ramp
+                # adaptive rung transitions!
+                for r_w in (2, 4, 5, 7, 9, 10):
+                    lg_w, h_w = owner_model.forward_with_hidden(
+                        mx.array([[tok_id] * r_w], dtype=mx.int32), ar_cache, tail_only=False
+                    )
+                    mx.eval(lg_w, h_w)
                 del ar_cache
             except Exception:
                 pass
@@ -447,6 +455,22 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
                 best_ar = min(ar_times[1:])
             elif ar_times:
                 best_ar = ar_times[0]
+            # Compile every missing R_EXACT verify shader (R=2..min(max_d+1, 10)) on the
+            # scratch cache so adaptive width escalation never hits a cold PSO stall.
+            if hasattr(target, "verify"):
+                covered_r = {1} | {pw + 1 for pw in probe_widths}
+                max_r_warm = min(max_d + 1, 10)
+                for r_w in range(2, max_r_warm + 1):
+                    if r_w in covered_r:
+                        continue
+                    try:
+                        v_out = target.verify(
+                            mx.array([tok_id] * r_w, dtype=mx.int32), ar_cache, taps
+                        )
+                        lg_v = v_out[0] if isinstance(v_out, tuple) else v_out
+                        mx.eval(lg_v)
+                    except Exception:
+                        break
             del ar_cache, pf_res
 
         # 2. Run 2 quick passes through iter_dspark across probe widths: pass 1 compiles

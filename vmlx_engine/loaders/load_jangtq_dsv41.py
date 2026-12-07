@@ -926,10 +926,19 @@ def _install_dsv41_fast_hooks(model) -> None:
                                 y = self._routed_affine(xf, idx, w)
                             sw13 = getattr(self, "_vmlx_sw13", None)
                             if sw13 is not None:
-                                from vmlx_engine.metal.dsv41_decode_kernels import dsv41_clamped_swiglu_split_bf16
+                                from vmlx_engine.metal.dsv41_decode_kernels import (
+                                    dsv41_clamped_swiglu_split_bf16,
+                                    dsv41_mxfp8_w13_clamped_swiglu,
+                                    dsv41_mxfp8_w2_add_out,
+                                )
 
-                                h_sh = dsv41_clamped_swiglu_split_bf16(sw13(xf), float(lim))
+                                h_sh = dsv41_mxfp8_w13_clamped_swiglu(xf, sw13, float(lim))
+                                if h_sh is None:
+                                    h_sh = dsv41_clamped_swiglu_split_bf16(sw13(xf), float(lim))
                                 if h_sh is not None:
+                                    fused_y = dsv41_mxfp8_w2_add_out(h_sh, self.sw2, y, x.dtype)
+                                    if fused_y is not None:
+                                        return fused_y.reshape(B, S, D)
                                     y = y + self.sw2(h_sh).astype(mx.float32)
                                     return y.astype(x.dtype).reshape(B, S, D)
                             sg = self.sw1(xf).astype(mx.float32)
@@ -1378,12 +1387,27 @@ def _install_dsv41_fast_hooks(model) -> None:
                         n_w13 += 1
 
         if not getattr(dm.Block._shared, "_vmlx_w13_patched", False):
+            from vmlx_engine.metal.dsv41_decode_kernels import (
+                dsv41_mxfp8_w13_clamped_swiglu,
+                dsv41_mxfp8_w2_add_out,
+            )
+
             orig_shared = dm.Block._shared
 
             def _fast_shared(self, xf, y):
                 se, lim = self.ffn.shared_experts, self.swiglu_limit
                 w13 = getattr(se, "_vmlx_w13", None)
                 if w13 is not None:
+                    h_sh = (
+                        dsv41_mxfp8_w13_clamped_swiglu(xf, w13, float(lim))
+                        if xf.ndim == 2 and xf.shape[0] >= 2
+                        else None
+                    )
+                    if h_sh is not None:
+                        fused_y = dsv41_mxfp8_w2_add_out(h_sh, se.w2, y, xf.dtype)
+                        if fused_y is not None:
+                            return fused_y
+                        return y + se.w2(h_sh).astype(mx.float32)
                     h_sh = dsv41_clamped_swiglu_split_bf16(w13(xf), float(lim))
                     if h_sh is not None:
                         return y + se.w2(h_sh).astype(mx.float32)
@@ -1393,6 +1417,13 @@ def _install_dsv41_fast_hooks(model) -> None:
             dm.Block._shared = _fast_shared
 
         if not getattr(dm.Attention.__call__, "_vmlx_wqkv_patched", False):
+            from vmlx_engine.metal.dsv41_decode_kernels import (
+                dsv41_mxfp8_wqb_rope,
+                dsv41_partial_rope_fast,
+                dsv41_qkv_norm_rope,
+            )
+            from vmlx_engine.models.ernie5_5_moe.kernels import ernie_mxfp8_multi_gemv
+
             orig_attn_call = dm.Attention.__call__
 
             def _fast_attn_call(self, x, segs):
@@ -1407,9 +1438,37 @@ def _install_dsv41_fast_hooks(model) -> None:
                 )
                 qkv = wqkv(x)
                 q_rank = self._vmlx_q_lora_rank
-                qr = self.q_norm(qkv[..., :q_rank])
-                q = self._rope(self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim), pos)
-                kv = self._rope(self.kv_norm(qkv[..., q_rank:]), pos)
+                is_fast_dec = (B == 1 and 1 <= N <= 8 and isinstance(pos, tuple))
+                nr = (
+                    dsv41_qkv_norm_rope(
+                        qkv,
+                        self.q_norm.weight,
+                        self.kv_norm.weight,
+                        self._rope.wavelen,
+                        int(pos[0]),
+                        int(pos[1]),
+                        float(self.q_norm.eps),
+                        float(self.kv_norm.eps),
+                    )
+                    if is_fast_dec
+                    else None
+                )
+                if nr is not None:
+                    qr, kv = nr
+                else:
+                    qr = self.q_norm(qkv[..., :q_rank])
+                    kv = self._rope(self.kv_norm(qkv[..., q_rank:]), pos)
+
+                q = (
+                    dsv41_mxfp8_wqb_rope(
+                        qr, self.wq_b, self._rope.wavelen, int(pos[0]), int(pos[1]), self.n_heads, self.head_dim
+                    )
+                    if (is_fast_dec and N >= 2)
+                    else None
+                )
+                if q is None:
+                    q = self._rope(self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim), pos)
+
                 outs = []
                 for s in segs:
                     sl = slice(s.lo, s.lo + s.n)
@@ -1417,6 +1476,26 @@ def _install_dsv41_fast_hooks(model) -> None:
                         self._core(x[:, sl], qr[:, sl], q[:, sl], kv[:, sl], s.start, s.caches[self.layer_id], s.shared)
                     )
                 o = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)
+
+                if is_fast_dec and N >= 2 and getattr(self.wo_a, "mode", None) == "mxfp8":
+                    og_grp = dsv41_partial_rope_fast(
+                        o,
+                        self._rope.dim,
+                        int(pos[0]),
+                        int(pos[1]),
+                        self._rope.neg_wavelen,
+                        out_dtype=mx.bfloat16,
+                        out_groups=self.n_groups,
+                    )
+                    if og_grp is not None:
+                        w_g = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
+                        sc_g = self.wo_a.scales.reshape(self.n_groups, self.o_lora_rank, -1)
+                        oa = ernie_mxfp8_multi_gemv(
+                            og_grp[None], w_g, sc_g, grouped=True, transpose_gl=True
+                        )
+                        if oa is not None:
+                            return self.wo_b(oa)
+
                 o = self._rope(o, pos, inverse=True).astype(mx.bfloat16)
                 if B * N > 1:
                     og = o.reshape(B * N, self.n_groups, -1).transpose(1, 0, 2)

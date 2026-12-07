@@ -447,9 +447,13 @@ def load_hy_v4_flash(
             block.mlp.post_fc2_norm.weight = raw[mp + "post_fc2_norm.weight"].astype(mx.bfloat16)
         else:
             moe = block.mlp
-            moe.gate.weight = raw[mp + "gate.weight"].astype(mx.bfloat16)
+            gate_w = raw[mp + "gate.weight"].astype(mx.bfloat16)
+            down_w = raw[mp + "routed_expert_down_proj.weight"].astype(mx.bfloat16)
+            moe._gate_down_weight = mx.concatenate([gate_w, down_w], axis=0)
+            # Zero-RAM-delta: drop duplicate un-packed weight buffers once packed into _gate_down_weight
+            moe.gate.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+            moe.routed_expert_down_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
             moe.e_score_correction_bias = raw[mp + "gate.e_score_correction_bias"].astype(mx.float32)
-            moe.routed_expert_down_proj.weight = raw[mp + "routed_expert_down_proj.weight"].astype(mx.bfloat16)
             moe.routed_expert_up_proj.weight = raw[mp + "routed_expert_up_proj.weight"].astype(mx.bfloat16)
             moe.combine_output_norm.weight = raw[mp + "combine_output_norm.weight"].astype(mx.bfloat16)
 

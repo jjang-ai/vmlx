@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -516,3 +517,358 @@ def test_ane_hybrid_output_backings_and_tiling():
         assert cos2 > 0.999, f"ANE overlapped cosine similarity too low: {cos2}"
     finally:
         isl.close()
+
+
+def test_hy4_mla_and_moe_hyperkernels_parity():
+    from vmlx_engine.metal.bf16_multi_gemv import bf16_multi_gemv
+    from vmlx_engine.models.hy_v4_flash.kernels import (
+        hy4_dual_up_shared_down,
+        hy4_embed_q_and_rope,
+        hy4_fused_mla_decode,
+        hy4_gate_down_proj,
+        hy4_qkv_a_norm_rope,
+        hy4_router_topk_from_logits,
+        hy4_shared_gu_swiglu,
+        hy4_unembed_and_gate,
+        hy4_weighted_sum_topk,
+    )
+
+    mx.random.seed(61)
+    # 1. bf16_multi_gemv with producer-epilogue sigmoid (R=1, 6, 10)
+    w_sig = (mx.random.normal((8192, 512)) * 0.05).astype(mx.bfloat16)
+    for R in (1, 6, 10):
+        x = (mx.random.normal((1, R, 512)) * 0.3).astype(mx.bfloat16)
+        mx.eval(x, w_sig)
+        got = bf16_multi_gemv(x, w_sig, allow_r1=True, apply_sigmoid=True)
+        assert got is not None
+        ref = mx.sigmoid((x.astype(mx.float32) @ w_sig.astype(mx.float32).T)).astype(mx.bfloat16)
+        mx.eval(got, ref)
+        assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) < 2e-2
+
+    # 2. hy4_qkv_a_norm_rope
+    inv_f = mx.exp(-mx.arange(0, 32, dtype=mx.float32) * (np.log(10000.0) / 32.0))
+    q_nw = (mx.ones((1024,)) + 0.05 * mx.random.normal((1024,))).astype(mx.bfloat16)
+    kv_nw = (mx.ones((512,)) + 0.05 * mx.random.normal((512,))).astype(mx.bfloat16)
+    for R in (1, 6):
+        qkv_a = (mx.random.normal((1, R, 1024 + 512 + 64)) * 0.25).astype(mx.bfloat16)
+        mx.eval(qkv_a, q_nw, kv_nw, inv_f)
+        got_q, got_kv, got_kp = hy4_qkv_a_norm_rope(
+            qkv_a, q_nw, kv_nw, inv_f, q_dim=1024, kv_dim=512, rope_dim=64, rms_eps=1e-6, rope_offset=17
+        )
+        ref_q = mx.fast.rms_norm(qkv_a[..., :1024], q_nw, 1e-6)
+        ref_kv = mx.fast.rms_norm(qkv_a[..., 1024:1536], kv_nw, 1e-6)
+        mx.eval(got_q, got_kv, got_kp, ref_q, ref_kv)
+        assert float(mx.max(mx.abs(got_q.astype(mx.float32) - ref_q.astype(mx.float32))).item()) < 2e-2
+        assert float(mx.max(mx.abs(got_kv[:, 0].astype(mx.float32) - ref_kv.astype(mx.float32))).item()) < 2e-2
+        assert got_kp.shape == (1, 1, R, 64)
+
+    # 3. hy4_embed_q_and_rope + hy4_fused_mla_decode (1-pass & 2-pass) + hy4_unembed_and_gate
+    H = 16
+    embed_q = (mx.random.normal((H, 512, 192)) * 0.05).astype(mx.bfloat16)
+    unembed_out = (mx.random.normal((H, 256, 512)) * 0.05).astype(mx.bfloat16)
+    sinks = (mx.random.normal((H,)) * 0.2).astype(mx.float32)
+    fscale = mx.array([256.0 ** -0.5], dtype=mx.float32)
+    for R, S_ctx in ((1, 64), (1, 320), (6, 320)):
+        q_raw = (mx.random.normal((1, R, H * 256)) * 0.2).astype(mx.bfloat16)
+        mx.eval(q_raw, embed_q, unembed_out, sinks, fscale)
+        q_abs, q_pe = hy4_embed_q_and_rope(q_raw, embed_q, inv_f, 128, fscale)
+        assert q_abs is not None and q_pe is not None
+        # Reference embed_q
+        q_nope = q_raw.reshape(R, H, 256)[:, :, :192].transpose(1, 0, 2)  # [H, R, 192]
+        ref_abs = (q_nope.astype(mx.float32) @ embed_q.astype(mx.float32).transpose(0, 2, 1)).astype(mx.bfloat16)[None]
+        mx.eval(q_abs, ref_abs)
+        assert float(mx.max(mx.abs(q_abs.astype(mx.float32) - ref_abs.astype(mx.float32))).item()) < 3e-2
+
+        c_kv = (mx.random.normal((1, 1, S_ctx, 512)) * 0.15).astype(mx.bfloat16)
+        k_pe = (mx.random.normal((1, 1, S_ctx, 64)) * 0.15).astype(mx.bfloat16)
+        mx.eval(c_kv, k_pe)
+        out_lat = hy4_fused_mla_decode(q_abs, q_pe, c_kv, k_pe, sinks, fscale, sliding_window=0)
+        assert out_lat is not None and out_lat.shape == (1, H, R, 512)
+        # Reference MLA attention with sinks
+        scores = (
+            q_abs.astype(mx.float32) @ c_kv.astype(mx.float32).transpose(0, 1, 3, 2) * float(fscale[0].item())
+            + q_pe.astype(mx.float32) @ k_pe.astype(mx.float32).transpose(0, 1, 3, 2)
+        )
+        # Causal mask over the last R slots of S_ctx
+        q_pos = mx.arange(S_ctx - R, S_ctx)[:, None]
+        k_pos = mx.arange(S_ctx)[None, :]
+        scores = mx.where(k_pos <= q_pos, scores, -1e9)
+        s_col = mx.broadcast_to(sinks[None, :, None, None], (1, H, R, 1))
+        probs = mx.softmax(mx.concatenate([scores, s_col], axis=-1), axis=-1)[..., :-1]
+        ref_lat = (probs @ c_kv.astype(mx.float32)).astype(mx.bfloat16)
+        mx.eval(out_lat, ref_lat)
+        assert float(mx.max(mx.abs(out_lat.astype(mx.float32) - ref_lat.astype(mx.float32))).item()) < 3e-2
+
+        gate_sig = mx.sigmoid(mx.random.normal((1, R, H * 256))).astype(mx.bfloat16)
+        mx.eval(gate_sig)
+        og = hy4_unembed_and_gate(out_lat, unembed_out, gate_sig)
+        assert og is not None
+        ref_u = (out_lat[0].astype(mx.float32) @ unembed_out.astype(mx.float32).transpose(0, 2, 1)).astype(mx.bfloat16)
+        ref_og = (ref_u.transpose(1, 0, 2).reshape(1, R, H * 256).astype(mx.float32) * gate_sig.astype(mx.float32)).astype(mx.bfloat16)
+        mx.eval(og, ref_og)
+        assert float(mx.max(mx.abs(og.astype(mx.float32) - ref_og.astype(mx.float32))).item()) < 3e-2
+
+    # 4. hy4_gate_down_proj, hy4_router_topk_from_logits, hy4_shared_gu_swiglu, hy4_dual_up_shared_down, hy4_weighted_sum_topk
+    E, L_dim, D_m, I_sh = 128, 256, 512, 256
+    x_m = (mx.random.normal((1, 6, D_m)) * 0.25).astype(mx.bfloat16)
+    w_gd = (mx.random.normal((E + L_dim, D_m)) * 0.05).astype(mx.bfloat16)
+    bias_r = (mx.random.normal((E,)) * 0.1).astype(mx.float32)
+    mx.eval(x_m, w_gd, bias_r)
+    logits_g, lat_g = hy4_gate_down_proj(x_m, w_gd, E, L_dim)
+    assert logits_g is not None and lat_g is not None
+    ref_gd = (x_m.astype(mx.float32) @ w_gd.astype(mx.float32).T).astype(mx.bfloat16)
+    mx.eval(logits_g, lat_g, ref_gd)
+    assert float(mx.max(mx.abs(logits_g.astype(mx.float32) - ref_gd[..., :E].astype(mx.float32))).item()) < 3e-2
+    assert float(mx.max(mx.abs(lat_g.astype(mx.float32) - ref_gd[..., E:].astype(mx.float32))).item()) < 3e-2
+
+    ids_k, w_k = hy4_router_topk_from_logits(logits_g, bias_r, top_k=8, routed_scaling_factor=1.0, norm_topk_prob=True)
+    mx.eval(ids_k, w_k)
+    assert ids_k.shape == (1, 6, 8) and w_k.shape == (1, 6, 8)
+    assert abs(float(mx.sum(w_k[0, 0]).item()) - 1.0) < 1e-4
+
+    gu_lin = nn.QuantizedLinear(D_m, 2 * I_sh, bias=False, group_size=32, bits=4, mode="mxfp4")
+    dn_lin = nn.QuantizedLinear(I_sh, D_m, bias=False, group_size=32, bits=4, mode="mxfp4")
+    up_w = (mx.random.normal((D_m, L_dim)) * 0.05).astype(mx.bfloat16)
+    mx.eval(gu_lin.parameters(), dn_lin.parameters(), up_w)
+    sh_act = hy4_shared_gu_swiglu(x_m, gu_lin)
+    assert sh_act is not None
+    raw_gu = gu_lin(x_m)
+    ref_sh_act = (nn.silu(raw_gu[..., :I_sh].astype(mx.float32)) * raw_gu[..., I_sh:].astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(sh_act, ref_sh_act)
+    assert float(mx.max(mx.abs(sh_act.astype(mx.float32) - ref_sh_act.astype(mx.float32))).item()) < 3e-2
+
+    dual_out = hy4_dual_up_shared_down(lat_g, up_w, sh_act, dn_lin)
+    assert dual_out is not None
+    ref_dual = (
+        lat_g.astype(mx.float32) @ up_w.astype(mx.float32).T + dn_lin(sh_act).astype(mx.float32)
+    ).astype(mx.bfloat16)
+    mx.eval(dual_out, ref_dual)
+    assert float(mx.max(mx.abs(dual_out.astype(mx.float32) - ref_dual.astype(mx.float32))).item()) < 4e-2
+
+    down_k = (mx.random.normal((6, 8, L_dim)) * 0.2).astype(mx.bfloat16)
+    rw_2d = w_k.reshape(6, 8)
+    mx.eval(down_k, rw_2d)
+    ws_got = hy4_weighted_sum_topk(down_k, rw_2d, mx.bfloat16)
+    assert ws_got is not None
+    ws_ref = mx.sum(down_k.astype(mx.float32) * rw_2d[:, :, None].astype(mx.float32), axis=1).astype(mx.bfloat16)
+    mx.eval(ws_got, ws_ref)
+    assert float(mx.max(mx.abs(ws_got.astype(mx.float32) - ws_ref.astype(mx.float32))).item()) < 2e-2
+
+
+def test_ernie_hyperkernels_and_jangt_pack1_e4m3_parity():
+    from vmlx_engine.jangt.fast_decode import pack_rows1
+    from vmlx_engine.models.ernie5_5_moe.kernels import (
+        ernie_hca_fused_decode_attn,
+        ernie_multi_router_topk,
+        ernie_mxfp8_multi_gemv,
+        ernie_qa_kv_norm_rope,
+        round_e4m3_per128,
+    )
+
+    mx.random.seed(62)
+    # 1. pack_rows1(..., e4m3_per128=True) exact bit-parity vs round_e4m3_per128 + pack_rows1
+    x_p = (mx.random.normal((5, 512)) * 2.5).astype(mx.bfloat16)
+    signs = mx.where(mx.random.uniform(shape=(512,)) > 0.5, 1.0, -1.0).astype(mx.float32)
+    mx.eval(x_p, signs)
+    ref_e4 = round_e4m3_per128(x_p)
+    xq_ref, xi_ref, st_ref = pack_rows1(ref_e4, signs, guard=True)
+    xq_got, xi_got, st_got, x_e4_got = pack_rows1(x_p, signs, guard=True, e4m3_per128=True)
+    mx.eval(ref_e4, xq_ref, xi_ref, st_ref, xq_got, xi_got, st_got, x_e4_got)
+    assert float(mx.max(mx.abs(ref_e4.astype(mx.float32) - x_e4_got.astype(mx.float32))).item()) == 0.0
+    assert bool(mx.all(xq_ref == xq_got).item())
+
+    # 2. ernie_multi_router_topk (zero-barrier 1-SG over N=512 experts)
+    scores = mx.sigmoid(mx.random.normal((1, 5, 512)).astype(mx.float32))
+    bias = (mx.random.normal((512,)) * 0.1).astype(mx.float32)
+    scale_p = (mx.ones((512,)) + 0.1 * mx.random.normal((512,))).astype(mx.float32)
+    mx.eval(scores, bias, scale_p)
+    ids_e, w_e = ernie_multi_router_topk(scores, bias, scale_p, top_k=10, normalize=True)
+    mx.eval(ids_e, w_e)
+    assert ids_e.shape == (1, 5, 10) and w_e.shape == (1, 5, 10)
+    # Exact parity against sorted top-K reference
+    ref_order = mx.argsort(-(scores + bias), axis=-1)[..., :10]
+    ref_raw = mx.take_along_axis(scores, ref_order, axis=-1)
+    ref_w = (ref_raw / mx.maximum(mx.sum(ref_raw, axis=-1, keepdims=True), 1e-20)) * scale_p[ref_order]
+    mx.eval(ref_order, ref_w)
+    assert bool(mx.all(ids_e == ref_order.astype(mx.uint32)).item())
+    assert float(mx.max(mx.abs(w_e - ref_w)).item()) < 1e-5
+
+    # 3. ernie_qa_kv_norm_rope
+    inv_f = mx.exp(-mx.arange(0, 32, dtype=mx.float32) * (np.log(10000.0) / 32.0))
+    qa_kv = (mx.random.normal((1, 5, 1024 + 512)) * 0.25).astype(mx.bfloat16)
+    q_nw = (mx.ones((1024,)) + 0.05 * mx.random.normal((1024,))).astype(mx.bfloat16)
+    kv_nw = (mx.ones((512,)) + 0.05 * mx.random.normal((512,))).astype(mx.bfloat16)
+    mx.eval(qa_kv, q_nw, kv_nw, inv_f)
+    qr_g, kv_g = ernie_qa_kv_norm_rope(qa_kv, q_nw, kv_nw, inv_f, 32, 1e-6)
+    qr_ref = mx.fast.rms_norm(qa_kv[..., :1024], q_nw, 1e-6)
+    mx.eval(qr_g, kv_g, qr_ref)
+    assert float(mx.max(mx.abs(qr_g.astype(mx.float32) - qr_ref.astype(mx.float32))).item()) < 2e-2
+    assert kv_g.shape == (1, 1, 5, 512)
+
+    # 4. ernie_mxfp8_multi_gemv (uint2/e4m3x4_f + sigmoid_range + grouped/gate_sig/transpose_gl)
+    for R in (1, 5, 9):
+        x2 = (mx.random.normal((1, R, 512)) * 0.25).astype(mx.bfloat16)
+        wf = (mx.random.normal((1024, 512)) * 0.1).astype(mx.bfloat16)
+        wq, sc = mx.quantize(wf, group_size=32, bits=8, mode="mxfp8")
+        mx.eval(x2, wq, sc)
+        y_got = ernie_mxfp8_multi_gemv(x2, wq, sc, grouped=False, sigmoid_range=(512, 1024))
+        y_raw = mx.quantized_matmul(x2, wq, scales=sc, transpose=True, group_size=32, bits=8, mode="mxfp8")
+        y_ref = mx.concatenate([y_raw[..., :512], mx.sigmoid(y_raw[..., 512:])], axis=-1)
+        mx.eval(y_got, y_ref)
+        assert float(mx.max(mx.abs(y_got.astype(mx.float32) - y_ref.astype(mx.float32))).item()) < 2e-2
+
+        # Grouped + gate_sig + gate_apply_sigmoid + transpose_gl
+        G, Ng, Kg = 8, 64, 512
+        xg = (mx.random.normal((1, G, R, Kg)) * 0.25).astype(mx.bfloat16)
+        wfg = (mx.random.normal((G, Ng, Kg)) * 0.1).astype(mx.bfloat16)
+        wqg, scg = mx.quantize(wfg, group_size=32, bits=8, mode="mxfp8")
+        gsig = (mx.random.normal((1, R, G * Ng)) * 0.3).astype(mx.bfloat16)
+        mx.eval(xg, wqg, scg, gsig)
+        yg_got = ernie_mxfp8_multi_gemv(
+            xg, wqg, scg, grouped=True, gate_sig=gsig, gate_apply_sigmoid=True, transpose_gl=True
+        )
+        yg_raw = mx.quantized_matmul(xg[0], wqg, scales=scg, transpose=True, group_size=32, bits=8, mode="mxfp8")
+        yg_ref = (yg_raw.transpose(1, 0, 2).reshape(1, R, G * Ng).astype(mx.float32) * mx.sigmoid(gsig.astype(mx.float32))).astype(mx.bfloat16)
+        mx.eval(yg_got, yg_ref)
+        assert float(mx.max(mx.abs(yg_got.astype(mx.float32) - yg_ref.astype(mx.float32))).item()) < 2e-2
+
+    # 5. ernie_hca_fused_decode_attn with VHA-folded combine vs plain + matmul
+    H = 64
+    qb_og = (mx.random.normal((1, 5, H * 512 + 8192)) * 0.15).astype(mx.bfloat16)
+    kv_loc = (mx.random.normal((1, 1, 80, 512)) * 0.15).astype(mx.bfloat16)
+    sinks_f = (mx.random.normal((H,)) * 0.1).astype(mx.float32)
+    fparams = mx.array([512.0 ** -0.5, 1e-6], dtype=mx.float32)
+    vha_mix = (mx.random.normal((64, 64)) * 0.05).astype(mx.bfloat16)
+    mx.eval(qb_og, kv_loc, sinks_f, fparams, vha_mix)
+    plain = ernie_hca_fused_decode_attn(
+        qb_og, kv_loc, None, sinks_f, inv_f, fparams, n_heads=H, offset=75, window=64, compress_ratio=4
+    )
+    vha_got = ernie_hca_fused_decode_attn(
+        qb_og, kv_loc, None, sinks_f, inv_f, fparams, n_heads=H, offset=75, window=64, compress_ratio=4, vha_mix=vha_mix
+    )
+    assert plain is not None and vha_got is not None
+    # Reference VHA mix: [1, L, 64, 512] -> vha_mix [64, 64] @ head axis -> [1, 8, L, 4096]
+    p_ref = mx.einsum("ij,bljd->blid", vha_mix.astype(mx.float32), plain.astype(mx.float32)).astype(mx.bfloat16)
+    vha_ref = p_ref.reshape(1, 5, 8, 4096).transpose(0, 2, 1, 3)
+    mx.eval(vha_got, vha_ref)
+    assert float(mx.max(mx.abs(vha_got.astype(mx.float32) - vha_ref.astype(mx.float32))).item()) < 3e-2
+
+
+def test_dsv41_hyperkernels_parity():
+    from vmlx_engine.metal.dsv41_decode_kernels import (
+        dsv41_clamped_swiglu_split_bf16,
+        dsv41_mxfp8_w13_clamped_swiglu,
+        dsv41_mxfp8_w2_add_out,
+        dsv41_mxfp8_wqb_rope,
+        dsv41_partial_rope_fast,
+        dsv41_qkv_norm_rope,
+    )
+
+    mx.random.seed(63)
+    wl = (10000.0 ** (mx.arange(0, 64, 2, dtype=mx.float32) / 64.0))
+    q_nw = (mx.ones((1280,)) + 0.05 * mx.random.normal((1280,))).astype(mx.bfloat16)
+    kv_nw = (mx.ones((512,)) + 0.05 * mx.random.normal((512,))).astype(mx.bfloat16)
+
+    for R in (1, 4, 6):
+        qkv = (mx.random.normal((1, R, 1280 + 512)) * 0.25).astype(mx.bfloat16)
+        mx.eval(qkv, q_nw, kv_nw, wl)
+        qr_g, kv_g = dsv41_qkv_norm_rope(qkv, q_nw, kv_nw, wl, 64, 1, 1e-6, 1e-6)
+        qr_ref = mx.fast.rms_norm(qkv[..., :1280], q_nw, 1e-6)
+        kv_ref = dsv41_partial_rope_fast(mx.fast.rms_norm(qkv[..., 1280:], kv_nw, 1e-6), 64, 64, 1, wl)
+        mx.eval(qr_g, kv_g, qr_ref, kv_ref)
+        assert float(mx.max(mx.abs(qr_g.astype(mx.float32) - qr_ref.astype(mx.float32))).item()) < 2e-2
+        assert float(mx.max(mx.abs(kv_g.astype(mx.float32) - kv_ref.astype(mx.float32))).item()) < 2e-2
+
+    # dsv41_partial_rope_fast(..., out_groups=8)
+    o_in = (mx.random.normal((1, 4, 64, 512)) * 0.2).astype(mx.float32)
+    mx.eval(o_in)
+    og_got = dsv41_partial_rope_fast(o_in, 64, 64, 1, -wl, out_dtype=mx.bfloat16, out_groups=8)
+    og_ref = dsv41_partial_rope_fast(o_in, 64, 64, 1, -wl, out_dtype=mx.bfloat16).reshape(4, 8, 4096).transpose(1, 0, 2)
+    mx.eval(og_got, og_ref)
+    assert float(mx.max(mx.abs(og_got.astype(mx.float32) - og_ref.astype(mx.float32))).item()) < 1e-5
+
+    # dsv41_mxfp8_wqb_rope (H=8, D=512, K=1280)
+    wqb_lin = nn.QuantizedLinear(1280, 8 * 512, bias=False, group_size=32, bits=8, mode="mxfp8")
+    qr_in = (mx.random.normal((1, 4, 1280)) * 0.25).astype(mx.bfloat16)
+    mx.eval(wqb_lin.parameters(), qr_in)
+    q_got = dsv41_mxfp8_wqb_rope(qr_in, wqb_lin, wl, 64, 1, 8, 512)
+    q_ref = dsv41_partial_rope_fast(wqb_lin(qr_in).reshape(1, 4, 8, 512), 64, 64, 1, wl)
+    mx.eval(q_got, q_ref)
+    assert q_got is not None
+    assert float(mx.max(mx.abs(q_got.astype(mx.float32) - q_ref.astype(mx.float32))).item()) < 3e-2
+
+    # dsv41_mxfp8_w13_clamped_swiglu + dsv41_mxfp8_w2_add_out
+    w13_lin = nn.QuantizedLinear(512, 1024, bias=False, group_size=32, bits=8, mode="mxfp8")
+    w2_lin = nn.QuantizedLinear(512, 512, bias=False, group_size=32, bits=8, mode="mxfp8")
+    xf = (mx.random.normal((4, 512)) * 0.25).astype(mx.bfloat16)
+    y_r = (mx.random.normal((4, 512)) * 0.25).astype(mx.float32)
+    mx.eval(w13_lin.parameters(), w2_lin.parameters(), xf, y_r)
+    h_got = dsv41_mxfp8_w13_clamped_swiglu(xf, w13_lin, 7.0)
+    h_ref = dsv41_clamped_swiglu_split_bf16(w13_lin(xf), 7.0)
+    assert h_got is not None and h_ref is not None
+    y_got = dsv41_mxfp8_w2_add_out(h_got, w2_lin, y_r, mx.bfloat16)
+    y_ref = (y_r + w2_lin(h_ref).astype(mx.float32)).astype(mx.bfloat16)
+    mx.eval(h_got, h_ref, y_got, y_ref)
+    assert float(mx.max(mx.abs(h_got.astype(mx.float32) - h_ref.astype(mx.float32))).item()) < 3e-2
+    assert float(mx.max(mx.abs(y_got.astype(mx.float32) - y_ref.astype(mx.float32))).item()) < 4e-2
+
+
+def test_qwen4_qsa_prep_out_gate_and_finish_gated_parity():
+    from vmlx_engine.metal.qwen4_qsa_packed_verify import (
+        qwen4_qsa_out_gate,
+        qwen4_qsa_qkv_prep_rope,
+        sparse_packed_qsa_attention,
+    )
+    from vmlx_engine.models.qwen4_exp.language import apply_multimodal_rotary_pos_emb
+
+    mx.random.seed(64)
+    H_q, H_kv, D = 16, 2, 256
+    tot = H_q * 512 + 2 * H_kv * 256 + 640
+    q_nw = (mx.ones((D,)) + 0.05 * mx.random.normal((D,))).astype(mx.float16)
+    k_nw = (mx.ones((D,)) + 0.05 * mx.random.normal((D,))).astype(mx.float16)
+
+    for S in (1, 8, 16):
+        qkv_raw = (mx.random.normal((1, S, tot)) * 0.25).astype(mx.float16)
+        ang = mx.random.normal((1, S, 64)) * 0.5
+        cos = mx.cos(ang).astype(mx.float16)
+        sin = mx.sin(ang).astype(mx.float16)
+        mx.eval(qkv_raw, q_nw, k_nw, cos, sin)
+
+        q_g, k_g, v_g = qwen4_qsa_qkv_prep_rope(
+            qkv_raw, q_nw, k_nw, cos, sin, num_heads=H_q, num_kv_heads=H_kv, head_dim=D, eps=1e-6
+        )
+        qg = qkv_raw[..., : H_q * 512].reshape(1, S, H_q, 512)
+        q_r, gt_r = mx.split(qg, 2, axis=-1)
+        k_r = qkv_raw[..., H_q * 512 : H_q * 512 + H_kv * 256].reshape(1, S, H_kv, 256)
+        v_r = qkv_raw[..., H_q * 512 + H_kv * 256 : H_q * 512 + 2 * H_kv * 256].reshape(1, S, H_kv, 256)
+        q_r = mx.fast.rms_norm(q_r, q_nw, 1e-6).transpose(0, 2, 1, 3)
+        k_r = mx.fast.rms_norm(k_r, k_nw, 1e-6).transpose(0, 2, 1, 3)
+        v_r = v_r.transpose(0, 2, 1, 3)
+        q_r, k_r = apply_multimodal_rotary_pos_emb(q_r, k_r, cos, sin)
+        mx.eval(q_g, k_g, v_g, q_r, k_r, v_r)
+        assert float(mx.max(mx.abs(q_g.astype(mx.float32) - q_r.astype(mx.float32))).item()) < 2e-2
+        assert float(mx.max(mx.abs(k_g.astype(mx.float32) - k_r.astype(mx.float32))).item()) < 2e-2
+        assert float(mx.max(mx.abs(v_g.astype(mx.float32) - v_r.astype(mx.float32))).item()) == 0.0
+
+        # Standalone qwen4_qsa_out_gate
+        attn_out = (mx.random.normal((1, H_q, S, D)) * 0.25).astype(mx.float16)
+        mx.eval(attn_out)
+        og_g = qwen4_qsa_out_gate(attn_out, qkv_raw, num_heads=H_q, head_dim=D)
+        og_r = attn_out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gt_r.reshape(1, S, -1))
+        mx.eval(og_g, og_r)
+        assert float(mx.max(mx.abs(og_g.astype(mx.float32) - og_r.astype(mx.float32))).item()) < 5e-3
+
+        # Fused finish_gated inside sparse_packed_qsa_attention
+        T_ctx = 2064
+        k_buf = (mx.random.normal((1, H_kv, T_ctx, D)) * 0.15).astype(mx.float16)
+        v_buf = (mx.random.normal((1, H_kv, T_ctx, D)) * 0.15).astype(mx.float16)
+        sel = mx.broadcast_to(mx.arange(0, 512, dtype=mx.int32)[None, :], (S, 512))
+        val = mx.ones((S, 512), dtype=mx.bool_)
+        mx.eval(k_buf, v_buf, sel, val)
+        plain_out = sparse_packed_qsa_attention(q_g, k_buf, v_buf, sel, val, offset=T_ctx - S, scale=D ** -0.5)
+        fused_out = sparse_packed_qsa_attention(
+            q_g, k_buf, v_buf, sel, val, offset=T_ctx - S, scale=D ** -0.5, qkv_raw=qkv_raw
+        )
+        ref_fused = plain_out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gt_r.reshape(1, S, -1))
+        mx.eval(fused_out, ref_fused)
+        assert float(mx.max(mx.abs(fused_out.astype(mx.float32) - ref_fused.astype(mx.float32))).item()) < 5e-3

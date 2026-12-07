@@ -393,11 +393,11 @@ class ErnieSwitchGLU(nn.Module):
                 and self._jt_gu_layer_su is not None
                 and _FD.supported_gate_up(U, K_in, int(U["gate"]["scale"].shape[1]))
             ):
-                x_q = round_e4m3_per128(x2)
                 U_fast = {**U, "su_gu": self._jt_gu_layer_su}
                 mid = _FD.routed_gate_up(
-                    x_q, idx_2d, U_fast, 0.0, "inkling", act_caps
-                ).astype(dtype)
+                    x2, idx_2d, U_fast, 0.0, "inkling", act_caps,
+                    out_dtype=dtype, e4m3_per128=True,
+                )
             elif self._jt_gu_fused_ok and self._jt_gu_layer_su is not None:
                 x_q, xr = round_e4m3_and_rot128(x2, self._jt_gu_layer_su)
                 mid = jt_kernels.gather_gate_up_swiglu_v3(
@@ -440,10 +440,12 @@ class ErnieSwitchGLU(nn.Module):
                 and (H_mid + 511) // 512 <= 64
                 and D_out % (_FD.DN_CFG["NOG"] * _FD.DN_CFG["O"]) == 0
             ):
-                mid_q = round_e4m3_per128(mid)
                 Ud_fast = {**Ud, "sv_dn": self._jt_dn_signs}
-                out = _FD.routed_down(mid_q, idx_2d, rw_2d, Ud_fast)
-                return out.astype(dtype).reshape(*lead, D_out)
+                out = _FD.routed_down(
+                    mid, idx_2d, rw_2d, Ud_fast,
+                    out_dtype=dtype, e4m3_per128=True,
+                )
+                return out.reshape(*lead, D_out)
             mid_q, hr = round_e4m3_and_rot128(mid, self._jt_dn_signs, routes)
             out = jt_kernels.gather_down_weighted_v3(hr, mid_q, idx_2d, rw_2d, Ud, slot_fastest=False)
             return out.astype(dtype).reshape(*lead, D_out)

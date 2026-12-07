@@ -51,6 +51,8 @@ from vmlx_engine.metal.qwen4_moe_epilogue import (
     swiglu_split_fused,
 )
 from vmlx_engine.metal.qwen4_qsa_packed_verify import (
+    qwen4_qsa_out_gate,
+    qwen4_qsa_qkv_prep_rope,
     qwen4_qsa_query_norm_rope,
     sparse_packed_qsa_attention,
     sparse_packed_qsa_requested,
@@ -2747,17 +2749,6 @@ class QSAAttention(nn.Module):
             )
             return None
 
-        qg, key_states, value_states, precomputed_idx_qk = self._project_qkv_and_idx(x)
-        qg = qg.reshape(B, S, self.num_heads, 2 * self.head_dim)
-        queries, gate = mx.split(qg, 2, axis=-1)
-        gate = gate.reshape(B, S, -1)
-        keys = key_states.reshape(B, S, self.num_kv_heads, self.head_dim)
-        values = value_states.reshape(B, S, self.num_kv_heads, self.head_dim)
-
-        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(keys).transpose(0, 2, 1, 3)
-        values = values.transpose(0, 2, 1, 3)
-
         if position_ids is None:
             position_ids = mx.arange(offset, offset + S)[None, :]
         # Native-MTP verify rows must equal their single-token decode steps bit
@@ -2766,19 +2757,76 @@ class QSAAttention(nn.Module):
         # differently, so verification evaluates the same rotary row by row.
         row_exact = (1 < S <= _ROW_EXACT_MAX_ROWS and B == 1
                      and row_exact_scope_active() and not self.training)
-        _attn_cs_key = ("attn_cs", values.dtype, row_exact, _qsa_exact_rope_attn_enabled())
-        cos_sin = qsa_shared.get(_attn_cs_key) if qsa_shared is not None else None
-        if cos_sin is None:
-            if row_exact and not _qsa_exact_rope_attn_enabled():
-                cos_sin = rotary_rows_like_decode(self.rotary_emb, position_ids, values)
-            elif _qsa_exact_rope_attn_enabled():
-                cos_sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, values.dtype)
+
+        qkv_raw = None
+        gate = None
+        precomputed_idx_qk = None
+        _used_fused_prep = False
+        if (
+            self.qkv_group is not None
+            and not self.training
+            and not row_exact
+            and self.head_dim == 256
+        ):
+            qkv_raw = self.qkv_group.raw(x)
+            _attn_cs_key = ("attn_cs", qkv_raw.dtype, False, _qsa_exact_rope_attn_enabled())
+            cos_sin = qsa_shared.get(_attn_cs_key) if qsa_shared is not None else None
+            if cos_sin is None:
+                if _qsa_exact_rope_attn_enabled():
+                    cos_sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, qkv_raw.dtype)
+                else:
+                    cos_sin = self.rotary_emb(qkv_raw[:, :1, :1], position_ids)
+                if qsa_shared is not None:
+                    qsa_shared[_attn_cs_key] = cos_sin
+            cos, sin = cos_sin
+            prep = qwen4_qsa_qkv_prep_rope(
+                qkv_raw,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                eps=self.q_norm.eps,
+            )
+            if prep is not None:
+                queries, keys, values = prep
+                if self._qkv_includes_idx:
+                    qkv_end = self.num_heads * 512 + 2 * self.num_kv_heads * 256
+                    precomputed_idx_qk = qkv_raw[..., qkv_end:]
+                _used_fused_prep = True
+
+        if not _used_fused_prep:
+            if qkv_raw is not None:
+                parts = mx.split(qkv_raw, self.qkv_group.split_indices, axis=-1)
+                qg, key_states, value_states = parts[0], parts[1], parts[2]
+                precomputed_idx_qk = parts[3] if self._qkv_includes_idx else None
             else:
-                cos_sin = self.rotary_emb(values, position_ids)
-            if qsa_shared is not None:
-                qsa_shared[_attn_cs_key] = cos_sin
-        cos, sin = cos_sin
-        queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
+                qg, key_states, value_states, precomputed_idx_qk = self._project_qkv_and_idx(x)
+            qg = qg.reshape(B, S, self.num_heads, 2 * self.head_dim)
+            queries, gate = mx.split(qg, 2, axis=-1)
+            gate = gate.reshape(B, S, -1)
+            keys = key_states.reshape(B, S, self.num_kv_heads, self.head_dim)
+            values = value_states.reshape(B, S, self.num_kv_heads, self.head_dim)
+
+            queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+            keys = self.k_norm(keys).transpose(0, 2, 1, 3)
+            values = values.transpose(0, 2, 1, 3)
+
+            _attn_cs_key = ("attn_cs", values.dtype, row_exact, _qsa_exact_rope_attn_enabled())
+            cos_sin = qsa_shared.get(_attn_cs_key) if qsa_shared is not None else None
+            if cos_sin is None:
+                if row_exact and not _qsa_exact_rope_attn_enabled():
+                    cos_sin = rotary_rows_like_decode(self.rotary_emb, position_ids, values)
+                elif _qsa_exact_rope_attn_enabled():
+                    cos_sin = _exact_mrope_cos_sin(self.rotary_emb, position_ids, values.dtype)
+                else:
+                    cos_sin = self.rotary_emb(values, position_ids)
+                if qsa_shared is not None:
+                    qsa_shared[_attn_cs_key] = cos_sin
+            cos, sin = cos_sin
+            queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -2874,8 +2922,35 @@ class QSAAttention(nn.Module):
             tree_prefix_blocks=tree_prefix_blocks,
             qsa_shared=qsa_shared,
         )
+        def _finish_gate_and_proj(attn_out: mx.array) -> mx.array:
+            if gate is None and qkv_raw is not None:
+                gated = qwen4_qsa_out_gate(
+                    attn_out, qkv_raw, num_heads=self.num_heads, head_dim=self.head_dim
+                )
+                if gated is not None:
+                    return self.o_proj(gated)
+                g_local = qkv_raw[..., : self.num_heads * 2 * self.head_dim].reshape(
+                    B, S, self.num_heads, 2 * self.head_dim
+                )[..., self.head_dim :].reshape(B, S, -1)
+                return self.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, S, -1) * mx.sigmoid(g_local))
+            return self.o_proj(attn_out.transpose(0, 2, 1, 3).reshape(B, S, -1) * mx.sigmoid(gate))
+
         if sparse_packed_decode and index_mask is not None:
             selected, valid = index_mask
+            if gate is None and qkv_raw is not None:
+                out_gated = sparse_packed_qsa_attention(
+                    queries,
+                    keys,
+                    values,
+                    selected,
+                    valid,
+                    offset=int(sparse_offset),
+                    scale=self.scale,
+                    tree_mask=tree_mask,
+                    qsa_shared=qsa_shared,
+                    qkv_raw=qkv_raw,
+                )
+                return self.o_proj(out_gated)
             out = sparse_packed_qsa_attention(
                 queries,
                 keys,
@@ -2887,8 +2962,7 @@ class QSAAttention(nn.Module):
                 tree_mask=tree_mask,
                 qsa_shared=qsa_shared,
             )
-            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-            return self.o_proj(out * mx.sigmoid(gate))
+            return _finish_gate_and_proj(out)
         if direct_prefill or sparse_fused_prefill:
             selected, valid = index_mask
             consumer = qwen4_sparse_fused_prefill.attention if sparse_fused_prefill else direct_attention
@@ -2902,8 +2976,7 @@ class QSAAttention(nn.Module):
                     S, T, queries.dtype,
                 )
                 self._direct_prefill_logged = True
-            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-            return self.o_proj(out * mx.sigmoid(gate))
+            return _finish_gate_and_proj(out)
         if index_mask is not None and index_mask.dtype != queries.dtype:
             # The indexer scores/selects in F32 for numerical stability, but
             # MLX requires an additive SDPA mask that promotes to the Q/K/V
@@ -2921,8 +2994,7 @@ class QSAAttention(nn.Module):
                 lambda q, k, v, m: self._attend(q, k, v, m, k.shape[2]),
                 queries, keys, values, index_mask,
             )
-            out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-            return self.o_proj(out * mx.sigmoid(gate))
+            return _finish_gate_and_proj(out)
 
         # At single-token decode the cache contains no future keys, so the
         # causal mask is identically zero. Avoid allocating that F32 tensor.
@@ -2946,8 +3018,7 @@ class QSAAttention(nn.Module):
             full_mask = causal if index_mask is None else causal + index_mask
 
         out = self._attend(queries, keys, values, full_mask, T)
-        out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
-        return self.o_proj(out * mx.sigmoid(gate))
+        return _finish_gate_and_proj(out)
 
     def _attend(self, queries, keys, values, full_mask, T):
         """Attention dispatch shared by chunks, decode and row-exact verify."""
