@@ -101,16 +101,21 @@ _SOURCE = r'''
     float inj_val = float(inject[(size_t)row * uint(C) + group]);
     threadgroup float local_inv_mean[1];
     threadgroup float local_sums[32];
+    const vec<T, 4> bv = *(const device vec<T, 4>*)(block + blk_base);
+    const vec<T, 4> rv = *(const device vec<T, 4>*)(residual + base);
+    float thread_x[4];
+    vec<T, 4> cv;
     float acc = 0.0f;
-    float thread_x[N_READS];
-    for (uint i = 0u; i < N_READS; ++i) {
-        // Two separate native elementwise rounding boundaries.
-        T product = T(float(block[blk_base + i]) * inj_val);
-        T value = T(float(residual[base + i]) + float(product));
-        combined[base + i] = value;
-        thread_x[i] = float(value);
-        acc += thread_x[i] * thread_x[i];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        T product = T(float(bv[i]) * inj_val);
+        T value = T(float(rv[i]) + float(product));
+        cv[i] = value;
+        float fv = float(value);
+        thread_x[i] = fv;
+        acc += fv * fv;
     }
+    *(device vec<T, 4>*)(combined + base) = cv;
     acc = simd_sum(acc);
     if (simd_group == 0u) local_sums[lane] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -121,11 +126,15 @@ _SOURCE = r'''
         if (lane == 0u) local_inv_mean[0] = metal::precise::rsqrt(acc / uint(axis_size[0]) + eps[0]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0u; i < N_READS; ++i) {
-        // rms_norm(x, None) rounds to T before GroupedRMSNorm's weight multiply.
-        T normed = T(thread_x[i] * local_inv_mean[0]);
-        weighted[base + i] = T(float(normed) * float(weight[w_base + i]));
+    const float inv_m = local_inv_mean[0];
+    const vec<T, 4> wv = *(const device vec<T, 4>*)(weight + w_base);
+    vec<T, 4> outv;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        T normed = T(thread_x[i] * inv_m);
+        outv[i] = T(float(normed) * float(wv[i]));
     }
+    *(device vec<T, 4>*)(weighted + base) = outv;
     }
 '''
 
@@ -133,7 +142,7 @@ _SOURCE = r'''
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_hc_combine_norm_v2",
+        name="vmlx_qwen4_hc_combine_norm_v3",
         input_names=["residual", "block", "inject", "weight", "eps", "axis_size"],
         output_names=["combined", "weighted"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -190,3 +199,92 @@ def hc_combine_norm(residual, block, inject, weight, *, eps, group_size, enabled
         )
         _OBSERVED = True
     return tuple(result)
+
+
+_COMBINE_RMS_SOURCE = r'''
+    {
+    constexpr uint N_READS = 4u;
+    uint group = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint lid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint simd_group = simdgroup_index_in_threadgroup;
+    uint feature = lid * N_READS;
+    size_t row_ch = (size_t)row * (uint(C) * uint(H));
+    size_t base = row_ch + (size_t)group * uint(H) + feature;
+    size_t blk_base = (size_t)row * uint(H) + feature;
+    float inj_val = float(inject[(size_t)row * uint(C) + group]);
+    threadgroup float local_sums[32];
+    const vec<T, 4> bv = *(const device vec<T, 4>*)(block + blk_base);
+    const vec<T, 4> rv = *(const device vec<T, 4>*)(residual + base);
+    vec<T, 4> cv;
+    float acc = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 4u; ++i) {
+        T product = T(float(bv[i]) * inj_val);
+        T value = T(float(rv[i]) + float(product));
+        cv[i] = value;
+        float fv = float(value);
+        acc += fv * fv;
+    }
+    *(device vec<T, 4>*)(combined + base) = cv;
+    acc = simd_sum(acc);
+    if (simd_group == 0u) local_sums[lane] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) local_sums[simd_group] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group == 0u) {
+        acc = simd_sum(local_sums[lane]);
+        if (lane == 0u) {
+            inv_rms[(size_t)row * uint(C) + group] = metal::precise::rsqrt(acc / float(uint(H)) + eps[0]);
+        }
+    }
+    }
+'''
+
+
+@lru_cache(maxsize=1)
+def _combine_rms_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_combine_rms_v1",
+        input_names=["residual", "block", "inject", "eps"],
+        output_names=["combined", "inv_rms"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_COMBINE_RMS_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def hc_combine_rms(residual, block, inject, *, eps, group_size, enabled=True):
+    """Fused HC residual combine + compact FP32 inv_rms[B, S, C] (skips writing 64 MB normed)."""
+    if (not enabled
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()):
+        return None
+    r_shape = getattr(residual, "shape", ())
+    b_shape = getattr(block, "shape", ())
+    i_shape = getattr(inject, "shape", ())
+    if len(r_shape) != 3 or len(b_shape) != 3 or len(i_shape) != 3:
+        return None
+    b, s, ch = r_shape
+    rows = int(b) * int(s)
+    streams = int(i_shape[-1])
+    if b < 1 or rows <= 16 or rows > 65536 or streams < 1 or streams > 8:
+        return None
+    if group_size <= 0 or group_size % 4 != 0 or (group_size // 4) > 1024:
+        return None
+    if ch != streams * group_size or b_shape != (b, s, group_size) or i_shape != (b, s, streams):
+        return None
+    dtype = residual.dtype
+    if dtype not in (mx.float16, mx.bfloat16) or block.dtype != dtype or inject.dtype != dtype:
+        return None
+    threads = group_size // 4
+    out_c, inv_rms = _combine_rms_kernel()(
+        inputs=[residual, block, inject, _epsilon(float(eps))],
+        template=[("T", dtype), ("H", int(group_size)), ("C", streams)],
+        grid=(streams * threads, rows, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[residual.shape, (b, s, streams)],
+        output_dtypes=[dtype, mx.float32],
+    )
+    return out_c, inv_rms

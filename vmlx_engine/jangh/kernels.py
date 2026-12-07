@@ -491,7 +491,8 @@ METAL_FUNC void tq_gather_qmm_nax(
   const int y_col = tid.x * BN;
   const short tgp_bm = short(min(BM, row_end - y_row));
   const short tgp_bn = short(min(BN, N - y_col));
-  const bool use_indirect = (sizeof(T) == 2) && (WM * WN == 4) && (row_idx != nullptr) && (Xs != nullptr);
+  const bool use_indirect = (sizeof(T) == 2) && (WM * WN == 4) && (row_idx != nullptr);
+  const bool use_indirect_xs = use_indirect && (Xs != nullptr);
   const device T* x_base = x;
   auto wgl = (const device uint8_t*)wg; auto wul = (const device uint8_t*)wu;
   if (!use_indirect) x += size_t(y_row) * K;
@@ -501,7 +502,7 @@ METAL_FUNC void tq_gather_qmm_nax(
   const int rx0 = int(lin_x >> 3);
   const int cx8 = int(lin_x & 7u) * 8;
   int tok_r[4] = {-1, -1, -1, -1};
-  if (use_indirect) {
+  if (use_indirect_xs) {
     #pragma clang loop unroll(full)
     for (int q = 0; q < BM / 16; ++q) {
       const int rr = rx0 + q * 16;
@@ -532,19 +533,22 @@ METAL_FUNC void tq_gather_qmm_nax(
     const bool sg_active = (m_hi_lim > m_lo_lim) && (sgp_sn > 0);
     constexpr bool CAN_STAGE = (sizeof(T) == 2) && (!FUSED || BN <= 32) && (BN <= 64);
     if constexpr (CAN_STAGE) {
-      if (!use_indirect && K_it > 0) {
+      if (K_it > 0) {
         constexpr int tile_size = BN * BK_padded;
         using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
         const short2 sc = BaseNAXFrag::get_coord();
         const int clamp_max = max(0, int(tgp_bm) - 1);
         const device T* x0[TM];
         const device T* x1[TM];
+        const device T* x_src = use_indirect ? x_base : x;
         STEEL_PRAGMA_UNROLL
         for (short m = 0; m < TM; ++m) {
           const int r0 = min(int(tm) + m * 16 + int(sc.y), clamp_max);
           const int r1 = min(int(tm) + m * 16 + int(sc.y) + 8, clamp_max);
-          x0[m] = x + size_t(r0) * size_t(K) + sc.x;
-          x1[m] = x + size_t(r1) * size_t(K) + sc.x;
+          const int i0 = use_indirect ? int(row_idx[y_row + r0]) : r0;
+          const int i1 = use_indirect ? int(row_idx[y_row + r1]) : r1;
+          x0[m] = x_src + size_t(i0) * size_t(K) + sc.x;
+          x1[m] = x_src + size_t(i1) * size_t(K) + sc.x;
         }
         vec<T, 4> a_cur[BK / 16][TM][2];
         vec<T, 4> a_next[BK / 16][TM][2];
@@ -657,7 +661,7 @@ METAL_FUNC void tq_gather_qmm_nax(
             if (full_n) { lg.load_unsafe(); if (FUSED) lu.load_unsafe(); }
             else { lg.load_safe(short2(BK, tgp_bn)); if (FUSED) lu.load_safe(short2(BK, tgp_bn)); }
             if constexpr (sizeof(T) == 2) {
-              if (use_indirect) {
+              if (use_indirect_xs) {
                 const int k_base = k * 64 + cx8;
                 #pragma clang loop unroll(full)
                 for (int q = 0; q < BM / 16; ++q) {
@@ -674,7 +678,7 @@ METAL_FUNC void tq_gather_qmm_nax(
               for (int kk1 = 0; kk1 < BK; kk1 += SK) {
                 NAXTile<T, TM, TK> Atile; NAXTile<T, TN, TK> Bg;
                 volatile int compiler_barrier;
-                if (use_indirect) {
+                if (use_indirect_xs) {
                   Atile.template load<T, BK_padded, 1>(Xs + tm * BK_padded + kk1);
                 } else {
                   if constexpr (kAlignedM.value) Atile.load(xn + kk1, K); else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
@@ -833,10 +837,11 @@ def _expert_nax_kernel(bits: int, fused: bool, tname: str, h32: bool = False, ac
     _, tag = _act_metal_and_tag(act, alpha) if fused else ("", "")
     tile_tag = "" if (bm, bn, wm, wn) == (64, 64, 4, 1) else f"_t{bm}x{bn}_{wm}x{wn}"
     ind_tag = "_ind" if indirect else ""
-    nbuf = 2 if (not indirect and tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
-    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if indirect else ""
+    nbuf = 2 if (tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
+    need_xs = bool(indirect and nbuf == 1)
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if need_xs else ""
     h32_arg = "scale[0]" if h32 else "0.0f"
-    ind_args = f", {h32_arg}, row_idx, Xs" if indirect else (f", {h32_arg}" if h32 else "")
+    ind_args = f", {h32_arg}, row_idx, {'Xs' if need_xs else 'nullptr'}" if indirect else (f", {h32_arg}" if h32 else "")
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
   threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
@@ -848,7 +853,7 @@ def _expert_nax_kernel(bits: int, fused: bool, tname: str, h32: bool = False, ac
       expert_offsets, tile_offsets, meta[3]{ind_args});
 '''
     return mx.fast.metal_kernel(
-        name=f"jangh_expert_qmm_nax42stg_b{bits}_{fused}_{tname}{tile_tag}{ind_tag}" + ("_h32" if h32 else "") + tag,
+        name=f"jangh_expert_qmm_nax43stg_b{bits}_{fused}_{tname}{tile_tag}{ind_tag}" + ("_h32" if h32 else "") + tag,
         input_names=["x", "wg", "sg", "wu", "su", "indices", "expert_offsets", "tile_offsets", "meta", "lim"]
         + (["scale"] if h32 else []) + (["row_idx"] if indirect else []),
         output_names=["y"], header=_nax_header(act if fused else "silu", alpha if fused else 0.0), source=src)

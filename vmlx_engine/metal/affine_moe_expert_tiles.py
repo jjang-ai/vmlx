@@ -101,19 +101,16 @@ METAL_FUNC void affine_decode_16_words(
     threadgroup ushort4* dst4) {
   (void)w0; (void)w1; (void)w2; (void)w3; (void)h0; (void)h1; (void)h2;
   if constexpr (bits == 2) {
-    const ushort l0 = as_type<ushort>(T(b));
-    const ushort l1 = as_type<ushort>(T(s + b));
-    const ushort l2 = as_type<ushort>(T(fma(2.0f, s, b)));
-    const ushort l3 = as_type<ushort>(T(fma(3.0f, s, b)));
-    auto p2 = [&](uint q) -> ushort {
-      ushort lo = (q & 1u) ? l1 : l0;
-      ushort hi = (q & 1u) ? l3 : l2;
-      return (q & 2u) ? hi : lo;
+    const float4 fs = float4(s), fb = float4(b);
+    auto d4 = [&](uint v) -> ushort4 {
+      const float4 q = float4(float(v & 3u), float((v >> 2) & 3u), float((v >> 4) & 3u), float((v >> 6) & 3u));
+      const float4 r = fma(q, fs, fb);
+      return ushort4(as_type<ushort>(T(r.x)), as_type<ushort>(T(r.y)), as_type<ushort>(T(r.z)), as_type<ushort>(T(r.w)));
     };
-    dst4[0] = ushort4(p2(w0), p2(w0 >> 2), p2(w0 >> 4), p2(w0 >> 6));
-    dst4[1] = ushort4(p2(w0 >> 8), p2(w0 >> 10), p2(w0 >> 12), p2(w0 >> 14));
-    dst4[2] = ushort4(p2(w0 >> 16), p2(w0 >> 18), p2(w0 >> 20), p2(w0 >> 22));
-    dst4[3] = ushort4(p2(w0 >> 24), p2(w0 >> 26), p2(w0 >> 28), p2(w0 >> 30));
+    dst4[0] = d4(w0);
+    dst4[1] = d4(w0 >> 8);
+    dst4[2] = d4(w0 >> 16);
+    dst4[3] = d4(w0 >> 24);
   } else if constexpr (bits == 3) {
     const uint g0 = uint(h0) | ((uint(h1) & 0xffu) << 16);
     const uint g1 = (uint(h1) >> 8) | (uint(h2) << 8);
@@ -123,11 +120,23 @@ METAL_FUNC void affine_decode_16_words(
     dst4[2] = ushort4(dl(g1), dl(g1 >> 3), dl(g1 >> 6), dl(g1 >> 9));
     dst4[3] = ushort4(dl(g1 >> 12), dl(g1 >> 15), dl(g1 >> 18), dl(g1 >> 21));
   } else if constexpr (bits == 4) {
-    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
-    dst4[0] = ushort4(dl(w0 & 15u), dl((w0 >> 4) & 15u), dl((w0 >> 8) & 15u), dl((w0 >> 12) & 15u));
-    dst4[1] = ushort4(dl((w0 >> 16) & 15u), dl((w0 >> 20) & 15u), dl((w0 >> 24) & 15u), dl((w0 >> 28) & 15u));
-    dst4[2] = ushort4(dl(w1 & 15u), dl((w1 >> 4) & 15u), dl((w1 >> 8) & 15u), dl((w1 >> 12) & 15u));
-    dst4[3] = ushort4(dl((w1 >> 16) & 15u), dl((w1 >> 20) & 15u), dl((w1 >> 24) & 15u), dl((w1 >> 28) & 15u));
+    if constexpr (metal::is_same_v<T, half>) {
+      const half4 hs = half4(half(s)), hb = half4(half(b));
+      auto d4 = [&](uint v) -> ushort4 {
+        const half4 q = half4(half(v & 15u), half((v >> 4) & 15u), half((v >> 8) & 15u), half((v >> 12) & 15u));
+        return as_type<ushort4>(fma(q, hs, hb));
+      };
+      dst4[0] = d4(w0);
+      dst4[1] = d4(w0 >> 16);
+      dst4[2] = d4(w1);
+      dst4[3] = d4(w1 >> 16);
+    } else {
+      auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+      dst4[0] = ushort4(dl(w0 & 15u), dl((w0 >> 4) & 15u), dl((w0 >> 8) & 15u), dl((w0 >> 12) & 15u));
+      dst4[1] = ushort4(dl((w0 >> 16) & 15u), dl((w0 >> 20) & 15u), dl((w0 >> 24) & 15u), dl((w0 >> 28) & 15u));
+      dst4[2] = ushort4(dl(w1 & 15u), dl((w1 >> 4) & 15u), dl((w1 >> 8) & 15u), dl((w1 >> 12) & 15u));
+      dst4[3] = ushort4(dl((w1 >> 16) & 15u), dl((w1 >> 20) & 15u), dl((w1 >> 24) & 15u), dl((w1 >> 28) & 15u));
+    }
   } else if constexpr (bits == 6) {
     auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
     dst4[0] = ushort4(dl(w0 & 63u), dl((w0 >> 6) & 63u), dl((w0 >> 12) & 63u), dl((w0 >> 18) & 63u));
@@ -342,17 +351,19 @@ METAL_FUNC float affine_unary_act(float g) {
   return g;
 }
 
-template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int BM_, int BN_, int WM_, int WN_, int ACT_MODE = 0>
+template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int BM_, int BN_, int BK_, int WM_, int WN_, int ACT_MODE = 0, bool GATHER_X = false, bool DUAL_Z = false>
 METAL_FUNC void affine_expert_qmm_nax(
     const device T* x,
+    const device uint32_t* order,
     const device uint32_t* wg, const device T* sg, const device T* bg,
     const device uint32_t* wu, const device T* su, const device T* bu,
     const device int* expert_offsets, const device int* tile_offsets,
     device T* y,
-    const int M, const int N, const int K, const int E, const float lim,
+    const int M, const int N, const int K, const int E, const int top_k, const float lim,
     threadgroup T* Wg, threadgroup T* Wu,
     uint3 tid, uint simd_group_id, uint simd_lane_id) {
-  constexpr int BM = BM_, BN = BN_, BK = 64, WM = WM_, WN = WN_;
+  (void)order; (void)top_k;
+  constexpr int BM = BM_, BN = BN_, BK = BK_, WM = WM_, WN = WN_;
   constexpr int TGP = 32 * WM * WN;
   constexpr int BK_padded = BK + 16 / sizeof(T);
   constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
@@ -360,7 +371,7 @@ METAL_FUNC void affine_expert_qmm_nax(
   static_assert(TN % 2 == 0, "tile_matmad_nax requires even TN");
 
   if (int(tid.y) >= tile_offsets[E]) return;
-  int lo = 0, hi = E;
+  int lo = 0, hi = E - 1;
   while (lo < hi) {
     int mid = (lo + hi) >> 1;
     if (tile_offsets[mid + 1] <= int(tid.y)) lo = mid + 1;
@@ -380,12 +391,13 @@ METAL_FUNC void affine_expert_qmm_nax(
   const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
   const bool full_n = (tgp_bn == BN);
 
+  const bool use_up_z = DUAL_Z && (!FUSED) && (tid.z != 0u);
   const int k_bytes_g = (K * bits_g) >> 3;
   const int n_groups_g = K / gs_g;
-  const device uint8_t* wgl = reinterpret_cast<const device uint8_t*>(wg)
+  const device uint8_t* wgl = reinterpret_cast<const device uint8_t*>(use_up_z ? wu : wg)
       + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(k_bytes_g);
-  const device T* sgl = sg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
-  const device T* bgl = bg + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+  const device T* sgl = (use_up_z ? su : sg) + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
+  const device T* bgl = (use_up_z ? bu : bg) + (size_t(expert) * size_t(N) + size_t(y_col)) * size_t(n_groups_g);
 
   using loader_g_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_g, gs_g>;
   using loader_u_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_u, gs_u>;
@@ -402,7 +414,7 @@ METAL_FUNC void affine_expert_qmm_nax(
   thread loader_u_t lu(wul, sul, bul, K, FUSED ? Wu : Wg, simd_group_id, simd_lane_id);
 
   const device T* xn = x + size_t(y_row + tm) * size_t(K);
-  device T* yn = y + size_t(y_row) * size_t(N) + y_col;
+  device T* yn = y + (use_up_z ? size_t(M) * size_t(N) : size_t(0)) + size_t(y_row) * size_t(N) + y_col;
 
   NAXTile<float, TM, TN> Gt;
   Gt.clear();
@@ -424,8 +436,10 @@ METAL_FUNC void affine_expert_qmm_nax(
       for (short m = 0; m < TM; ++m) {
         const int r0 = min(int(tm) + m * 16 + int(sc.y), clamp_max);
         const int r1 = min(int(tm) + m * 16 + int(sc.y) + 8, clamp_max);
-        x0[m] = x + size_t(y_row + r0) * size_t(K) + sc.x;
-        x1[m] = x + size_t(y_row + r1) * size_t(K) + sc.x;
+        const int i0 = GATHER_X ? int(order[y_row + r0] / uint(top_k)) : (y_row + r0);
+        const int i1 = GATHER_X ? int(order[y_row + r1] / uint(top_k)) : (y_row + r1);
+        x0[m] = x + size_t(i0) * size_t(K) + sc.x;
+        x1[m] = x + size_t(i1) * size_t(K) + sc.x;
       }
       vec<T, 4> a_cur[BK / 16][TM][2];
       vec<T, 4> a_next[BK / 16][TM][2];
@@ -747,26 +761,75 @@ def _expert_nax_kernel(
     wm: int = 4,
     wn: int = 1,
     act_mode: int = 0,
+    gather_x: bool = False,
+    bk: int = 64,
+    dual_z: bool = False,
 ):
     nbuf = 2 if ((not fused or bn <= 32) and bn <= 64) else 1
+    gx_ok = bool(gather_x and nbuf == 2)
+    dz_ok = bool(dual_z and (not fused) and bits_g == bits_u and gs_g == gs_u)
     src = f'''
-  constexpr int BK_padded = (64 + 16 / sizeof({tname}));
+  constexpr int BK_padded = ({bk} + 16 / sizeof({tname}));
   threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
   threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
-  affine_expert_qmm_nax<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {bm}, {bn}, {wm}, {wn}, {act_mode}>(
-      x, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
-      meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
-      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
+  affine_expert_qmm_nax<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {bm}, {bn}, {bk}, {wm}, {wn}, {act_mode}, {'true' if gx_ok else 'false'}, {'true' if dz_ok else 'false'}>(
+      x, order, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
+      meta[0], meta[1], meta[2], meta[3], meta[4], lim[0], Wg, Wu,
+      uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, threadgroup_position_in_grid.z),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
     act_tag = f"a{act_mode}_" if act_mode != 0 else ""
-    tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}s{bits_g}x{gs_g}"
+    gx_tag = "gx_" if gx_ok else ""
+    bk_tag = f"k{bk}_" if bk != 64 else ""
+    dz_tag = "dz_" if dz_ok else ""
+    tag = f"{act_tag}{gx_tag}{bk_tag}{dz_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}{gx_tag}{bk_tag}{dz_tag}s{bits_g}x{gs_g}"
     return mx.fast.metal_kernel(
-        name=f"vmlx_affine_expert_nax42stg_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
-        input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
+        name=f"vmlx_affine_expert_nax43stg_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
+        input_names=["x", "order", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
         output_names=["y"],
         header=_nax_header(),
         source=src,
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _gated_act_vec4_kernel(tname: str, act_mode: int):
+    if act_mode == 1:
+        act_expr = (
+            "constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;\n"
+            "  float inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);\n"
+            "  float r = (0.5f * g * (1.0f + metal::precise::tanh(inner))) * u;"
+        )
+    else:
+        act_expr = (
+            "if (l > 0.0f) { g = metal::min(g, l); u = metal::clamp(u, -l, l); }\n"
+            "  float r = (g / (1.0f + metal::fast::exp(-g))) * u;"
+        )
+    src = f"""
+  const uint idx = thread_position_in_grid.x;
+  const uint n4 = uint(meta[0]);
+  if (idx >= n4) return;
+  const float l = lim[0];
+  const device vec<{tname}, 4>* gp = (const device vec<{tname}, 4>*)gu;
+  const device vec<{tname}, 4>* up = gp + n4;
+  const vec<{tname}, 4> gv = gp[idx];
+  const vec<{tname}, 4> uv = up[idx];
+  vec<{tname}, 4> ov;
+  for (int i = 0; i < 4; ++i) {{
+    float g = float(gv[i]);
+    float u = float(uv[i]);
+    {act_expr}
+    ov[i] = {tname}(r);
+  }}
+  ((device vec<{tname}, 4>*)out)[idx] = ov;
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_affine_gated_act4_{tname}_a{act_mode}",
+        input_names=["gu", "meta", "lim"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
     )
 
 
@@ -938,6 +1001,176 @@ def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, n
     return True
 
 
+@functools.lru_cache(maxsize=1)
+def _csort_hist_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_moe_csort_hist_v1",
+        input_names=["ids", "meta"],
+        output_names=["part"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=r"""
+  const uint M = uint(meta[0]);
+  const uint E = uint(meta[1]);
+  const uint B = uint(meta[2]);
+  const uint blk = threadgroup_position_in_grid.x;
+  const uint tid = thread_index_in_threadgroup;
+  threadgroup atomic_uint hist[512];
+  for (uint e = tid; e < E; e += 256u) {
+    atomic_store_explicit(&hist[e], 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint chunk = (M + B - 1u) / B;
+  const uint lo = blk * chunk;
+  const uint hi = min(M, lo + chunk);
+  for (uint i = lo + tid; i < hi; i += 256u) {
+    uint e = ids[i];
+    if (e < E) atomic_fetch_add_explicit(&hist[e], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device uint* out = part + size_t(blk) * size_t(E);
+  for (uint e = tid; e < E; e += 256u) {
+    out[e] = atomic_load_explicit(&hist[e], memory_order_relaxed);
+  }
+""",
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _csort_scan_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_moe_csort_scan_v1",
+        input_names=["part", "meta"],
+        output_names=["part_off", "starts", "tiles"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=r"""
+  const uint E = uint(meta[1]);
+  const uint B = uint(meta[2]);
+  const uint BM = uint(meta[3]);
+  const uint tid = thread_index_in_threadgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+
+  uint my_cnt = 0u;
+  if (tid < E) {
+    for (uint b = 0u; b < B; ++b) {
+      my_cnt += part[size_t(b) * size_t(E) + tid];
+    }
+  }
+  const uint my_tiles = (my_cnt > 0u) ? ((my_cnt + BM - 1u) / BM) : 0u;
+
+  uint s_exc = simd_prefix_exclusive_sum(my_cnt);
+  uint t_exc = simd_prefix_exclusive_sum(my_tiles);
+  threadgroup uint sg_s[16];
+  threadgroup uint sg_t[16];
+  if (lane == 31u) {
+    sg_s[sg] = s_exc + my_cnt;
+    sg_t[sg] = t_exc + my_tiles;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    uint vs = (lane < 16u) ? sg_s[lane] : 0u;
+    uint vt = (lane < 16u) ? sg_t[lane] : 0u;
+    uint ps = simd_prefix_exclusive_sum(vs);
+    uint pt = simd_prefix_exclusive_sum(vt);
+    if (lane < 16u) {
+      sg_s[lane] = ps;
+      sg_t[lane] = pt;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint base_s = s_exc + sg_s[sg];
+  const uint base_t = t_exc + sg_t[sg];
+  if (tid < E) {
+    starts[tid] = int(base_s);
+    tiles[tid] = int(base_t);
+    uint run = base_s;
+    for (uint b = 0u; b < B; ++b) {
+      const size_t idx = size_t(b) * size_t(E) + tid;
+      part_off[idx] = run;
+      run += part[idx];
+    }
+    if (tid == E - 1u) {
+      starts[E] = int(base_s + my_cnt);
+      tiles[E] = int(base_t + my_tiles);
+    }
+  }
+""",
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _csort_scatter_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_moe_csort_scatter_v1",
+        input_names=["ids", "part_off", "meta"],
+        output_names=["order", "inv"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=r"""
+  const uint M = uint(meta[0]);
+  const uint E = uint(meta[1]);
+  const uint B = uint(meta[2]);
+  const uint blk = threadgroup_position_in_grid.x;
+  const uint tid = thread_index_in_threadgroup;
+  threadgroup atomic_uint off[512];
+  const device uint* po = part_off + size_t(blk) * size_t(E);
+  for (uint e = tid; e < E; e += 256u) {
+    atomic_store_explicit(&off[e], po[e], memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint chunk = (M + B - 1u) / B;
+  const uint lo = blk * chunk;
+  const uint hi = min(M, lo + chunk);
+  for (uint i = lo + tid; i < hi; i += 256u) {
+    uint e = ids[i];
+    if (e < E) {
+      uint pos = atomic_fetch_add_explicit(&off[e], 1u, memory_order_relaxed);
+      order[pos] = i;
+      inv[i] = pos;
+    }
+  }
+""",
+        ensure_row_contiguous=True,
+    )
+
+
+def expert_counting_plan(flat_ids: mx.array, num_experts: int, *, bm: int = 64) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """O(M) blocked GPU counting sort + tile plan returning ``(order, inv, starts, tiles)`` for ``E <= 512``."""
+    M = int(flat_ids.size)
+    if num_experts > 512 or M <= 0 or not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        order = mx.argsort(flat_ids).astype(mx.uint32)
+        idx_s = flat_ids[order]
+        inv = JK.invert_permutation(order)
+        starts, tiles = JK.expert_tile_plan(idx_s, num_experts, bm=bm)
+        return order, inv, _pad_offsets(starts), _pad_offsets(tiles)
+    B = min(64, max(1, (M + 1023) // 1024))
+    meta = mx.array([M, num_experts, B, bm], dtype=mx.int32)
+    part = _csort_hist_kernel()(
+        inputs=[flat_ids, meta],
+        grid=(B * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, num_experts)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    part_off, starts, tiles = _csort_scan_kernel()(
+        inputs=[part, meta],
+        grid=(512, 1, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[(B, num_experts), (num_experts + 1,), (num_experts + 1,)],
+        output_dtypes=[mx.uint32, mx.int32, mx.int32],
+    )
+    order, inv = _csort_scatter_kernel()(
+        inputs=[flat_ids, part_off, meta],
+        grid=(B * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(M,), (M,)],
+        output_dtypes=[mx.uint32, mx.uint32],
+    )
+    return order, inv, _pad_offsets(starts), _pad_offsets(tiles)
+
+
 def _pad_offsets(arr: mx.array) -> mx.array:
     if int(arr.size) < 8:
         return mx.concatenate([arr, mx.broadcast_to(arr[-1:], (8 - int(arr.size),))])
@@ -1019,28 +1252,38 @@ def affine_projs_prefill(
         tg_gu = tg_dn = 64
     tname = _TNAME[x.dtype]
 
-    order = mx.argsort(flat_ids)
-    idx_s = flat_ids[order]
-    inv = JK.invert_permutation(order)
-    xs = flat_x[order // top_k]
-
-    starts, tiles = JK.expert_tile_plan(idx_s, num_experts, bm=bm)
-    starts = _pad_offsets(starts)
-    tiles = _pad_offsets(tiles)
+    order, inv, starts, tiles = expert_counting_plan(flat_ids, num_experts, bm=bm)
 
     n_row_tiles = (M + bm - 1) // bm + num_experts
     lim_arr = _lim_const(lim)
-    meta_gu = mx.array([M, inter, hidden, num_experts], dtype=mx.int32)
-    meta_dn = mx.array([M, hidden, inter, num_experts], dtype=mx.int32)
+    meta_gu = mx.array([M, inter, hidden, num_experts, top_k], dtype=mx.int32)
+    meta_dn = mx.array([M, hidden, inter, num_experts, top_k], dtype=mx.int32)
 
+    use_dual_z = (
+        use_nax
+        and M >= 8192
+        and (inter % 64) == 0
+        and g_bits == u_bits
+        and g_gs == u_gs
+        and act_mode in (0, 1)
+        and os.environ.get("VMLX_AFFINE_MOE_DUALZ", "1").strip().lower() not in {"", "0", "false", "no", "off"}
+    )
     if use_nax:
-        gu_kern = _expert_nax_kernel(
-            g_bits, g_gs, u_bits, u_gs, True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode,
-        )
+        if use_dual_z:
+            bn_gu = 64
+            gu_kern = _expert_nax_kernel(
+                g_bits, g_gs, u_bits, u_gs, False, tname, 64, bm, wm_gu, wn_gu, 0, gather_x=True, dual_z=True,
+            )
+            act_kern = _gated_act_vec4_kernel(tname, act_mode)
+        else:
+            gu_kern = _expert_nax_kernel(
+                g_bits, g_gs, u_bits, u_gs, True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode, gather_x=True,
+            )
         dn_kern = _expert_nax_kernel(
-            d_bits, d_gs, d_bits, d_gs, False, tname, bn_dn, bm, wm_dn, wn_dn, 0,
+            d_bits, d_gs, d_bits, d_gs, False, tname, bn_dn, bm, wm_dn, wn_dn, 0, gather_x=False,
         )
     else:
+        xs = flat_x[order // top_k]
         gu_kern = _expert_steel_kernel(
             g_bits, g_gs, u_bits, u_gs, True, tname, act_mode,
         )
@@ -1055,31 +1298,80 @@ def affine_projs_prefill(
     d_s = down.scales.astype(x.dtype) if down.scales.dtype != x.dtype else down.scales
     d_b = down.biases.astype(x.dtype) if down.biases.dtype != x.dtype else down.biases
 
-    activated = gu_kern(
-        inputs=[
-            xs,
-            gate.weight, g_s, g_b,
-            up.weight, u_s, u_b,
-            starts, tiles, meta_gu, lim_arr,
-        ],
-        grid=(n_row_tiles * tg_gu, (inter + bn_gu - 1) // bn_gu, 1),
-        threadgroup=(tg_gu, 1, 1),
-        output_shapes=[(M, inter)],
-        output_dtypes=[x.dtype],
-    )[0]
+    if use_nax:
+        if use_dual_z:
+            gu_out = gu_kern(
+                inputs=[
+                    flat_x, order,
+                    gate.weight, g_s, g_b,
+                    up.weight, u_s, u_b,
+                    starts, tiles, meta_gu, lim_arr,
+                ],
+                grid=(n_row_tiles * tg_gu, (inter + 63) // 64, 2),
+                threadgroup=(tg_gu, 1, 1),
+                output_shapes=[(2, M, inter)],
+                output_dtypes=[x.dtype],
+            )[0]
+            n4 = (M * inter) // 4
+            activated = act_kern(
+                inputs=[gu_out, mx.array([n4], dtype=mx.int32), lim_arr],
+                grid=(n4, 1, 1),
+                threadgroup=(min(256, n4), 1, 1),
+                output_shapes=[(M, inter)],
+                output_dtypes=[x.dtype],
+            )[0]
+        else:
+            activated = gu_kern(
+                inputs=[
+                    flat_x, order,
+                    gate.weight, g_s, g_b,
+                    up.weight, u_s, u_b,
+                    starts, tiles, meta_gu, lim_arr,
+                ],
+                grid=(n_row_tiles * tg_gu, (inter + bn_gu - 1) // bn_gu, 1),
+                threadgroup=(tg_gu, 1, 1),
+                output_shapes=[(M, inter)],
+                output_dtypes=[x.dtype],
+            )[0]
 
-    down_out = dn_kern(
-        inputs=[
-            activated,
-            down.weight, d_s, d_b,
-            down.weight, d_s, d_b,
-            starts, tiles, meta_dn, lim_arr,
-        ],
-        grid=(n_row_tiles * tg_dn, (hidden + bn_dn - 1) // bn_dn, 1),
-        threadgroup=(tg_dn, 1, 1),
-        output_shapes=[(M, hidden)],
-        output_dtypes=[x.dtype],
-    )[0]
+        down_out = dn_kern(
+            inputs=[
+                activated, order,
+                down.weight, d_s, d_b,
+                down.weight, d_s, d_b,
+                starts, tiles, meta_dn, lim_arr,
+            ],
+            grid=(n_row_tiles * tg_dn, (hidden + bn_dn - 1) // bn_dn, 1),
+            threadgroup=(tg_dn, 1, 1),
+            output_shapes=[(M, hidden)],
+            output_dtypes=[x.dtype],
+        )[0]
+    else:
+        activated = gu_kern(
+            inputs=[
+                xs,
+                gate.weight, g_s, g_b,
+                up.weight, u_s, u_b,
+                starts, tiles, meta_gu, lim_arr,
+            ],
+            grid=(n_row_tiles * tg_gu, (inter + bn_gu - 1) // bn_gu, 1),
+            threadgroup=(tg_gu, 1, 1),
+            output_shapes=[(M, inter)],
+            output_dtypes=[x.dtype],
+        )[0]
+
+        down_out = dn_kern(
+            inputs=[
+                activated,
+                down.weight, d_s, d_b,
+                down.weight, d_s, d_b,
+                starts, tiles, meta_dn, lim_arr,
+            ],
+            grid=(n_row_tiles * tg_dn, (hidden + bn_dn - 1) // bn_dn, 1),
+            threadgroup=(tg_dn, 1, 1),
+            output_shapes=[(M, hidden)],
+            output_dtypes=[x.dtype],
+        )[0]
 
     mode_key = "nax" if use_nax else "steel"
     if not _WITNESSED.get(mode_key):

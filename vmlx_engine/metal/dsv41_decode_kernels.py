@@ -1253,3 +1253,326 @@ def dsv41_mxfp8_w2_add_out(
         output_shapes=[(R, N)],
         output_dtypes=[out_dtype],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# 8. Pure Metal 3 Shared-KV Split-K MLA Decode/Verify Kernel (M1-M5 Ultra)
+#    Replaces attend_decode (CHMAX=40 -> 2.52 GB partials/step at R=6!):
+#      - 4 SGs (128 threads, 4 heads/TG) cooperatively load & 4-bit-dequant 4 keys
+#        into 4 KB kv_sh[4][512] -> 4x fewer KV loads/dequants, 1 barrier per 4 keys!
+#      - SPLIT_K=4 (R>=2) / SPLIT_K=8 (R=1) -> 5-10x smaller FP32 partials!
+#      - Optional fused trailing-64 inv_rope + [8, R, 4096] grouped BF16 output
+#        directly into wo_a (eliminates 40 partial_rope dispatches + FP32 o copies!).
+# ---------------------------------------------------------------------------
+_DSV41_MLA_DEC_SPLIT_SRC = r"""
+  // Grid: (128 * (NH / 4), SPLIT_K, S), threadgroup: (128, 1, 1).
+  // 4 SGs (4 heads/TG) cooperatively load & 4-bit-dequant 4 keys into 4 KB kv_sh[4][512]:
+  //   - 4x fewer KV loads & dequants vs 1-head/TG, 1 barrier per 4 keys, max occupancy!
+  //   - Each lane owns 16 contiguous dims [lane*16 .. lane*16+15] in registers.
+  const uint sgi = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint h_base = threadgroup_position_in_grid.x * 4u;
+  const uint sp = threadgroup_position_in_grid.y;
+  const uint s = threadgroup_position_in_grid.z;
+  const uint h = h_base + sgi;
+
+  const uint W = uint(dims[0]);
+  const uint KC = uint(dims[1]);
+  const uint NK = W + KC;
+  const float scale = scl[0];
+
+  const uint per = (NK + uint(SPLIT_K) - 1u) / uint(SPLIT_K);
+  const uint k_lo = sp * per;
+  const uint k_hi = metal::min(NK, k_lo + per);
+
+  const device vec<bfloat16_t, 4>* qp =
+      reinterpret_cast<const device vec<bfloat16_t, 4>*>(Q + ((size_t)s * uint(NH) + h) * 512u + lane * 16u);
+  const float4 q0 = float4(qp[0]);
+  const float4 q1 = float4(qp[1]);
+  const float4 q2 = float4(qp[2]);
+  const float4 q3 = float4(qp[3]);
+
+  float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f), o3 = float4(0.0f);
+  float m = -INFINITY;
+  float l = 0.0f;
+
+  threadgroup bfloat16_t kv_sh[4][512];
+  threadgroup uchar ok_sh[4];
+
+  const size_t wrow_off = (size_t)s * W;
+  const size_t crow_off = (size_t)s * metal::max(KC, 1u);
+  const uint g_idx = (lane * 16u) / uint(GS);
+  constexpr uint NG = 512u / uint(GS);
+
+  for (uint k0 = k_lo; k0 < k_hi; k0 += 4u) {
+    // 4 SGs cooperatively load & dequant 4 keys (SG `sgi` loads key `k0 + sgi`).
+    const uint j = k0 + sgi;
+    uchar ok = 0u;
+    if (j < k_hi) {
+      if (j < W) {
+        const int ix = widx[wrow_off + j];
+        if (ix >= 0) {
+          ok = 1u;
+          const device vec<bfloat16_t, 4>* rp =
+              reinterpret_cast<const device vec<bfloat16_t, 4>*>(raw + (size_t)ix * 512u + lane * 16u);
+          threadgroup vec<bfloat16_t, 4>* dp =
+              reinterpret_cast<threadgroup vec<bfloat16_t, 4>*>(&kv_sh[sgi][lane * 16u]);
+          dp[0] = rp[0];
+          dp[1] = rp[1];
+          dp[2] = rp[2];
+          dp[3] = rp[3];
+        }
+      } else {
+        const int ix = cidx[crow_off + (j - W)];
+        if (ix >= 0) {
+          ok = 1u;
+          const uint2 pk = reinterpret_cast<const device uint2*>(wq + (size_t)ix * 64u)[lane];
+          const float sc = float(scales[(size_t)ix * NG + g_idx]);
+          const float bi = float(biases[(size_t)ix * NG + g_idx]);
+          const float4 fv0 = fma(float4(float(pk.x & 15u), float((pk.x >> 4) & 15u),
+                                        float((pk.x >> 8) & 15u), float((pk.x >> 12) & 15u)), sc, bi);
+          const float4 fv1 = fma(float4(float((pk.x >> 16) & 15u), float((pk.x >> 20) & 15u),
+                                        float((pk.x >> 24) & 15u), float((pk.x >> 28) & 15u)), sc, bi);
+          const float4 fv2 = fma(float4(float(pk.y & 15u), float((pk.y >> 4) & 15u),
+                                        float((pk.y >> 8) & 15u), float((pk.y >> 12) & 15u)), sc, bi);
+          const float4 fv3 = fma(float4(float((pk.y >> 16) & 15u), float((pk.y >> 20) & 15u),
+                                        float((pk.y >> 24) & 15u), float((pk.y >> 28) & 15u)), sc, bi);
+          threadgroup vec<bfloat16_t, 4>* dp =
+              reinterpret_cast<threadgroup vec<bfloat16_t, 4>*>(&kv_sh[sgi][lane * 16u]);
+          dp[0] = vec<bfloat16_t, 4>(fv0);
+          dp[1] = vec<bfloat16_t, 4>(fv1);
+          dp[2] = vec<bfloat16_t, 4>(fv2);
+          dp[3] = vec<bfloat16_t, 4>(fv3);
+        }
+      }
+    }
+    if (lane == 0u) ok_sh[sgi] = ok;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // All 4 heads attend to the 4 staged keys!
+    #pragma clang loop unroll(full)
+    for (uint t = 0u; t < 4u; ++t) {
+      if (ok_sh[t] != 0u) {
+        const threadgroup vec<bfloat16_t, 4>* kp =
+            reinterpret_cast<const threadgroup vec<bfloat16_t, 4>*>(&kv_sh[t][lane * 16u]);
+        const float4 k0v = float4(kp[0]);
+        const float4 k1v = float4(kp[1]);
+        const float4 k2v = float4(kp[2]);
+        const float4 k3v = float4(kp[3]);
+        const float dotv = (dot(q0, k0v) + dot(q1, k1v)) + (dot(q2, k2v) + dot(q3, k3v));
+        const float score = simd_sum(dotv) * scale;
+        const float m_new = metal::max(m, score);
+        const float alpha = metal::exp(m - m_new);
+        const float p = metal::exp(score - m_new);
+        l = l * alpha + p;
+        o0 = fma(k0v, p, o0 * alpha);
+        o1 = fma(k1v, p, o1 * alpha);
+        o2 = fma(k2v, p, o2 * alpha);
+        o3 = fma(k3v, p, o3 * alpha);
+        m = m_new;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const size_t slot = ((size_t)s * uint(NH) + h) * uint(SPLIT_K) + sp;
+  device float4* op = reinterpret_cast<device float4*>(po + slot * 512u + lane * 16u);
+  op[0] = o0;
+  op[1] = o1;
+  op[2] = o2;
+  op[3] = o3;
+  if (lane == 0u) {
+    pml[slot * 2u + 0u] = m;
+    pml[slot * 2u + 1u] = l;
+  }
+"""
+
+_DSV41_MLA_DEC_MERGE_SRC = r"""
+  // Grid: (256, NH, S), threadgroup: (256, 1, 1).
+  // Each thread handles 2 adjacent dims (2*tid, 2*tid + 1) so trailing-64 inv_rope stays 100% register-local!
+  const uint tid = thread_position_in_threadgroup.x;  // 0..255 -> dims (2*tid, 2*tid+1)
+  const uint h = threadgroup_position_in_grid.y;
+  const uint s = threadgroup_position_in_grid.z;
+  const uint d0 = tid * 2u;
+
+  const size_t base = ((size_t)s * uint(NH) + h) * uint(SPLIT_K);
+  float m_all = sink[h];
+  for (uint sp = 0u; sp < uint(SPLIT_K); ++sp) {
+    m_all = metal::max(m_all, pml[(base + sp) * 2u + 0u]);
+  }
+  float l_all = metal::exp(sink[h] - m_all);
+  float v0 = 0.0f, v1 = 0.0f;
+  for (uint sp = 0u; sp < uint(SPLIT_K); ++sp) {
+    const float ms = pml[(base + sp) * 2u + 0u];
+    const float ls = pml[(base + sp) * 2u + 1u];
+    if (ls > 0.0f) {
+      const float w = metal::exp(ms - m_all);
+      l_all += ls * w;
+      const float2 pv = *(const device float2*)(po + (base + sp) * 512u + d0);
+      v0 = fma(pv.x, w, v0);
+      v1 = fma(pv.y, w, v1);
+    }
+  }
+  const float inv_l = 1.0f / l_all;
+  float a = v0 * inv_l;
+  float b = v1 * inv_l;
+
+  if constexpr (FUSE_INV_ROPE) {
+    if (d0 >= 448u) {
+      const float pos = (rmeta[0] + float(s)) * rmeta[1];
+      const float wl = neg_wavelen[(d0 - 448u) >> 1];
+      float c;
+      const float sn = metal::sincos(pos / wl, c);
+      const float na = a * c - b * sn;
+      const float nb = a * sn + b * c;
+      a = na;
+      b = nb;
+    }
+  }
+
+  if constexpr (OUT_GROUPS == 8) {
+    const uint g = h >> 3;
+    const uint sub_h = h & 7u;
+    const uint S_tot = uint(rmeta[2]);
+    device OT* dst = out + ((size_t)g * S_tot + (size_t)s) * 4096u + (size_t)sub_h * 512u + d0;
+    dst[0] = OT(a);
+    dst[1] = OT(b);
+  } else {
+    device OT* dst = out + ((size_t)s * uint(NH) + h) * 512u + d0;
+    dst[0] = OT(a);
+    dst[1] = OT(b);
+  }
+"""
+
+
+@lru_cache(maxsize=16)
+def _dsv41_mla_dec_split_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_mla_dec_split_v3_bh4",
+        input_names=["Q", "raw", "widx", "cidx", "wq", "scales", "biases", "dims", "scl"],
+        output_names=["po", "pml"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DSV41_MLA_DEC_SPLIT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _dsv41_mla_dec_merge_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_mla_dec_merge_v1",
+        input_names=["po", "pml", "sink", "neg_wavelen", "rmeta"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DSV41_MLA_DEC_MERGE_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+_MLA_DEC_DUMMY_POOL: Optional[Tuple[mx.array, mx.array, mx.array, mx.array]] = None
+_MLA_DEC_DUMMY_WL: Optional[mx.array] = None
+
+
+def dsv41_decode_mla_split_s(
+    q: mx.array,
+    raw: mx.array,
+    widx: mx.array,
+    cidx: Optional[mx.array],
+    pool: Optional[Tuple[mx.array, mx.array, mx.array]],
+    sink: mx.array,
+    scale: float,
+    group_size: int,
+    *,
+    neg_wavelen: Optional[mx.array] = None,
+    rope_start: int = 0,
+    rope_step: int = 1,
+    out_groups: int = 0,
+) -> Optional[mx.array]:
+    """Pure Metal 3 Shared-KV Split-K MLA decode/verify (M1-M5 Ultra, ZERO MPP switches).
+
+    When ``neg_wavelen`` and ``out_groups == 8`` are provided, fuses trailing-64 inverse RoPE
+    and returns ``[8, S, 4096]`` BF16 directly for grouped ``wo_a``; otherwise returns
+    ``[S, H, 512]`` float32 (matching ``attend_decode``).
+    """
+    global _MLA_DEC_DUMMY_POOL, _MLA_DEC_DUMMY_WL
+    if os.environ.get("VMLX_DSV41_DECODE_MLA_FAST", "1").strip().lower() in _OFF_VALUES:
+        return None
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if q.ndim != 3 or raw.ndim != 2 or q.dtype != mx.bfloat16 or raw.dtype != mx.bfloat16:
+        return None
+    S, H, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    W = int(widx.shape[1])
+    KC = 0 if (cidx is None or pool is None) else int(cidx.shape[1])
+    if S < 1 or S > 16 or D != 512 or (H % 4) != 0 or (W + KC) <= 0:
+        return None
+    if out_groups not in (0, 8) or (out_groups == 8 and H != 64):
+        return None
+    if KC > 0:
+        wq, scales, biases = pool
+        if (
+            wq.dtype != mx.uint32
+            or int(wq.shape[-1]) * 8 != D
+            or scales.dtype != mx.bfloat16
+            or biases.dtype != mx.bfloat16
+            or (D % group_size) != 0
+        ):
+            return None
+        cidx_in = cidx if cidx.dtype == mx.int32 else cidx.astype(mx.int32)
+    else:
+        if _MLA_DEC_DUMMY_POOL is None:
+            _MLA_DEC_DUMMY_POOL = (
+                mx.zeros((2, D // 8), dtype=mx.uint32),
+                mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
+                mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
+                mx.zeros((16, 8), dtype=mx.int32),
+            )
+            mx.eval(*_MLA_DEC_DUMMY_POOL)
+        wq, scales, biases, c_dum = _MLA_DEC_DUMMY_POOL
+        cidx_in = c_dum[:S]
+
+    NK = W + KC
+    # Choose SPLIT_K so 132-tok prewarm compiles the exact same PSO used at ctx=2K..128K!
+    if S == 1:
+        split_k = 8 if NK >= 128 else (4 if NK >= 32 else 2)
+    else:
+        split_k = 4 if NK >= 64 else 2
+
+    widx_in = widx if widx.dtype == mx.int32 else widx.astype(mx.int32)
+    dims = mx.array([W, KC], dtype=mx.int32)
+    scl = mx.array([float(scale)], dtype=mx.float32)
+
+    po, pml = _dsv41_mla_dec_split_kernel()(
+        inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
+        template=[("NH", H), ("GS", int(group_size)), ("SPLIT_K", int(split_k))],
+        grid=(128 * (H // 4), split_k, S),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+    fuse_rope = neg_wavelen is not None
+    if fuse_rope:
+        wl_in = neg_wavelen if neg_wavelen.dtype == mx.float32 else neg_wavelen.astype(mx.float32)
+    else:
+        if _MLA_DEC_DUMMY_WL is None:
+            _MLA_DEC_DUMMY_WL = mx.ones((32,), dtype=mx.float32)
+            mx.eval(_MLA_DEC_DUMMY_WL)
+        wl_in = _MLA_DEC_DUMMY_WL
+    rmeta = mx.array([float(rope_start), float(rope_step), float(S)], dtype=mx.float32)
+    out_dt = mx.bfloat16 if out_groups == 8 else mx.float32
+    out_shape = (8, S, 4096) if out_groups == 8 else (S, H, D)
+    return _dsv41_mla_dec_merge_kernel()(
+        inputs=[po, pml, sink if sink.dtype == mx.float32 else sink.astype(mx.float32), wl_in, rmeta],
+        template=[
+            ("NH", H),
+            ("SPLIT_K", int(split_k)),
+            ("FUSE_INV_ROPE", bool(fuse_rope)),
+            ("OUT_GROUPS", int(out_groups)),
+            ("OT", out_dt),
+        ],
+        grid=(256, H, S),
+        threadgroup=(256, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[out_dt],
+    )[0]

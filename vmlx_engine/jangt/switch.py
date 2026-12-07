@@ -371,16 +371,21 @@ class JTMixedSwitchGLU(nn.Module):
 
     def _prefill(self, x2, idx2, w2):
         T, k = idx2.shape
-        flat = idx2.reshape(-1); M = int(flat.size)
-        order = mx.argsort(flat); idx_s = flat[order].astype(mx.uint32); tok = (order // k).astype(mx.uint32)
+        flat = idx2.reshape(-1).astype(mx.uint32); M = int(flat.size)
         use_nax = nax_prefill()
         bm = 64
         wm_dn, wn_dn = 4, 1
         wm_gu, wn_gu = 4, 1
         plan = None
+        inv_perm = None
         if use_nax and EXPERT_TILES and os.environ.get("JANGT_EXPERT_TILES", "1") != "0":      # env read per call: in-process A/B
-            from vmlx_engine.jangh import kernels as JK
-            plan = JK.expert_tile_plan(idx_s, self.E, bm=bm)
+            from vmlx_engine.metal.affine_moe_expert_tiles import expert_counting_plan
+            order, inv_perm, starts, tiles = expert_counting_plan(flat, self.E, bm=bm)
+            idx_s = flat[order]
+            tok = (order // k).astype(mx.uint32)
+            plan = (starts, tiles)
+        else:
+            order = mx.argsort(flat); idx_s = flat[order].astype(mx.uint32); tok = (order // k).astype(mx.uint32)
         # JANGT gate/up feeding a JANGH down: the fused pass stores the activations Hadamard-32 rotated (H32 epilogue),
         # removing the separate h32_rows dispatch; same rounding (bf16 store, fp32 transform, bf16 store)
         h_rot = False
@@ -395,14 +400,14 @@ class JTMixedSwitchGLU(nn.Module):
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
             if use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt
-                xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
-                h_s = gather_gate_up_sorted_jt(xr[tok], xo, U["gate"], U["up"], idx_s, limit=self.limit,
-                                               plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm)
+                xo = x2[:, U["gu_cols"]].astype(mx.float32)
+                h_s = gather_gate_up_sorted_jt(xr, xo, U["gate"], U["up"], idx_s, limit=self.limit,
+                                               plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm, row_idx=tok)
                 h_rot = ro
             elif use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt      # no outliers: plain fused SwiGLU pass
-                h_s = gather_qmm_sorted_jt(xr[tok], U["gate"], idx_s, U["up"], limit=self.limit,
-                                           plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm)
+                h_s = gather_qmm_sorted_jt(xr, U["gate"], idx_s, U["up"], limit=self.limit,
+                                           plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm, row_idx=tok)
                 h_rot = ro
             else:
                 xs_r, xs_x = xr[tok], x2[tok]
@@ -413,22 +418,24 @@ class JTMixedSwitchGLU(nn.Module):
         else:
             from vmlx_engine.jangh import kernels as K
             gp, upr = self.gate_proj, self.up_proj
-            xh = K.h32_rows(x2, x2.dtype)[tok]
+            xh_u = K.h32_rows(x2, x2.dtype)
             same_shape = (gp.tq2_packed.shape == upr.tq2_packed.shape
                           and gp.tq2_scales.shape == upr.tq2_scales.shape and gp.bits == upr.bits)
             if same_shape and plan is not None and K.nax_available():
                 h_s = K.gather_qmm_expert_sorted(
-                    xh, gp.tq2_packed, gp.tq2_scales, idx_s, gp.bits, plan,
+                    xh_u, gp.tq2_packed, gp.tq2_scales, idx_s, gp.bits, plan,
                     packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
-                    act=self.act, alpha=self.alpha, bm=bm, bn=32, wm=wm_gu, wn=wn_gu,
+                    act=self.act, alpha=self.alpha, bm=bm, bn=32, wm=wm_gu, wn=wn_gu, row_idx=tok,
                 ).astype(mx.float32)
             elif same_shape:
+                xh = xh_u[tok]
                 h_s = K.gather_qmm_sorted(
                     xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits,
                     packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
                     act=self.act, alpha=self.alpha,
                 ).astype(mx.float32)
             else:
+                xh = xh_u[tok]
                 g = K.gather_qmm_sorted(xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits).astype(mx.float32)
                 u = K.gather_qmm_sorted(xh, upr.tq2_packed, upr.tq2_scales, upr._cb, idx_s, upr.bits).astype(mx.float32)
                 h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
@@ -450,7 +457,7 @@ class JTMixedSwitchGLU(nn.Module):
             # (metal/moe_combine.py): eliminates the (T*k, D) unsort gather + fp32 copy across ALL JANGT/JANGH models
             # (2.1-2.9 -> 0.68 ms/layer at T=2048, rel 1e-7 vs BMM_COMBINE).
             from vmlx_engine.metal.moe_combine import sorted_combine
-            y = sorted_combine(y_s, order, w2, mx.float32)
+            y = sorted_combine(y_s, order, w2, mx.float32, inv=inv_perm)
             if y is not None:
                 return y
         if BMM_COMBINE:

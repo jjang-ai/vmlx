@@ -62,6 +62,7 @@ from vmlx_engine.metal.qwen4_qsa_packed_verify import (
 from vmlx_engine.metal.qwen4_hc_norm import (
     hc_combine_norm_requested,
     hc_combine_norm,
+    hc_combine_rms,
 )
 from vmlx_engine.metal.row_exact_qmv import MAX_ROWS as _ROW_EXACT_MAX_ROWS
 from vmlx_engine.metal.row_exact_qmv import (
@@ -664,8 +665,115 @@ class GatedResidual(nn.Module):
         normed = self.hc_norm(hyper_input)
         return self._forward_normed(hyper_input, normed)
 
+    def can_use_rms_nax(self) -> bool:
+        """Whether this GatedResidual can run the zero-normed NAX prefill pair (0 B extra RAM)."""
+        if self.training or not self.use_combine:
+            return False
+        inj = getattr(self, "input_inject_weight", None)
+        up = self.input_mix_weight_up
+        if (
+            self.hc_count != 4
+            or (self.hc_lowrank % 64) != 0
+            or (self.hidden_size % 64) != 0
+        ):
+            return False
+        n_pad = ((self.hc_lowrank + self.hc_count + 63) // 64) * 64
+        if (
+            type(inj) is nn.Linear
+            and "bias" not in inj
+            and type(up) is nn.Linear
+            and "bias" not in up
+            and int(inj.weight.shape[0]) == n_pad
+        ):
+            return True
+        return (
+            isinstance(inj, nn.QuantizedLinear)
+            and "bias" not in inj
+            and isinstance(up, nn.QuantizedLinear)
+            and "bias" not in up
+            and getattr(inj, "mode", "affine") == "affine"
+            and getattr(up, "mode", "affine") == "affine"
+            and int(getattr(inj, "bits", 0)) == 8
+            and int(getattr(inj, "group_size", 0)) == 64
+            and int(getattr(up, "bits", 0)) == 8
+            and int(getattr(up, "group_size", 0)) == 64
+            and int(inj.weight.shape[0]) == n_pad
+        )
+
+    def from_inv_rms(self, hyper_input: mx.array, inv_rms: mx.array):
+        """Zero-normed NAX prefill HC forward consuming (hyper_input, inv_rms)."""
+        from vmlx_engine.metal.qwen4_mhc_prefill_fused import (
+            qwen4_hc_down_rms_nax,
+            qwen4_hc_down_rms_q8_nax,
+            qwen4_hc_up_gate_reduce_nax,
+            qwen4_hc_up_q8_gate_reduce_nax,
+        )
+
+        inj = self.input_inject_weight
+        up = self.input_mix_weight_up
+        if isinstance(inj, nn.QuantizedLinear):
+            down = qwen4_hc_down_rms_q8_nax(
+                hyper_input,
+                inv_rms,
+                inj.weight,
+                inj.scales,
+                inj.biases,
+                self.hc_norm.weight,
+                hc_count=self.hc_count,
+                lowrank=self.hc_lowrank,
+                hidden=self.hidden_size,
+            )
+            if down is not None:
+                mix, inject_w = down
+                mixed = qwen4_hc_up_q8_gate_reduce_nax(
+                    mix,
+                    up.weight,
+                    up.scales,
+                    up.biases,
+                    hyper_input,
+                    hc_count=self.hc_count,
+                    hidden=self.hidden_size,
+                    out_dtype=hyper_input.dtype,
+                    inv_rms=inv_rms,
+                    norm_weight=self.hc_norm.weight,
+                )
+                if mixed is not None:
+                    return mixed, hyper_input, inject_w
+        else:
+            down = qwen4_hc_down_rms_nax(
+                hyper_input,
+                inv_rms,
+                inj.weight,
+                self.hc_norm.weight,
+                hc_count=self.hc_count,
+                lowrank=self.hc_lowrank,
+                hidden=self.hidden_size,
+            )
+            if down is not None:
+                mix, inject_w = down
+                mixed = qwen4_hc_up_gate_reduce_nax(
+                    mix,
+                    up.weight,
+                    hyper_input,
+                    hc_count=self.hc_count,
+                    hidden=self.hidden_size,
+                    out_dtype=hyper_input.dtype,
+                    inv_rms=inv_rms,
+                    norm_weight=self.hc_norm.weight,
+                )
+                if mixed is not None:
+                    return mixed, hyper_input, inject_w
+        return self._forward(hyper_input)
+
     def from_normed(self, hyper_input: mx.array, normed: mx.array):
         """Use the existing projections after an admitted combine/norm graph."""
+        if normed.dtype == mx.float32 and normed.shape[-1] == self.hc_count:
+            if self.can_use_rms_nax():
+                return self.from_inv_rms(hyper_input, normed)
+            normed = (
+                hyper_input.reshape(*hyper_input.shape[:-1], self.hc_count, self.hidden_size)
+                * normed[..., None].astype(hyper_input.dtype)
+            ).reshape(hyper_input.shape) * self.hc_norm.weight
         if getattr(self, "_compiled_forward", None) is not None:
             attr = ("_compiled_normed_forward_row_exact"
                     if hyper_input.shape[-2] > 1 and row_exact_scope_active()
@@ -736,7 +844,7 @@ class GatedResidual(nn.Module):
                             inject_w.astype(hyper_input.dtype))
             if view_split:
                 mix = combined[..., :self.hc_lowrank]
-                block_injection = combined[..., self.hc_lowrank:]
+                block_injection = combined[..., self.hc_lowrank : self.hc_lowrank + self.hc_count]
                 mix = nn.silu(mix / self.hc_count)
                 # take(axis=-1) produces column-major rows. Merely using views or
                 # a row-contiguous copy changes GEMM traversal and FP16 rounding.
@@ -765,18 +873,32 @@ class GatedResidual(nn.Module):
                     block_injection = mx.take(combined, injection_indices, axis=-1)
                     mix = nn.silu(mix / self.hc_count)
                     inject_w_pre = None
-        proj_up = self.input_mix_weight_up(mix)
         fused_prefill = None
-        if proj_up.shape[-2] > 16 and not self.training:
-            from vmlx_engine.metal.qwen4_mhc_prefill_fused import qwen4_mhc_prefill_gate_reduce
+        if mix.shape[-2] > 16 and not self.training:
+            up_mod = self.input_mix_weight_up
+            if type(up_mod) is nn.Linear and "bias" not in up_mod:
+                from vmlx_engine.metal.qwen4_mhc_prefill_fused import qwen4_hc_up_gate_reduce_nax
 
-            fused_prefill = qwen4_mhc_prefill_gate_reduce(
-                proj_up,
-                normed,
-                hc_count=self.hc_count,
-                hidden=self.hidden_size,
-                out_dtype=hyper_input.dtype,
-            )
+                fused_prefill = qwen4_hc_up_gate_reduce_nax(
+                    mix,
+                    up_mod.weight,
+                    normed,
+                    hc_count=self.hc_count,
+                    hidden=self.hidden_size,
+                    out_dtype=hyper_input.dtype,
+                )
+        if fused_prefill is None:
+            proj_up = self.input_mix_weight_up(mix)
+            if proj_up.shape[-2] > 16 and not self.training:
+                from vmlx_engine.metal.qwen4_mhc_prefill_fused import qwen4_mhc_prefill_gate_reduce
+
+                fused_prefill = qwen4_mhc_prefill_gate_reduce(
+                    proj_up,
+                    normed,
+                    hc_count=self.hc_count,
+                    hidden=self.hidden_size,
+                    out_dtype=hyper_input.dtype,
+                )
         if fused_prefill is not None:
             mixed = fused_prefill
         else:
@@ -863,13 +985,27 @@ def fuse_hyper_connection_projections(model: nn.Module) -> int:
     for module in targets:
         down = module.input_mix_weight_down
         injection = module.block_inject_weight
-        fused = {"weight": mx.concatenate([down.weight, injection.weight], axis=0)}
+        w_cat = mx.concatenate([down.weight, injection.weight], axis=0)
+        # Pad fused [W_down; W_inject] rows to a multiple of 64 (e.g. 260 -> 320)
+        # to eliminate unaligned-N GEMM cliffs on prefill (exact zeros in trailing cols!).
+        pad = 0
+        if (type(down) is nn.Linear or isinstance(down, nn.QuantizedLinear)) and "bias" not in down:
+            pad = (64 - (int(w_cat.shape[0]) % 64)) % 64
+            if pad:
+                w_cat = mx.concatenate([w_cat, mx.zeros((pad, int(w_cat.shape[1])), dtype=w_cat.dtype)], axis=0)
+        fused = {"weight": w_cat}
         for tensor_name in ("scales", "biases", "bias"):
             if hasattr(down, tensor_name):
-                fused[tensor_name] = mx.concatenate(
+                t_cat = mx.concatenate(
                     [getattr(down, tensor_name), getattr(injection, tensor_name)],
                     axis=0,
                 )
+                if pad and tensor_name in ("scales", "biases"):
+                    t_cat = mx.concatenate(
+                        [t_cat, mx.zeros((pad, int(t_cat.shape[1])), dtype=t_cat.dtype)],
+                        axis=0,
+                    )
+                fused[tensor_name] = t_cat
         mx.eval(*fused.values())
         for tensor_name, value in fused.items():
             setattr(down, tensor_name, value)
@@ -1548,6 +1684,8 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
         if fused_prefill is not None:
             q, k, v, new_conv_state = fused_prefill
         else:
+            if qkv.shape[-1] != self.conv_dim:
+                qkv = qkv[..., :self.conv_dim]
             fused_conv = (
                 qwen4_gdn_conv_decode(
                     qkv,
@@ -1650,11 +1788,27 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
                 )
             return super().__call__(inputs, mask=mask, cache=cache)
 
+        qkvz_raw = None
         if self.qkv_z_ba_group is not None:
             qkv, z, b, a = self.qkv_z_ba_group(inputs)
         elif self.qkv_z_group is not None or self.ba_group is not None or self.ba_linear is not None:
             if self.qkv_z_group is not None:
-                qkv, z = self.qkv_z_group(inputs)
+                if (
+                    seq_len > 16
+                    and mask is None
+                    and not self.training
+                    and n_confirmed == 0
+                    and not prefill_checkpoint_steps
+                    and tree_parents_arr is None
+                    and type(self.norm) is RMSNormGatedSigmoid
+                    and self.head_k_dim == self.head_v_dim
+                    and (cache is None or getattr(cache, "lengths", None) is None)
+                ):
+                    qkvz_raw = self.qkv_z_group.raw(inputs)
+                    qkv = qkvz_raw
+                    z = None
+                else:
+                    qkv, z = self.qkv_z_group(inputs)
             else:
                 qkv, z = self.in_proj_qkv(inputs), self.in_proj_z(inputs)
             if self.ba_group is not None:
@@ -1675,9 +1829,10 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
             qkv, z, b, a = fused or tuple(
                 projection(inputs) for projection in projections
             )
-        z = z.reshape(
-            batch_size, seq_len, self.num_v_heads, self.head_v_dim
-        )
+        if z is not None:
+            z = z.reshape(
+                batch_size, seq_len, self.num_v_heads, self.head_v_dim
+            )
         conv_state = cache[0] if cache is not None else None
         if conv_state is None or conv_state.shape[0] != batch_size:
             conv_state = mx.zeros(
@@ -1983,6 +2138,17 @@ class GatedDeltaNet(_Qwen35GatedDeltaNet):
             if callable(advance):
                 advance(seq_len)
         if unified is None:
+            if qkvz_raw is not None:
+                from vmlx_engine.metal.gdn_conv_decode import gdn_rms_norm_gated_sigmoid_prefill
+
+                out_fused = gdn_rms_norm_gated_sigmoid_prefill(
+                    out, qkvz_raw, self.norm.weight, eps=self.norm.eps, gate_offset=self.conv_dim
+                )
+                if out_fused is not None:
+                    return self.out_proj(out_fused)
+                z = qkvz_raw[..., self.conv_dim:].reshape(
+                    batch_size, seq_len, self.num_v_heads, self.head_v_dim
+                )
             if (
                 self._precise_gdn_epilogue
                 and (batch_size, seq_len) == (1, 1)
@@ -3667,7 +3833,13 @@ class DecoderLayer(nn.Module):
                 phase_ms["ple"] = _profile_eval(h)
 
         if prenormed_attn is not None and self.ple is None:
-            x, hyper, inject = self.attn_hyper_connection.from_normed(h, prenormed_attn)
+            if (
+                prenormed_attn.dtype == mx.float32
+                and prenormed_attn.shape[-1] == self.attn_hyper_connection.hc_count
+            ):
+                x, hyper, inject = self.attn_hyper_connection.from_inv_rms(h, prenormed_attn)
+            else:
+                x, hyper, inject = self.attn_hyper_connection.from_normed(h, prenormed_attn)
         else:
             x, hyper, inject = self.attn_hyper_connection(h)
         if tap_attn_in_sink is not None:
@@ -3702,6 +3874,7 @@ class DecoderLayer(nn.Module):
         if profile_layer is not None:
             phase_ms["gdn" if self.is_linear else "qsa"] = _profile_eval(r)
         combined_norm = None
+        combined_rms = None
         if (
             self.mlp_hyper_connection._combine_norm
             and profile_layer is None and mask is None and not self.training
@@ -3709,14 +3882,24 @@ class DecoderLayer(nn.Module):
             and not last_token_only
         ):
             norm = self.mlp_hyper_connection.hc_norm
-            combined_norm = hc_combine_norm(
-                hyper, r, inject, norm.weight, eps=norm.eps,
-                group_size=norm.group_size, enabled=True,
-            )
-        if combined_norm is None:
-            h = self.attn_hyper_connection.combine(hyper, r, inject)
-        else:
+            if hyper.shape[-2] > 16 and self.mlp_hyper_connection.can_use_rms_nax():
+                from vmlx_engine.jangh import kernels as _JK
+                if _JK.nax_available():
+                    combined_rms = hc_combine_rms(
+                        hyper, r, inject, eps=norm.eps,
+                        group_size=norm.group_size, enabled=True,
+                    )
+            if combined_rms is None:
+                combined_norm = hc_combine_norm(
+                    hyper, r, inject, norm.weight, eps=norm.eps,
+                    group_size=norm.group_size, enabled=True,
+                )
+        if combined_rms is not None:
+            h, _ = combined_rms
+        elif combined_norm is not None:
             h, _ = combined_norm
+        else:
+            h = self.attn_hyper_connection.combine(hyper, r, inject)
         if profile_layer is not None:
             phase_ms["attn_combine"] = _profile_eval(h)
 
@@ -3725,10 +3908,12 @@ class DecoderLayer(nn.Module):
         # logits; all remaining operations are independent per token.
         if last_token_only:
             h = h[:, -1:, :]
-        if combined_norm is None:
-            x, hyper, inject = self.mlp_hyper_connection(h)
-        else:
+        if combined_rms is not None:
+            x, hyper, inject = self.mlp_hyper_connection.from_inv_rms(h, combined_rms[1])
+        elif combined_norm is not None:
             x, hyper, inject = self.mlp_hyper_connection.from_normed(h, combined_norm[1])
+        else:
+            x, hyper, inject = self.mlp_hyper_connection(h)
         if profile_layer is not None:
             phase_ms["mlp_hc"] = _profile_eval(x)
         r = self.mlp(x, phase_ms if profile_layer is not None else None)
@@ -3741,15 +3926,24 @@ class DecoderLayer(nn.Module):
             and not self.training
             and not prefill_checkpoint_steps
         ):
-            next_pair = hc_combine_norm(
-                hyper,
-                r,
-                inject,
-                next_hc_norm.weight,
-                eps=next_hc_norm.eps,
-                group_size=next_hc_norm.group_size,
-                enabled=True,
-            )
+            next_pair = None
+            if hyper.shape[-2] > 16 and self.mlp_hyper_connection.can_use_rms_nax():
+                from vmlx_engine.jangh import kernels as _JK
+                if _JK.nax_available():
+                    next_pair = hc_combine_rms(
+                        hyper, r, inject, eps=next_hc_norm.eps,
+                        group_size=next_hc_norm.group_size, enabled=True,
+                    )
+            if next_pair is None:
+                next_pair = hc_combine_norm(
+                    hyper,
+                    r,
+                    inject,
+                    next_hc_norm.weight,
+                    eps=next_hc_norm.eps,
+                    group_size=next_hc_norm.group_size,
+                    enabled=True,
+                )
             if next_pair is not None:
                 h, next_normed = next_pair
         if next_normed is None:

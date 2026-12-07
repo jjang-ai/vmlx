@@ -19,13 +19,48 @@ def exact_hc_combine_requested() -> bool:
     }
 
 
-_MAX_ROWS = 64
+_MAX_ROWS = 16384
 
 
 @lru_cache(maxsize=16)
 def _kernel(streams: int, hidden: int):
+    h4 = hidden // 4
+    total4 = streams * h4
     return mx.fast.metal_kernel(
-        name=f"vmlx_qwen4_exact_hc_combine_v2_h{streams}_d{hidden}",
+        name=f"vmlx_qwen4_exact_hc_combine_v3_h{streams}_d{hidden}",
+        input_names=["residual", "block", "inject"],
+        output_names=["output"],
+        source=f"""
+            {{
+            #pragma clang fp contract(off)
+            #pragma clang fp reassociate(off)
+            uint i4 = thread_position_in_grid.x;
+            uint r = thread_position_in_grid.y;
+            if (i4 >= {total4}u) return;
+            uint stream = i4 / {h4}u;
+            uint f4 = i4 - stream * {h4}u;
+            size_t out_idx = (size_t)r * {total4}u + i4;
+            const vec<T, 4> bv = reinterpret_cast<const device vec<T, 4>*>(block)[(size_t)r * {h4}u + f4];
+            const vec<T, 4> rv = reinterpret_cast<const device vec<T, 4>*>(residual)[out_idx];
+            const float iv = float(inject[(size_t)r * {streams}u + stream]);
+            vec<T, 4> ov;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < 4u; ++k) {{
+                T product = T(float(bv[k]) * iv);
+                ov[k] = T(float(rv[k]) + float(product));
+            }}
+            reinterpret_cast<device vec<T, 4>*>(output)[out_idx] = ov;
+            }}
+        """,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _kernel_scalar(streams: int, hidden: int):
+    total = streams * hidden
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qwen4_exact_hc_combine_s_h{streams}_d{hidden}",
         input_names=["residual", "block", "inject"],
         output_names=["output"],
         source=f"""
@@ -34,11 +69,11 @@ def _kernel(streams: int, hidden: int):
             #pragma clang fp reassociate(off)
             uint i = thread_position_in_grid.x;
             uint r = thread_position_in_grid.y;
-            if (i >= {streams * hidden}u) return;
+            if (i >= {total}u) return;
             uint stream = i / {hidden}u;
-            uint feature = i % {hidden}u;
-            size_t out_idx = (size_t)r * {streams * hidden}u + i;
-            T product = T(float(block[(size_t)r * {hidden}u + feature]) * float(inject[(size_t)r * {streams}u + stream]));
+            uint feat = i - stream * {hidden}u;
+            size_t out_idx = (size_t)r * {total}u + i;
+            T product = T(float(block[(size_t)r * {hidden}u + feat]) * float(inject[(size_t)r * {streams}u + stream]));
             output[out_idx] = T(float(residual[out_idx]) + float(product));
             }}
         """,
@@ -47,7 +82,7 @@ def _kernel(streams: int, hidden: int):
 
 
 def exact_hc_combine(residual, block, inject, *, enabled: bool):
-    """Return the exact 1..64-row (B*S) candidate, or None for the unchanged stock path."""
+    """Return the exact 1..16384-row (B*S) candidate, or None for the unchanged stock path."""
     if not enabled or residual.ndim != 3 or block.ndim != 3 or inject.ndim != 3:
         return None
     b, s, ch = residual.shape
@@ -61,14 +96,26 @@ def exact_hc_combine(residual, block, inject, *, enabled: bool):
         return None
     if block.dtype != residual.dtype or inject.dtype != residual.dtype:
         return None
-    result = _kernel(streams, hidden)(
-        inputs=[residual, block, inject],
-        template=[("T", residual.dtype)],
-        grid=(streams * hidden, rows, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[tuple(residual.shape)],
-        output_dtypes=[residual.dtype],
-    )[0]
+    if (hidden % 4) == 0:
+        total4 = streams * (hidden // 4)
+        result = _kernel(streams, hidden)(
+            inputs=[residual, block, inject],
+            template=[("T", residual.dtype)],
+            grid=(total4, rows, 1),
+            threadgroup=(min(256, total4), 1, 1),
+            output_shapes=[tuple(residual.shape)],
+            output_dtypes=[residual.dtype],
+        )[0]
+    else:
+        total = streams * hidden
+        result = _kernel_scalar(streams, hidden)(
+            inputs=[residual, block, inject],
+            template=[("T", residual.dtype)],
+            grid=(total, rows, 1),
+            threadgroup=(min(256, total), 1, 1),
+            output_shapes=[tuple(residual.shape)],
+            output_dtypes=[residual.dtype],
+        )[0]
     global _OBSERVED
     if not _OBSERVED:
         logging.getLogger(__name__).info(

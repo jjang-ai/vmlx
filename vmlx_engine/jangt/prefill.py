@@ -276,12 +276,12 @@ def _impl(K, act: str = "silu", alpha=0.0) -> str:
     return s.replace(f"jt_gather_qmm_nax_K{_tag(K)}(", f"jt_gather_qmm_nax_K{_tag(K)}{a}(", 1)
 
 
-def _tail_args(expert: bool, h32: bool, indirect: bool = False) -> str:
+def _tail_args(expert: bool, h32: bool, indirect: bool = False, use_xs: bool = False) -> str:
     """Trailing arguments of the expert-aligned schedule, H32 output epilogue, and indirect row_idx gather."""
     if not expert:
         return ""
     if indirect:
-        return f", expert_offsets, tile_offsets, meta[4], {'scale[0]' if h32 else '0.0f'}, row_idx, Xs"
+        return f", expert_offsets, tile_offsets, meta[4], {'scale[0]' if h32 else '0.0f'}, row_idx, {'Xs' if use_xs else 'nullptr'}"
     return ", expert_offsets, tile_offsets, meta[4]" + (", scale[0]" if h32 else "")
 
 
@@ -302,8 +302,9 @@ def _kernel(K, fused: bool, tname: str, expert: bool = False, h32: bool = False,
     header = JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"]) + \
         _loader(K, 12) + _impl(K, act, alpha)
     use_ind = bool(expert and indirect)
-    nbuf = 2 if (not use_ind and tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
-    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if use_ind else ""
+    nbuf = 2 if (tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
+    need_xs = bool(use_ind and nbuf == 1)
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if need_xs else ""
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
   threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
@@ -311,9 +312,9 @@ def _kernel(K, fused: bool, tname: str, expert: bool = False, h32: bool = False,
 {xs_decl}  jt_gather_qmm_nax_K{_tag(K)}{a}<{tname}, 2, {'true' if fused else 'false'}, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
-      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind)});
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind, need_xs)});
 '''
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax42stg_K{_tag(K)}_{_variant(fused, expert, h32, bm, bn, use_ind)}_{tname}{a}",
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax43stg_K{_tag(K)}_{_variant(fused, expert, h32, bm, bn, use_ind)}_{tname}{a}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"] + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)
 
@@ -443,8 +444,9 @@ def _kernel_out(K, tname: str, expert: bool = False, h32: bool = False, wtname: 
         _loader(K, 12) + _impl_out(K, wtname, act, alpha)
     no_meta_idx = 5 if expert else 4
     use_ind = bool(expert and indirect)
-    nbuf = 2 if (not use_ind and tname != "float" and bn <= 32) else 1
-    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if use_ind else ""
+    nbuf = 2 if (tname != "float" and bn <= 32) else 1
+    need_xs = bool(use_ind and nbuf == 1)
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if need_xs else ""
     src = f"""
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
   threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
@@ -452,9 +454,9 @@ def _kernel_out(K, tname: str, expert: bool = False, h32: bool = False, wtname: 
 {xs_decl}  jt_gather_qmm_nax_out_K{_tag(K)}{a}<{tname}, 2, true, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], meta[{no_meta_idx}], xo, wog, wou, Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
-      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind)});
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind, need_xs)});
 """
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax42stg_out_K{_tag(K)}_{_variant(True, expert, h32, bm, bn, use_ind)}_{tname}_wo{wtname}{a}",
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax43stg_out_K{_tag(K)}_{_variant(True, expert, h32, bm, bn, use_ind)}_{tname}_wo{wtname}{a}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim", "xo", "wog", "wou"]
                                 + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)

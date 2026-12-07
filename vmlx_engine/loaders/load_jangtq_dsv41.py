@@ -743,17 +743,37 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if o is not None:
                         return o[None]
 
-                if _rope_defer is not None:
+                if _rope_defer is not None and _rope_defer[2] is not None:
                     q = self._rope(q, (int(_rope_defer[0]), int(_rope_defer[1])))
                     _rope_defer = None
 
-                # Fallback when MLA NAX declines or S < _mla_nax_min_s (pure Metal 3 attend_decode)
+                # Pure Metal 3 Shared-KV Split-K MLA decode/verify (M1-M5 Ultra, 5-10x smaller partials,
+                # optional fused inv_rope + out_groups=8 directly into wo_a!).
                 if dm.ATTN_SPLIT and S <= dm.GATHER_MAX_QUERIES and (not T or isinstance(shared.compress_kv, dm.QuantGrowBuffer)) and dm._attn_split_ok():
-                    from jang_tools.dsv41.metal_decode import attend_decode
+                    from vmlx_engine.metal.dsv41_decode_kernels import dsv41_decode_mla_split_s
+
                     pool = shared.compress_kv
+                    pool_t = (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None
+                    if _rope_defer is not None:
+                        r_start, r_step, _q_wl, o_nwl, out_grp = _rope_defer
+                        og_dec = dsv41_decode_mla_split_s(
+                            q[0], raw[0], widx[0], cidx[0] if T else None, pool_t,
+                            self.attn_sink, self.scale, dm.GROUP_SIZE,
+                            neg_wavelen=o_nwl, rope_start=int(r_start), rope_step=int(r_step),
+                            out_groups=int(out_grp),
+                        )
+                        if og_dec is not None:
+                            return ("_vmlx_og_grp", og_dec)
+                    else:
+                        o_dec = dsv41_decode_mla_split_s(
+                            q[0], raw[0], widx[0], cidx[0] if T else None, pool_t,
+                            self.attn_sink, self.scale, dm.GROUP_SIZE,
+                        )
+                        if o_dec is not None:
+                            return o_dec[None]
+                    from jang_tools.dsv41.metal_decode import attend_decode
                     o = attend_decode(q[0], raw[0], widx[0], cidx[0] if T else None,
-                                      (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None,
-                                      self.attn_sink, self.scale, dm.GROUP_SIZE)
+                                      pool_t, self.attn_sink, self.scale, dm.GROUP_SIZE)
                     if o is not None:
                         return o[None]
                 if T:
@@ -1016,7 +1036,15 @@ def _install_dsv41_fast_hooks(model) -> None:
                 if 2 <= rows <= 8:
                     N = int(self.weight.shape[0])
                     K = int(self.weight.shape[1]) * 4
-                    if x.dtype in (mx.bfloat16, mx.float16) and N >= 16384 and K <= 2048 and K % 256 == 0:
+                    if (
+                        x.dtype in (mx.bfloat16, mx.float16)
+                        and K % 256 == 0
+                        and (
+                            (N >= 16384 and K <= 2048)
+                            or (N >= 4096 and K >= 4096)
+                            or (rows >= 3 and N <= 2048 and K >= 4096)
+                        )
+                    ):
                         y = ernie_mxfp8_multi_gemv(x.reshape(rows, K), self.weight, self.scales)
                         if y is not None:
                             return y.reshape(*x.shape[:-1], N)
@@ -1800,6 +1828,68 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if (is_fast_dec and N >= 2)
                     else None
                 )
+                if q is not None and is_fast_dec and len(segs) == 1 and self.n_heads == 64 and self.head_dim == 512 and self._rope.dim == 64 and self.n_groups == 8:
+                    # Decode/verify (R=2..8): q already has fwd RoPE from dsv41_mxfp8_wqb_rope;
+                    # defer inv_rope + [8, R, 4096] grouping into dsv41_decode_mla_split_s merge!
+                    s0 = segs[0]
+                    sl0 = slice(s0.lo, s0.lo + s0.n)
+                    dec_defer = (int(pos[0]), int(pos[1]), None, self._rope.neg_wavelen, self.n_groups)
+                    core_res = self._core(
+                        x[:, sl0], qr[:, sl0], q[:, sl0], kv[:, sl0],
+                        s0.start, s0.caches[self.layer_id], s0.shared,
+                        _rope_defer=dec_defer,
+                    )
+                    if isinstance(core_res, tuple) and len(core_res) == 2 and core_res[0] == "_vmlx_og_grp":
+                        og_grp = core_res[1]
+                        if getattr(self.wo_a, "mode", None) == "mxfp8":
+                            w_g = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
+                            sc_g = self.wo_a.scales.reshape(self.n_groups, self.o_lora_rank, -1)
+                            oa = ernie_mxfp8_multi_gemv(
+                                og_grp[None], w_g, sc_g, grouped=True, transpose_gl=True
+                            )
+                            if oa is not None:
+                                return self.wo_b(oa)
+                        og = dm.grouped_qmm(og_grp, self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
+                    o = core_res
+                    og_grp = dsv41_partial_rope_fast(
+                        o, self._rope.dim, int(pos[0]), int(pos[1]), self._rope.neg_wavelen,
+                        out_dtype=mx.bfloat16, out_groups=self.n_groups,
+                    )
+                    if og_grp is not None:
+                        if getattr(self.wo_a, "mode", None) == "mxfp8":
+                            w_g = self.wo_a.weight.reshape(self.n_groups, self.o_lora_rank, -1)
+                            sc_g = self.wo_a.scales.reshape(self.n_groups, self.o_lora_rank, -1)
+                            oa = ernie_mxfp8_multi_gemv(
+                                og_grp[None], w_g, sc_g, grouped=True, transpose_gl=True
+                            )
+                            if oa is not None:
+                                return self.wo_b(oa)
+                        og = dm.grouped_qmm(og_grp, self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
+                    o = self._rope(o, pos, inverse=True).astype(mx.bfloat16)
+                    og = dm.grouped_qmm(o.reshape(B * N, self.n_groups, -1).transpose(1, 0, 2), self.wo_a, self.n_groups, self.o_lora_rank)
+                    return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
+
+                if q is None and is_fast_dec and N == 1 and len(segs) == 1 and self.n_heads == 64 and self.head_dim == 512 and self._rope.dim == 64 and self.n_groups == 8:
+                    # R=1 AR: fuse inv_rope + [8, 1, 4096] into dsv41_decode_mla_split_s merge!
+                    q_r1 = self._rope(self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim), pos)
+                    s0 = segs[0]
+                    sl0 = slice(s0.lo, s0.lo + s0.n)
+                    dec_defer = (int(pos[0]), int(pos[1]), None, self._rope.neg_wavelen, self.n_groups)
+                    core_res = self._core(
+                        x[:, sl0], qr[:, sl0], q_r1[:, sl0], kv[:, sl0],
+                        s0.start, s0.caches[self.layer_id], s0.shared,
+                        _rope_defer=dec_defer,
+                    )
+                    if isinstance(core_res, tuple) and len(core_res) == 2 and core_res[0] == "_vmlx_og_grp":
+                        o_grp = core_res[1].reshape(1, self.n_groups, 1, -1)
+                        o_out = dm.grouped_qmm(o_grp, self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(o_out.reshape(B, N, -1))
+                    o = self._rope(core_res, pos, inverse=True).astype(mx.bfloat16)
+                    o = dm.grouped_qmm(o.reshape(1, self.n_groups, 1, -1), self.wo_a, self.n_groups, self.o_lora_rank)
+                    return self.wo_b(o.reshape(B, N, -1))
+
                 rope_defer = None
                 if q is None:
                     q_unrot = self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim)

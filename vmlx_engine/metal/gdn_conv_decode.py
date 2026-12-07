@@ -399,9 +399,10 @@ def _gdn_conv_qknorm_prefill_kernel(num_k_heads: int, num_v_heads: int, head_dim
         const float q_scale = params[1];
         const float k_scale = params[2];
 
+        const uint TOK_C = (uint)token_shape[2];
         const uint c_base = head * D + lane * DPL;
         const size_t st_b = (size_t)b * WIN * C;
-        const size_t tok_b = (size_t)b * (size_t)S * C;
+        const size_t tok_b = (size_t)b * (size_t)S * TOK_C;
 
         float w[DPL][K];
         float hist[DPL][WIN];
@@ -418,7 +419,7 @@ def _gdn_conv_qknorm_prefill_kernel(num_k_heads: int, num_v_heads: int, head_dim
                 if (src_pos < 0) {{
                     hist[e][tap] = float(state[st_b + (size_t)(int(WIN) + src_pos) * C + c]);
                 }} else {{
-                    hist[e][tap] = float(token[tok_b + (size_t)src_pos * C + c]);
+                    hist[e][tap] = float(token[tok_b + (size_t)src_pos * TOK_C + c]);
                 }}
             }}
         }}
@@ -429,7 +430,7 @@ def _gdn_conv_qknorm_prefill_kernel(num_k_heads: int, num_v_heads: int, head_dim
             #pragma unroll
             for (uint e = 0u; e < DPL; ++e) {{
                 uint c = c_base + e;
-                float cur = float(token[tok_b + (size_t)s * C + c]);
+                float cur = float(token[tok_b + (size_t)s * TOK_C + c]);
                 float acc = 0.0f;
                 #pragma unroll
                 for (uint tap = 0u; tap < WIN; ++tap) {{
@@ -483,7 +484,7 @@ def _gdn_conv_qknorm_prefill_kernel(num_k_heads: int, num_v_heads: int, head_dim
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"vmlx_gdn_conv_silu_qknorm_prefill_v1_hk{num_k_heads}_hv{num_v_heads}_d{head_dim}_k{kernel_size}",
+        name=f"vmlx_gdn_conv_silu_qknorm_prefill_v2_hk{num_k_heads}_hv{num_v_heads}_d{head_dim}_k{kernel_size}",
         input_names=["state", "token", "weight", "params"],
         output_names=["q_out", "k_out", "v_out", "next_state"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -503,7 +504,11 @@ def gdn_conv_silu_qknorm_prefill(
     eps: float = 1e-6,
     enabled: bool = True,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
-    """Single-kernel prefill GDN Conv1d + SiLU + Split + Q/K RMSNorm + next_state for S > 16."""
+    """Single-kernel prefill GDN Conv1d + SiLU + Split + Q/K RMSNorm + next_state for S > 16.
+
+    Accepts either contiguous ``qkv`` ``[B, S, C]`` or a fused ``qkvz_raw`` ``[B, S, C_raw]``
+    with ``C_raw >= C`` (zero-copy prefix read).
+    """
     if not enabled or mx.default_device() != mx.gpu or not mx.metal.is_available():
         return None
     if os.environ.get("VMLX_GDN_PREFILL_CONV_QKNORM", "1").strip().lower() in {
@@ -512,17 +517,17 @@ def gdn_conv_silu_qknorm_prefill(
         return None
     if qkv.ndim != 3 or state.ndim != 3:
         return None
-    B, S, C = (int(v) for v in qkv.shape)
+    B, S, tok_c = (int(v) for v in qkv.shape)
     if B < 1 or S <= 16 or head_dim % 32 != 0:
         return None
     win = int(state.shape[1])
     k_size = win + 1
     expected_c = (2 * num_k_heads + num_v_heads) * head_dim
-    if C != expected_c or int(state.shape[0]) != B or int(state.shape[2]) != C:
+    if tok_c < expected_c or int(state.shape[0]) != B or int(state.shape[2]) != expected_c:
         return None
     if S <= win:
         return None
-    if tuple(weight.shape) != (C, k_size, 1):
+    if tuple(weight.shape) != (expected_c, k_size, 1):
         return None
     if (
         qkv.dtype not in (mx.float16, mx.bfloat16)
@@ -545,11 +550,97 @@ def gdn_conv_silu_qknorm_prefill(
             (B, S, num_k_heads, head_dim),
             (B, S, num_k_heads, head_dim),
             (B, S, num_v_heads, head_dim),
-            (B, win, C),
+            (B, win, expected_c),
         ],
         output_dtypes=[qkv.dtype, qkv.dtype, qkv.dtype, qkv.dtype],
     )
     return q_out, k_out, v_out, next_state
+
+
+@lru_cache(maxsize=16)
+def _gdn_rms_gated_sigmoid_prefill_kernel(head_dim: int):
+    dpl = head_dim // 32
+    src = f"""
+        const uint lane = thread_index_in_simdgroup;
+        const uint head = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint HV = (uint)meta[0];
+        const uint GATE_STRIDE = (uint)meta[1];
+        const uint GATE_OFF = (uint)meta[2];
+        const float eps_v = eps_arr[0];
+        constexpr uint D = {head_dim}u;
+        constexpr uint DPL = {dpl}u;
+        if (head >= HV) return;
+
+        const size_t x_off = ((size_t)row * HV + head) * D + lane * DPL;
+        const size_t g_off = (size_t)row * GATE_STRIDE + GATE_OFF + (size_t)head * D + lane * DPL;
+        const vec<T, DPL> xv = *(const device vec<T, DPL>*)(x + x_off);
+        const vec<T, DPL> gv = *(const device vec<T, DPL>*)(gate_raw + g_off);
+        const vec<T, DPL> wv = *(const device vec<T, DPL>*)(weight + lane * DPL);
+        float sq = 0.0f;
+        float xf[DPL];
+        #pragma unroll
+        for (uint e = 0u; e < DPL; ++e) {{
+            float v = float(xv[e]);
+            xf[e] = v;
+            sq += v * v;
+        }}
+        const float inv = metal::precise::rsqrt(simd_sum(sq) / float(D) + eps_v);
+        vec<T, DPL> ov;
+        #pragma unroll
+        for (uint e = 0u; e < DPL; ++e) {{
+            float n = float(T(xf[e] * inv)) * float(wv[e]);
+            float g = float(gv[e]);
+            float sg = 1.0f / (1.0f + metal::fast::exp(-g));
+            ov[e] = T(n * sg);
+        }}
+        *(device vec<T, DPL>*)(out + x_off) = ov;
+    """
+    return mx.fast.metal_kernel(
+        name=f"vmlx_gdn_rms_gated_sigmoid_prefill_d{head_dim}",
+        input_names=["x", "gate_raw", "weight", "meta", "eps_arr"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def gdn_rms_norm_gated_sigmoid_prefill(
+    x: mx.array,
+    gate_raw: mx.array,
+    weight: mx.array,
+    *,
+    eps: float = 1e-6,
+    gate_offset: int = 0,
+) -> mx.array | None:
+    """Single-pass fused per-head RMSNorm * sigmoid(gate) reading gate directly from qkvz_raw."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if x.ndim != 4 or gate_raw.ndim != 3 or weight.ndim != 1:
+        return None
+    B, S, HV, D = (int(v) for v in x.shape)
+    if B < 1 or S <= 16 or D not in (64, 128, 256) or int(weight.shape[0]) != D:
+        return None
+    if int(gate_raw.shape[0]) != B or int(gate_raw.shape[1]) != S:
+        return None
+    g_stride = int(gate_raw.shape[2])
+    if gate_offset < 0 or gate_offset + HV * D > g_stride:
+        return None
+    if x.dtype not in (mx.float16, mx.bfloat16) or gate_raw.dtype != x.dtype or weight.dtype != x.dtype:
+        return None
+    rows = B * S
+    meta = mx.array([HV, g_stride, gate_offset], dtype=mx.int32)
+    eps_arr = mx.array([float(eps)], dtype=mx.float32)
+    out = _gdn_rms_gated_sigmoid_prefill_kernel(D)(
+        inputs=[x, gate_raw, weight, meta, eps_arr],
+        template=[("T", x.dtype)],
+        grid=(HV * 32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(B, S, HV * D)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return out
 
 
 def qwen4_gdn_conv_decode(

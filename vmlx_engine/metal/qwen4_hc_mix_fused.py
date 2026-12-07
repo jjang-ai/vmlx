@@ -60,7 +60,7 @@ _SOURCE = r"""
     uint lane = thread_index_in_simdgroup;
     uint lid = thread_position_in_threadgroup.x;
     uint d = thread_position_in_grid.x / 32u;
-    constexpr uint Z_STRIDE = HAS_INJ ? (R + C) : R;
+    const uint Z_STRIDE = (uint)combined_shape[1];
     constexpr uint PER_LANE = R / 32u;
 
     threadgroup T s_tg[ROWS * R];
@@ -149,7 +149,7 @@ _Q_SOURCE = r"""
     uint lane = thread_index_in_simdgroup;
     uint lid = thread_position_in_threadgroup.x;
     uint d = thread_position_in_grid.x / 32u;
-    constexpr uint Z_STRIDE = HAS_INJ ? (R + C) : R;
+    const uint Z_STRIDE = (uint)combined_shape[1];
     constexpr uint PACK_WORDS = (R * BITS) / 32u;
     constexpr uint GROUPS = R / GS;
     constexpr uint VALS_PER_WORD = 32u / BITS;
@@ -230,7 +230,7 @@ _PROLOGUE_SRC = r"""
     const uint r = thread_position_in_grid.y;
     const uint rows = (uint)combined_shape[0];
     if (r >= rows) return;
-    constexpr uint Z_STRIDE = HAS_INJ ? ((uint)R + (uint)C) : (uint)R;
+    const uint Z_STRIDE = (uint)combined_shape[1];
     if (idx < (uint)R) {
         T t = T(combined[(size_t)r * Z_STRIDE + idx] / T(C));
         T sg = T(1.0f / (1.0f + metal::precise::exp(-float(t))));
@@ -284,7 +284,7 @@ _EPILOGUE_SRC = r"""
 @lru_cache(maxsize=4)
 def _prologue_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_hc_mix_prologue_v1",
+        name="vmlx_qwen4_hc_mix_prologue_v2",
         input_names=["combined"],
         output_names=["s_out", "inject"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -308,7 +308,7 @@ def _epilogue_kernel():
 @lru_cache(maxsize=4)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_hc_mix_fused_v4",
+        name="vmlx_qwen4_hc_mix_fused_v5",
         input_names=["combined", "normed", "w_up"],
         output_names=["mixed", "inject"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -320,7 +320,7 @@ def _kernel():
 @lru_cache(maxsize=4)
 def _q_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_hc_mix_fused_quant_v4",
+        name="vmlx_qwen4_hc_mix_fused_quant_v5",
         input_names=["combined", "normed", "w_up", "w_scales", "w_biases"],
         output_names=["mixed", "inject"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -339,7 +339,7 @@ def _reason(combined, normed, w_up, hc_count, lowrank, hidden, *, use_combine: b
     if tuple(w_up.shape) != (hc_count * hidden, lowrank):
         return f"w_up shape {tuple(w_up.shape)}"
     expected_z = lowrank + hc_count if use_combine else lowrank
-    if normed.shape[-1] != hc_count * hidden or combined.shape[-1] != expected_z:
+    if normed.shape[-1] != hc_count * hidden or combined.shape[-1] < expected_z:
         return "feature widths"
     rows = 1
     for dim in normed.shape[:-1]:
@@ -379,7 +379,7 @@ def _q_reason(combined, normed, w_up_mod, hc_count, lowrank, hidden, *, use_comb
     if tuple(sc.shape) != (hc_count * hidden, lowrank // gs) or bi.shape != sc.shape:
         return "scales/biases shape"
     expected_z = lowrank + hc_count if use_combine else lowrank
-    if normed.shape[-1] != hc_count * hidden or combined.shape[-1] != expected_z:
+    if normed.shape[-1] != hc_count * hidden or combined.shape[-1] < expected_z:
         return "feature widths"
     rows = 1
     for dim in normed.shape[:-1]:
@@ -412,16 +412,17 @@ def hc_mix_prologue(
         or combined.dtype not in (mx.float16, mx.bfloat16)
     ):
         return None
-    z_width = lowrank + hc_count if use_combine else lowrank
-    if combined.shape[-1] != z_width:
+    expected_z = lowrank + hc_count if use_combine else lowrank
+    if combined.shape[-1] < expected_z:
         return None
+    z_stride = int(combined.shape[-1])
     lead = combined.shape[:-1]
     rows = 1
     for dim in lead:
         rows *= int(dim)
     if rows <= 0:
         return None
-    c2d = combined.reshape(rows, z_width)
+    c2d = combined.reshape(rows, z_stride)
     s_out, inject = _prologue_kernel()(
         inputs=[c2d],
         template=[
@@ -430,8 +431,8 @@ def hc_mix_prologue(
             ("C", hc_count),
             ("HAS_INJ", 1 if use_combine else 0),
         ],
-        grid=(z_width, rows, 1),
-        threadgroup=(min(256, max(32, z_width)), 1, 1),
+        grid=(expected_z, rows, 1),
+        threadgroup=(min(256, max(32, expected_z)), 1, 1),
         output_shapes=[(rows, lowrank), (rows, hc_count)],
         output_dtypes=[combined.dtype, combined.dtype],
     )
@@ -463,12 +464,13 @@ def hc_mix_fused(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
+    z_stride = int(combined.shape[-1])
     _nax_cut = _hc_nax_row_cut(lowrank)
     if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 
         if not row_exact_scope_active():
-            c2d = combined.reshape(rows, z_width)
+            c2d = combined.reshape(rows, z_stride)
             n2d = normed.reshape(rows, hc_count * hidden)
             s_out, inject = _prologue_kernel()(
                 inputs=[c2d],
@@ -493,7 +495,7 @@ def hc_mix_fused(
                 inject.reshape(*lead, hc_count) if use_combine else None,
             )
     mixed, inject = _kernel()(
-        inputs=[combined.reshape(rows, z_width), normed.reshape(rows, hc_count * hidden), w_up],
+        inputs=[combined.reshape(rows, z_stride), normed.reshape(rows, hc_count * hidden), w_up],
         template=[
             ("T", normed.dtype),
             ("H", hidden),
@@ -539,12 +541,13 @@ def hc_mix_fused_quantized(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
+    z_stride = int(combined.shape[-1])
     _nax_cut = _hc_nax_row_cut(lowrank)
     if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 
         if not row_exact_scope_active():
-            c2d = combined.reshape(rows, z_width)
+            c2d = combined.reshape(rows, z_stride)
             n2d = normed.reshape(rows, hc_count * hidden)
             s_out, inject = _prologue_kernel()(
                 inputs=[c2d],
@@ -574,7 +577,7 @@ def hc_mix_fused_quantized(
     gs = int(w_up_mod.group_size)
     mixed, inject = _q_kernel()(
         inputs=[
-            combined.reshape(rows, z_width),
+            combined.reshape(rows, z_stride),
             normed.reshape(rows, hc_count * hidden),
             w_up_mod.weight,
             w_up_mod.scales,

@@ -276,6 +276,15 @@ def qwen4_gated_delta_prefill(
                 from .row_exact_qmv import row_exact_scope_active
 
                 if get_chip_caps().has_nax and not row_exact_scope_active():
+                    T_seq = int(q.shape[1])
+                    if T_seq >= 64 and (T_seq % 32) == 0 and (state is None or state.dtype == mx.float32):
+                        from .qwen4_gdn_wy_nax import gdn_wy_nax_prefill
+
+                        wy_res = gdn_wy_nax_prefill(
+                            q, k, v, a, b, A_log, dt_bias, state=state
+                        )
+                        if wy_res is not None:
+                            return wy_res
                     g = compute_g(A_log, a, dt_bias)
                     beta = mx.sigmoid(b)
                     s_in = state
