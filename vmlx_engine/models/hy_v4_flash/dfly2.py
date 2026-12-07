@@ -29,12 +29,12 @@ import mlx.nn as nn
 import numpy as np
 
 from vmlx_engine.dspark.generate import ARFallback, choose_width
-from vmlx_engine.metal.bf16_multi_gemv import fast_bf16_linear
+from vmlx_engine.metal.bf16_multi_gemv import bf16_multi_gemv, fast_bf16_linear
 from vmlx_engine.models.ernie5_5_moe.kernels import ernie_sparse_mla_prefill
 
 from .cache import HyV4GrowingMLACache, HyV4LayerCache, rollback_hy4_caches, snapshot_hy4_caches
 from .config import HyV4FlashConfig
-from .kernels import hy4_sigmoid_mul, hy4_swiglu_split
+from .kernels import hy4_qkv_a_norm_rope, hy4_sigmoid_mul, hy4_swiglu_split
 from .language import HyV4FlashForCausalLM, _apply_interleaved_rope
 
 
@@ -160,6 +160,7 @@ class HyV4DFly2Attention(nn.Module):
         self.q_b_proj: Any = nn.Linear(self.q_lora_rank, self.n_heads * self.qk_head_dim, bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(config.hidden_size, self.kv_lora_rank + self.qk_rope, bias=False)
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+        self._qkv_a_weight: Optional[mx.array] = None
         self.embed_q = mx.zeros((self.n_heads, self.kv_lora_rank, self.qk_nope), dtype=mx.bfloat16)
         self.unembed_out = mx.zeros((self.n_heads, self.v_head_dim, self.kv_lora_rank), dtype=mx.bfloat16)
         self.linear_gate: Any = nn.Linear(config.hidden_size, self.n_heads * self.v_head_dim, bias=False)
@@ -167,6 +168,10 @@ class HyV4DFly2Attention(nn.Module):
         self.learnable_sink_param = mx.zeros((self.n_heads,), dtype=mx.float32)
         self.post_proj_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self._sinks_bf16: Optional[mx.array] = None
+        self._rms_eps = float(config.rms_norm_eps)
+        self._rope_inv_freq = 1.0 / (
+            float(self.rope_theta) ** (mx.arange(0, self.qk_rope, 2, dtype=mx.float32) / float(self.qk_rope))
+        )
 
     def set_kv_b_weight(self, kv_b_weight: mx.array) -> None:
         w = kv_b_weight.reshape(self.n_heads, self.qk_nope + self.v_head_dim, self.kv_lora_rank)
@@ -182,17 +187,45 @@ class HyV4DFly2Attention(nn.Module):
     ) -> mx.array:
         """Parallel causal attention over `[target_reused_context, draft_block(0..W-1)]`."""
         B, W, _ = x.shape
-        q_c = self.q_a_layernorm(self.q_a_proj(x))
+        blk_pe_roped = False
+        if self._qkv_a_weight is not None:
+            qkv_a = bf16_multi_gemv(x, self._qkv_a_weight, allow_r1=True)
+            if qkv_a is None:
+                qkv_a = x @ self._qkv_a_weight.T
+            fused_nr = (
+                hy4_qkv_a_norm_rope(
+                    qkv_a,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    self._rope_inv_freq,
+                    q_dim=self.q_lora_rank,
+                    kv_dim=self.kv_lora_rank,
+                    rope_dim=self.qk_rope,
+                    rms_eps=self._rms_eps,
+                    rope_offset=anchor_pos,
+                )
+                if B == 1
+                else None
+            )
+            if fused_nr is not None:
+                q_c, blk_kv, blk_pe = fused_nr
+                blk_pe_roped = True
+            else:
+                q_c = self.q_a_layernorm(qkv_a[..., : self.q_lora_rank])
+                blk_kv = self.kv_a_layernorm(qkv_a[..., self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank])[:, None, :, :]
+                blk_pe = qkv_a[..., self.q_lora_rank + self.kv_lora_rank :][:, None, :, :]
+        else:
+            q_c = self.q_a_layernorm(self.q_a_proj(x))
+            kva = self.kv_a_proj_with_mqa(x)
+            blk_kv, blk_pe = mx.split(kva, [self.kv_lora_rank], axis=-1)
+            blk_kv = self.kv_a_layernorm(blk_kv)[:, None, :, :]  # [1, 1, W, 512]
+            blk_pe = blk_pe[:, None, :, :]  # [1, 1, W, 64]
+
         q = fast_bf16_linear(self.q_b_proj, q_c).reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope], axis=-1)
-
-        kva = self.kv_a_proj_with_mqa(x)
-        blk_kv, blk_pe = mx.split(kva, [self.kv_lora_rank], axis=-1)
-        blk_kv = self.kv_a_layernorm(blk_kv)[:, None, :, :]  # [1, 1, W, 512]
-        blk_pe = blk_pe[:, None, :, :]  # [1, 1, W, 64]
-
         q_pe = _apply_interleaved_rope(q_pe, self.qk_rope, self.rope_theta, anchor_pos)
-        blk_pe = _apply_interleaved_rope(blk_pe, self.qk_rope, self.rope_theta, anchor_pos)
+        if not blk_pe_roped:
+            blk_pe = _apply_interleaved_rope(blk_pe, self.qk_rope, self.rope_theta, anchor_pos)
 
         ctx_kv, ctx_pe = target_kv_cache.fetch_kv()
         q_abs = q_nope @ self.embed_q.swapaxes(-1, -2)
@@ -251,7 +284,8 @@ class HyV4DFly2Attention(nn.Module):
         out = (out_lat @ self.unembed_out.swapaxes(-1, -2)).transpose(0, 2, 1, 3).reshape(
             B, W, self.n_heads * self.v_head_dim
         )
-        return self.post_proj_norm(fast_bf16_linear(self.o_proj, out * mx.sigmoid(fast_bf16_linear(self.linear_gate, x))))
+        gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+        return self.post_proj_norm(fast_bf16_linear(self.o_proj, out * gate_sig))
 
 
 class HyV4DFly2MLP(nn.Module):
@@ -262,9 +296,18 @@ class HyV4DFly2MLP(nn.Module):
         self.gate_proj: Any = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj: Any = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj: Any = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self._gate_up_proj: Optional[Any] = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+        if self._gate_up_proj is not None:
+            gu = fast_bf16_linear(self._gate_up_proj, x, allow_r1=True)
+            return fast_bf16_linear(self.down_proj, hy4_swiglu_split(gu), allow_r1=True)
+        return fast_bf16_linear(
+            self.down_proj,
+            nn.silu(fast_bf16_linear(self.gate_proj, x, allow_r1=True))
+            * fast_bf16_linear(self.up_proj, x, allow_r1=True),
+            allow_r1=True,
+        )
 
 
 class HyV4DFly2Layer(nn.Module):
@@ -441,7 +484,8 @@ class HyV4DFly2Target:
         rope_delta: Optional[int] = None,
     ) -> Tuple[mx.array, mx.array]:
         """Chunked prefill returning `(last_logits [V], last_post_norm_hidden [1, 1, D])`."""
-        ids = mx.array([list(prompt_ids)], dtype=mx.int32)
+        ids_np = np.asarray(prompt_ids, dtype=np.int64).reshape(-1)
+        ids = mx.array(ids_np[None, :], dtype=mx.int32)
         total = int(ids.shape[1])
         step = max(1, int(prefill_step))
         pos = max(0, int(start_pos))
@@ -454,6 +498,7 @@ class HyV4DFly2Target:
                     end = c
                     break
             chunk = ids[:, pos:end]
+            chunk_np = ids_np[pos:end]
             emb_chunk = inputs_embeds[:, pos:end, :] if inputs_embeds is not None else None
             pos3d_chunk = position_ids_3d[:, :, pos:end] if position_ids_3d is not None else None
             is_last = end >= total
@@ -464,6 +509,7 @@ class HyV4DFly2Target:
                     tail_only=True,
                     inputs_embeds=emb_chunk,
                     position_ids_3d=pos3d_chunk,
+                    host_token_ids=chunk_np,
                 )
                 last_h = h_all[:, -1:, :]
                 mx.eval(logits, last_h)
@@ -474,6 +520,7 @@ class HyV4DFly2Target:
                     inputs_embeds=emb_chunk,
                     position_ids_3d=pos3d_chunk,
                     tail_only=True,
+                    host_token_ids=chunk_np,
                 )
                 mx.eval(h_mid)
             pos = end

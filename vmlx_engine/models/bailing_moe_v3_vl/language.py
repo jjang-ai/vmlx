@@ -612,21 +612,42 @@ class BailingMultiLatentAttention(nn.Module):
 
         object.__setattr__(self, "_w_uk", None)
         object.__setattr__(self, "_w_uv", None)
+        self._qkvg_group: nn.Module | None = None
+        self._qkvg_has_gate: bool = False
 
     def prepare_runtime(self) -> bool:
-        if self._w_uk is not None or self.kv_b_proj is None:
-            return False
-        w_full = _dequantize_linear_weight(self.kv_b_proj)  # [H*(D_nope+D_v), kv_lora_rank]
-        w_3d = w_full.reshape(
-            self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
-        )
-        w_uk = mx.contiguous(w_3d[:, : self.qk_nope_head_dim, :])  # [H, 128, 512]
-        w_uv = mx.contiguous(w_3d[:, self.qk_nope_head_dim :, :])  # [H, 128, 512]
-        mx.eval(w_uk, w_uv)
-        object.__setattr__(self, "_w_uk", w_uk)
-        object.__setattr__(self, "_w_uv", w_uv)
-        self.kv_b_proj = None  # type: ignore[assignment]
-        return True
+        changed = False
+        if self._w_uk is None and self.kv_b_proj is not None:
+            w_full = _dequantize_linear_weight(self.kv_b_proj)  # [H*(D_nope+D_v), kv_lora_rank]
+            w_3d = w_full.reshape(
+                self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank
+            )
+            w_uk = mx.contiguous(w_3d[:, : self.qk_nope_head_dim, :])  # [H, 128, 512]
+            w_uv = mx.contiguous(w_3d[:, self.qk_nope_head_dim :, :])  # [H, 128, 512]
+            mx.eval(w_uk, w_uv)
+            object.__setattr__(self, "_w_uk", w_uk)
+            object.__setattr__(self, "_w_uv", w_uv)
+            self.kv_b_proj = None  # type: ignore[assignment]
+            changed = True
+        if self._qkvg_group is None and self.q_lora_rank is None and self.q_proj is not None and self.kv_a_proj_with_mqa is not None:
+            if self.g_proj is not None:
+                grp = _make_projection_group([self.q_proj, self.kv_a_proj_with_mqa, self.g_proj])
+                if grp is not None:
+                    self._qkvg_group = grp
+                    self._qkvg_has_gate = True
+                    self.q_proj = None  # type: ignore[assignment]
+                    self.kv_a_proj_with_mqa = None  # type: ignore[assignment]
+                    self.g_proj = None  # type: ignore[assignment]
+                    changed = True
+            if self._qkvg_group is None:
+                grp = _make_projection_group([self.q_proj, self.kv_a_proj_with_mqa])
+                if grp is not None:
+                    self._qkvg_group = grp
+                    self._qkvg_has_gate = False
+                    self.q_proj = None  # type: ignore[assignment]
+                    self.kv_a_proj_with_mqa = None  # type: ignore[assignment]
+                    changed = True
+        return changed
 
     def _ensure_weights_split(self) -> tuple[mx.array, mx.array]:
         if self._w_uk is None:
@@ -645,14 +666,21 @@ class BailingMultiLatentAttention(nn.Module):
         cache: Any = None,
     ) -> mx.array:
         B, L, _ = x.shape
-        if self.q_lora_rank is None:
-            q = self.q_proj(x)
+        gate_raw = None
+        if self._qkvg_group is not None:
+            if self._qkvg_has_gate:
+                q, compressed, gate_raw = self._qkvg_group(x)
+            else:
+                q, compressed = self._qkvg_group(x)
         else:
-            q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
+            if self.q_lora_rank is None:
+                q = self.q_proj(x)
+            else:
+                q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
+            compressed = self.kv_a_proj_with_mqa(x)
         q = q.reshape(B, L, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
-        compressed = self.kv_a_proj_with_mqa(x)
         c_kv, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
         kv_latent = self.kv_a_layernorm(c_kv)[:, None, :, :]  # [B, 1, L, 512]
         k_pe = k_pe[:, None, :, :]  # [B, 1, L, 64]
@@ -720,8 +748,9 @@ class BailingMultiLatentAttention(nn.Module):
                 ).astype(x.dtype)
 
         out = out.transpose(0, 2, 1, 3)  # [B, L, H, v_head_dim]
-        if self.g_proj is not None:
-            gate = mx.sigmoid(self.g_proj(x).astype(mx.float32)).astype(out.dtype)
+        if gate_raw is not None or self.g_proj is not None:
+            g_in = gate_raw if gate_raw is not None else self.g_proj(x)
+            gate = mx.sigmoid(g_in.astype(mx.float32)).astype(out.dtype)
             if self.granularity == "head_wise":
                 out = out * gate[..., None]
             else:
@@ -1388,7 +1417,12 @@ class LanguageModel(nn.Module):
             pos = pos + self._rope_deltas.astype(mx.int32)
         pos_emb = self.model.rotary_emb(pos, embeds.dtype)
         mtp_h = mtp_layer(embeds, hidden_states, position_embeddings=pos_emb, cache=layer_cache)
-        logits = self._project_logits(mtp_h)
+        q4_head = None
+        if not self.args.tie_word_embeddings and hasattr(self, "lm_head"):
+            from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
+
+            q4_head = get_or_create_q4_proposal_head(self.lm_head, model=self)
+        logits = q4_head(mtp_h) if q4_head is not None else self._project_logits(mtp_h)
         if return_hidden:
             return logits, mtp_h
         return logits

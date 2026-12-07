@@ -830,13 +830,18 @@ class HyV4FlashModel(nn.Module):
             if cache is not None and len(cache) > 0:
                 cache[0].engram_tail = new_tail
             engram_mask_mx = mx.array(valid_np, dtype=mx.bool_).reshape(1, L)
+            prev_fut: Optional[Future] = None
             for zidx in self._engram_order:
                 tbl = self.layers[zidx].engram_layer._table if self.layers[zidx].engram_layer is not None else None
                 if tbl is None:
                     continue
                 h_ids = layer_hashes[zidx]  # [L, 16]
                 engram_shapes[zidx] = (1, L, int(h_ids.shape[1]))
-                fut = tbl.prefetch(h_ids)
+                # Priority-chain L1 -> L11 -> L21 -> L31 so Layer 1 gets 100% exclusive
+                # access to all 64 NVMe threads immediately (finishing during Layer 0!)
+                # and later Engram tables overlap cleanly behind Layers 1..30 GPU compute!
+                fut = tbl.prefetch(h_ids, after=prev_fut)
+                prev_fut = fut if isinstance(fut, Future) else prev_fut
                 engram_futures[zidx] = (tbl, fut)
 
         # Hoist SWA causal visibility mask ONCE across all 30 SWA layers for L = 2..16 verify!
@@ -921,6 +926,10 @@ class HyV4FlashModel(nn.Module):
                 )
                 if _early:
                     early_submit_layer(hidden_hc)
+                elif (i + 1) in engram_futures:
+                    # Flush built GPU layers (0, 1..10, 11..20, 21..30) BEFORE blocking on
+                    # the next Engram NVMe future so GPU prefill overlaps 100% with NVMe I/O!
+                    mx.async_eval(hidden_hc)
 
         if tail_only and not return_last_hidden:
             hidden_hc = hidden_hc[:, -1:, :, :]

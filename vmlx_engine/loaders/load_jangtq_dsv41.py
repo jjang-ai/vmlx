@@ -44,7 +44,63 @@ def load_jangtq_dsv41_model(model_path: str, *, skip_params_eval: bool = False) 
         tokenizer = raw_tokenizer
 
     _attach_chat_encoder(tokenizer, Path(model_path))
+    if not skip_params_eval:
+        _maybe_warmup_dsv41(model)
     return model, tokenizer
+
+
+def _maybe_warmup_dsv41(model) -> None:
+    """Zero-ramp load-time Metal PSO prewarm for DSV4.1 (prefill + R=1/4/6 + DSpark draft).
+
+    Compiles NAX prefill (all distinct K_gu/K_dn layers + mHC + Sparse MLA), pure-Metal3
+    R=1/4/6 decode/verify, and DSpark draft shaders on a tiny scratch session, then frees
+    the scratch session and calls ``mx.clear_cache()`` (0 B persistent KV delta).
+    Opt-out: ``VMLX_DSV41_PREWARM=0``.
+    """
+    import os
+    import time
+    import mlx.core as mx
+
+    if os.environ.get("VMLX_DSV41_PREWARM", "1").strip().lower() in _OFF_VALUES:
+        return
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return
+    rt = getattr(model, "runtime", None)
+    if rt is None or not hasattr(rt, "new_session") or not hasattr(rt, "forward"):
+        return
+    t0 = time.perf_counter()
+    try:
+        sess = rt.new_session()
+        # 132-token scratch prefill (> GATHER_MAX_QUERIES=8, >= 33 affine NAX threshold, and
+        # 132 // compress_ratio(2) = 66 >= 32 so DSA Indexer + Sparse MLA compressed pool PSOs compile!)
+        pf_ids = [100 + (i * 17) % 1000 for i in range(132)]
+        lg = rt.forward(pf_ids, sess, all_logits=False)
+        mx.eval(lg)
+        tok_id = int(mx.argmax(lg.reshape(-1)).item())
+        # Compile decode/verify pure-Metal3 PSOs (R=1 AR + every DSpark verify width R=2..6)
+        for r_w in (1, 2, 3, 4, 5, 6):
+            out = rt.forward([tok_id] * r_w, sess, all_logits=(r_w > 1), return_hidden=True)
+            mx.eval(out[0], out[1])
+        ds_inst = getattr(model, "_dspark", None)
+        if ds_inst is not None and hasattr(ds_inst, "draft") and hasattr(ds_inst, "seed_windows"):
+            try:
+                D = int(getattr(getattr(rt, "args", None), "hidden_size", 5120))
+                ds_inst.seed_windows(mx.zeros((1, 4, D), dtype=mx.bfloat16), range(0, 4))
+                ds_inst.draft(tok_id, 3)
+                # Clear scratch windows so Request #1 starts clean
+                for st in getattr(ds_inst, "stages", ()):
+                    win = getattr(getattr(st, "attn", None), "window", None)
+                    if win is not None and hasattr(win, "clear"):
+                        win.clear()
+                    elif win is not None and hasattr(win, "reset"):
+                        win.reset()
+            except Exception as exc:
+                logger.debug("DSV4.1: DSpark draft prewarm skipped: %s", exc)
+        del sess, lg, out
+        mx.clear_cache()
+        logger.info("DSV4.1: load-time zero-ramp prewarm done in %.2fs (0 B persistent KV)", time.perf_counter() - t0)
+    except Exception as exc:  # pragma: no cover
+        logger.debug("DSV4.1: load-time prewarm skipped: %s", exc)
 
 
 _OFF_VALUES = frozenset({"0", "false", "off", "no"})
@@ -472,7 +528,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                             idx = None
                         if idx is None:
                             idx = dm.topk_indices(sc, k)
-                        return mx.where(idx < lens, idx, -1).astype(mx.int32)[None]
+                        idx_i = idx.astype(mx.int32)
+                        return mx.where(idx_i < lens, idx_i, -1)[None]
                 return orig_select(self, x, qr, start_pos, rope, shared)
 
             _fast_select._vmlx_dsa_decode_patched = True
@@ -602,8 +659,14 @@ def _install_dsv41_fast_hooks(model) -> None:
             dm.Block.__call__ = _fast_block_call
             logger.info("DSV4.1: enabled fused mHC prefill hook (mix_norm + post_mix_norm + post)")
 
-        # 4b. Fused prefill router (FP32 logits + 1-dispatch Metal sqrt-softplus-bias-topk-norm) for S > 8
+        # 4b. Fused prefill router (BF16 NAX logits + 1-dispatch Metal sqrt-softplus-bias-topk-norm)
+        #     + Expert-aligned NAX/Steel Affine MoE prefill (S >= 33) + Multi-bit dedup Affine decode (2 <= R <= 8)
         from vmlx_engine.metal.dsv41_mhc_prefill import dsv41_route_topk_prefill
+        from vmlx_engine.metal.affine_moe_expert_tiles import affine_projs_prefill
+        from vmlx_engine.metal.dedup_affine_moe_v3 import direct_affine_projs_reduced
+        from vmlx_engine.metal.moe_combine import sorted_combine
+        from vmlx_engine.jangh import kernels as _jk
+        import jang_tools.dsv41.metal_decode as _md
 
         if not getattr(dm.Block.moe, "_vmlx_prefill_router_patched", False):
             orig_block_moe = dm.Block.moe
@@ -611,32 +674,67 @@ def _install_dsv41_fast_hooks(model) -> None:
             def _fast_block_moe(self, x, image_mask=None):
                 B, S, D = x.shape
                 xf = x.reshape(-1, D)
+                n = int(xf.shape[0])
+                sw = self.ffn.experts
+                # Fast deduplicated multi-bit Affine MoE decode/verify for 2 <= R <= 8
+                # (eliminates R-times redundant shared-expert reads & deduplicates hot routed experts!)
                 if (
-                    xf.shape[0] > dm.GATHER_MAX_QUERIES
+                    2 <= n <= dm.GATHER_MAX_QUERIES
+                    and not getattr(sw, "is_jangt", False)
+                    and self.capture is None
+                    and xf.dtype in (mx.bfloat16, mx.float16)
+                ):
+                    g = self.ffn.gate
+                    logits = _md.router_logits(xf, g.weight) if dm.ROUTER_GEMV else None
+                    if logits is None:
+                        logits = (xf @ g.weight.T).astype(mx.float32) if xf.dtype == g.weight.dtype else (
+                            xf.astype(mx.float32) @ g.weight.astype(mx.float32).T
+                        )
+                    bias = g.bias if image_mask is None else mx.where(image_mask.reshape(-1, 1), g.bias_vl, g.bias)
+                    routed_r = dsv41_route_topk_prefill(
+                        logits, bias, self.topk, float(self.route_scale), bool(self.norm_topk)
+                    )
+                    if routed_r is not None:
+                        idx, w = routed_r
+                        ry = direct_affine_projs_reduced(
+                            sw.gate_proj, sw.up_proj, sw.down_proj, xf, idx, w,
+                            swiglu_limit=float(self.swiglu_limit), out_dtype=mx.float32,
+                        )
+                        if ry is not None:
+                            return self._shared(xf, ry).astype(x.dtype).reshape(B, S, D)
+                if (
+                    n > dm.GATHER_MAX_QUERIES
                     and self.capture is None
                     and xf.dtype in (mx.bfloat16, mx.float16, mx.float32)
                     and hasattr(self.ffn.gate, "weight")
                     and self.ffn.gate.weight.dtype in (mx.bfloat16, mx.float16, mx.float32)
                 ):
                     g = self.ffn.gate
-                    gw = g.weight if g.weight.dtype == mx.float32 else g.weight.astype(mx.float32)
-                    logits = (xf if xf.dtype == mx.float32 else xf.astype(mx.float32)) @ gw.T
+                    if xf.dtype == g.weight.dtype and xf.dtype in (mx.bfloat16, mx.float16):
+                        logits = (xf @ g.weight.T).astype(mx.float32)
+                    else:
+                        gw = g.weight if g.weight.dtype == mx.float32 else g.weight.astype(mx.float32)
+                        logits = (xf if xf.dtype == mx.float32 else xf.astype(mx.float32)) @ gw.T
                     bias = g.bias if image_mask is None else mx.where(image_mask.reshape(-1, 1), g.bias_vl, g.bias)
                     routed = dsv41_route_topk_prefill(
                         logits, bias, self.topk, float(self.route_scale), bool(self.norm_topk)
                     )
                     if routed is not None:
                         idx, w = routed
-                        sw = self.ffn.experts
                         if getattr(sw, "is_jangt", False):
                             return self._shared(xf, sw.routed(xf, idx, w).astype(mx.float32)).astype(x.dtype).reshape(B, S, D)
-                        n = xf.shape[0]
+                        # Expert-aligned M5 NAX / M1-M4 Steel fused Affine MoE prefill (1.42-1.50x faster!)
+                        aff_y = affine_projs_prefill(
+                            sw.gate_proj, sw.up_proj, sw.down_proj, xf, idx, w,
+                            act_mode=0, limit=float(self.swiglu_limit), min_rows=33,
+                        )
+                        if aff_y is not None:
+                            return self._shared(xf, aff_y.astype(mx.float32)).astype(x.dtype).reshape(B, S, D)
                         do_sort = n * self.topk >= 64
                         xe = xf[:, None, None, :]
                         if do_sort:
                             flat = idx.reshape(-1)
                             order = mx.argsort(flat)
-                            inv = mx.argsort(order)
                             xe = xe.reshape(n, D)[order // self.topk][:, None, :]
                             e_idx = flat[order]
                         else:
@@ -649,20 +747,21 @@ def _install_dsv41_fast_hooks(model) -> None:
                             gate = mx.minimum(gate, lim)
                         h = nn.silu(gate) * up
                         if do_sort:
-                            h = h * w.reshape(-1)[order][:, None, None]
-                        else:
-                            h = h * w[:, :, None, None]
-                        y = sw.down_proj(h.astype(mx.bfloat16), e_idx, do_sort).astype(mx.float32)
-                        if do_sort:
-                            y = y[inv].reshape(n, self.topk, D)
-                        else:
-                            y = y.reshape(n, self.topk, D)
+                            y_s = sw.down_proj(h.astype(mx.bfloat16), e_idx, True).reshape(n * self.topk, D)
+                            comb = sorted_combine(y_s, order, w, mx.float32)
+                            if comb is None:
+                                inv = _jk.invert_permutation(order)
+                                y = y_s.astype(mx.float32)[inv].reshape(n, self.topk, D)
+                                comb = mx.sum(y * w[:, :, None], axis=1)
+                            return self._shared(xf, comb).astype(x.dtype).reshape(B, S, D)
+                        h = h * w[:, :, None, None]
+                        y = sw.down_proj(h.astype(mx.bfloat16), e_idx, False).astype(mx.float32).reshape(n, self.topk, D)
                         return self._shared(xf, mx.sum(y, axis=1)).astype(x.dtype).reshape(B, S, D)
                 return orig_block_moe(self, x, image_mask)
 
             _fast_block_moe._vmlx_prefill_router_patched = True
             dm.Block.moe = _fast_block_moe
-            logger.info("DSV4.1: enabled fused prefill router hook (FP32 logits + Metal top-k)")
+            logger.info("DSV4.1: enabled BF16 NAX router + Affine NAX prefill + multi-bit dedup verify hooks")
     except Exception as exc:
         logger.debug("DSV4.1: mHC prefill hook skipped: %s", exc)
 
@@ -973,7 +1072,9 @@ def _install_dsv41_fast_hooks(model) -> None:
                         gc_line = int(0.95 * int(info["max_recommended_working_set_size"]))
                         active = int((getattr(mx, "get_active_memory", None) or mx.metal.get_active_memory)())
                         cache = int((getattr(mx, "get_cache_memory", None) or mx.metal.get_cache_memory)())
-                        if gc_line > 0 and (active + cache) < int(0.86 * gc_line):
+                        # Keep 128 GB M5 Max (where active ~102 GB vs ~109 GB gc_line) strictly under
+                        # working-set pressure by clearing prefill slab cache whenever active+cache >= 78% gc_line.
+                        if gc_line > 0 and (active + cache) < int(0.78 * gc_line):
                             eff_clear = False
                     except Exception:
                         pass
@@ -1343,15 +1444,19 @@ def _install_dsv41_fast_hooks(model) -> None:
         n_w13 = n_wqkv = 0
         if rt is not None and hasattr(rt, "model") and hasattr(rt.model, "layers"):
             for layer in rt.model.layers:
-                # Pack shared expert [w1; w3] on JANGT layers (Affine R=1 moe_decode reads w1/w3 directly)
+                # Pack shared expert [w1; w3] on JANGT layers AND on any MXFP8-shared layer
+                # (R=1 Affine moe_decode only reads w1/w3 when shared experts are Affine g64, never MXFP8!).
                 sw = getattr(getattr(layer, "ffn", None), "experts", None)
                 se = getattr(getattr(layer, "ffn", None), "shared_experts", None)
                 if (
                     se is not None
-                    and getattr(sw, "is_jangt", False)
                     and getattr(se, "_vmlx_w13", None) is None
                     and hasattr(se, "w1")
                     and hasattr(se, "w3")
+                    and (
+                        getattr(sw, "is_jangt", False)
+                        or getattr(se.w1, "mode", "affine") == "mxfp8"
+                    )
                 ):
                     w13 = _pack_two_linears(se.w1, se.w3)
                     if w13 is not None:

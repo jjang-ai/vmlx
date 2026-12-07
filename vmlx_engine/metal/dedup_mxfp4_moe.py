@@ -65,10 +65,14 @@ inline float mxfp4_dot8(uint32_t wpack, float4 xlo, float4 xhi) {
   return dot(xlo, wlo) + dot(xhi, whi);
 }
 
-inline float apply_act_swiglu(float g, float u, float lim) {
+inline float apply_act_swiglu(float g, float u, float lim, int act_mode) {
   if (lim > 0.0f) {
-    g = metal::min(g, lim);
     u = metal::clamp(u, -lim, lim);
+    if (act_mode == 1) {
+      float sg = g / (1.0f + metal::exp(-g));
+      return metal::min(sg, lim) * u;
+    }
+    g = metal::min(g, lim);
   }
   return (g / (1.0f + metal::exp(-g))) * u;
 }
@@ -130,9 +134,9 @@ _R1_GU_ACT_SRC = r"""
   u1 = simd_sum(u1);
 
   if (lane == 0u) {
-    act[(size_t)slot * uint(I) + col0] = T(apply_act_swiglu(g0, u0, LIM));
+    act[(size_t)slot * uint(I) + col0] = T(apply_act_swiglu(g0, u0, LIM, ACT_MODE));
     if (has1) {
-      act[(size_t)slot * uint(I) + col1] = T(apply_act_swiglu(g1, u1, LIM));
+      act[(size_t)slot * uint(I) + col1] = T(apply_act_swiglu(g1, u1, LIM, ACT_MODE));
     }
   }
 """
@@ -295,8 +299,8 @@ _DEDUP_GU_ACT_SRC = r"""
     g0 = simd_sum(g0); u0 = simd_sum(u0);
     g1 = simd_sum(g1); u1 = simd_sum(u1);
     if (lane == 0u) {
-      act[(size_t)sl0 * uint(I) + col0] = T(apply_act_swiglu(g0, u0, LIM));
-      if (has1) act[(size_t)sl0 * uint(I) + col1] = T(apply_act_swiglu(g1, u1, LIM));
+      act[(size_t)sl0 * uint(I) + col0] = T(apply_act_swiglu(g0, u0, LIM, ACT_MODE));
+      if (has1) act[(size_t)sl0 * uint(I) + col1] = T(apply_act_swiglu(g1, u1, LIM, ACT_MODE));
     }
     return;
   }
@@ -374,31 +378,31 @@ _DEDUP_GU_ACT_SRC = r"""
     g00 = simd_sum(g00); u00 = simd_sum(u00); g01 = simd_sum(g01); u01 = simd_sum(u01);
     if (lane == 0u) {
       const uint sl0 = sorted_slot[start + off];
-      act[(size_t)sl0 * uint(I) + col0] = T(apply_act_swiglu(g00, u00, LIM));
-      if (has1) act[(size_t)sl0 * uint(I) + col1] = T(apply_act_swiglu(g01, u01, LIM));
+      act[(size_t)sl0 * uint(I) + col0] = T(apply_act_swiglu(g00, u00, LIM, ACT_MODE));
+      if (has1) act[(size_t)sl0 * uint(I) + col1] = T(apply_act_swiglu(g01, u01, LIM, ACT_MODE));
     }
     if (rem > 1u) {
       g10 = simd_sum(g10); u10 = simd_sum(u10); g11 = simd_sum(g11); u11 = simd_sum(u11);
       if (lane == 0u) {
         const uint sl1 = sorted_slot[start + off + 1u];
-        act[(size_t)sl1 * uint(I) + col0] = T(apply_act_swiglu(g10, u10, LIM));
-        if (has1) act[(size_t)sl1 * uint(I) + col1] = T(apply_act_swiglu(g11, u11, LIM));
+        act[(size_t)sl1 * uint(I) + col0] = T(apply_act_swiglu(g10, u10, LIM, ACT_MODE));
+        if (has1) act[(size_t)sl1 * uint(I) + col1] = T(apply_act_swiglu(g11, u11, LIM, ACT_MODE));
       }
     }
     if (rem > 2u) {
       g20 = simd_sum(g20); u20 = simd_sum(u20); g21 = simd_sum(g21); u21 = simd_sum(u21);
       if (lane == 0u) {
         const uint sl2 = sorted_slot[start + off + 2u];
-        act[(size_t)sl2 * uint(I) + col0] = T(apply_act_swiglu(g20, u20, LIM));
-        if (has1) act[(size_t)sl2 * uint(I) + col1] = T(apply_act_swiglu(g21, u21, LIM));
+        act[(size_t)sl2 * uint(I) + col0] = T(apply_act_swiglu(g20, u20, LIM, ACT_MODE));
+        if (has1) act[(size_t)sl2 * uint(I) + col1] = T(apply_act_swiglu(g21, u21, LIM, ACT_MODE));
       }
     }
     if (rem > 3u) {
       g30 = simd_sum(g30); u30 = simd_sum(u30); g31 = simd_sum(g31); u31 = simd_sum(u31);
       if (lane == 0u) {
         const uint sl3 = sorted_slot[start + off + 3u];
-        act[(size_t)sl3 * uint(I) + col0] = T(apply_act_swiglu(g30, u30, LIM));
-        if (has1) act[(size_t)sl3 * uint(I) + col1] = T(apply_act_swiglu(g31, u31, LIM));
+        act[(size_t)sl3 * uint(I) + col0] = T(apply_act_swiglu(g30, u30, LIM, ACT_MODE));
+        if (has1) act[(size_t)sl3 * uint(I) + col1] = T(apply_act_swiglu(g31, u31, LIM, ACT_MODE));
       }
     }
   }
@@ -555,11 +559,12 @@ _REDUCE_TOPK_SRC = r"""
 """
 
 
-@lru_cache(maxsize=32)
-def _r1_gu_act_kernel(dn: str, K: int, I: int, topk: int, lim: float):
-    hdr = _MXFP4_HEADER + f"\nconstant float LIM = {float(lim)!r}f;\n"
+@lru_cache(maxsize=64)
+def _r1_gu_act_kernel(dn: str, K: int, I: int, topk: int, lim: float, act_mode: int = 0):
+    hdr = _MXFP4_HEADER + f"\nconstant float LIM = {float(lim)!r}f;\nconstant int ACT_MODE = {int(act_mode)};\n"
+    am_sfx = f"_m{int(act_mode)}" if int(act_mode) != 0 else ""
     return mx.fast.metal_kernel(
-        name=f"vmlx_mxfp4_r1_gu_{dn}_k{K}_i{I}_tk{topk}_l{int(round(lim * 100))}",
+        name=f"vmlx_mxfp4_r1_gu_{dn}_k{K}_i{I}_tk{topk}_l{int(round(lim * 100))}{am_sfx}",
         input_names=["x", "idx", "gu_w", "gu_s"],
         output_names=["act"],
         header=hdr,
@@ -592,11 +597,12 @@ def _dedup_plan_kernel(E: int, topk: int):
     )
 
 
-@lru_cache(maxsize=32)
-def _dedup_gu_act_kernel(dn: str, K: int, I: int, lim: float):
-    hdr = _MXFP4_HEADER + f"\nconstant float LIM = {float(lim)!r}f;\n"
+@lru_cache(maxsize=64)
+def _dedup_gu_act_kernel(dn: str, K: int, I: int, lim: float, act_mode: int = 0):
+    hdr = _MXFP4_HEADER + f"\nconstant float LIM = {float(lim)!r}f;\nconstant int ACT_MODE = {int(act_mode)};\n"
+    am_sfx = f"_m{int(act_mode)}" if int(act_mode) != 0 else ""
     return mx.fast.metal_kernel(
-        name=f"vmlx_mxfp4_dedup_gu_{dn}_k{K}_i{I}_l{int(round(lim * 100))}",
+        name=f"vmlx_mxfp4_dedup_gu_{dn}_k{K}_i{I}_l{int(round(lim * 100))}{am_sfx}",
         input_names=["x", "uniq_exp", "exp_start", "exp_len", "sorted_tok", "sorted_slot", "n_uniq", "gu_w", "gu_s"],
         output_names=["act"],
         header=hdr,
@@ -643,6 +649,7 @@ def dedup_mxfp4_switch_glu(
     down_scales: mx.array,
     *,
     swiglu_limit: float = 0.0,
+    act_mode: int = 0,
 ) -> Optional[mx.array]:
     """Pure Metal 3 fused / weight-deduplicated MXFP4 SwitchGLU for R = 1..16 (M1-M5 Ultra).
 
@@ -654,7 +661,9 @@ def dedup_mxfp4_switch_glu(
         gu_scales: `[E, 2*I, K//32]` (`uint8`, UE8M0)
         down_weight: `[E, K, I//8]` (`uint32`, MXFP4)
         down_scales: `[E, K, I//32]` (`uint8`, UE8M0)
-        swiglu_limit: `> 0` for clamped SwiGLU (HY4: `10.0`), `<= 0` for unclamped SwiGLU (ERNIE).
+        swiglu_limit: `> 0` for clamped SwiGLU (HY4: `10.0`, Bailing: `4.0`), `<= 0` for unclamped SwiGLU.
+        act_mode: `0` for pre-SiLU gate clamp (`silu(min(g, lim)) * clamp(u, -lim, lim)`),
+                  `1` for post-SiLU gate clamp (`min(silu(g), lim) * clamp(u, -lim, lim)`).
 
     Returns:
         `[R, K]` in `x.dtype`, or `None` if ineligible (caller falls back to `mx.gather_qmm`).
@@ -689,11 +698,12 @@ def dedup_mxfp4_switch_glu(
     idx_u32 = indices if indices.dtype == mx.uint32 else indices.astype(mx.uint32)
     rw_f32 = route_weights if route_weights.dtype == mx.float32 else route_weights.astype(mx.float32)
     lim = float(swiglu_limit) if float(swiglu_limit) > 0.0 else 0.0
+    am = int(act_mode) if lim > 0.0 else 0
 
     # Regime A: R == 1 (dedicated 2-dispatch fused AR decode, zero sort overhead!)
     if R == 1:
         n_tg_i = (I + 7) // 8
-        act = _r1_gu_act_kernel(dn, K, I, top_k, lim)(
+        act = _r1_gu_act_kernel(dn, K, I, top_k, lim, am)(
             inputs=[x[0], idx_u32[0], gu_weight, gu_scales],
             template=[("T", x.dtype), ("K", K), ("I", I), ("TOPK", top_k)],
             grid=(n_tg_i * 128, top_k, 1),
@@ -724,7 +734,7 @@ def dedup_mxfp4_switch_glu(
         output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.float32, mx.uint32],
     )
     n_tg_i = (I + 7) // 8
-    act = _dedup_gu_act_kernel(dn, K, I, lim)(
+    act = _dedup_gu_act_kernel(dn, K, I, lim, am)(
         inputs=[x, uniq_exp, exp_start, exp_len, sorted_tok, sorted_slot, n_uniq, gu_weight, gu_scales],
         template=[("T", x.dtype), ("K", K), ("I", I)],
         grid=(n_tg_i * 128, max_u, 1),

@@ -40,6 +40,7 @@ from vmlx_engine.metal.qwen4_hc_mix_fused import (
     hc_fused_mix_requested,
     hc_mix_fused,
     hc_mix_fused_quantized,
+    hc_mix_prologue,
 )
 from vmlx_engine.metal.qwen4_moe_epilogue import (
     fused_direct_slots_presig_shared_add,
@@ -710,6 +711,8 @@ class GatedResidual(nn.Module):
                 if self.use_combine
                 else None
             )
+            mix = nn.silu(mix / self.hc_count)
+            inject_w_pre = None
         else:
             from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
 
@@ -734,18 +737,34 @@ class GatedResidual(nn.Module):
             if view_split:
                 mix = combined[..., :self.hc_lowrank]
                 block_injection = combined[..., self.hc_lowrank:]
+                mix = nn.silu(mix / self.hc_count)
+                # take(axis=-1) produces column-major rows. Merely using views or
+                # a row-contiguous copy changes GEMM traversal and FP16 rounding.
+                # Preserve that layout, including flattened batch/token axes.
+                mix = _hyper_column_major_rows(mix)
+                inject_w_pre = None
             else:
-                mix_indices, injection_indices = _hyper_split_indices(
-                    self.hc_lowrank, self.hc_count
+                pro_fused = (
+                    hc_mix_prologue(
+                        combined,
+                        lowrank=self.hc_lowrank,
+                        hc_count=self.hc_count,
+                        use_combine=True,
+                    )
+                    if self._fused_mix and combined.shape[-2] > 16 and not self.training
+                    else None
                 )
-                mix = mx.take(combined, mix_indices, axis=-1)
-                block_injection = mx.take(combined, injection_indices, axis=-1)
-        mix = nn.silu(mix / self.hc_count)
-        if view_split:
-            # take(axis=-1) produces column-major rows. Merely using views or
-            # a row-contiguous copy changes GEMM traversal and FP16 rounding.
-            # Preserve that layout, including flattened batch/token axes.
-            mix = _hyper_column_major_rows(mix)
+                if pro_fused is not None:
+                    mix, inject_w_pre = pro_fused
+                    block_injection = None
+                else:
+                    mix_indices, injection_indices = _hyper_split_indices(
+                        self.hc_lowrank, self.hc_count
+                    )
+                    mix = mx.take(combined, mix_indices, axis=-1)
+                    block_injection = mx.take(combined, injection_indices, axis=-1)
+                    mix = nn.silu(mix / self.hc_count)
+                    inject_w_pre = None
         proj_up = self.input_mix_weight_up(mix)
         fused_prefill = None
         if proj_up.shape[-2] > 16 and not self.training:
@@ -767,6 +786,8 @@ class GatedResidual(nn.Module):
             mixed = (
                 mix * normed.reshape(*normed.shape[:-1], self.hc_count, self.hidden_size)
             ).mean(-2).astype(hyper_input.dtype)
+        if inject_w_pre is not None:
+            return mixed, hyper_input, inject_w_pre.astype(hyper_input.dtype)
         if block_injection is None:
             return mixed
         inject_w = (
@@ -1208,11 +1229,20 @@ class PLELayer(nn.Module):
                 _gvn=gated_value_normed,
                 _conv_len=conv_len,
             ):
-                p_idx = mx.array([int(p) for p in path], dtype=mx.int32)
-                selected_gvn = mx.take(_gvn, p_idx, axis=1)
-                next_conv = mx.contiguous(
-                    mx.concatenate([_prev_conv, selected_gvn], axis=1)[:, -_conv_len:, :]
-                )
+                tail_p = [int(p) for p in path[-_conv_len:]]
+                if len(tail_p) >= _conv_len and tail_p == list(range(tail_p[0], tail_p[0] + len(tail_p))):
+                    next_conv = mx.contiguous(_gvn[:, tail_p[0] : tail_p[0] + _conv_len, :])
+                elif len(tail_p) >= _conv_len:
+                    next_conv = mx.take(_gvn, mx.array(tail_p, dtype=mx.int32), axis=1)
+                else:
+                    if tail_p == list(range(tail_p[0], tail_p[0] + len(tail_p))):
+                        selected_gvn = _gvn[:, tail_p[0] : tail_p[0] + len(tail_p), :]
+                    else:
+                        selected_gvn = mx.take(_gvn, mx.array(tail_p, dtype=mx.int32), axis=1)
+                    need_prev = _conv_len - len(tail_p)
+                    next_conv = mx.contiguous(
+                        mx.concatenate([_prev_conv[:, -need_prev:, :], selected_gvn], axis=1)
+                    )
                 return mx.array(_post_ctxs[int(path[-1])][None, :]), next_conv
 
             cache.commit_aux_tree = commit_aux_tree

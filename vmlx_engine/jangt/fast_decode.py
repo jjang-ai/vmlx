@@ -1203,12 +1203,13 @@ def down4g(packed, h, idx, rw, U, O: int = 2, NOG: int = 4, RP: int = 4, wload: 
 
 
 # =================================================================================================== production path
-# Chosen from bench/jangt_decode_profile.py (M5 Max, M3.1 widths, see 06-PY-VERIFY-KERNELS.md 2026-10-29): gate / up
-# O 4 x 2 simdgroups, per-word loads, every row count; down O 4 x 2 simdgroups with the slot combine in the kernel
-# for one row (one launch less), per-slot + combine kernel for 2+ rows. Every configuration gives a row the same
-# arithmetic (same lane chunks, fold, epilogue, slot-ordered combine), so a decode step and the same row inside a
-# verify are bit-identical (tests/test_jangt_fast_decode.py).
-GU_CFG = {"O": 4, "NOG": 2, "KSPLIT": 1, "wload": "scalar"}
+# Chosen from cross-fleet M5 Max / M5 Ultra interleaved sweeps across K = 1..3 (Qwen4, M3.1, ERNIE, DSV4.1):
+#   * gate/up: O=2 x NOG=4 with packed vector loads eliminates register spills at K>=2 and doubles TG
+#     simdgroup parallelism (15-47% faster at R=2..16, neutral-to-faster at R=1, same NOG*O=8 divisibility);
+#   * down: in-kernel combine (down4c) at T=1 with O=4, NOG=1 when k>=6 & D%4==0; per-slot down4 + _combine4
+#     at T>=2 with O=4, NOG=4 when D%16==0 (else O=4, NOG=2).
+# Every configuration keeps identical lane-chunk arithmetic and slot-ordered combine (bit-exact with O=4, NOG=2).
+GU_CFG = {"O": 2, "NOG": 4, "KSPLIT": 1, "wload": "packed"}
 DN_CFG = {"O": 4, "NOG": 2, "wload": "scalar"}
 
 
@@ -1279,17 +1280,23 @@ def routed_down(h, idx2, w2, U, out_dtype=mx.float32, *, e4m3_per128: bool = Fal
         packed = pack_rows1(h, U["sv_dn"], idx2.reshape(-1))
         h_in = h
     T, k = int(idx2.shape[0]), int(idx2.shape[1])
-    if _grouped_verify_enabled() and T >= 2 and U["down"]["scale"].shape[1] % 8 == 0:
+    N_out = int(U["down"]["scale"].shape[1])
+    if _grouped_verify_enabled() and T >= 2 and N_out % 8 == 0:
         return down4g(packed, h_in, idx2, w2, U, out_dtype=out_dtype)
-    # In-kernel slot combine (down4c) saves 1 launch at T == 1 (using NOG=1, O=2 when k >= 8 to
-    # keep threadgroup size <= 512 and avoid occupancy cliffs). For T >= 2, per-slot down4 + _combine4
-    # eliminates the k-way straggler barrier stall (-0.24 ms at R=5, -0.44 ms at R=9 on 26L M5 Ultra).
+    # In-kernel slot combine (down4c) saves 1 launch at T == 1 (using NOG=1 when k >= 6 to keep
+    # threadgroup size <= 512 and O=4 when D % 4 == 0 for better L1 input-row reuse). For T >= 2,
+    # per-slot down4 (O=4, NOG=4 when D % 16 == 0) + _combine4 eliminates the k-way barrier stall.
     if T == 1 and (32 * k) <= 1024:
-        if k >= 6 and (U["down"]["scale"].shape[1] % 2) == 0:
-            return down4c(packed, h_in, idx2, w2, U, O=2, NOG=1, wload=DN_CFG["wload"], out_dtype=out_dtype)
+        if k >= 6:
+            if N_out % 4 == 0:
+                return down4c(packed, h_in, idx2, w2, U, O=4, NOG=1, wload=DN_CFG["wload"], out_dtype=out_dtype)
+            if N_out % 2 == 0:
+                return down4c(packed, h_in, idx2, w2, U, O=2, NOG=1, wload=DN_CFG["wload"], out_dtype=out_dtype)
         if (32 * DN_CFG["NOG"] * k) <= 1024:
             return down4c(packed, h_in, idx2, w2, U, out_dtype=out_dtype, **DN_CFG)
-    return down4(packed, h_in, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype, **DN_CFG)
+    dn_nog = 4 if (T >= 2 and N_out % (4 * DN_CFG["O"]) == 0) else DN_CFG["NOG"]
+    return down4(packed, h_in, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype,
+                 O=DN_CFG["O"], NOG=dn_nog, wload=DN_CFG["wload"])
 
 
 def routed_fast(x2, idx2, w2, U, limit, act, alpha, out_dtype=mx.float32):

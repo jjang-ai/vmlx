@@ -747,6 +747,9 @@ def _make_expert_proj(
 
 def load_ernie5_5_moe(model_path: str | Path, *, keep_exact_mxfp8: bool = True) -> LanguageModel:
     """Load an ERNIE 5.5 Flash bundle (JANGHT2.4 OR native MXFP4) with exact MXFP8 trunk and fused kernels."""
+    from ...mlx_memory import ensure_metal_wired_limit
+
+    ensure_metal_wired_limit(mx)
     root = Path(model_path)
     settings = json.loads((root / "config.json").read_text())
     config = ModelConfig.from_dict(settings)

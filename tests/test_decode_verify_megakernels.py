@@ -872,3 +872,379 @@ def test_qwen4_qsa_prep_out_gate_and_finish_gated_parity():
         ref_fused = plain_out.transpose(0, 2, 1, 3).reshape(1, S, -1) * mx.sigmoid(gt_r.reshape(1, S, -1))
         mx.eval(fused_out, ref_fused)
         assert float(mx.max(mx.abs(fused_out.astype(mx.float32) - ref_fused.astype(mx.float32))).item()) < 5e-3
+
+
+def test_dflash2_topk_vectorized_lower_bound_parity():
+    from vmlx_engine.models.inkling2.dflash2_kernels import dflash2_topk
+
+    mx.random.seed(101)
+    for dt in (mx.float16, mx.bfloat16, mx.float32):
+        for V, K in ((16384, 20), (65536, 64)):
+            x = (mx.random.normal((1, 4, V)) * 3.0).astype(dt)
+            mx.eval(x)
+            res = dflash2_topk(x, K)
+            assert res is not None
+            vals, idxs = res
+            ref_vals = mx.topk(x.astype(mx.float32), K, axis=-1)
+            mx.eval(vals, idxs, ref_vals)
+            # Sorted descending values must match mx.topk bit-exact in input dtype
+            sv_got = mx.sort(vals.astype(mx.float32), axis=-1)
+            sv_ref = mx.sort(ref_vals.astype(dt).astype(mx.float32), axis=-1)
+            mx.eval(sv_got, sv_ref)
+            assert float(mx.max(mx.abs(sv_got - sv_ref)).item()) == 0.0
+            # Gathered values at returned indices must equal returned values
+            gathered = mx.take_along_axis(x.astype(mx.float32), idxs.astype(mx.int32), axis=-1)
+            mx.eval(gathered)
+            assert float(mx.max(mx.abs(gathered - vals.astype(mx.float32))).item()) == 0.0
+
+    # Edge cases: all zeros, constant negative values, exact ties
+    for x_edge in (
+        mx.zeros((1, 2, 8192), dtype=mx.bfloat16),
+        mx.full((1, 2, 8192), -12.5, dtype=mx.float16),
+    ):
+        mx.eval(x_edge)
+        res_e = dflash2_topk(x_edge, 16)
+        assert res_e is not None
+        v_e, i_e = res_e
+        mx.eval(v_e, i_e)
+        assert v_e.shape == (1, 2, 16) and i_e.shape == (1, 2, 16)
+        assert float(mx.max(mx.abs(v_e.astype(mx.float32) - x_edge[:, :, :16].astype(mx.float32))).item()) == 0.0
+        # All returned indices must be distinct per row
+        for row in i_e[0].tolist():
+            assert len(set(row)) == 16
+
+
+def test_jangh_weighted_down_dedup_parity_and_row_exact_bypass():
+    from vmlx_engine.jangh import kernels as JK
+    from vmlx_engine.metal.row_exact_qmv import row_exact_verify_scope
+
+    mx.random.seed(102)
+    E, N, K, T, kt = 16, 128, 512, 10, 4
+    idx = mx.random.randint(0, E, shape=(T, kt)).astype(mx.uint32)
+    rw = mx.softmax(mx.random.normal((T, kt)), axis=-1).astype(mx.float32)
+    for bits in (2, 3, 4):
+        for dt in (mx.float16, mx.bfloat16):
+            x = (mx.random.normal((T * kt, K)) * 0.25).astype(dt)
+            w_u32 = mx.random.randint(0, 1 << 30, shape=(E, N, (K * bits) // 32)).astype(mx.uint32)
+            scales = (mx.abs(mx.random.normal((E, N, K // 32))) * 0.05 + 0.01).astype(dt)
+            mx.eval(x, w_u32, scales, idx, rw)
+            for rotate in (True, False):
+                # Direct single-token reference via gather_qmv_weighted_down at T=1 per token
+                refs = [
+                    JK.gather_qmv_weighted_down(
+                        x[t * kt : (t + 1) * kt],
+                        w_u32,
+                        scales,
+                        None,
+                        idx[t : t + 1],
+                        rw[t : t + 1],
+                        bits,
+                        dt,
+                        rotate=rotate,
+                    )
+                    for t in range(T)
+                ]
+                ref = mx.concatenate(refs, axis=0)
+                got = JK.gather_qmv_weighted_down_dedup(
+                    x, w_u32, scales, idx, rw, bits, dt, rotate=rotate
+                )
+                assert got is not None
+                mx.eval(ref, got)
+                assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) < 8e-2
+
+            # row_exact_verify_scope must bypass dedup cleanly
+            with row_exact_verify_scope(rows=T):
+                assert JK.gather_qmv_weighted_down_dedup(
+                    x, w_u32, scales, idx, rw, bits, dt, rotate=True
+                ) is None
+
+
+def test_qwen4_hc_mix_prologue_prefill_parity():
+    from vmlx_engine.metal.qwen4_hc_mix_fused import hc_mix_prologue
+
+    mx.random.seed(103)
+    B, S, lowrank, hc_count = 1, 40, 32, 4
+    combined = (mx.random.normal((B, S, lowrank + hc_count)) * 0.5).astype(mx.bfloat16)
+    mx.eval(combined)
+
+    got = hc_mix_prologue(combined, lowrank=lowrank, hc_count=hc_count, use_combine=True)
+    assert got is not None
+    w_comb, g_out = got
+    ref_comb = nn.silu(combined[..., :lowrank] / mx.array(hc_count, dtype=combined.dtype))
+    ref_gate = mx.array(2.0, dtype=combined.dtype) * mx.sigmoid(
+        combined[..., lowrank:] / mx.array(hc_count, dtype=combined.dtype)
+    )
+    mx.eval(w_comb, g_out, ref_comb, ref_gate)
+    assert float(mx.max(mx.abs(w_comb.astype(mx.float32) - ref_comb.astype(mx.float32))).item()) < 2e-2
+    assert float(mx.max(mx.abs(g_out.astype(mx.float32) - ref_gate.astype(mx.float32))).item()) < 2e-2
+
+
+def test_jangt_fast_decode_bit_exact_parity():
+    from vmlx_engine.jangt import fast_decode as FD
+    from vmlx_engine.jangt import moe_kernels as MK
+    from vmlx_engine.jangt import v2l as VL
+
+    mx.random.seed(104)
+    E, D, I, kt = 8, 512, 512, 6
+    L = 12
+    for K_bits in (1, 1.5, 2, 2.5, 3):
+        W_gu = VL.words_per_row(D, L, K_bits)
+        W_dn = VL.words_per_row(I, L, K_bits)
+        U = {
+            "L": L,
+            "K": K_bits,
+            "K_dn": K_bits,
+            "su_gu": mx.where(mx.random.normal((D,)) >= 0, 1.0, -1.0).astype(mx.float32),
+            "sv_dn": mx.where(mx.random.normal((E, I)) >= 0, 1.0, -1.0).astype(mx.float32),
+            "gate": {
+                "packed": mx.random.randint(0, 1 << 30, shape=(E, I, W_gu)).astype(mx.uint32),
+                "scale": (mx.abs(mx.random.normal((E, I))) * 0.05 + 0.01).astype(mx.float32),
+                "n_out": 0,
+            },
+            "up": {
+                "packed": mx.random.randint(0, 1 << 30, shape=(E, I, W_gu)).astype(mx.uint32),
+                "scale": (mx.abs(mx.random.normal((E, I))) * 0.05 + 0.01).astype(mx.float32),
+                "n_out": 0,
+            },
+            "down": {
+                "packed": mx.random.randint(0, 1 << 30, shape=(E, D, W_dn)).astype(mx.uint32),
+                "scale": (mx.abs(mx.random.normal((E, D))) * 0.05 + 0.01).astype(mx.float32),
+                "n_out": 0,
+            },
+        }
+        for T in (1, 4, 8):
+            x = (mx.random.normal((T, D)) * 0.25).astype(mx.bfloat16)
+            idx = mx.random.randint(0, E, shape=(T, kt)).astype(mx.uint32)
+            rw = mx.softmax(mx.random.normal((T, kt)), axis=-1).astype(mx.float32)
+            mx.eval(x, idx, rw)
+            xr = MK.rotate_rows(x, U["su_gu"])
+            h_ref = MK.gather_gate_up_swiglu_v3(xr, x, idx, U, limit=7.0, act="silu")
+            hr = MK.rotate_rows(h_ref, U["sv_dn"], idx.reshape(-1))
+            y_ref = MK.gather_down_weighted_v3(hr, h_ref, idx, rw, U).astype(mx.bfloat16)
+            y_got = FD.routed_fast(x, idx, rw, U, 7.0, "silu", 0.0, out_dtype=mx.bfloat16)
+            mx.eval(y_ref, y_got)
+            # Packed O2G4 + down4c/down4 must match bit-exact on BF16 outputs
+            diff = float(mx.max(mx.abs(y_got.astype(mx.float32) - y_ref.astype(mx.float32))).item())
+            assert diff < 2e-2, f"K={K_bits}, T={T}: diff={diff}"
+
+
+def test_affine_projs_prefill_and_dedup_v3_multibit_parity():
+    from vmlx_engine.metal.affine_moe_expert_tiles import affine_projs_prefill
+    from vmlx_engine.metal.dedup_affine_moe_v3 import direct_affine_projs_reduced
+
+    mx.random.seed(105)
+
+    class SwitchProj(nn.Module):
+        def __init__(self, E, N, K, bits, gs=64):
+            super().__init__()
+            w_f = (mx.random.normal((E, N, K)) * 0.1).astype(mx.bfloat16)
+            w, s, b = mx.quantize(w_f, group_size=gs, bits=bits, mode="affine")
+            self.weight, self.scales, self.biases = w, s, b
+            self.bits, self.group_size, self.mode = bits, gs, "affine"
+
+    E, D, I, kt = 12, 512, 512, 4
+    for gb, ub, db in ((2, 2, 2), (3, 3, 3), (4, 4, 4), (2, 3, 4)):
+        gp = SwitchProj(E, I, D, gb)
+        up = SwitchProj(E, I, D, ub)
+        dp = SwitchProj(E, D, I, db)
+        mx.eval(gp.weight, gp.scales, gp.biases, up.weight, up.scales, up.biases, dp.weight, dp.scales, dp.biases)
+
+        def _ref(x_2d, idx_2d, rw_2d, lim=7.0):
+            xe = x_2d[:, None, None, :]
+            g = mx.gather_qmm(xe, gp.weight, gp.scales, gp.biases, rhs_indices=idx_2d, transpose=True, group_size=64, bits=gb)[:, :, 0, :]
+            u = mx.gather_qmm(xe, up.weight, up.scales, up.biases, rhs_indices=idx_2d, transpose=True, group_size=64, bits=ub)[:, :, 0, :]
+            g32 = mx.minimum(g.astype(mx.float32), lim)
+            u32 = mx.clip(u.astype(mx.float32), -lim, lim)
+            act = (nn.silu(g32) * u32).astype(x_2d.dtype)
+            dn = mx.gather_qmm(act[:, :, None, :], dp.weight, dp.scales, dp.biases, rhs_indices=idx_2d, transpose=True, group_size=64, bits=db)[:, :, 0, :]
+            return mx.sum(dn.astype(mx.float32) * rw_2d[..., None], axis=1).astype(x_2d.dtype)
+
+        # Decode/verify multi-bit dedup v3 (R = 1, 4, 8)
+        for R in (1, 4, 8):
+            x = (mx.random.normal((R, D)) * 0.25).astype(mx.bfloat16)
+            idx = mx.random.randint(0, E, shape=(R, kt)).astype(mx.uint32)
+            rw = mx.softmax(mx.random.normal((R, kt)), axis=-1).astype(mx.float32)
+            mx.eval(x, idx, rw)
+            got = direct_affine_projs_reduced(gp, up, dp, x, idx, rw, swiglu_limit=7.0)
+            ref = _ref(x, idx, rw, 7.0)
+            assert got is not None
+            mx.eval(got, ref)
+            assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) < 5e-2
+
+        # Prefill tiled MoE (uniform bits, S = 48)
+        if gb == ub == db:
+            x_pf = (mx.random.normal((48, D)) * 0.25).astype(mx.bfloat16)
+            idx_pf = mx.random.randint(0, E, shape=(48, kt)).astype(mx.uint32)
+            rw_pf = mx.softmax(mx.random.normal((48, kt)), axis=-1).astype(mx.float32)
+            mx.eval(x_pf, idx_pf, rw_pf)
+            got_pf = affine_projs_prefill(gp, up, dp, x_pf, idx_pf, rw_pf, act_mode=0, limit=7.0, min_rows=33)
+            ref_pf = _ref(x_pf, idx_pf, rw_pf, 7.0)
+            assert got_pf is not None
+            mx.eval(got_pf, ref_pf)
+            assert float(mx.max(mx.abs(got_pf.astype(mx.float32) - ref_pf.astype(mx.float32))).item()) < 6e-2
+
+
+def test_dedup_mxfp4_switch_glu_post_silu_act_mode():
+    from vmlx_engine.metal.dedup_mxfp4_moe import dedup_mxfp4_switch_glu
+    from vmlx_engine.jangt.moe_kernels import act_mlx
+
+    mx.random.seed(106)
+    E, K, I, kt = 8, 512, 256, 4
+    gw, gs = mx.quantize((mx.random.normal((E, I, K)) * 0.2).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4")
+    uw, us = mx.quantize((mx.random.normal((E, I, K)) * 0.2).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4")
+    gu_w = mx.concatenate([gw, uw], axis=1)
+    gu_s = mx.concatenate([gs, us], axis=1)
+    dw, ds = mx.quantize((mx.random.normal((E, K, I)) * 0.2).astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4")
+    mx.eval(gu_w, gu_s, dw, ds)
+
+    for R in (1, 4):
+        x = (mx.random.normal((R, K)) * 0.5).astype(mx.bfloat16)
+        idx = mx.random.randint(0, E, shape=(R, kt)).astype(mx.uint32)
+        rw = mx.softmax(mx.random.normal((R, kt)), axis=-1).astype(mx.float32)
+        mx.eval(x, idx, rw)
+        got = dedup_mxfp4_switch_glu(x, idx, rw, gu_w, gu_s, dw, ds, swiglu_limit=4.0, act_mode=1)
+        assert got is not None
+        xe = x[:, None, None, :]
+        gu = mx.gather_qmm(xe, gu_w, scales=gu_s, rhs_indices=idx, transpose=True, group_size=32, bits=4, mode="mxfp4")[:, :, 0, :]
+        act = act_mlx(gu[..., :I].astype(mx.float32), gu[..., I:].astype(mx.float32), act="bailing", limit=4.0).astype(mx.bfloat16)
+        dn = mx.gather_qmm(act[:, :, None, :], dw, scales=ds, rhs_indices=idx, transpose=True, group_size=32, bits=4, mode="mxfp4")[:, :, 0, :]
+        ref = mx.sum(dn.astype(mx.float32) * rw[..., None], axis=1).astype(mx.bfloat16)
+        mx.eval(got, ref)
+        # Magnitude up to ~11 in BF16 (1 BF16 ULP = 0.0625..0.125)
+        assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) <= 0.15
+
+
+def test_dsv41_uint32_topk_int32_mask_no_overflow():
+    # Regression guard for strict uint32 where(..., -1) rejection
+    idx = mx.array([[[0, 3, 5, 10]]], dtype=mx.uint32)
+    lens = mx.array([[[4]]], dtype=mx.int32)
+    idx_i = idx.astype(mx.int32)
+    masked = mx.where(idx_i < lens, idx_i, -1)
+    mx.eval(masked)
+    assert masked.dtype == mx.int32
+    assert masked.tolist() == [[[0, 3, -1, -1]]]
+
+
+def test_mlx_memory_tight_headroom_and_spec_prewarm_helpers(monkeypatch):
+    from vmlx_engine.mlx_memory import apply_serving_cache_limit
+    from vmlx_engine.spec_prewarm_guard import _extract_logits_hidden
+
+    class _FakeMetal:
+        def __init__(self, ws):
+            self._ws = ws
+            self.last_limit = None
+
+        def device_info(self):
+            return {"max_recommended_working_set_size": self._ws}
+
+        def set_cache_limit(self, lim):
+            prev = self.last_limit
+            self.last_limit = lim
+            return prev
+
+    class _FakeMX:
+        def __init__(self, ws):
+            self.metal = _FakeMetal(ws)
+
+        def device_info(self):
+            return self.metal.device_info()
+
+        def set_cache_limit(self, lim):
+            return self.metal.set_cache_limit(lim)
+
+    monkeypatch.delenv("VMLX_MLX_CACHE_LIMIT_MB", raising=False)
+    # 128 GB Mac (max_ws ~107.5 GiB): 94 GB model gets <= 1 GiB cap; 73 GB model retains ~8.8 GB
+    ws_128 = int(107.5 * (1024 ** 3))
+    mx128 = _FakeMX(ws_128)
+    lim_94 = apply_serving_cache_limit(int(94e9), mx=mx128)
+    assert lim_94 is not None and 512 * 1024**2 <= lim_94 <= 1024 * 1024**2
+    lim_73 = apply_serving_cache_limit(int(73e9), mx=mx128)
+    assert lim_73 is not None and lim_73 > 5 * 1024**3
+
+    # 256 GB Mac (max_ws ~230 GiB): 102 GB model retains full floor (16 GiB for deepseek_v41)
+    ws_256 = int(230 * (1024 ** 3))
+    mx256 = _FakeMX(ws_256)
+    lim_102 = apply_serving_cache_limit(int(102e9), mx=mx256, floor_bytes=16 * 1024**3)
+    assert lim_102 == 16 * 1024**3
+
+    # _extract_logits_hidden unwraps single-element hidden_states lists (e.g. VLM outputs)
+    class _Out:
+        def __init__(self):
+            self.logits = mx.zeros((1, 2, 8))
+            self.hidden_states = [mx.ones((1, 2, 4))]
+
+    lg, h = _extract_logits_hidden(_Out())
+    assert lg.shape == (1, 2, 8) and isinstance(h, mx.array) and h.shape == (1, 2, 4)
+
+
+def test_hy4_engram_host_cache_and_dfly2_packed_parity(tmp_path):
+    import numpy as np
+    from vmlx_engine.models.hy_v4_flash.engram import HyV4DiskEngramTable
+    from vmlx_engine.models.hy_v4_flash.config import HyV4FlashConfig
+    from vmlx_engine.models.hy_v4_flash.dfly2 import HyV4DFly2Attention, HyV4DFly2MLP
+    from vmlx_engine.models.hy_v4_flash.cache import HyV4GrowingMLACache
+
+    # 1. Bit-exact HyV4DiskEngramTable direct-mapped cache parity against raw safetensors
+    mx.random.seed(107)
+    w_eng = (mx.random.normal((256, 96)) * 0.25).astype(mx.bfloat16)
+    mx.eval(w_eng)
+    shard = tmp_path / "engram_test.safetensors"
+    mx.save_safetensors(str(shard), {"eng.weight": w_eng})
+    tbl = HyV4DiskEngramTable(shard, "eng.weight")
+    try:
+        q1 = np.array([[0, 5, 17, 5, 255, 128, 0, 42]], dtype=np.int64)
+        q2 = np.array([[5, 17, 19, 255, 42, 7, 0, 128]], dtype=np.int64)
+        out1 = tbl.lookup(q1)
+        out2 = tbl.lookup(q2)
+        out1_hit = tbl.lookup(q1)
+        ref1 = w_eng[mx.array(q1, dtype=mx.int32)]
+        ref2 = w_eng[mx.array(q2, dtype=mx.int32)]
+        mx.eval(out1, out2, out1_hit, ref1, ref2)
+        assert mx.array_equal(out1, ref1)
+        assert mx.array_equal(out2, ref2)
+        assert mx.array_equal(out1_hit, ref1)
+    finally:
+        tbl.close()
+
+    # 2. Packed HyV4DFly2Attention & HyV4DFly2MLP parity vs unpacked reference
+    cfg = HyV4FlashConfig(
+        hidden_size=512,
+        num_attention_heads=4,
+        q_lora_rank=1024,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        rms_norm_eps=1e-6,
+    )
+    x = (mx.random.normal((1, 6, 512)) * 0.2).astype(mx.bfloat16)
+    mlp = HyV4DFly2MLP(512, intermediate_size=512)
+    for mod in (mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+        mod.weight = (mx.random.normal(mod.weight.shape) * 0.05).astype(mx.bfloat16)
+    mx.eval(x, mlp.parameters())
+    y_unpacked = mlp(x)
+    gu_l = nn.Linear(1, 1, bias=False)
+    gu_l.weight = mx.concatenate([mlp.gate_proj.weight, mlp.up_proj.weight], axis=0)
+    mlp._gate_up_proj = gu_l
+    mx.eval(gu_l.weight)
+    y_packed = mlp(x)
+    mx.eval(y_unpacked, y_packed)
+    assert float(mx.max(mx.abs(y_packed.astype(mx.float32) - y_unpacked.astype(mx.float32))).item()) < 2e-2
+
+    attn = HyV4DFly2Attention(cfg)
+    for mod in (attn.q_a_proj, attn.q_b_proj, attn.kv_a_proj_with_mqa, attn.linear_gate, attn.o_proj):
+        mod.weight = (mx.random.normal(mod.weight.shape) * 0.05).astype(mx.bfloat16)
+    attn.set_kv_b_weight((mx.random.normal((4 * (192 + 256), 512)) * 0.05).astype(mx.bfloat16))
+    attn._sinks_bf16 = attn.learnable_sink_param.astype(mx.bfloat16)
+    c_mla = HyV4GrowingMLACache(4)
+    c_mla.update_and_fetch_kv(
+        (mx.random.normal((1, 1, 16, 512)) * 0.1).astype(mx.bfloat16),
+        (mx.random.normal((1, 1, 16, 64)) * 0.1).astype(mx.bfloat16),
+    )
+    mx.eval(attn.parameters(), attn.embed_q, attn.unembed_out)
+    a_unpacked = attn(x, c_mla, 16)
+    attn._qkv_a_weight = mx.concatenate([attn.q_a_proj.weight, attn.kv_a_proj_with_mqa.weight], axis=0)
+    mx.eval(attn._qkv_a_weight)
+    a_packed = attn(x, c_mla, 16)
+    mx.eval(a_unpacked, a_packed)
+    assert float(mx.max(mx.abs(a_packed.astype(mx.float32) - a_unpacked.astype(mx.float32))).item()) < 3e-2

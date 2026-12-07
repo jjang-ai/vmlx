@@ -342,7 +342,10 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
     from .generate import ARFallback, iter_dspark
 
     owner_model = getattr(target, "model", None) or getattr(target, "_model", None) or target
-    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(owner_model, factor=2.0)
+    # 140-token scratch prewarm uses ~1-2 GiB transient RAM and frees it via mx.clear_cache();
+    # factor=1.18 keeps >=18% headroom while allowing 73-96 GiB models (ERNIE-5.5, M3.1, HY4) to
+    # prewarm cleanly on 128 GB M5 Max instead of skipping at 64 GiB!
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(owner_model, factor=1.18)
     if not mem_ok:
         logger.info(
             "DSpark prewarm (%s) skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
@@ -351,6 +354,19 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
             phys_mem / (1024 ** 3),
         )
         return None
+
+    # Bound MLX allocator cache BEFORE prewarming large models so tight-headroom Macs
+    # (e.g. 75-102 GB models on 128 GB Macs) never push active+cache past max_ws and
+    # pollute prewarm_costs with Metal working-set thrash timings.
+    try:
+        from ..mlx_memory import apply_serving_cache_limit
+
+        res_bytes = max(int(w_bytes or 0), int(mx.get_active_memory() or 0))
+        if res_bytes > 0:
+            apply_serving_cache_limit(res_bytes, mx=mx)
+        mx.clear_cache()
+    except Exception:  # noqa: BLE001 - advisory only
+        pass
 
     # Inline DFly2 load-time prewarm (HY4-Flash): compiles prefill, S=1 AR, DFly2 draft_block +
     # Q4 proposal head, and verify widths [2, 5, 7] with 0 B persistent KV!
@@ -465,13 +481,16 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
                         continue
                     try:
                         v_out = target.verify(
-                            mx.array([tok_id] * r_w, dtype=mx.int32), ar_cache, taps
+                            mx.array([[tok_id] * r_w], dtype=mx.int32), ar_cache, taps
                         )
                         lg_v = v_out[0] if isinstance(v_out, tuple) else v_out
                         mx.eval(lg_v)
+                        if isinstance(v_out, tuple) and len(v_out) >= 3 and hasattr(target, "rollback"):
+                            target.rollback(ar_cache, v_out[2], kept=0, total=r_w)
                     except Exception:
                         break
             del ar_cache, pf_res
+            mx.clear_cache()
 
         # 2. Run 2 quick passes through iter_dspark across probe widths: pass 1 compiles
         #    verify + drafter Metal PSOs, pass 2 captures clean warmed width timings.
@@ -485,6 +504,7 @@ def prewarm_dspark_runtime(dspark_rt: Optional[dict]) -> Optional[dict]:
                     cost_per_row=float(dspark_rt.get("cost_per_row", 0.12)),
                 ):
                     pass
+                mx.clear_cache()
                 if r_idx == 1:
                     if fb.ar_seconds is not None and fb.ar_seconds > 0.0:
                         best_ar = fb.ar_seconds if best_ar is None else min(best_ar, fb.ar_seconds)

@@ -225,9 +225,12 @@ def _load_inline_dfly2(
 
         sa = dlayer.self_attn
         sp = pfx + "self_attn."
-        sa.q_a_proj.weight = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
+        q_a_w = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
+        kv_a_w = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
+        sa._qkv_a_weight = mx.concatenate([q_a_w, kv_a_w], axis=0)
+        sa.q_a_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+        sa.kv_a_proj_with_mqa.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
         sa.q_a_layernorm.weight = raw[sp + "q_a_layernorm.weight"].astype(mx.bfloat16)
-        sa.kv_a_proj_with_mqa.weight = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
         sa.kv_a_layernorm.weight = raw[sp + "kv_a_layernorm.weight"].astype(mx.bfloat16)
         sa.set_kv_b_weight(raw[sp + "kv_b_proj.weight"].astype(mx.bfloat16))
         sa.learnable_sink_param = raw[sp + "learnable_sink_param"].astype(mx.float32)
@@ -244,6 +247,36 @@ def _load_inline_dfly2(
             wk = mp + f"{attr}.weight"
             sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
             setattr(dlayer.mlp, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
+        # Zero-RAM-delta pack [gate_proj; up_proj] in DFly2 dense MLP (cuts 5 dispatches + 2x x-reads/round!)
+        dmlp = dlayer.mlp
+        if (
+            type(dmlp.gate_proj) is type(dmlp.up_proj)
+            and isinstance(dmlp.gate_proj, nn.QuantizedLinear)
+            and dmlp.gate_proj.bits == dmlp.up_proj.bits
+            and dmlp.gate_proj.group_size == dmlp.up_proj.group_size
+            and getattr(dmlp.gate_proj, "mode", "affine") == getattr(dmlp.up_proj, "mode", "affine")
+        ):
+            gu_q = nn.QuantizedLinear(
+                max(64, int(dmlp.gate_proj.group_size)),
+                64,
+                bias=False,
+                group_size=int(dmlp.gate_proj.group_size),
+                bits=int(dmlp.gate_proj.bits),
+                mode=str(getattr(dmlp.gate_proj, "mode", "affine")),
+            )
+            gu_q.weight = mx.concatenate([dmlp.gate_proj.weight, dmlp.up_proj.weight], axis=0)
+            gu_q.scales = mx.concatenate([dmlp.gate_proj.scales, dmlp.up_proj.scales], axis=0)
+            if getattr(dmlp.gate_proj, "biases", None) is not None and getattr(dmlp.up_proj, "biases", None) is not None:
+                gu_q.biases = mx.concatenate([dmlp.gate_proj.biases, dmlp.up_proj.biases], axis=0)
+            dmlp._gate_up_proj = gu_q
+            dmlp.gate_proj = nn.Linear(1, 1, bias=False)
+            dmlp.up_proj = nn.Linear(1, 1, bias=False)
+        elif type(dmlp.gate_proj) is nn.Linear and type(dmlp.up_proj) is nn.Linear:
+            gu_l = nn.Linear(1, 1, bias=False)
+            gu_l.weight = mx.concatenate([dmlp.gate_proj.weight, dmlp.up_proj.weight], axis=0)
+            dmlp._gate_up_proj = gu_l
+            dmlp.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+            dmlp.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
 
     # 2. Aux heads: mtp_fusion, hidden_correction, final_norm, confidence_head
     def _pick(suffix: str) -> Optional[mx.array]:
@@ -305,6 +338,9 @@ def load_hy_v4_flash(
     load_dfly2: bool = True,
 ) -> HyV4FlashForCausalLM:
     """Load Hy4-flash (`hy_v4_flash`) with zero-copy disk-backed Engram (0 GiB GPU RAM) & inline DFly2."""
+    from ...mlx_memory import ensure_metal_wired_limit
+
+    ensure_metal_wired_limit(mx)
     root = Path(model_path)
     raw_cfg = json.loads((root / "config.json").read_text())
     config = HyV4FlashConfig.from_dict(raw_cfg)

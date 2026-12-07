@@ -168,7 +168,7 @@ def get_or_create_q4_proposal_head(
     if phys > 0 and phys < int(min_ram_gib) * (1024 ** 3):
         return None
     if model is not None:
-        ok, _, _ = prewarm_memory_budget_ok(model, factor=2.0)
+        ok, _, _ = prewarm_memory_budget_ok(model, factor=1.12)
         if not ok:
             return None
 
@@ -260,6 +260,8 @@ def _extract_logits_hidden(out: Any) -> tuple[Any, Any]:
         return out[0], out[1]
     logits = getattr(out, "logits", out)
     hidden = getattr(out, "hidden_states", None)
+    if isinstance(hidden, (list, tuple)) and hidden:
+        hidden = hidden[-1]
     return logits, hidden
 
 
@@ -269,7 +271,7 @@ def prewarm_native_mtp_model(model: Any) -> bool:
     Compiles 140-token prefill, S=1 AR, chained mtp_forward, and S=4 verify Metal PSOs
     before Request #1 arrives, eliminating cold-start TTFT and early-cycle compile spikes.
     """
-    for env_key in ("VMLX_NATIVE_MTP_PREWARM", "VMLX_SPEC_LOAD_WARMUP"):
+    for env_key in ("VMLX_NATIVE_MTP_PREWARM", "VMLX_SPEC_LOAD_WARMUP", "VMLX_NATIVE_MTP"):
         if os.environ.get(env_key, "").strip().lower() in ("0", "off", "false", "no"):
             return False
     if os.environ.get("VMLINUX_NATIVE_MTP", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -283,7 +285,7 @@ def prewarm_native_mtp_model(model: Any) -> bool:
     if lm_id in _WARMED_NATIVE_MTP_IDS:
         return True
 
-    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=2.0)
+    mem_ok, w_bytes, phys_mem = prewarm_memory_budget_ok(model, factor=1.18)
     if not mem_ok:
         logger.info(
             "Native MTP prewarm skipped by memory safety gate (weights=%.1f GiB, RAM=%.1f GiB)",
@@ -291,6 +293,16 @@ def prewarm_native_mtp_model(model: Any) -> bool:
             phys_mem / (1024 ** 3),
         )
         return False
+
+    try:
+        from .mlx_memory import apply_serving_cache_limit
+
+        res_bytes = max(int(w_bytes or 0), int(mx.get_active_memory() or 0))
+        if res_bytes > 0:
+            apply_serving_cache_limit(res_bytes, mx=mx)
+        mx.clear_cache()
+    except Exception:  # noqa: BLE001 - advisory only
+        pass
 
     import time
 

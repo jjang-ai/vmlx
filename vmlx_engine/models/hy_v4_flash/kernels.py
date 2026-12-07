@@ -1346,6 +1346,10 @@ def hy4_qkv_a_norm_rope(
         return None
     if qkv_a.dtype not in (mx.bfloat16, mx.float16, mx.float32):
         return None
+    if q_nw.dtype != qkv_a.dtype:
+        q_nw = q_nw.astype(qkv_a.dtype)
+    if kv_nw.dtype != qkv_a.dtype:
+        kv_nw = kv_nw.astype(qkv_a.dtype)
     B, L, _ = qkv_a.shape
     dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[qkv_a.dtype]
     params = mx.array([float(rms_eps), float(rope_offset)], dtype=mx.float32)

@@ -367,7 +367,9 @@ def load_bailing_moe_v3_vl_sharded(model_path: str | Any) -> tuple[Model, dict[s
     import gc
     from pathlib import Path
     from mlx_vlm.utils import load_config
+    from ...mlx_memory import ensure_metal_wired_limit
 
+    ensure_metal_wired_limit(mx)
     root = Path(model_path)
     cfg = load_config(root)
     model = Model(ModelConfig.from_dict(cfg))

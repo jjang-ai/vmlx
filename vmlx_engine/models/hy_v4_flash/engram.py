@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 import struct
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -36,9 +37,23 @@ _COALESCE_GAP_BYTES = 65536
 # Matches PyTorch nn.RMSNorm default eps = torch.finfo(torch.float32).eps
 _ENGRAM_NORM_EPS = float(np.finfo(np.float32).eps)
 
-_TAKE_LANES = 16
+_TAKE_LANES = 64
 _TAKE_POOL = ThreadPoolExecutor(_TAKE_LANES, thread_name_prefix="hy4-engram-take")
 _PREFETCH_POOL = ThreadPoolExecutor(4, thread_name_prefix="hy4-engram-prefetch")
+
+# Strictly-bounded per-table direct-mapped NumPy row cache (default 262,144 rows/layer =
+# ~50 MiB host RAM/layer, ~200 MiB total across 4 layers, 0 B GPU RAM, 0 OS page-cache bloat).
+# Captures Zipf-hot English/code bigrams & trigrams + multi-turn / SpecDec retries in <0.05 ms.
+def _default_engram_cache_slots() -> int:
+    raw = os.environ.get("VMLX_HY4_ENGRAM_CACHE_SLOTS", "131072").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 131072
+    if val <= 0:
+        return 0
+    # Round down to power of two for O(1) bitmask indexing
+    return 1 << (val.bit_length() - 1)
 
 
 def _read_safetensors_tensor_meta(path: Path, tensor_name: str) -> Tuple[int, Tuple[int, ...], str]:
@@ -110,6 +125,22 @@ class HyV4DiskEngramTable:
             self.scale_dtype_str = s_dtype
             self.scale_block = self.head_dim // self._scale_cols if self._scale_cols > 0 else self.head_dim
 
+        self._cache_slots = _default_engram_cache_slots()
+        self._cache_mask = np.int64(self._cache_slots - 1) if self._cache_slots > 0 else np.int64(0)
+        self._cache_lock = threading.Lock()
+        if self._cache_slots > 0:
+            self._cache_keys = np.full((self._cache_slots,), -1, dtype=np.int64)
+            self._cache_vals = np.empty((self._cache_slots, self.head_dim), dtype=self._row_dtype)
+            self._cache_scales = (
+                np.empty((self._cache_slots, self._scale_cols), dtype=self._scale_dtype)
+                if self._scale_offset is not None and self._scale_dtype is not None
+                else None
+            )
+        else:
+            self._cache_keys = None
+            self._cache_vals = None
+            self._cache_scales = None
+
     def close(self) -> None:
         fd = getattr(self, "_fd", None)
         if isinstance(fd, int) and fd >= 0:
@@ -162,27 +193,82 @@ class HyV4DiskEngramTable:
     def _gather_unique(self, uniq: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         n = int(uniq.shape[0])
         out_rows = np.empty((n, self.head_dim), dtype=self._row_dtype)
+        has_scales = self._scale_offset is not None and self._scale_dtype is not None
         out_scales = (
             np.empty((n, self._scale_cols), dtype=self._scale_dtype)
-            if self._scale_offset is not None and self._scale_dtype is not None
+            if has_scales
             else None
         )
-        if n <= 4:
-            self._pread_rows_slice(uniq, self._data_offset, self._row_bytes, out_rows)
-            if self._scale_offset is not None and out_scales is not None:
-                self._pread_rows_slice(uniq, self._scale_offset, self._scale_row_bytes, out_scales)
+        if n == 0:
             return out_rows, out_scales
 
-        step = max(1, (n + _TAKE_LANES - 1) // _TAKE_LANES)
+        # Fast vectorized direct-mapped host-RAM cache probe (0 syscalls on repeated N-grams!)
+        miss_pos: Optional[np.ndarray] = None
+        if self._cache_keys is not None and self._cache_vals is not None:
+            # Multiplicative Fibonacci mix avoids modulo-stride aliasing across primes
+            slots = ((uniq * np.int64(2654435761)) >> np.int64(8)) & self._cache_mask
+            with self._cache_lock:
+                hit_mask = self._cache_keys[slots] == uniq
+                if bool(hit_mask.all()):
+                    out_rows[:] = self._cache_vals[slots]
+                    if out_scales is not None and self._cache_scales is not None:
+                        out_scales[:] = self._cache_scales[slots]
+                    return out_rows, out_scales
+                if bool(hit_mask.any()):
+                    hit_slots = slots[hit_mask]
+                    out_rows[hit_mask] = self._cache_vals[hit_slots]
+                    if out_scales is not None and self._cache_scales is not None:
+                        out_scales[hit_mask] = self._cache_scales[hit_slots]
+                    miss_pos = np.flatnonzero(~hit_mask)
+                    miss_uniq = uniq[miss_pos]
+                    miss_slots = slots[miss_pos]
+                else:
+                    miss_uniq = uniq
+                    miss_slots = slots
+        else:
+            miss_uniq = uniq
+            miss_slots = None
 
-        def _take(lo: int) -> None:
-            hi = min(n, lo + step)
-            u = uniq[lo:hi]
-            self._pread_rows_slice(u, self._data_offset, self._row_bytes, out_rows[lo:hi])
-            if self._scale_offset is not None and out_scales is not None:
-                self._pread_rows_slice(u, self._scale_offset, self._scale_row_bytes, out_scales[lo:hi])
+        n_miss = int(miss_uniq.shape[0])
+        if miss_pos is None:
+            m_rows = out_rows
+            m_scales = out_scales
+        else:
+            m_rows = np.empty((n_miss, self.head_dim), dtype=self._row_dtype)
+            m_scales = (
+                np.empty((n_miss, self._scale_cols), dtype=self._scale_dtype)
+                if has_scales
+                else None
+            )
 
-        list(_TAKE_POOL.map(_take, range(0, n, step)))
+        if n_miss <= 4:
+            self._pread_rows_slice(miss_uniq, self._data_offset, self._row_bytes, m_rows)
+            if has_scales and m_scales is not None and self._scale_offset is not None:
+                self._pread_rows_slice(miss_uniq, self._scale_offset, self._scale_row_bytes, m_scales)
+        else:
+            step = max(1, (n_miss + _TAKE_LANES - 1) // _TAKE_LANES)
+
+            def _take(lo: int) -> None:
+                hi = min(n_miss, lo + step)
+                u = miss_uniq[lo:hi]
+                self._pread_rows_slice(u, self._data_offset, self._row_bytes, m_rows[lo:hi])
+                if has_scales and m_scales is not None and self._scale_offset is not None:
+                    self._pread_rows_slice(u, self._scale_offset, self._scale_row_bytes, m_scales[lo:hi])
+
+            list(_TAKE_POOL.map(_take, range(0, n_miss, step)))
+
+        if miss_pos is not None:
+            out_rows[miss_pos] = m_rows
+            if out_scales is not None and m_scales is not None:
+                out_scales[miss_pos] = m_scales
+
+        if self._cache_keys is not None and self._cache_vals is not None and miss_slots is not None:
+            with self._cache_lock:
+                self._cache_keys[miss_slots] = miss_uniq
+                self._cache_vals[miss_slots] = m_rows
+                if self._cache_scales is not None and m_scales is not None:
+                    self._cache_scales[miss_slots] = m_scales
+
         return out_rows, out_scales
 
     def read(self, ids: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:

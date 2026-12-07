@@ -389,6 +389,58 @@ def _q_reason(combined, normed, w_up_mod, hc_count, lowrank, hidden, *, use_comb
     return None
 
 
+def _hc_nax_row_cut(lowrank: int) -> int:
+    from ..chip_caps import get_chip_caps
+
+    cores = get_chip_caps().gpu_cores
+    if (lowrank % 128) == 0:
+        return 16 if cores >= 60 else 10
+    return 10
+
+
+def hc_mix_prologue(
+    combined,
+    *,
+    lowrank: int,
+    hc_count: int,
+    use_combine: bool = True,
+):
+    """Single-dispatch prefill prologue replacing 2x mx.take + silu + sigmoid (pure Metal 3)."""
+    if (
+        mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or combined.dtype not in (mx.float16, mx.bfloat16)
+    ):
+        return None
+    z_width = lowrank + hc_count if use_combine else lowrank
+    if combined.shape[-1] != z_width:
+        return None
+    lead = combined.shape[:-1]
+    rows = 1
+    for dim in lead:
+        rows *= int(dim)
+    if rows <= 0:
+        return None
+    c2d = combined.reshape(rows, z_width)
+    s_out, inject = _prologue_kernel()(
+        inputs=[c2d],
+        template=[
+            ("T", combined.dtype),
+            ("R", lowrank),
+            ("C", hc_count),
+            ("HAS_INJ", 1 if use_combine else 0),
+        ],
+        grid=(z_width, rows, 1),
+        threadgroup=(min(256, max(32, z_width)), 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc_count)],
+        output_dtypes=[combined.dtype, combined.dtype],
+    )
+    return (
+        s_out.reshape(*lead, lowrank),
+        inject.reshape(*lead, hc_count) if use_combine else None,
+    )
+
+
 def hc_mix_fused(
     combined,
     normed,
@@ -411,9 +463,7 @@ def hc_mix_fused(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
-    from ..chip_caps import get_chip_caps
-
-    _nax_cut = 16 if ((lowrank % 128) == 0 and get_chip_caps().gpu_cores >= 60) else (14 if (lowrank % 128) == 0 else 10)
+    _nax_cut = _hc_nax_row_cut(lowrank)
     if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 
@@ -489,9 +539,7 @@ def hc_mix_fused_quantized(
     for dim in lead:
         rows *= int(dim)
     z_width = lowrank + hc_count if use_combine else lowrank
-    from ..chip_caps import get_chip_caps
-
-    _nax_cut = 16 if ((lowrank % 128) == 0 and get_chip_caps().gpu_cores >= 60) else (14 if (lowrank % 128) == 0 else 10)
+    _nax_cut = _hc_nax_row_cut(lowrank)
     if rows >= _nax_cut and (hidden % 4) == 0:
         from .row_exact_qmv import row_exact_scope_active
 

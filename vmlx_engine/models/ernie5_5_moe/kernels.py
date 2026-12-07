@@ -2867,14 +2867,15 @@ def _should_use_mxfp8_multi_gemv_shape(T: int, N: int, K: int, *, grouped: bool 
     if not _jk.nax_available():
         return 1 <= T <= 10
     if grouped:
-        # u4_alu_2x1 beats MLX stock on 3D grouped wo_a across R=1..10 AND fuses transpose+gate!
-        return 1 <= T <= 10
-    if 1 <= T <= 6 and N >= 16384 and K <= 1280:
-        # qb_ogate (40960x1024) / wq_b (32768x1024): u4_alu_2x1 beats stock + fuses sigmoid at R=1..6;
+        # At T == 1 on M5, MLX native MXFP8 qmv beats u4_alu_2x1 (combined with 2D T==1 linears:
+        # 32.59ms vs 41.08ms = -8.50ms AR win on 43L M5 Max); at T=2..10 u4_alu_2x1 wins by up to -9.7ms!
+        return 2 <= T <= 10
+    if 2 <= T <= 6 and N >= 16384 and K <= 1280:
+        # qb_ogate (40960x1024) / wq_b (32768x1024): u4_alu_2x1 beats stock + fuses sigmoid at R=2..6;
         # at R >= 7 MLX NAX BM=64 GEMM beats GEMV by -1.24 ms on M5 Ultra.
         return True
-    if 1 <= T <= 10 and N <= 2048 and K >= 4096:
-        # Narrow-N qa_kv (1536x4096) / DSV4.1 wqkv (1792x5120): u4_alu_2x1 saves ~0.40ms!
+    if 2 <= T <= 10 and N <= 2048 and K >= 4096:
+        # Narrow-N qa_kv (1536x4096) / DSV4.1 wqkv (1792x5120): u4_alu_2x1 wins at R=2..10!
         return True
     if 5 <= T <= 6 and N >= 4096 and K >= 4096:
         # Avoid MLX NAX BM=64 tile-padding cliff at T=5..6 on wo_b (4096x8192), shared_fc1 (6144x4096), shared_fc2 (4096x4096)!

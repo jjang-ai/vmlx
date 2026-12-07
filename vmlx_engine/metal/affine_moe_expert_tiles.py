@@ -648,20 +648,36 @@ def _activation_spec(act: Any) -> tuple[int, float] | None:
     return None
 
 
-def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, num_experts: int) -> bool:
-    if proj is None or proj.__class__.__name__ != "QuantizedSwitchLinear":
-        return False
+def _proj_dims_gs(proj: Any) -> tuple[int, int, int, int] | None:
+    """Return ``(bits, group_size, input_dims, output_dims)`` for QuantizedSwitchLinear or SwitchProj."""
+    cls_name = proj.__class__.__name__ if proj is not None else ""
+    if cls_name not in ("QuantizedSwitchLinear", "SwitchProj"):
+        return None
     if getattr(proj, "mode", "affine") != "affine" or "bias" in proj:
-        return False
+        return None
     bits = int(getattr(proj, "bits", -1))
-    gs = int(getattr(proj, "group_size", -1))
-    if bits not in _SUPPORTED_BITS or gs not in _SUPPORTED_GS:
+    if bits not in _SUPPORTED_BITS:
+        return None
+    if not hasattr(proj, "weight") or not hasattr(proj, "scales") or getattr(proj, "biases", None) is None:
+        return None
+    if proj.weight.dtype != mx.uint32 or proj.weight.ndim != 3:
+        return None
+    output_dims = int(getattr(proj, "output_dims", int(proj.weight.shape[1])))
+    gs = int(getattr(proj, "group_size", 64))
+    if gs not in _SUPPORTED_GS:
+        return None
+    input_dims = int(getattr(proj, "input_dims", int(proj.scales.shape[2]) * gs))
+    return bits, gs, input_dims, output_dims
+
+
+def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, num_experts: int) -> bool:
+    info = _proj_dims_gs(proj)
+    if info is None:
         return False
-    if int(proj.input_dims) != input_dims or int(proj.output_dims) != output_dims:
+    bits, gs, p_in, p_out = info
+    if p_in != input_dims or p_out != output_dims:
         return False
     if input_dims % 64 != 0 or input_dims % gs != 0:
-        return False
-    if proj.weight.dtype != mx.uint32 or proj.weight.ndim != 3:
         return False
     if int(proj.weight.shape[0]) != num_experts or int(proj.weight.shape[1]) != output_dims:
         return False
@@ -682,19 +698,22 @@ def _pad_offsets(arr: mx.array) -> mx.array:
     return arr
 
 
-def affine_switchglu_prefill(
-    switch: Any,
+def affine_projs_prefill(
+    gate: Any,
+    up: Any,
+    down: Any,
     x: mx.array,
     indices: mx.array,
     scores: mx.array | None = None,
     *,
+    act_mode: int = 0,
+    limit: float = 0.0,
     min_rows: int = _MIN_PREFILL_ROWS,
 ) -> mx.array | None:
-    """Execute affine SwitchGLU prefill using expert-aligned fused gate+up+SwiGLU + down.
+    """Execute affine gated-MoE prefill directly on ``(gate, up, down)`` projections (NAX + Metal 3 Steel).
 
-    Returns weighted output ``[*x.shape[:-1], hidden]`` if ``scores`` is given, or
-    unweighted per-expert output ``[*indices.shape, hidden]`` if ``scores is None``,
-    or ``None`` when the module/input is outside the qualified fast path.
+    Accepts both ``QuantizedSwitchLinear`` and ``SwitchProj`` modules (independent ``bits in {2,3,4,6,8}``,
+    ``group_size in {32,64,128}``) and either ``x.dtype`` or ``float32`` routing scores.
     """
     if not enabled() or not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return None
@@ -702,9 +721,7 @@ def affine_switchglu_prefill(
         return None
     if scores is not None and not isinstance(scores, mx.array):
         return None
-    if getattr(switch, "training", False) or x.ndim not in (2, 3):
-        return None
-    if x.dtype not in _TNAME:
+    if x.ndim not in (2, 3) or x.dtype not in _TNAME:
         return None
     hidden = int(x.shape[-1])
     if indices.ndim != x.ndim or tuple(indices.shape[:-1]) != tuple(x.shape[:-1]):
@@ -715,20 +732,20 @@ def affine_switchglu_prefill(
         return None
     if indices.dtype not in (mx.int32, mx.uint32):
         return None
-    if scores is not None and (scores.shape != indices.shape or scores.dtype != x.dtype):
-        return None
-    act_spec = _activation_spec(getattr(switch, "activation", None))
-    if act_spec is None:
-        return None
-    act_mode, lim = act_spec
-
-    gate = getattr(switch, "gate_proj", None)
-    up = getattr(switch, "up_proj", None)
-    down = getattr(switch, "down_proj", None)
+    if scores is not None:
+        if scores.shape != indices.shape or scores.dtype not in (x.dtype, mx.float32):
+            return None
     if gate is None or up is None or down is None:
         return None
-    inter = int(getattr(gate, "output_dims", 0))
-    num_experts = int(gate.weight.shape[0]) if hasattr(gate, "weight") and gate.weight.ndim == 3 else 0
+    g_info = _proj_dims_gs(gate)
+    u_info = _proj_dims_gs(up)
+    d_info = _proj_dims_gs(down)
+    if g_info is None or u_info is None or d_info is None:
+        return None
+    g_bits, g_gs, _, inter = g_info
+    u_bits, u_gs, _, _ = u_info
+    d_bits, d_gs, _, _ = d_info
+    num_experts = int(gate.weight.shape[0])
     if inter <= 0 or num_experts <= 0:
         return None
     if not (
@@ -738,11 +755,12 @@ def affine_switchglu_prefill(
     ):
         return None
 
+    lim = float(limit)
     use_nax = JK.nax_available()
     if use_nax:
         bm = 64
         bn_gu, wm_gu, wn_gu, tg_gu = 64, 4, 1, 128
-        bn_dn = 128 if (hidden >= 128 and int(down.bits) >= 4) else 64
+        bn_dn = 128 if (hidden >= 128 and d_bits >= 4) else 64
         wm_dn, wn_dn, tg_dn = 4, 1, 128
     else:
         bm = 16
@@ -769,21 +787,17 @@ def affine_switchglu_prefill(
 
     if use_nax:
         gu_kern = _expert_nax_kernel(
-            int(gate.bits), int(gate.group_size), int(up.bits), int(up.group_size),
-            True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode,
+            g_bits, g_gs, u_bits, u_gs, True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode,
         )
         dn_kern = _expert_nax_kernel(
-            int(down.bits), int(down.group_size), int(down.bits), int(down.group_size),
-            False, tname, bn_dn, bm, wm_dn, wn_dn, 0,
+            d_bits, d_gs, d_bits, d_gs, False, tname, bn_dn, bm, wm_dn, wn_dn, 0,
         )
     else:
         gu_kern = _expert_steel_kernel(
-            int(gate.bits), int(gate.group_size), int(up.bits), int(up.group_size),
-            True, tname, act_mode,
+            g_bits, g_gs, u_bits, u_gs, True, tname, act_mode,
         )
         dn_kern = _expert_steel_kernel(
-            int(down.bits), int(down.group_size), int(down.bits), int(down.group_size),
-            False, tname, 0,
+            d_bits, d_gs, d_bits, d_gs, False, tname, 0,
         )
 
     g_s = gate.scales.astype(x.dtype) if gate.scales.dtype != x.dtype else gate.scales
@@ -825,12 +839,46 @@ def affine_switchglu_prefill(
         logger.info(
             "Affine expert-aligned MoE prefill active (%s): E=%d H=%d I=%d K=%d g=q%d/g%d u=q%d/g%d d=q%d/g%d rows=%d",
             mode_key, num_experts, hidden, inter, top_k,
-            gate.bits, gate.group_size, up.bits, up.group_size, down.bits, down.group_size, rows,
+            g_bits, g_gs, u_bits, u_gs, d_bits, d_gs, rows,
         )
 
     if scores is not None:
-        return weighted_unsort_fast(down_out, inv, scores, hidden=hidden, top_k=top_k)
+        sc_in = scores if scores.dtype == x.dtype else scores.astype(x.dtype)
+        return weighted_unsort_fast(down_out, inv, sc_in, hidden=hidden, top_k=top_k)
     return down_out[inv].reshape(*indices.shape, hidden)
+
+
+def affine_switchglu_prefill(
+    switch: Any,
+    x: mx.array,
+    indices: mx.array,
+    scores: mx.array | None = None,
+    *,
+    min_rows: int = _MIN_PREFILL_ROWS,
+) -> mx.array | None:
+    """Execute affine SwitchGLU prefill using expert-aligned fused gate+up+SwiGLU + down.
+
+    Returns weighted output ``[*x.shape[:-1], hidden]`` if ``scores`` is given, or
+    unweighted per-expert output ``[*indices.shape, hidden]`` if ``scores is None``,
+    or ``None`` when the module/input is outside the qualified fast path.
+    """
+    if getattr(switch, "training", False):
+        return None
+    act_spec = _activation_spec(getattr(switch, "activation", None))
+    if act_spec is None:
+        return None
+    act_mode, lim = act_spec
+    return affine_projs_prefill(
+        getattr(switch, "gate_proj", None),
+        getattr(switch, "up_proj", None),
+        getattr(switch, "down_proj", None),
+        x,
+        indices,
+        scores,
+        act_mode=act_mode,
+        limit=lim,
+        min_rows=min_rows,
+    )
 
 
 def _detect_unary_act_mode(activation: Any) -> int | None:

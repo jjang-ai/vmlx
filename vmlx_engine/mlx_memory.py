@@ -586,15 +586,29 @@ def apply_serving_cache_limit(
 
     max_default = None
     try:
-        metal = getattr(mx, "metal", None)
-        if metal is not None and callable(getattr(metal, "device_info", None)):
-            info = metal.device_info() or {}
+        info = None
+        if callable(getattr(mx, "device_info", None)):
+            info = mx.device_info() or {}
+        else:
+            metal = getattr(mx, "metal", None)
+            if metal is not None and callable(getattr(metal, "device_info", None)):
+                info = metal.device_info() or {}
+        if isinstance(info, dict):
             max_ws = int(info.get("max_recommended_working_set_size", 0) or 0)
             res = max(0, int(model_resident_bytes or 0))
-            if max_ws > 0 and res > 0 and 0 <= (max_ws - res) < (12 * 1024**3):
-                # Tight working-set headroom (e.g. 215 GiB model on 256 GiB M5 Ultra):
-                # clamp free-list cache so resident memory stays strictly within model + active KV.
-                max_default = max(128 * 1024**2, (max_ws - res) // 8)
+            if max_ws > 0 and res > 0:
+                headroom = max_ws - res
+                # Tight working-set headroom on any unified-memory Mac (32-256 GB):
+                # when resident weights occupy >= 75% of max_ws (or leave < 24 GiB
+                # headroom, e.g. 88-102 GB models on 128 GB Macs or 215 GiB models
+                # on 256 GB Macs), letting MLX's free-list cache hoard 10-16 GB pushes
+                # active+cache past the Metal working-set cliff and causes 2-3x decode
+                # and speculative-verify regressions. Models with >= 24 GiB headroom
+                # (e.g. 73-78 GB on 128 GB Macs) retain full prefill scratch cache.
+                if headroom < (12 * 1024**3):
+                    max_default = max(128 * 1024**2, max(0, headroom) // 8)
+                elif res >= int(max_ws * 0.75) or headroom < (24 * 1024**3):
+                    max_default = min(1024 * 1024**2, max(512 * 1024**2, headroom // 24))
     except Exception:  # noqa: BLE001
         max_default = None
 
@@ -641,3 +655,36 @@ def apply_serving_cache_limit(
         ),
     )
     return int(limit)
+
+
+def ensure_metal_wired_limit(mx_module: Any = None) -> int:
+    """Raise MLX Metal wired working-set limit to max_recommended_working_set_size.
+
+    MLX defaults wired_limit to 0 (unwired), which lets macOS compress or page
+    out large (70-105 GiB on 128 GB, 180-220 GiB on 256 GB) resident model
+    weights mid-generation (causing 1.5-2.5x AR/SpecDec slowdowns and 80+ ms
+    page-fault spikes). Official MLX API (`mx.set_wired_limit`).
+    """
+    if os.environ.get("VMLX_SKIP_WIRED_LIMIT", "0").strip().lower() in _TRUE_ENV_VALUES:
+        return 0
+    mx = mx_module
+    if mx is None:
+        try:
+            import mlx.core as mx  # type: ignore[no-redef]
+        except Exception:
+            return 0
+    try:
+        metal = getattr(mx, "metal", None)
+        if metal is None or not callable(getattr(metal, "is_available", None)) or not metal.is_available():
+            return 0
+        info = mx.device_info() if callable(getattr(mx, "device_info", None)) else metal.device_info()
+        max_ws = int((info or {}).get("max_recommended_working_set_size", 0) or 0)
+        if max_ws <= 0:
+            return 0
+        setter = getattr(mx, "set_wired_limit", None) or getattr(metal, "set_wired_limit", None)
+        if callable(setter):
+            setter(max_ws)
+            return max_ws
+    except Exception:  # noqa: BLE001 - advisory only
+        pass
+    return 0

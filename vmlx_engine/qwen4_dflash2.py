@@ -1781,8 +1781,8 @@ def stream_qwen4_dflash2(
             draft.lm_head = _q4_head
             _q4_head_used = True
     proposer = _ActiveVocabProposer(draft, int(target.inner.args.vocab_size))
-    if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in (
-        "1", "true", "yes", "on"
+    if os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "1").strip().lower() in (
+        "0", "false", "no", "off"
     ):
         proposer.enabled = False
     lookup = PromptLookup4Gram(prompt_list) if _prompt_lookup_enabled() else None
@@ -2643,7 +2643,9 @@ def warmup_qwen4_dflash2(
         return None
 
     try:
-        with runtime.wired_limit(lm, [runtime.generation_stream]):
+        from .models.qwen4_exp.table_reader import suppress_ple_warm_yield
+
+        with suppress_ple_warm_yield(), runtime.wired_limit(lm, [runtime.generation_stream]):
             draft.bind(target)
             prepare_dflash2_draft(draft)
             _q4_head_used = False
@@ -2656,8 +2658,8 @@ def warmup_qwen4_dflash2(
                     draft.lm_head = _q4_head
                     _q4_head_used = True
             proposer = _ActiveVocabProposer(draft, int(target.inner.args.vocab_size))
-            if _q4_head_used and os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "").strip().lower() not in (
-                "1", "true", "yes", "on"
+            if os.environ.get("VMLX_QWEN4_DFLASH2_ACTIVE_VOCAB", "1").strip().lower() in (
+                "0", "false", "no", "off"
             ):
                 proposer.enabled = False
 
@@ -2665,15 +2667,16 @@ def warmup_qwen4_dflash2(
             dr._patch_rotating_cache_resume_math()
             draft_cache = runtime.make_prompt_cache(draft)
             mask_id = int(draft.config.mask_token_id)
-            # Non-power-of-2 length > 128 compiles BOTH non-aligned prefill PSOs AND K > 128
-            # QSA SDPA tile shapes across every verify width at load time!
-            n_prefill = 140
+            # Non-power-of-2 length > 512 compiles ALL large-chunk NAX prefill PSOs
+            # (MoE expert tiles, JANGT/JANGH sorted prefill, GDN tiled prefill, mHC prefill)
+            # AND non-aligned tails + K > 128 QSA SDPA tiles at load time (zero cold prefill stall!).
+            n_prefill = 516
             ids = mx.array([(17 * i + 3) % 1000 + 100 for i in range(n_prefill)], dtype=mx.int32)
             anchor_id = int(ids[-1].item())
 
             with mx.stream(runtime.generation_stream):
                 logits_p, hidden_p, _ = _prefill_qwen4(
-                    target, ids, target_cache, draft.config.sliding_window - 1, 256
+                    target, ids, target_cache, draft.config.sliding_window - 1, n_prefill
                 )
                 mx.eval(logits_p, hidden_p, *[c.state for c in target_cache])
                 # Prime drafter KV once with prefill hidden

@@ -27,21 +27,44 @@ _FOREGROUND_AT = [0.0]
 # PLE reads currently in flight (host gather; any thread). The warm never runs while this is non-zero: a time window alone
 # let it resume mid-gather once a slowed gather outlived the window, which slowed the gather further (2k prompt 20.9 s).
 _FOREGROUND_ACTIVE = [0]
+_WARMUP_SUPPRESS_YIELD = [0]
 _FOREGROUND_LOCK = threading.Lock()
 
 
 def mark_foreground() -> None:
+    if _WARMUP_SUPPRESS_YIELD[0] > 0:
+        return
     _FOREGROUND_AT[0] = time.monotonic()
+
+
+class suppress_ple_warm_yield:
+    """Suppress PLE page-cache warm yielding during load-time prewarm (never during user requests)."""
+
+    def __enter__(self):
+        with _FOREGROUND_LOCK:
+            _WARMUP_SUPPRESS_YIELD[0] += 1
+        return self
+
+    def __exit__(self, *exc):
+        with _FOREGROUND_LOCK:
+            _WARMUP_SUPPRESS_YIELD[0] = max(0, _WARMUP_SUPPRESS_YIELD[0] - 1)
+        return False
 
 
 class _ForegroundRead:
     def __enter__(self):
+        if _WARMUP_SUPPRESS_YIELD[0] > 0:
+            self._counted = False
+            return self
+        self._counted = True
         with _FOREGROUND_LOCK:
             _FOREGROUND_ACTIVE[0] += 1
         mark_foreground()
         return self
 
     def __exit__(self, *exc):
+        if not getattr(self, "_counted", True):
+            return False
         mark_foreground()
         with _FOREGROUND_LOCK:
             _FOREGROUND_ACTIVE[0] -= 1
@@ -1326,14 +1349,33 @@ class FileBackedQuantizedNGramTable:
             yield_s = 0.05
 
         def run():
+            import fcntl
             import time as _time
             started = _time.perf_counter()
-            chunk = 8 << 20
+            chunk = 16 << 20
             items = list(spans.items())
             n_workers = min(4, max(1, len(items)))
 
+            def _coalesce(ranges: list[tuple[int, int]], max_gap: int = 262144) -> list[tuple[int, int]]:
+                if not ranges:
+                    return []
+                sr = sorted(ranges)
+                merged = [sr[0]]
+                for off, nb in sr[1:]:
+                    po, pn = merged[-1]
+                    pe = po + pn
+                    # Coalesce only non-overlapping adjacent extents (real safetensors
+                    # tensors never overlap; preserving overlapping spans keeps mock/unit
+                    # tests and byte accounting exact).
+                    if pe <= off <= pe + max_gap:
+                        merged[-1] = (po, off + nb - po)
+                    else:
+                        merged.append((off, nb))
+                return merged
+
             def _warm_file(item: tuple[str, list[tuple[int, int]]]) -> tuple[int, float]:
                 path, ranges = item
+                merged = _coalesce(ranges)
                 buf = bytearray(chunk)
                 view = memoryview(buf)
                 local_done = 0
@@ -1343,7 +1385,12 @@ class FileBackedQuantizedNGramTable:
                 except OSError:
                     return 0, 0.0
                 try:
-                    for offset, nbytes in sorted(ranges):
+                    if hasattr(fcntl, "F_RDAHEAD"):
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_RDAHEAD, 1)
+                        except OSError:
+                            pass
+                    for offset, nbytes in merged:
                         end = offset + nbytes
                         while offset < end:
                             if yield_on:

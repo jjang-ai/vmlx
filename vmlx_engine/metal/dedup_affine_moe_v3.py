@@ -38,6 +38,94 @@ import mlx.core as mx
 _HEADER = """
 #include <metal_stdlib>
 using namespace metal;
+
+template <int BITS>
+inline float dot16_affine_1(
+    const device uint8_t* row_bytes, int w_idx,
+    float4 a0, float4 a1, float4 a2, float4 a3) {
+  if constexpr (BITS == 4) {
+    const uint2 ww = reinterpret_cast<const device uint2*>(row_bytes)[w_idx];
+    const float4 w0 = float4(float((ww.x >>  0u) & 15u), float((ww.x >>  4u) & 15u),
+                             float((ww.x >>  8u) & 15u), float((ww.x >> 12u) & 15u));
+    const float4 w1 = float4(float((ww.x >> 16u) & 15u), float((ww.x >> 20u) & 15u),
+                             float((ww.x >> 24u) & 15u), float((ww.x >> 28u) & 15u));
+    const float4 w2 = float4(float((ww.y >>  0u) & 15u), float((ww.y >>  4u) & 15u),
+                             float((ww.y >>  8u) & 15u), float((ww.y >> 12u) & 15u));
+    const float4 w3 = float4(float((ww.y >> 16u) & 15u), float((ww.y >> 20u) & 15u),
+                             float((ww.y >> 24u) & 15u), float((ww.y >> 28u) & 15u));
+    return (dot(w0, a0) + dot(w1, a1)) + (dot(w2, a2) + dot(w3, a3));
+  } else if constexpr (BITS == 3) {
+    const device ushort* p16 = reinterpret_cast<const device ushort*>(row_bytes) + w_idx * 3;
+    const uint s0 = uint(p16[0]), s1 = uint(p16[1]), s2 = uint(p16[2]);
+    const uint g0 = s0 | ((s1 & 0xffu) << 16);
+    const uint g1 = (s1 >> 8) | (s2 << 8);
+    const float4 w0 = float4(float((g0 >>  0u) & 7u), float((g0 >>  3u) & 7u),
+                             float((g0 >>  6u) & 7u), float((g0 >>  9u) & 7u));
+    const float4 w1 = float4(float((g0 >> 12u) & 7u), float((g0 >> 15u) & 7u),
+                             float((g0 >> 18u) & 7u), float((g0 >> 21u) & 7u));
+    const float4 w2 = float4(float((g1 >>  0u) & 7u), float((g1 >>  3u) & 7u),
+                             float((g1 >>  6u) & 7u), float((g1 >>  9u) & 7u));
+    const float4 w3 = float4(float((g1 >> 12u) & 7u), float((g1 >> 15u) & 7u),
+                             float((g1 >> 18u) & 7u), float((g1 >> 21u) & 7u));
+    return (dot(w0, a0) + dot(w1, a1)) + (dot(w2, a2) + dot(w3, a3));
+  } else {
+    const uint ww = reinterpret_cast<const device uint*>(row_bytes)[w_idx];
+    const float4 w0 = float4(float((ww >>  0u) & 3u), float((ww >>  2u) & 3u),
+                             float((ww >>  4u) & 3u), float((ww >>  6u) & 3u));
+    const float4 w1 = float4(float((ww >>  8u) & 3u), float((ww >> 10u) & 3u),
+                             float((ww >> 12u) & 3u), float((ww >> 14u) & 3u));
+    const float4 w2 = float4(float((ww >> 16u) & 3u), float((ww >> 18u) & 3u),
+                             float((ww >> 20u) & 3u), float((ww >> 22u) & 3u));
+    const float4 w3 = float4(float((ww >> 24u) & 3u), float((ww >> 26u) & 3u),
+                             float((ww >> 28u) & 3u), float((ww >> 30u) & 3u));
+    return (dot(w0, a0) + dot(w1, a1)) + (dot(w2, a2) + dot(w3, a3));
+  }
+}
+
+template <int BITS>
+inline void dot16_affine_2(
+    const device uint8_t* row_bytes, int w_idx,
+    float4 a0_0, float4 a1_0, float4 a2_0, float4 a3_0,
+    float4 a0_1, float4 a1_1, float4 a2_1, float4 a3_1,
+    thread float& o0, thread float& o1) {
+  float4 w0, w1, w2, w3;
+  if constexpr (BITS == 4) {
+    const uint2 ww = reinterpret_cast<const device uint2*>(row_bytes)[w_idx];
+    w0 = float4(float((ww.x >>  0u) & 15u), float((ww.x >>  4u) & 15u),
+                float((ww.x >>  8u) & 15u), float((ww.x >> 12u) & 15u));
+    w1 = float4(float((ww.x >> 16u) & 15u), float((ww.x >> 20u) & 15u),
+                float((ww.x >> 24u) & 15u), float((ww.x >> 28u) & 15u));
+    w2 = float4(float((ww.y >>  0u) & 15u), float((ww.y >>  4u) & 15u),
+                float((ww.y >>  8u) & 15u), float((ww.y >> 12u) & 15u));
+    w3 = float4(float((ww.y >> 16u) & 15u), float((ww.y >> 20u) & 15u),
+                float((ww.y >> 24u) & 15u), float((ww.y >> 28u) & 15u));
+  } else if constexpr (BITS == 3) {
+    const device ushort* p16 = reinterpret_cast<const device ushort*>(row_bytes) + w_idx * 3;
+    const uint s0 = uint(p16[0]), s1 = uint(p16[1]), s2 = uint(p16[2]);
+    const uint g0 = s0 | ((s1 & 0xffu) << 16);
+    const uint g1 = (s1 >> 8) | (s2 << 8);
+    w0 = float4(float((g0 >>  0u) & 7u), float((g0 >>  3u) & 7u),
+                float((g0 >>  6u) & 7u), float((g0 >>  9u) & 7u));
+    w1 = float4(float((g0 >> 12u) & 7u), float((g0 >> 15u) & 7u),
+                float((g0 >> 18u) & 7u), float((g0 >> 21u) & 7u));
+    w2 = float4(float((g1 >>  0u) & 7u), float((g1 >>  3u) & 7u),
+                float((g1 >>  6u) & 7u), float((g1 >>  9u) & 7u));
+    w3 = float4(float((g1 >> 12u) & 7u), float((g1 >> 15u) & 7u),
+                float((g1 >> 18u) & 7u), float((g1 >> 21u) & 7u));
+  } else {
+    const uint ww = reinterpret_cast<const device uint*>(row_bytes)[w_idx];
+    w0 = float4(float((ww >>  0u) & 3u), float((ww >>  2u) & 3u),
+                float((ww >>  4u) & 3u), float((ww >>  6u) & 3u));
+    w1 = float4(float((ww >>  8u) & 3u), float((ww >> 10u) & 3u),
+                float((ww >> 12u) & 3u), float((ww >> 14u) & 3u));
+    w2 = float4(float((ww >> 16u) & 3u), float((ww >> 18u) & 3u),
+                float((ww >> 20u) & 3u), float((ww >> 22u) & 3u));
+    w3 = float4(float((ww >> 24u) & 3u), float((ww >> 26u) & 3u),
+                float((ww >> 28u) & 3u), float((ww >> 30u) & 3u));
+  }
+  o0 = (dot(w0, a0_0) + dot(w1, a1_0)) + (dot(w2, a2_0) + dot(w3, a3_0));
+  o1 = (dot(w0, a0_1) + dot(w1, a1_1)) + (dot(w2, a2_1) + dot(w3, a3_1));
+}
 """
 
 _DIRECT_PLAN_SRC = r"""
@@ -1099,19 +1187,22 @@ def direct_weighted_sum(
     down_slots: mx.array,
     scores: mx.array,
     output_shape: tuple[int, ...],
+    *,
+    out_dtype: mx.Dtype | None = None,
 ) -> mx.array:
     """Reduce ``[rows, routes, D]`` direct slots by ``scores`` into ``output_shape``."""
     rows, routes, d = int(down_slots.shape[0]), int(down_slots.shape[1]), int(down_slots.shape[2])
     scores_2d = scores.reshape(rows, routes)
+    odt = down_slots.dtype if out_dtype is None else out_dtype
     tg_x = min(256, d)
     grid_x = ((d + tg_x - 1) // tg_x) * tg_x
     out = _direct_weighted_sum_kernel()(
         inputs=[down_slots, scores_2d],
-        template=[("OutT", down_slots.dtype)],
+        template=[("OutT", odt)],
         grid=(grid_x, rows, 1),
         threadgroup=(tg_x, 1, 1),
         output_shapes=[(rows, d)],
-        output_dtypes=[down_slots.dtype],
+        output_dtypes=[odt],
     )[0]
     return out.reshape(output_shape)
 
@@ -1202,7 +1293,382 @@ def q4_fast_decode_reduced(
     return out.reshape(x.shape)
 
 
+_DEDUP_PAIR_MB_SRC = r"""
+    const uint tile = threadgroup_position_in_grid.y;
+    if (tile >= tile_total[0]) return;
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg = simdgroup_index_in_threadgroup;
+    const int col0 = int(threadgroup_position_in_grid.x) * 8 + int(sg) * 2;
+    if (col0 >= N) return;
+    const uint e = tile_expert[tile];
+    const int r0 = int(tile_start[tile]);
+    const int cnt = int(tile_count[tile]);
+
+    constexpr size_t G_ROW_BYTES = size_t(K) * size_t(G_BITS) / 8u;
+    constexpr size_t U_ROW_BYTES = size_t(K) * size_t(U_BITS) / 8u;
+    constexpr int G_KSG = K / G_GS;
+    constexpr int U_KSG = K / U_GS;
+    constexpr int K_FULL = K / 512;
+    constexpr bool HAS_HALF = ((K & 511) != 0);
+
+    const device uint8_t* gwb0 = reinterpret_cast<const device uint8_t*>(gw) + ((size_t)e * N + (size_t)col0) * G_ROW_BYTES;
+    const device uint8_t* gwb1 = gwb0 + G_ROW_BYTES;
+    const device uint8_t* uwb0 = reinterpret_cast<const device uint8_t*>(uw) + ((size_t)e * N + (size_t)col0) * U_ROW_BYTES;
+    const device uint8_t* uwb1 = uwb0 + U_ROW_BYTES;
+    const size_t g_sbase = ((size_t)e * N + (size_t)col0) * G_KSG;
+    const size_t u_sbase = ((size_t)e * N + (size_t)col0) * U_KSG;
+
+    int base = 0;
+    for (; base + 1 < cnt; base += 2) {
+      const uint slot0 = sorted_slots[r0 + base];
+      const uint slot1 = sorted_slots[r0 + base + 1];
+      const device vec<T, 4>* xp0 = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)(slot0 / uint(ROUTES)) * K);
+      const device vec<T, 4>* xp1 = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)(slot1 / uint(ROUTES)) * K);
+      float g00 = 0.0f, g01 = 0.0f, g10 = 0.0f, g11 = 0.0f;
+      float u00 = 0.0f, u01 = 0.0f, u10 = 0.0f, u11 = 0.0f;
+      auto step2 = [&](int w_idx) {
+        const int g_gidx = (w_idx * 16) / G_GS;
+        const int u_gidx = (w_idx * 16) / U_GS;
+        const float4 a0_0 = float4(xp0[w_idx * 4 + 0]), a1_0 = float4(xp0[w_idx * 4 + 1]);
+        const float4 a2_0 = float4(xp0[w_idx * 4 + 2]), a3_0 = float4(xp0[w_idx * 4 + 3]);
+        const float xs0 = ((a0_0.x + a0_0.y + a0_0.z + a0_0.w) + (a1_0.x + a1_0.y + a1_0.z + a1_0.w))
+                        + ((a2_0.x + a2_0.y + a2_0.z + a2_0.w) + (a3_0.x + a3_0.y + a3_0.z + a3_0.w));
+        const float4 a0_1 = float4(xp1[w_idx * 4 + 0]), a1_1 = float4(xp1[w_idx * 4 + 1]);
+        const float4 a2_1 = float4(xp1[w_idx * 4 + 2]), a3_1 = float4(xp1[w_idx * 4 + 3]);
+        const float xs1 = ((a0_1.x + a0_1.y + a0_1.z + a0_1.w) + (a1_1.x + a1_1.y + a1_1.z + a1_1.w))
+                        + ((a2_1.x + a2_1.y + a2_1.z + a2_1.w) + (a3_1.x + a3_1.y + a3_1.z + a3_1.w));
+        float d0, d1;
+        const size_t gs0 = g_sbase + (size_t)g_gidx;
+        const size_t us0 = u_sbase + (size_t)u_gidx;
+        dot16_affine_2<G_BITS>(gwb0, w_idx, a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, d0, d1);
+        g00 = fma(float(gs[gs0]), d0, fma(float(gb[gs0]), xs0, g00));
+        g01 = fma(float(gs[gs0]), d1, fma(float(gb[gs0]), xs1, g01));
+        dot16_affine_2<U_BITS>(uwb0, w_idx, a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, d0, d1);
+        u00 = fma(float(us[us0]), d0, fma(float(ub[us0]), xs0, u00));
+        u01 = fma(float(us[us0]), d1, fma(float(ub[us0]), xs1, u01));
+        dot16_affine_2<G_BITS>(gwb1, w_idx, a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, d0, d1);
+        g10 = fma(float(gs[gs0 + G_KSG]), d0, fma(float(gb[gs0 + G_KSG]), xs0, g10));
+        g11 = fma(float(gs[gs0 + G_KSG]), d1, fma(float(gb[gs0 + G_KSG]), xs1, g11));
+        dot16_affine_2<U_BITS>(uwb1, w_idx, a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1, d0, d1);
+        u10 = fma(float(us[us0 + U_KSG]), d0, fma(float(ub[us0 + U_KSG]), xs0, u10));
+        u11 = fma(float(us[us0 + U_KSG]), d1, fma(float(ub[us0 + U_KSG]), xs1, u11));
+      };
+      for (int ks = 0; ks < K_FULL; ++ks) step2(ks * 32 + int(lane));
+      if constexpr (HAS_HALF) { if (lane < 16u) step2(K_FULL * 32 + int(lane)); }
+      g00 = simd_sum(g00); u00 = simd_sum(u00); g01 = simd_sum(g01); u01 = simd_sum(u01);
+      g10 = simd_sum(g10); u10 = simd_sum(u10); g11 = simd_sum(g11); u11 = simd_sum(u11);
+      if (lane == 0u) {
+        if (CLAMP) {
+          const float L = lim[0];
+          g00 = metal::min(g00, L); u00 = metal::clamp(u00, -L, L);
+          g01 = metal::min(g01, L); u01 = metal::clamp(u01, -L, L);
+          g10 = metal::min(g10, L); u10 = metal::clamp(u10, -L, L);
+          g11 = metal::min(g11, L); u11 = metal::clamp(u11, -L, L);
+        }
+        act[(size_t)slot0 * N + (size_t)col0]     = T((g00 / (1.0f + metal::fast::exp(-g00))) * u00);
+        act[(size_t)slot0 * N + (size_t)col0 + 1] = T((g10 / (1.0f + metal::fast::exp(-g10))) * u10);
+        act[(size_t)slot1 * N + (size_t)col0]     = T((g01 / (1.0f + metal::fast::exp(-g01))) * u01);
+        act[(size_t)slot1 * N + (size_t)col0 + 1] = T((g11 / (1.0f + metal::fast::exp(-g11))) * u11);
+      }
+    }
+    if (base < cnt) {
+      const uint slot0 = sorted_slots[r0 + base];
+      const uint row0 = slot0 / uint(ROUTES);
+      float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+      const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)row0 * K);
+      auto step1 = [&](int w_idx) {
+        const int g_gidx = (w_idx * 16) / G_GS;
+        const int u_gidx = (w_idx * 16) / U_GS;
+        const float4 a0 = float4(xp[w_idx * 4 + 0]), a1 = float4(xp[w_idx * 4 + 1]);
+        const float4 a2 = float4(xp[w_idx * 4 + 2]), a3 = float4(xp[w_idx * 4 + 3]);
+        const float xsum = ((a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w))
+                         + ((a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w));
+        const size_t gs0 = g_sbase + (size_t)g_gidx;
+        const size_t us0 = u_sbase + (size_t)u_gidx;
+        g0 = fma(float(gs[gs0]), dot16_affine_1<G_BITS>(gwb0, w_idx, a0, a1, a2, a3), fma(float(gb[gs0]), xsum, g0));
+        u0 = fma(float(us[us0]), dot16_affine_1<U_BITS>(uwb0, w_idx, a0, a1, a2, a3), fma(float(ub[us0]), xsum, u0));
+        g1 = fma(float(gs[gs0 + G_KSG]), dot16_affine_1<G_BITS>(gwb1, w_idx, a0, a1, a2, a3), fma(float(gb[gs0 + G_KSG]), xsum, g1));
+        u1 = fma(float(us[us0 + U_KSG]), dot16_affine_1<U_BITS>(uwb1, w_idx, a0, a1, a2, a3), fma(float(ub[us0 + U_KSG]), xsum, u1));
+      };
+      for (int ks = 0; ks < K_FULL; ++ks) step1(ks * 32 + int(lane));
+      if constexpr (HAS_HALF) { if (lane < 16u) step1(K_FULL * 32 + int(lane)); }
+      g0 = simd_sum(g0); u0 = simd_sum(u0); g1 = simd_sum(g1); u1 = simd_sum(u1);
+      if (lane == 0u) {
+        if (CLAMP) {
+          const float L = lim[0];
+          g0 = metal::min(g0, L); u0 = metal::clamp(u0, -L, L);
+          g1 = metal::min(g1, L); u1 = metal::clamp(u1, -L, L);
+        }
+        const size_t ob = (size_t)slot0 * N + (size_t)col0;
+        act[ob] = T((g0 / (1.0f + metal::fast::exp(-g0))) * u0);
+        act[ob + 1] = T((g1 / (1.0f + metal::fast::exp(-g1))) * u1);
+      }
+    }
+"""
+
+_DEDUP_DOWN_MB_SRC = r"""
+    const uint tile = threadgroup_position_in_grid.y;
+    if (tile >= tile_total[0]) return;
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg = simdgroup_index_in_threadgroup;
+    const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+    if (col0 >= N) return;
+    const uint e = tile_expert[tile];
+    const int r0 = int(tile_start[tile]);
+    const int cnt = int(tile_count[tile]);
+
+    constexpr size_t D_ROW_BYTES = size_t(K) * size_t(D_BITS) / 8u;
+    constexpr int KSG = K / D_GS;
+    constexpr int K_FULL = K / 512;
+    constexpr bool HAS_HALF = ((K & 511) != 0);
+
+    const device uint8_t* dwb0 = reinterpret_cast<const device uint8_t*>(dw) + ((size_t)e * N + (size_t)col0) * D_ROW_BYTES;
+    const device uint8_t* dwb1 = dwb0 + D_ROW_BYTES;
+    const device uint8_t* dwb2 = dwb1 + D_ROW_BYTES;
+    const device uint8_t* dwb3 = dwb2 + D_ROW_BYTES;
+    const size_t e_sbase = ((size_t)e * N + (size_t)col0) * KSG;
+
+    int base = 0;
+    for (; base + 1 < cnt; base += 2) {
+      const uint slot0 = sorted_slots[r0 + base];
+      const uint slot1 = sorted_slots[r0 + base + 1];
+      const device vec<T, 4>* xp0 = reinterpret_cast<const device vec<T, 4>*>(act + (size_t)slot0 * K);
+      const device vec<T, 4>* xp1 = reinterpret_cast<const device vec<T, 4>*>(act + (size_t)slot1 * K);
+      float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+      float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
+      auto step2 = [&](int w_idx) {
+        const int g_idx = (w_idx * 16) / D_GS;
+        const float4 x0_0 = float4(xp0[w_idx * 4 + 0]), x1_0 = float4(xp0[w_idx * 4 + 1]);
+        const float4 x2_0 = float4(xp0[w_idx * 4 + 2]), x3_0 = float4(xp0[w_idx * 4 + 3]);
+        const float xs0 = ((x0_0.x + x0_0.y + x0_0.z + x0_0.w) + (x1_0.x + x1_0.y + x1_0.z + x1_0.w))
+                        + ((x2_0.x + x2_0.y + x2_0.z + x2_0.w) + (x3_0.x + x3_0.y + x3_0.z + x3_0.w));
+        const float4 x0_1 = float4(xp1[w_idx * 4 + 0]), x1_1 = float4(xp1[w_idx * 4 + 1]);
+        const float4 x2_1 = float4(xp1[w_idx * 4 + 2]), x3_1 = float4(xp1[w_idx * 4 + 3]);
+        const float xs1 = ((x0_1.x + x0_1.y + x0_1.z + x0_1.w) + (x1_1.x + x1_1.y + x1_1.z + x1_1.w))
+                        + ((x2_1.x + x2_1.y + x2_1.z + x2_1.w) + (x3_1.x + x3_1.y + x3_1.z + x3_1.w));
+        const size_t s0 = e_sbase + (size_t)g_idx;
+        float d0, d1;
+        dot16_affine_2<D_BITS>(dwb0, w_idx, x0_0, x1_0, x2_0, x3_0, x0_1, x1_1, x2_1, x3_1, d0, d1);
+        a00 = fma(float(ds[s0 + 0 * KSG]), d0, fma(float(db[s0 + 0 * KSG]), xs0, a00));
+        a01 = fma(float(ds[s0 + 0 * KSG]), d1, fma(float(db[s0 + 0 * KSG]), xs1, a01));
+        dot16_affine_2<D_BITS>(dwb1, w_idx, x0_0, x1_0, x2_0, x3_0, x0_1, x1_1, x2_1, x3_1, d0, d1);
+        a10 = fma(float(ds[s0 + 1 * KSG]), d0, fma(float(db[s0 + 1 * KSG]), xs0, a10));
+        a11 = fma(float(ds[s0 + 1 * KSG]), d1, fma(float(db[s0 + 1 * KSG]), xs1, a11));
+        dot16_affine_2<D_BITS>(dwb2, w_idx, x0_0, x1_0, x2_0, x3_0, x0_1, x1_1, x2_1, x3_1, d0, d1);
+        a20 = fma(float(ds[s0 + 2 * KSG]), d0, fma(float(db[s0 + 2 * KSG]), xs0, a20));
+        a21 = fma(float(ds[s0 + 2 * KSG]), d1, fma(float(db[s0 + 2 * KSG]), xs1, a21));
+        dot16_affine_2<D_BITS>(dwb3, w_idx, x0_0, x1_0, x2_0, x3_0, x0_1, x1_1, x2_1, x3_1, d0, d1);
+        a30 = fma(float(ds[s0 + 3 * KSG]), d0, fma(float(db[s0 + 3 * KSG]), xs0, a30));
+        a31 = fma(float(ds[s0 + 3 * KSG]), d1, fma(float(db[s0 + 3 * KSG]), xs1, a31));
+      };
+      for (int ks = 0; ks < K_FULL; ++ks) step2(ks * 32 + int(lane));
+      if constexpr (HAS_HALF) { if (lane < 16u) step2(K_FULL * 32 + int(lane)); }
+      a00 = simd_sum(a00); a10 = simd_sum(a10); a20 = simd_sum(a20); a30 = simd_sum(a30);
+      a01 = simd_sum(a01); a11 = simd_sum(a11); a21 = simd_sum(a21); a31 = simd_sum(a31);
+      if (lane == 0u) {
+        reinterpret_cast<device vec<T, 4>*>(out + (size_t)slot0 * N + (size_t)col0)[0] =
+            vec<T, 4>(T(a00), T(a10), T(a20), T(a30));
+        reinterpret_cast<device vec<T, 4>*>(out + (size_t)slot1 * N + (size_t)col0)[0] =
+            vec<T, 4>(T(a01), T(a11), T(a21), T(a31));
+      }
+    }
+    if (base < cnt) {
+      const uint slot0 = sorted_slots[r0 + base];
+      const device vec<T, 4>* xp = reinterpret_cast<const device vec<T, 4>*>(act + (size_t)slot0 * K);
+      float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+      auto step1 = [&](int w_idx) {
+        const int g_idx = (w_idx * 16) / D_GS;
+        const float4 a0 = float4(xp[w_idx * 4 + 0]), a1 = float4(xp[w_idx * 4 + 1]);
+        const float4 a2 = float4(xp[w_idx * 4 + 2]), a3 = float4(xp[w_idx * 4 + 3]);
+        const float xs = ((a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w))
+                       + ((a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w));
+        const size_t s0 = e_sbase + (size_t)g_idx;
+        v0 = fma(float(ds[s0 + 0 * KSG]), dot16_affine_1<D_BITS>(dwb0, w_idx, a0, a1, a2, a3), fma(float(db[s0 + 0 * KSG]), xs, v0));
+        v1 = fma(float(ds[s0 + 1 * KSG]), dot16_affine_1<D_BITS>(dwb1, w_idx, a0, a1, a2, a3), fma(float(db[s0 + 1 * KSG]), xs, v1));
+        v2 = fma(float(ds[s0 + 2 * KSG]), dot16_affine_1<D_BITS>(dwb2, w_idx, a0, a1, a2, a3), fma(float(db[s0 + 2 * KSG]), xs, v2));
+        v3 = fma(float(ds[s0 + 3 * KSG]), dot16_affine_1<D_BITS>(dwb3, w_idx, a0, a1, a2, a3), fma(float(db[s0 + 3 * KSG]), xs, v3));
+      };
+      for (int ks = 0; ks < K_FULL; ++ks) step1(ks * 32 + int(lane));
+      if constexpr (HAS_HALF) { if (lane < 16u) step1(K_FULL * 32 + int(lane)); }
+      v0 = simd_sum(v0); v1 = simd_sum(v1); v2 = simd_sum(v2); v3 = simd_sum(v3);
+      if (lane == 0u) {
+        reinterpret_cast<device vec<T, 4>*>(out + (size_t)slot0 * N + (size_t)col0)[0] =
+            vec<T, 4>(T(v0), T(v1), T(v2), T(v3));
+      }
+    }
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _dedup_pair_mb_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dedup_moe_pair_swiglu_mb_v1",
+        input_names=[
+            "X", "gw", "gs", "gb", "uw", "us", "ub",
+            "tile_expert", "tile_start", "tile_count", "tile_total", "sorted_slots", "lim",
+        ],
+        output_names=["act"],
+        header=_HEADER,
+        source=_DEDUP_PAIR_MB_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _dedup_down_mb_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dedup_moe_down_mb_v1",
+        input_names=[
+            "act", "dw", "ds", "db",
+            "tile_expert", "tile_start", "tile_count", "tile_total", "sorted_slots",
+        ],
+        output_names=["out"],
+        header=_HEADER,
+        source=_DEDUP_DOWN_MB_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def _mb_proj_info(p: Any) -> tuple[int, int, int, int, int] | None:
+    """Return ``(bits, group_size, in_dim, out_dim, num_experts)`` for 2/3/4-bit affine switch proj."""
+    if p is None or p.__class__.__name__ not in ("QuantizedSwitchLinear", "SwitchProj"):
+        return None
+    if getattr(p, "mode", "affine") != "affine" or "bias" in p:
+        return None
+    bits = int(getattr(p, "bits", -1))
+    if bits not in (2, 3, 4):
+        return None
+    gs = int(getattr(p, "group_size", 64))
+    if gs not in (64, 128):
+        return None
+    if not hasattr(p, "weight") or not hasattr(p, "scales") or getattr(p, "biases", None) is None:
+        return None
+    if p.weight.dtype != mx.uint32 or p.weight.ndim != 3:
+        return None
+    if p.scales.dtype not in (mx.float16, mx.bfloat16) or p.biases.dtype != p.scales.dtype:
+        return None
+    num_experts = int(p.weight.shape[0])
+    out_dim = int(getattr(p, "output_dims", int(p.weight.shape[1])))
+    in_dim = int(getattr(p, "input_dims", int(p.scales.shape[2]) * gs))
+    if int(p.weight.shape[1]) != out_dim or int(p.weight.shape[2]) != (in_dim * bits) // 32:
+        return None
+    if p.scales.shape != (num_experts, out_dim, in_dim // gs) or p.biases.shape != p.scales.shape:
+        return None
+    return bits, gs, in_dim, out_dim, num_experts
+
+
+def direct_affine_projs_reduced(
+    gate: Any,
+    up: Any,
+    down: Any,
+    x: mx.array,
+    indices: mx.array,
+    scores: mx.array,
+    *,
+    swiglu_limit: float | None = None,
+    out_dtype: mx.Dtype | None = None,
+) -> mx.array | None:
+    """Direct zero-sort deduplicated multi-bit (2/3/4-bit) affine MoE + weighted reduction.
+
+    Supports independent ``gate/up/down`` bit widths in ``{2, 3, 4}``, ``group_size in {64, 128}``,
+    ``K % 256 == 0`` (including ``I = 2304``), ``E <= 512``, ``1 <= rows`` (``1 <= n_tok <= 256``),
+    and both ``QuantizedSwitchLinear`` and ``SwitchProj``.
+    """
+    if not direct_dedup_enabled() or not _gpu_ready():
+        return None
+    if x.dtype not in (mx.float16, mx.bfloat16) or indices.dtype not in (mx.uint32, mx.int32):
+        return None
+    gi = _mb_proj_info(gate)
+    ui = _mb_proj_info(up)
+    di = _mb_proj_info(down)
+    if gi is None or ui is None or di is None:
+        return None
+    g_bits, g_gs, input_dim, expert_dim, num_experts = gi
+    u_bits, u_gs, u_in, u_out, u_e = ui
+    d_bits, d_gs, d_in, d_out, d_e = di
+    if (
+        u_in != input_dim or u_out != expert_dim or u_e != num_experts
+        or d_in != expert_dim or d_out != input_dim or d_e != num_experts
+        or int(x.shape[-1]) != input_dim
+    ):
+        return None
+    if input_dim % 256 != 0 or expert_dim % 256 != 0 or num_experts <= 0 or num_experts > 512:
+        return None
+    if gate.scales.dtype != up.scales.dtype:
+        return None
+    routes = int(indices.shape[-1])
+    rows = int(x.size) // input_dim
+    n_tok = int(indices.size)
+    if rows < 1 or routes <= 0 or n_tok != rows * routes or n_tok < 1 or n_tok > 256:
+        return None
+
+    x2 = x.reshape(rows, input_dim)
+    inds_flat = indices.reshape(n_tok)
+    e_max = 256 if num_experts <= 256 else 512
+    t_expert, t_start, t_count, t_total, s_slots = _direct_plan_kernel()(
+        inputs=[inds_flat],
+        template=[("E_MAX", e_max)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n_tok,), (n_tok,), (n_tok,), (1,), (n_tok,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+    )
+
+    lim_f = None if (swiglu_limit is None or float(swiglu_limit) <= 0.0) else float(swiglu_limit)
+    lim_arr = _lim_buf(0.0 if lim_f is None else lim_f)
+    grid_y = min(n_tok, num_experts)
+    pair_grid_x = ((expert_dim + 7) // 8) * 128
+    act = _dedup_pair_mb_kernel()(
+        inputs=[
+            x2, gate.weight, gate.scales, gate.biases,
+            up.weight, up.scales, up.biases,
+            t_expert, t_start, t_count, t_total, s_slots, lim_arr,
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K", input_dim),
+            ("N", expert_dim),
+            ("G_BITS", g_bits),
+            ("U_BITS", u_bits),
+            ("G_GS", g_gs),
+            ("U_GS", u_gs),
+            ("ROUTES", routes),
+            ("CLAMP", 1 if lim_f is not None else 0),
+        ],
+        grid=(pair_grid_x, grid_y, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tok, expert_dim)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+    down_grid_x = ((input_dim + 15) // 16) * 128
+    down_slots = _dedup_down_mb_kernel()(
+        inputs=[
+            act, down.weight, down.scales, down.biases,
+            t_expert, t_start, t_count, t_total, s_slots,
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K", expert_dim),
+            ("N", input_dim),
+            ("D_BITS", d_bits),
+            ("D_GS", d_gs),
+        ],
+        grid=(down_grid_x, grid_y, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tok, input_dim)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return direct_weighted_sum(
+        down_slots.reshape(rows, routes, input_dim),
+        scores,
+        x.shape,
+        out_dtype=out_dtype,
+    )
+
+
 __all__ = [
+    "direct_affine_projs_reduced",
     "direct_dedup_enabled",
     "direct_moe_dedup_reduced",
     "direct_moe_dedup_slots",
