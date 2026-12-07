@@ -123,14 +123,98 @@ def narrow_matmul(x: mx.array, weight: mx.array) -> mx.array:
     return x @ weight.T
 
 
+@lru_cache(maxsize=16)
+def _mpp_narrow_prefill_kernel(tname: str, bm: int, bn: int, nsg: int):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_mpp_narrow_prefill_{tname}_{bm}x{bn}_sg{nsg}",
+        input_names=["X", "W"],
+        output_names=["Y"],
+        header="""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+""",
+        source=f"""
+  constexpr int BM = {bm}, BN = {bn};
+  const int M = X_shape[0];
+  const int K = X_shape[1];
+  const int N = W_shape[0];
+  const int r0 = int(threadgroup_position_in_grid.y) * BM;
+  const int c0 = int(threadgroup_position_in_grid.x) * BN;
+  if (r0 >= M || c0 >= N) return;
+
+  constexpr auto desc = matmul2d_descriptor(
+      BM, BN, static_cast<int>(dynamic_extent),
+      false, true, true, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<{nsg}>> op;
+  using TT = tensor<device {tname}, dextents<int32_t, 2>, tensor_inline>;
+  TT tA((device {tname}*)X, dextents<int32_t, 2>(K, M));
+  TT tB((device {tname}*)W, dextents<int32_t, 2>(K, N));
+  TT tC((device {tname}*)Y, dextents<int32_t, 2>(N, M));
+  if (r0 + BM <= M && c0 + BN <= N) {{
+    auto sA = tA.slice<dynamic_extent, BM>(0, r0);
+    auto sB = tB.slice<dynamic_extent, BN>(0, c0);
+    auto sC = tC.slice<BN, BM>(c0, r0);
+    op.run(sA, sB, sC);
+  }} else {{
+    auto sA = tA.slice(0, r0);
+    auto sB = tB.slice(0, c0);
+    auto sC = tC.slice(c0, r0);
+    op.run(sA, sB, sC);
+  }}
+""",
+        ensure_row_contiguous=True,
+    )
+
+
+def _try_mpp_narrow_prefill(x2: mx.array, w: mx.array, rows: int, n: int, k: int) -> mx.array | None:
+    """High-occupancy Metal 4 MPP matmul2d for narrow-N (N <= 512) prefill projections (M >= 256)."""
+    if rows < 256 or n < 64 or n > 512 or (n % 64) != 0 or k < 1024 or (k % 64) != 0:
+        return None
+    if x2.dtype not in (mx.float16, mx.bfloat16) or w.dtype != x2.dtype:
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if os.environ.get("VMLX_NARROW_PREFILL_NAX", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    from vmlx_engine.chip_caps import has_nax
+
+    if not has_nax():
+        return None
+    tname = "half" if x2.dtype == mx.float16 else "bfloat"
+    if n == 64:
+        bm, nsg = (64, 4) if rows >= 6144 else (16, 2)
+    else:
+        bm, nsg = 32, 2
+    tg = 32 * nsg
+    kern = _mpp_narrow_prefill_kernel(tname, bm, 64, nsg)
+    return kern(
+        inputs=[x2, w],
+        grid=((n // 64) * tg, (rows + bm - 1) // bm, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, n)],
+        output_dtypes=[x2.dtype],
+    )[0]
+
+
 def narrow_linear(module: Any, x: mx.array) -> mx.array:
-    """Call dense ``nn.Linear`` (or fallback ``module(x)``), replacing ``M in 16..24`` narrow-N cliff."""
+    """Call dense ``nn.Linear`` (or fallback ``module(x)``), replacing narrow-N cliffs on verify & prefill."""
     if type(module) is nn.Linear and x.ndim >= 2:
         w = module.weight
         if w.ndim == 2:
             k = int(x.shape[-1])
             n = int(w.shape[0])
             rows = int(x.size) // k if k > 0 else 0
+            if rows >= 256 and w.dtype == x.dtype:
+                lead = x.shape[:-1]
+                x2 = x.reshape(rows, k)
+                fast = _try_mpp_narrow_prefill(x2, w, rows, n, k)
+                if fast is not None:
+                    if "bias" in module:
+                        fast = fast + module.bias
+                    return fast.reshape(*lead, n)
             if _should_split_narrow(rows, n, k, x.dtype) and w.dtype == x.dtype:
                 from .row_exact_qmv import row_exact_scope_active
 

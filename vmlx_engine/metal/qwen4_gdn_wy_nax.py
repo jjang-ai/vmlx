@@ -123,13 +123,12 @@ _PREP_SRC = r"""
   const int t0 = c * BT;
   const short2 fc = gdn_frag_coord(lane);
 
-  // Total TG SRAM: 8704 + 4608 + 2560 + 384 = 16,256 B (<= 16 KB -> 2 TGs/core!).
+  // Total TG SRAM: 8704 + 4608 + 2560 + 256 = 16,128 B (<= 16 KB -> 2 TGs/core!).
   threadgroup T KV_sh[BT * D_STRIDE];
   threadgroup float A_sh[BT * A_STRIDE];
   threadgroup T M_sh[BT * M_STRIDE];
   threadgroup float gam_sh[BT];
   threadgroup float beta_sh[BT];
-  threadgroup float row_negA[BT];
 
   const size_t head_chunk = ((size_t)b * (size_t)HV + (size_t)h) * (size_t)n_chunks + (size_t)c;
 
@@ -141,7 +140,7 @@ _PREP_SRC = r"""
     const float b_val = float(b_in[ab_off]);
     const float log_g = -exp(float(A_log[h])) * gdn_softplus(a_val + float(dt_bias[h]));
     const float gam = simd_prefix_inclusive_sum(log_g);
-    const float bt = 1.0f / (1.0f + exp(-b_val));
+    const float bt = 1.0f / (1.0f + fast::exp(-b_val));
     gam_sh[lane] = gam;
     beta_sh[lane] = bt;
     gam_out[head_chunk * BT + lane] = gam;
@@ -203,32 +202,59 @@ _PREP_SRC = r"""
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 4. Invert (I + A)^{-1} in-place in A_sh (sg==0) while all threads scale K_sh *= beta*exp(gam)!
-  if (sg == 0u) {
-    for (int i = 2; i < BT; ++i) {
-      row_negA[lane] = (int(lane) < i) ? A_sh[i * A_STRIDE + lane] : 0.0f;
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      if (int(lane) < i) {
-        float val = row_negA[lane];
-        for (int k = int(lane) + 1; k < i; ++k) {
-          val = fma(row_negA[k], A_sh[k * A_STRIDE + lane], val);
-        }
-        A_sh[i * A_STRIDE + lane] = val;
-      }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-    }
-  }
+  // 4. Zero-barrier 2x2 Block-16 inversion: sg 0 inverts A_00, sg 1 inverts A_11 in parallel
+  //    (each lane owns an independent column -> zero inner barriers), while all threads scale K_sh!
   {
     const float sc_k = beta_sh[t_ld] * fast::exp(gam_sh[t_ld]);
     threadgroup vec<T, 4>* kp = (threadgroup vec<T, 4>*)(KV_sh + t_ld * D_STRIDE + d_ld);
     GDN_UNROLL for (int u = 0; u < 8; ++u) kp[u] = vec<T, 4>(vec<float, 4>(kp[u]) * sc_k);
   }
+  if (sg < 2u && lane < 16u) {
+    const int base = int(sg) * 16;
+    const int j = int(lane);
+    float col_m[16];
+    for (int i = 0; i < j; ++i) {
+      col_m[i] = 0.0f;
+      M_sh[(base + i) * M_STRIDE + (base + j)] = T(0);
+    }
+    col_m[j] = 1.0f;
+    M_sh[(base + j) * M_STRIDE + (base + j)] = T(1);
+    for (int i = j + 1; i < 16; ++i) {
+      float acc = A_sh[(base + i) * A_STRIDE + (base + j)];
+      for (int k = j + 1; k < i; ++k) {
+        acc = fma(A_sh[(base + i) * A_STRIDE + (base + k)], col_m[k], acc);
+      }
+      col_m[i] = acc;
+      M_sh[(base + i) * M_STRIDE + (base + j)] = static_cast<T>(acc);
+    }
+  }
+  if (sg == 2u) {
+    for (int idx = int(lane); idx < 256; idx += 32) {
+      M_sh[(idx >> 4) * M_STRIDE + 16 + (idx & 15)] = T(0);
+    }
+  } else if (sg == 3u) {
+    for (int idx = int(lane); idx < 256; idx += 32) {
+      const int r = idx >> 4, col = idx & 15;
+      M_sh[(16 + r) * M_STRIDE + col] = static_cast<T>(A_sh[(16 + r) * A_STRIDE + col]);
+    }
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (int idx = int(flat); idx < BT * BT; idx += 128) {
-    const int r = idx >> 5;
-    const int col = idx & 31;
-    M_sh[r * M_STRIDE + col] = static_cast<T>(A_sh[r * A_STRIDE + col]);
+  // Off-diagonal block M_10 = M_11 @ A_sh10 @ M_00 via 2 NAX 16x16 MMAs in sg == 0.
+  if (sg == 0u) {
+    vec<float, 8> t0 = 0.0f, t1 = 0.0f;
+    const vec<T, 8> a10 = gdn_load_tg(M_sh + 16 * M_STRIDE, M_STRIDE, fc);
+    const vec<T, 8> m00 = gdn_load_tg(M_sh, M_STRIDE, fc);
+    gdn_mma<false>(t0, t1, a10, m00, vec<T, 8>(0));
+    *(threadgroup vec<T, 4>*)(M_sh + (16 + fc.y) * M_STRIDE + fc.x) = vec<T, 4>(t0.lo);
+    *(threadgroup vec<T, 4>*)(M_sh + (24 + fc.y) * M_STRIDE + fc.x) = vec<T, 4>(t0.hi);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const vec<T, 8> m11 = gdn_load_tg(M_sh + 16 * M_STRIDE + 16, M_STRIDE, fc);
+    const vec<T, 8> tt = gdn_load_tg(M_sh + 16 * M_STRIDE, M_STRIDE, fc);
+    t0 = 0.0f; t1 = 0.0f;
+    gdn_mma<false>(t0, t1, m11, tt, vec<T, 8>(0));
+    *(threadgroup vec<T, 4>*)(M_sh + (16 + fc.y) * M_STRIDE + fc.x) = vec<T, 4>(t0.lo);
+    *(threadgroup vec<T, 4>*)(M_sh + (24 + fc.y) * M_STRIDE + fc.x) = vec<T, 4>(t0.hi);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

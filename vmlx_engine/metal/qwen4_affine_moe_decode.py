@@ -313,6 +313,9 @@ def qwen4_affine_switchglu(
     x: mx.array,
     indices: mx.array,
     scores: mx.array,
+    *,
+    shared: mx.array | None = None,
+    shared_gate: mx.array | None = None,
 ) -> tuple[mx.array, bool]:
     """Return the weighted routed output and whether the fused path owned it."""
     from vmlx_engine.metal.row_exact_qmv import MAX_ROWS, row_exact_scope_active
@@ -389,25 +392,39 @@ def qwen4_affine_switchglu(
     if not getattr(switch, _OK_ATTR, False):
         from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
 
-        expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+        expert_out = affine_switchglu_prefill(
+            switch, x, indices, scores, shared=shared, shared_gate=shared_gate
+        )
         if expert_out is not None:
             return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
+            if shared is not None and shared_gate is not None:
+                reduced = reduced + shared_gate * shared
             return reduced, True
         routed = switch(x, indices)
-        return (routed * scores[..., None]).sum(axis=-2), False
+        out = (routed * scores[..., None]).sum(axis=-2)
+        if shared is not None and shared_gate is not None:
+            out = out + shared_gate * shared
+        return out, False
     if not full_fused_eligible:
         from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
 
-        expert_out = affine_switchglu_prefill(switch, x, indices, scores)
+        expert_out = affine_switchglu_prefill(
+            switch, x, indices, scores, shared=shared, shared_gate=shared_gate
+        )
         if expert_out is not None:
             return expert_out, True
         reduced = prefill_reduce(switch, x, indices, scores)
         if reduced is not None:
+            if shared is not None and shared_gate is not None:
+                reduced = reduced + shared_gate * shared
             return reduced, True
         routed = switch(x, indices)
-        return (routed * scores[..., None]).sum(axis=-2), False
+        out = (routed * scores[..., None]).sum(axis=-2)
+        if shared is not None and shared_gate is not None:
+            out = out + shared_gate * shared
+        return out, False
     raise AssertionError("unreachable Qwen4 affine MoE dispatch state")
 
 

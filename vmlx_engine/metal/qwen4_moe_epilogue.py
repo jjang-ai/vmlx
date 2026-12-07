@@ -17,7 +17,7 @@ from functools import lru_cache
 import mlx.core as mx
 
 
-_MAX_ROWS = 4096
+_MAX_ROWS = 65536
 _MAX_EXPERTS = 512
 _MAX_TOPK = 16
 
@@ -30,13 +30,13 @@ def fused_moe_epilogue_requested() -> bool:
 
 _ROUTER_SRC = r"""
     // One SIMD group (32 threads) per token row; register-resident (ZERO TG mem, ZERO barriers!).
-    // Runtime ROWS via logits_shape[0] avoids recompiling a new Metal PSO per prefill/batch length.
+    // Runtime ROWS via logits_shape[0] and STRIDE via logits_shape[1] (supports padded N e.g. 257->320!).
     uint lane = thread_index_in_simdgroup;
     uint row = threadgroup_position_in_grid.x;
     uint rows = (uint)logits_shape[0];
     if (row >= rows) return;
 
-    constexpr uint STRIDE = HAS_SHARED ? ((uint)E + 1u) : (uint)E;
+    const uint STRIDE = (uint)logits_shape[1];
     constexpr uint PER_LANE = ((uint)E + 31u) / 32u;
     const device T* row_in = logits + (size_t)row * STRIDE;
 
@@ -314,6 +314,7 @@ def moe_router_topk(
     *,
     norm_topk_prob: bool = True,
     has_shared_gate: bool = False,
+    num_experts: int | None = None,
 ) -> tuple[mx.array, mx.array, mx.array | None] | None:
     """Return ``(inds, scores, shared_gate_or_none)`` in one Metal dispatch, or None."""
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
@@ -327,14 +328,17 @@ def moe_router_topk(
     for d in lead:
         rows *= int(d)
     width = int(logits.shape[-1])
-    num_experts = width - 1 if has_shared_gate else width
-    if not (1 <= rows <= _MAX_ROWS and 1 <= num_experts <= _MAX_EXPERTS and 1 <= top_k <= min(_MAX_TOPK, num_experts)):
+    min_width = (num_experts + (1 if has_shared_gate else 0)) if num_experts is not None else width
+    if width < min_width:
+        return None
+    n_exp = int(num_experts) if num_experts is not None else (width - 1 if has_shared_gate else width)
+    if not (1 <= rows <= _MAX_ROWS and 1 <= n_exp <= _MAX_EXPERTS and 1 <= top_k <= min(_MAX_TOPK, n_exp)):
         return None
     inds, scores, sg = _router_kernel()(
         inputs=[logits.reshape(rows, width)],
         template=[
             ("T", logits.dtype),
-            ("E", num_experts),
+            ("E", n_exp),
             ("K", top_k),
             ("NORM", 1 if norm_topk_prob else 0),
             ("HAS_SHARED", 1 if has_shared_gate else 0),

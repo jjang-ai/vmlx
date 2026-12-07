@@ -243,6 +243,68 @@ _COMBINE_RMS_SOURCE = r'''
 '''
 
 
+_COMBINE_RMS_4S_VEC8_SOURCE = r'''
+  // 1-TG-all-4-streams 128-bit uint4 (vec<T, 8>) combine+RMS: reads block ONCE instead of 4x!
+  const uint row = threadgroup_position_in_grid.x;
+  const uint lid = thread_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  constexpr uint H8 = uint(H) >> 3;
+  constexpr uint NSG = H8 >> 5;
+
+  const uint4 braw = ((const device uint4*)(block + (size_t)row * uint(H)))[lid];
+  const float4 bf0 = float4(as_type<vec<T, 4>>(braw.xy));
+  const float4 bf1 = float4(as_type<vec<T, 4>>(braw.zw));
+
+  const device T* inj_p = inject + (size_t)row * 4u;
+  const float injs[4] = {float(inj_p[0]), float(inj_p[1]), float(inj_p[2]), float(inj_p[3])};
+
+  threadgroup float sg_sums[4][32];
+  const size_t r_base = (size_t)row * (4u * H8);
+
+  #pragma clang loop unroll(full)
+  for (uint c = 0u; c < 4u; ++c) {
+    const float iv = injs[c];
+    const size_t idx = r_base + (size_t)c * H8 + lid;
+    const uint4 rraw = ((const device uint4*)residual)[idx];
+    const vec<T, 4> r0 = as_type<vec<T, 4>>(rraw.xy);
+    const vec<T, 4> r1 = as_type<vec<T, 4>>(rraw.zw);
+    const vec<T, 4> p0 = vec<T, 4>(bf0 * iv);
+    const vec<T, 4> p1 = vec<T, 4>(bf1 * iv);
+    const vec<T, 4> o0 = vec<T, 4>(float4(r0) + float4(p0));
+    const vec<T, 4> o1 = vec<T, 4>(float4(r1) + float4(p1));
+    uint4 oraw;
+    oraw.xy = as_type<uint2>(o0);
+    oraw.zw = as_type<uint2>(o1);
+    ((device uint4*)combined)[idx] = oraw;
+    const float4 fo0 = float4(o0);
+    const float4 fo1 = float4(o1);
+    float s = dot(fo0, fo0) + dot(fo1, fo1);
+    s = simd_sum(s);
+    if (lane == 0u) sg_sums[c][sg] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane < 4u) {
+    float tot = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < NSG; ++i) tot += sg_sums[lane][i];
+    inv_rms[(size_t)row * 4u + lane] = metal::precise::rsqrt(tot * (1.0f / float(uint(H))) + eps[0]);
+  }
+'''
+
+
+@lru_cache(maxsize=1)
+def _combine_rms_4s_vec8_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_combine_rms_4s_v2",
+        input_names=["residual", "block", "inject", "eps"],
+        output_names=["combined", "inv_rms"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_COMBINE_RMS_4S_VEC8_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
 @lru_cache(maxsize=1)
 def _combine_rms_kernel():
     return mx.fast.metal_kernel(
@@ -278,6 +340,17 @@ def hc_combine_rms(residual, block, inject, *, eps, group_size, enabled=True):
     dtype = residual.dtype
     if dtype not in (mx.float16, mx.bfloat16) or block.dtype != dtype or inject.dtype != dtype:
         return None
+    if streams == 4 and (group_size % 256) == 0 and (group_size // 8) <= 1024:
+        tg = group_size // 8
+        out_c, inv_rms = _combine_rms_4s_vec8_kernel()(
+            inputs=[residual, block, inject, _epsilon(float(eps))],
+            template=[("T", dtype), ("H", int(group_size))],
+            grid=(rows * tg, 1, 1),
+            threadgroup=(tg, 1, 1),
+            output_shapes=[residual.shape, (b, s, streams)],
+            output_dtypes=[dtype, mx.float32],
+        )
+        return out_c, inv_rms
     threads = group_size // 4
     out_c, inv_rms = _combine_rms_kernel()(
         inputs=[residual, block, inject, _epsilon(float(eps))],
@@ -288,3 +361,143 @@ def hc_combine_rms(residual, block, inject, *, eps, group_size, enabled=True):
         output_dtypes=[dtype, mx.float32],
     )
     return out_c, inv_rms
+
+
+_PLE_NORM_GATE_VALUE_NORM_SRC = r'''
+  // 1-launch fused PLE prefill kernel:
+  //   norm_key(key_raw) + norm_query(hidden) + dot/sqrt(H) + sign*sqrt(max(|g|,1e-6))
+  //   + sigmoid(g)*value -> (gated_value, norm_conv(gated_value))
+  // 1 TG per (row, stream) with H/8 threads (256 threads for H=2048), 128-bit uint4 loads/stores!
+  const uint stream = threadgroup_position_in_grid.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint lid = thread_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  constexpr uint H8 = uint(H) >> 3;
+  constexpr uint NSG = H8 >> 5;
+
+  const size_t hc_base = ((size_t)row * uint(C) + stream) * H8 + lid;
+  const size_t h_base = (size_t)row * H8 + lid;
+  const size_t w_base = (size_t)stream * H8 + lid;
+
+  const uint4 kraw = ((const device uint4*)key_raw)[hc_base];
+  const uint4 qraw = ((const device uint4*)hidden)[hc_base];
+  const uint4 kw_r = ((const device uint4*)nk_w)[w_base];
+  const uint4 qw_r = ((const device uint4*)nq_w)[w_base];
+
+  const float4 k0 = float4(as_type<vec<T, 4>>(kraw.xy));
+  const float4 k1 = float4(as_type<vec<T, 4>>(kraw.zw));
+  const float4 q0 = float4(as_type<vec<T, 4>>(qraw.xy));
+  const float4 q1 = float4(as_type<vec<T, 4>>(qraw.zw));
+  const float4 kw0 = float4(as_type<vec<T, 4>>(kw_r.xy));
+  const float4 kw1 = float4(as_type<vec<T, 4>>(kw_r.zw));
+  const float4 qw0 = float4(as_type<vec<T, 4>>(qw_r.xy));
+  const float4 qw1 = float4(as_type<vec<T, 4>>(qw_r.zw));
+
+  float sk = simd_sum(dot(k0, k0) + dot(k1, k1));
+  float sq = simd_sum(dot(q0, q0) + dot(q1, q1));
+  float sd = simd_sum(dot((k0 * kw0), (q0 * qw0)) + dot((k1 * kw1), (q1 * qw1)));
+
+  threadgroup float sg_k[32];
+  threadgroup float sg_q[32];
+  threadgroup float sg_d[32];
+  threadgroup float sg_v[32];
+  if (lane == 0u) {
+    sg_k[sg] = sk;
+    sg_q[sg] = sq;
+    sg_d[sg] = sd;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float gate_sh[1];
+  if (sg == 0u && lane == 0u) {
+    float tk = 0.0f, tq = 0.0f, td = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < NSG; ++i) {
+      tk += sg_k[i];
+      tq += sg_q[i];
+      td += sg_d[i];
+    }
+    const float inv_h = 1.0f / float(uint(H));
+    const float irk = metal::precise::rsqrt(tk * inv_h + eps[0]);
+    const float irq = metal::precise::rsqrt(tq * inv_h + eps[0]);
+    const float raw_g = (td * irk * irq) * metal::precise::rsqrt(float(uint(H)));
+    const float sg_g = metal::sqrt(metal::max(metal::abs(raw_g), 1e-6f)) * (raw_g > 0.0f ? 1.0f : (raw_g < 0.0f ? -1.0f : 0.0f));
+    gate_sh[0] = 1.0f / (1.0f + metal::precise::exp(-sg_g));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float gv_scale = gate_sh[0];
+  const uint4 vraw = ((const device uint4*)value)[h_base];
+  const vec<T, 4> gv0 = vec<T, 4>(float4(as_type<vec<T, 4>>(vraw.xy)) * gv_scale);
+  const vec<T, 4> gv1 = vec<T, 4>(float4(as_type<vec<T, 4>>(vraw.zw)) * gv_scale);
+  uint4 gout;
+  gout.xy = as_type<uint2>(gv0);
+  gout.zw = as_type<uint2>(gv1);
+  ((device uint4*)gated_value)[hc_base] = gout;
+
+  const float4 fgv0 = float4(gv0);
+  const float4 fgv1 = float4(gv1);
+  float sv = simd_sum(dot(fgv0, fgv0) + dot(fgv1, fgv1));
+  if (lane == 0u) sg_v[sg] = sv;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u && lane == 0u) {
+    float tv = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < NSG; ++i) tv += sg_v[i];
+    sg_v[0] = metal::precise::rsqrt(tv * (1.0f / float(uint(H))) + eps[0]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float irv = sg_v[0];
+  const uint4 cw_r = ((const device uint4*)nc_w)[w_base];
+  const float4 cw0 = float4(as_type<vec<T, 4>>(cw_r.xy));
+  const float4 cw1 = float4(as_type<vec<T, 4>>(cw_r.zw));
+  uint4 nout;
+  nout.xy = as_type<uint2>(vec<T, 4>((fgv0 * irv) * cw0));
+  nout.zw = as_type<uint2>(vec<T, 4>((fgv1 * irv) * cw1));
+  ((device uint4*)gated_value_normed)[hc_base] = nout;
+'''
+
+
+@lru_cache(maxsize=1)
+def _ple_norm_gate_value_norm_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_ple_norm_gate_value_norm_v1",
+        input_names=["key_raw", "hidden", "value", "nk_w", "nq_w", "nc_w", "eps"],
+        output_names=["gated_value", "gated_value_normed"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_PLE_NORM_GATE_VALUE_NORM_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def ple_norm_gate_value_norm_prefill(
+    key_raw, hidden, value, nk_w, nq_w, nc_w, *, eps: float, hc_count: int, hidden_size: int
+):
+    """Fused PLE prefill kernel replacing 9 unfused ops on [B, S, C*H]."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if key_raw.ndim != 3 or hidden.ndim != 3 or value.ndim != 3:
+        return None
+    b, s, ch = key_raw.shape
+    rows = int(b) * int(s)
+    if rows <= 16 or ch != hc_count * hidden_size or hidden.shape != (b, s, ch) or value.shape != (b, s, hidden_size):
+        return None
+    if (hidden_size % 256) != 0 or (hidden_size // 8) > 1024:
+        return None
+    dt = key_raw.dtype
+    if dt not in (mx.float16, mx.bfloat16) or hidden.dtype != dt or value.dtype != dt:
+        return None
+    tg = hidden_size // 8
+    kw = nk_w if nk_w.dtype == dt else nk_w.astype(dt)
+    qw = nq_w if nq_w.dtype == dt else nq_w.astype(dt)
+    cw = nc_w if nc_w.dtype == dt else nc_w.astype(dt)
+    gv, gvn = _ple_norm_gate_value_norm_kernel()(
+        inputs=[key_raw, hidden, value, kw, qw, cw, _epsilon(float(eps))],
+        template=[("T", dt), ("H", int(hidden_size)), ("C", int(hc_count))],
+        grid=(hc_count * tg, rows, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(b, s, ch), (b, s, ch)],
+        output_dtypes=[dt, dt],
+    )
+    return gv, gvn

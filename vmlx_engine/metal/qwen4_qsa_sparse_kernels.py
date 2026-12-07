@@ -883,29 +883,610 @@ _ONLINE_BQ4_SPLIT2 = r"""
     inv[1] = partial[r_sg][lane * 2u + 1u];
   }
 
-  device T* op0 = (row0 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row0) * 256ul + dim0) : nullptr;
-  device T* op1 = (row1 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row1) * 256ul + dim0) : nullptr;
-  QSA_UNROLL for (int i = 0; i < FR; ++i) {
-    const int d = i * 16 + int(fc.x);
-    if (op0) {
-      metal::vec<T, 4> o0;
-      QSA_UNROLL for (short c = 0; c < 4; ++c) o0[c] = static_cast<T>(acc[i][c] * inv[0]);
-      *(device metal::vec<T, 4>*)(op0 + d) = o0;
+  if constexpr (FUSE_OUT_GATE) {
+    const int qkv_stride = int(qkv_raw_shape[2]);
+    const int hq_tot = int(q_shape[1]);
+    const int out_stride = hq_tot * 256;
+    const int g_base = qh * 512 + 256 + dim0;
+    const int o_base = qh * 256 + dim0;
+    if (row0 < rows) {
+      const device T* gp0 = qkv_raw + (size_t)row0 * (size_t)qkv_stride + g_base;
+      device T* dp0 = out + (size_t)row0 * (size_t)out_stride + o_base;
+      QSA_UNROLL for (int i = 0; i < FR; ++i) {
+        const int d = i * 16 + int(fc.x);
+        const metal::vec<T, 4> gv0 = *(const device metal::vec<T, 4>*)(gp0 + d);
+        metal::vec<T, 4> o0;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) {
+          const float gval = float(gv0[c]);
+          const float sig = 1.0f / (1.0f + metal::fast::exp(-gval));
+          o0[c] = static_cast<T>((acc[i][c] * inv[0]) * sig);
+        }
+        *(device metal::vec<T, 4>*)(dp0 + d) = o0;
+      }
     }
-    if (op1) {
-      metal::vec<T, 4> o1;
-      QSA_UNROLL for (short c = 0; c < 4; ++c) o1[c] = static_cast<T>(acc[i][4 + c] * inv[1]);
-      *(device metal::vec<T, 4>*)(op1 + d) = o1;
+    if (row1 < rows) {
+      const device T* gp1 = qkv_raw + (size_t)row1 * (size_t)qkv_stride + g_base;
+      device T* dp1 = out + (size_t)row1 * (size_t)out_stride + o_base;
+      QSA_UNROLL for (int i = 0; i < FR; ++i) {
+        const int d = i * 16 + int(fc.x);
+        const metal::vec<T, 4> gv1 = *(const device metal::vec<T, 4>*)(gp1 + d);
+        metal::vec<T, 4> o1;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) {
+          const float gval = float(gv1[c]);
+          const float sig = 1.0f / (1.0f + metal::fast::exp(-gval));
+          o1[c] = static_cast<T>((acc[i][4 + c] * inv[1]) * sig);
+        }
+        *(device metal::vec<T, 4>*)(dp1 + d) = o1;
+      }
+    }
+  } else {
+    device T* op0 = (row0 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row0) * 256ul + dim0) : nullptr;
+    device T* op1 = (row1 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row1) * 256ul + dim0) : nullptr;
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      const int d = i * 16 + int(fc.x);
+      if (op0) {
+        metal::vec<T, 4> o0;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) o0[c] = static_cast<T>(acc[i][c] * inv[0]);
+        *(device metal::vec<T, 4>*)(op0 + d) = o0;
+      }
+      if (op1) {
+        metal::vec<T, 4> o1;
+        QSA_UNROLL for (short c = 0; c < 4; ++c) o1[c] = static_cast<T>(acc[i][4 + c] * inv[1]);
+        *(device metal::vec<T, 4>*)(op1 + d) = o1;
+      }
+    }
+  }
+"""
+
+
+# ---------------------------------------------------------------------------
+# BQ=2 Split-4 Zero-kv_raw 10.2 KB (3 TGs/core) D=256 Sparse QSA NAX (G == 8)
+# 2 query tokens x 8 GQA heads = 16 exact NAX rows (0% padding waste, -16% union bloat vs BQ=4).
+# 4 SGs split D=256 (64 dims/SG -> acc[4] = 32 FP32 regs, 0 spill); direct device K/V loads
+# with prescaled half4 double-buffered partial -> 10.2 KB SRAM (3 TGs/core) & 1 barrier/tile!
+# ---------------------------------------------------------------------------
+_ONLINE_BQ2_SPLIT4 = r"""
+  constexpr int BQ = 2;
+  constexpr int FR = 4;  // 64 dims / 16 per SG (4 SGs = 256 dims)
+
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint flat = sg * 32u + lane;
+  const int dim0 = int(sg) * 64;
+  const int row0 = int(threadgroup_position_in_grid.x) * BQ;
+  const int row1 = row0 + 1;
+  const int kv = int(threadgroup_position_in_grid.y);
+  const int rows = int(q_shape[2]);
+  const int context = int(k_shape[2]);
+  if (row0 >= rows) return;
+
+  const int pos0 = q_offset + row0;
+  const int pos1 = q_offset + row1;
+  const float scale2 = scale * 1.44269504089f;
+  const short2 fc = qsa_frag_coord(lane);
+
+  // Total TG SRAM: 8192 + 2056 + 20 = 10,268 B (<= 10.7 KB -> 3 TGs/core on Apple10!).
+  threadgroup half partial[2][4][512];
+  threadgroup ushort active_blks[1028];
+  threadgroup uint sg_tot[4];
+  threadgroup uint total_active_tg;
+  uint par = 0u;
+
+  // Phase 0: Compact union of selected 4-token blocks (+ causal tails) for BQ=2 queries.
+  // Alias partial[0] (4096 B = 1024 uints) as atomic_uint mask_map (16 blocks/word, 2-bit qmask).
+  const int num_blocks = (context + 3) / 4;
+  const int num_words = (num_blocks + 15) / 16;
+  threadgroup uint* mm_plain = (threadgroup uint*)&partial[0];
+  for (int w = int(flat); w < num_words; w += 128) mm_plain[w] = 0u;
+  if (flat == 0u) total_active_tg = 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup atomic_uint* mm_atom = (threadgroup atomic_uint*)&partial[0];
+  for (int idx = int(flat); idx < BQ * 512; idx += 128) {
+    const int qi = idx >> 9;
+    const int bi = idx & 511;
+    const int qr = row0 + qi;
+    if (qr < rows) {
+      const int qp = q_offset + qr;
+      const int usable = min(512, (qp + 1) / 4);
+      if (bi < usable) {
+        const uint blk = ids[(size_t)qr * 512ul + (size_t)bi];
+        if (blk < uint(num_blocks)) {
+          const uint bit = (1u << uint(qi)) << ((blk & 15u) * 2u);
+          atomic_fetch_or_explicit(&mm_atom[blk >> 4], bit, memory_order_relaxed);
+        }
+      }
+    }
+  }
+  if (flat < 2u) {
+    const int qi = int(flat);
+    const int qr = row0 + qi;
+    if (qr < rows) {
+      const int qp = q_offset + qr;
+      const int comp = (qp + 1) / 4;
+      if (((qp + 1) & 3) != 0 && comp < num_blocks) {
+        const uint bit = (1u << uint(qi)) << ((uint(comp) & 15u) * 2u);
+        atomic_fetch_or_explicit(&mm_atom[comp >> 4], bit, memory_order_relaxed);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int base_w = 0; base_w < num_words; base_w += 128) {
+    const int w = base_w + int(flat);
+    const uint word = (w < num_words) ? mm_plain[w] : 0u;
+    const uint cnt = (word != 0u) ? popcount((word | (word >> 1u)) & 0x55555555u) : 0u;
+    const uint lane_off = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31u) sg_tot[sg] = lane_off + cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint base_out = total_active_tg;
+    uint sg_off = 0u;
+    if (sg > 0u) sg_off += sg_tot[0];
+    if (sg > 1u) sg_off += sg_tot[1];
+    if (sg > 2u) sg_off += sg_tot[2];
+    if (word != 0u) {
+      uint dst = base_out + sg_off + lane_off;
+      const uint blk0 = uint(w) * 16u;
+      uint tmp = word;
+      QSA_UNROLL for (uint nb = 0u; nb < 16u; ++nb) {
+        const uint qm = tmp & 3u;
+        tmp >>= 2u;
+        if (qm != 0u && dst < 1028u) {
+          active_blks[dst++] = ushort(((blk0 + nb) << 2u) | qm);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (flat == 0u) {
+      total_active_tg = min(1028u, base_out + sg_tot[0] + sg_tot[1] + sg_tot[2] + sg_tot[3]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const int n_active = int(total_active_tg);
+  const int n_tiles = (n_active + 7) / 8;
+
+  // Load this SG's 16x64 Q fragments once into registers.
+  metal::vec<T, 8> qf[FR];
+  const size_t qs1 = (size_t)q_strides[1];
+  const size_t qs2 = (size_t)q_strides[2];
+  const int qh = kv * 8 + int(fc.y);
+  const device T* qp0 = q + (size_t)qh * qs1 + (size_t)row0 * qs2 + dim0;
+  const device T* qp1 = (row1 < rows) ? (q + (size_t)qh * qs1 + (size_t)row1 * qs2 + dim0) : nullptr;
+  QSA_UNROLL for (int c = 0; c < FR; ++c) {
+    const int d = c * 16 + int(fc.x);
+    qf[c] = metal::vec<T, 8>(
+        *(const device metal::vec<T, 4>*)(qp0 + d),
+        qp1 ? *(const device metal::vec<T, 4>*)(qp1 + d) : metal::vec<T, 4>(T(0)));
+  }
+
+  metal::vec<float, 8> acc[FR];
+  QSA_UNROLL for (int i = 0; i < FR; ++i) acc[i] = 0.0f;
+  float run_max[2] = {-metal::numeric_limits<float>::max(), -metal::numeric_limits<float>::max()};
+  float denom[2] = {0.0f, 0.0f};
+
+  const device T* keys_h = k + (size_t)kv * (size_t)k_strides[1] + dim0;
+  const device T* vals_h = v + (size_t)kv * (size_t)v_strides[1] + dim0;
+  const size_t kstride = (size_t)k_strides[2];
+  const size_t vstride = (size_t)v_strides[2];
+
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    const int lane_bidx = tile * 8 + int(lane >> 2);
+    int tok = -1;
+    bool lv0 = false, lv1 = false;
+    if (lane_bidx < n_active) {
+      const uint ent = uint(active_blks[lane_bidx]);
+      const int cand = int((ent >> 2u) * 4u + (lane & 3u));
+      if (cand < context) {
+        tok = cand;
+        if (((ent & 1u) != 0u) && cand <= pos0) lv0 = true;
+        if (row1 < rows && ((ent & 2u) != 0u) && cand <= pos1) lv1 = true;
+      }
+    }
+    const uint vmask0 = uint(simd_ballot(lv0).operator uint64_t());
+    const uint vmask1 = uint(simd_ballot(lv1).operator uint64_t());
+
+    int kt[4];
+    QSA_UNROLL for (short r = 0; r < 4; ++r) kt[r] = simd_shuffle(tok, ushort(fc.y + 8 * r));
+
+    // 1. Direct-device QK^T over 64 dims (4 NAX MMAs, zero kv_raw SRAM).
+    metal::vec<float, 8> s0 = 0.0f, s1 = 0.0f;
+    const device T* kp0 = (kt[0] >= 0) ? (keys_h + (size_t)kt[0] * kstride + fc.x) : nullptr;
+    const device T* kp1 = (kt[1] >= 0) ? (keys_h + (size_t)kt[1] * kstride + fc.x) : nullptr;
+    const device T* kp2 = (kt[2] >= 0) ? (keys_h + (size_t)kt[2] * kstride + fc.x) : nullptr;
+    const device T* kp3 = (kt[3] >= 0) ? (keys_h + (size_t)kt[3] * kstride + fc.x) : nullptr;
+    QSA_UNROLL for (int c = 0; c < FR; ++c) {
+      const int co = c * 16;
+      qsa_mma<true>(s0, s1, qf[c],
+          metal::vec<T, 8>(
+              kp0 ? *(const device metal::vec<T, 4>*)(kp0 + co) : metal::vec<T, 4>(T(0)),
+              kp1 ? *(const device metal::vec<T, 4>*)(kp1 + co) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              kp2 ? *(const device metal::vec<T, 4>*)(kp2 + co) : metal::vec<T, 4>(T(0)),
+              kp3 ? *(const device metal::vec<T, 4>*)(kp3 + co) : metal::vec<T, 4>(T(0))));
+    }
+
+    // Prescale by scale2 before storing half4 partial (11x higher precision & half SRAM).
+    threadgroup half4* pw = (threadgroup half4*)&partial[par][sg][lane * 16u];
+    pw[0] = half4(s0.lo * scale2);
+    pw[1] = half4(s0.hi * scale2);
+    pw[2] = half4(s1.lo * scale2);
+    pw[3] = half4(s1.hi * scale2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. All 4 SGs reduce prescaled scores + run online softmax (zero idle SGs).
+    const threadgroup half4* pr0 = (const threadgroup half4*)&partial[par][0][lane * 16u];
+    const threadgroup half4* pr1 = (const threadgroup half4*)&partial[par][1][lane * 16u];
+    const threadgroup half4* pr2 = (const threadgroup half4*)&partial[par][2][lane * 16u];
+    const threadgroup half4* pr3 = (const threadgroup half4*)&partial[par][3][lane * 16u];
+    s0.lo = (float4(pr0[0]) + float4(pr1[0])) + (float4(pr2[0]) + float4(pr3[0]));
+    s0.hi = (float4(pr0[1]) + float4(pr1[1])) + (float4(pr2[1]) + float4(pr3[1]));
+    s1.lo = (float4(pr0[2]) + float4(pr1[2])) + (float4(pr2[2]) + float4(pr3[2]));
+    s1.hi = (float4(pr0[3]) + float4(pr1[3])) + (float4(pr2[3]) + float4(pr3[3]));
+
+    QSA_UNROLL for (short e = 0; e < 8; ++e) {
+      const int col = fc.x + (e & 3);
+      const uint vm = (e < 4) ? vmask0 : vmask1;
+      if (((vm >> col) & 1u) == 0u) s0[e] = -INFINITY;
+      if (((vm >> (16 + col)) & 1u) == 0u) s1[e] = -INFINITY;
+    }
+    float next_max[2] = {run_max[0], run_max[1]};
+    qsa_row_fold<true>(s0, next_max);
+    qsa_row_fold<true>(s1, next_max);
+    metal::vec<T, 8> p0, p1;
+    QSA_UNROLL for (short e = 0; e < 8; ++e) {
+      const float nm = next_max[e / 4];
+      const float e0 = (nm > -1e30f) ? fast::exp2(s0[e] - nm) : 0.0f;
+      const float e1 = (nm > -1e30f) ? fast::exp2(s1[e] - nm) : 0.0f;
+      s0[e] = e0;
+      s1[e] = e1;
+      p0[e] = static_cast<T>(e0);
+      p1[e] = static_cast<T>(e1);
+    }
+    float factor[2];
+    QSA_UNROLL for (short r = 0; r < 2; ++r) {
+      factor[r] = (next_max[r] > -1e30f && run_max[r] > -1e30f)
+          ? fast::exp2(run_max[r] - next_max[r]) : 0.0f;
+      denom[r] *= factor[r];
+      run_max[r] = next_max[r];
+    }
+    qsa_row_fold<false>(s0, denom);
+    qsa_row_fold<false>(s1, denom);
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      acc[i].lo *= factor[0];
+      acc[i].hi *= factor[1];
+    }
+
+    // 3. Direct-device P @ V over 64 dims (4 NAX MMAs).
+    const device T* vp0 = (kt[0] >= 0) ? (vals_h + (size_t)kt[0] * vstride + fc.x) : nullptr;
+    const device T* vp1 = (kt[1] >= 0) ? (vals_h + (size_t)kt[1] * vstride + fc.x) : nullptr;
+    const device T* vp2 = (kt[2] >= 0) ? (vals_h + (size_t)kt[2] * vstride + fc.x) : nullptr;
+    const device T* vp3 = (kt[3] >= 0) ? (vals_h + (size_t)kt[3] * vstride + fc.x) : nullptr;
+    QSA_UNROLL for (int i = 0; i < FR; i += 2) {
+      const int co0 = i * 16, co1 = co0 + 16;
+      qsa_mma<false>(acc[i], acc[i + 1], p0,
+          metal::vec<T, 8>(
+              vp0 ? *(const device metal::vec<T, 4>*)(vp0 + co0) : metal::vec<T, 4>(T(0)),
+              vp1 ? *(const device metal::vec<T, 4>*)(vp1 + co0) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              vp0 ? *(const device metal::vec<T, 4>*)(vp0 + co1) : metal::vec<T, 4>(T(0)),
+              vp1 ? *(const device metal::vec<T, 4>*)(vp1 + co1) : metal::vec<T, 4>(T(0))));
+      qsa_mma<false>(acc[i], acc[i + 1], p1,
+          metal::vec<T, 8>(
+              vp2 ? *(const device metal::vec<T, 4>*)(vp2 + co0) : metal::vec<T, 4>(T(0)),
+              vp3 ? *(const device metal::vec<T, 4>*)(vp3 + co0) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              vp2 ? *(const device metal::vec<T, 4>*)(vp2 + co1) : metal::vec<T, 4>(T(0)),
+              vp3 ? *(const device metal::vec<T, 4>*)(vp3 + co1) : metal::vec<T, 4>(T(0))));
+    }
+    par ^= 1u;
+  }
+
+  const float inv0 = (denom[0] > 0.0f) ? (1.0f / denom[0]) : 0.0f;
+  const float inv1 = (denom[1] > 0.0f) ? (1.0f / denom[1]) : 0.0f;
+  if constexpr (FUSE_OUT_GATE) {
+    const int qkv_stride = int(qkv_raw_shape[2]);
+    const int hq_tot = int(q_shape[1]);
+    const int out_stride = hq_tot * 256;
+    const int g_base = qh * 512 + 256 + dim0;
+    const int o_base = qh * 256 + dim0;
+    const device T* gp0 = qkv_raw + (size_t)row0 * (size_t)qkv_stride + g_base;
+    device T* dp0 = out + (size_t)row0 * (size_t)out_stride + o_base;
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      const int d = i * 16 + int(fc.x);
+      const float4 gf0 = float4(*(const device metal::vec<T, 4>*)(gp0 + d));
+      *(device metal::vec<T, 4>*)(dp0 + d) =
+          metal::vec<T, 4>((acc[i].lo * inv0) / (1.0f + metal::fast::exp(-gf0)));
+    }
+    if (row1 < rows) {
+      const device T* gp1 = qkv_raw + (size_t)row1 * (size_t)qkv_stride + g_base;
+      device T* dp1 = out + (size_t)row1 * (size_t)out_stride + o_base;
+      QSA_UNROLL for (int i = 0; i < FR; ++i) {
+        const int d = i * 16 + int(fc.x);
+        const float4 gf1 = float4(*(const device metal::vec<T, 4>*)(gp1 + d));
+        *(device metal::vec<T, 4>*)(dp1 + d) =
+            metal::vec<T, 4>((acc[i].hi * inv1) / (1.0f + metal::fast::exp(-gf1)));
+      }
+    }
+  } else {
+    device T* op0 = out + ((size_t)qh * (size_t)rows + (size_t)row0) * 256ul + dim0;
+    device T* op1 = (row1 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row1) * 256ul + dim0) : nullptr;
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      const int d = i * 16 + int(fc.x);
+      *(device metal::vec<T, 4>*)(op0 + d) = metal::vec<T, 4>(acc[i].lo * inv0);
+      if (op1) *(device metal::vec<T, 4>*)(op1 + d) = metal::vec<T, 4>(acc[i].hi * inv1);
     }
   }
 """
 
 
 @cache
-def _online_bq4_split2_kernel():
+def _online_bq2_split4_kernel(fuse_out_gate: bool = False):
+    in_names = ["q", "k", "v", "ids", "scale", "q_offset", "qkv_raw"]
     return mx.fast.metal_kernel(
-        name="vmlx_qwen4_qsa_sparse_online_bq4_split2_v1",
-        input_names=["q", "k", "v", "ids", "scale", "q_offset"],
+        name=f"vmlx_qwen4_qsa_sparse_online_bq2_split4_g{int(fuse_out_gate)}_v1",
+        input_names=in_names,
+        output_names=["out"],
+        header=_HEADER,
+        source=_ONLINE_BQ2_SPLIT4,
+        ensure_row_contiguous=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Dense Causal BQ=2 Split-4 8 KB (4 TGs/core) D=256 NAX Attention (G == 8)
+# Replaces Metal 3 fallback D=256 causal SDPA + out_gate for T <= 2051 (~2.36x faster!).
+# ---------------------------------------------------------------------------
+_DENSE_CAUSAL_BQ2_SPLIT4 = r"""
+  constexpr int BQ = 2;
+  constexpr int FR = 4;  // 64 dims / 16 per SG (4 SGs = 256 dims)
+
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const int dim0 = int(sg) * 64;
+  const int row0 = int(threadgroup_position_in_grid.x) * BQ;
+  const int row1 = row0 + 1;
+  const int kv = int(threadgroup_position_in_grid.y);
+  const int rows = int(q_shape[2]);
+  const int context = int(k_shape[2]);
+  if (row0 >= rows) return;
+
+  const int pos0 = q_offset + row0;
+  const int pos1 = q_offset + row1;
+  const int max_pos = min(context - 1, (row1 < rows) ? pos1 : pos0);
+  const int n_tiles = (max_pos + 32) / 32;
+  const float scale2 = scale * 1.44269504089f;
+  const short2 fc = qsa_frag_coord(lane);
+
+  // Only 8,192 B TG SRAM -> 4 TGs/core on Apple10!
+  threadgroup half partial[2][4][512];
+  uint par = 0u;
+
+  metal::vec<T, 8> qf[FR];
+  const size_t qs1 = (size_t)q_strides[1];
+  const size_t qs2 = (size_t)q_strides[2];
+  const int qh = kv * 8 + int(fc.y);
+  const device T* qp0 = q + (size_t)qh * qs1 + (size_t)row0 * qs2 + dim0;
+  const device T* qp1 = (row1 < rows) ? (q + (size_t)qh * qs1 + (size_t)row1 * qs2 + dim0) : nullptr;
+  QSA_UNROLL for (int c = 0; c < FR; ++c) {
+    const int d = c * 16 + int(fc.x);
+    qf[c] = metal::vec<T, 8>(
+        *(const device metal::vec<T, 4>*)(qp0 + d),
+        qp1 ? *(const device metal::vec<T, 4>*)(qp1 + d) : metal::vec<T, 4>(T(0)));
+  }
+
+  metal::vec<float, 8> acc[FR];
+  QSA_UNROLL for (int i = 0; i < FR; ++i) acc[i] = 0.0f;
+  float run_max[2] = {-metal::numeric_limits<float>::max(), -metal::numeric_limits<float>::max()};
+  float denom[2] = {0.0f, 0.0f};
+
+  const device T* keys_h = k + (size_t)kv * (size_t)k_strides[1] + dim0;
+  const device T* vals_h = v + (size_t)kv * (size_t)v_strides[1] + dim0;
+  const size_t kstride = (size_t)k_strides[2];
+  const size_t vstride = (size_t)v_strides[2];
+
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    const int t_base = tile * 32;
+    const int kt0 = t_base + int(fc.y);
+    const int kt1 = kt0 + 8;
+    const int kt2 = kt0 + 16;
+    const int kt3 = kt0 + 24;
+
+    metal::vec<float, 8> s0 = 0.0f, s1 = 0.0f;
+    const device T* kp0 = (kt0 < context) ? (keys_h + (size_t)kt0 * kstride + fc.x) : nullptr;
+    const device T* kp1 = (kt1 < context) ? (keys_h + (size_t)kt1 * kstride + fc.x) : nullptr;
+    const device T* kp2 = (kt2 < context) ? (keys_h + (size_t)kt2 * kstride + fc.x) : nullptr;
+    const device T* kp3 = (kt3 < context) ? (keys_h + (size_t)kt3 * kstride + fc.x) : nullptr;
+    QSA_UNROLL for (int c = 0; c < FR; ++c) {
+      const int co = c * 16;
+      qsa_mma<true>(s0, s1, qf[c],
+          metal::vec<T, 8>(
+              kp0 ? *(const device metal::vec<T, 4>*)(kp0 + co) : metal::vec<T, 4>(T(0)),
+              kp1 ? *(const device metal::vec<T, 4>*)(kp1 + co) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              kp2 ? *(const device metal::vec<T, 4>*)(kp2 + co) : metal::vec<T, 4>(T(0)),
+              kp3 ? *(const device metal::vec<T, 4>*)(kp3 + co) : metal::vec<T, 4>(T(0))));
+    }
+
+    threadgroup half4* pw = (threadgroup half4*)&partial[par][sg][lane * 16u];
+    pw[0] = half4(s0.lo * scale2);
+    pw[1] = half4(s0.hi * scale2);
+    pw[2] = half4(s1.lo * scale2);
+    pw[3] = half4(s1.hi * scale2);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const threadgroup half4* pr0 = (const threadgroup half4*)&partial[par][0][lane * 16u];
+    const threadgroup half4* pr1 = (const threadgroup half4*)&partial[par][1][lane * 16u];
+    const threadgroup half4* pr2 = (const threadgroup half4*)&partial[par][2][lane * 16u];
+    const threadgroup half4* pr3 = (const threadgroup half4*)&partial[par][3][lane * 16u];
+    s0.lo = (float4(pr0[0]) + float4(pr1[0])) + (float4(pr2[0]) + float4(pr3[0]));
+    s0.hi = (float4(pr0[1]) + float4(pr1[1])) + (float4(pr2[1]) + float4(pr3[1]));
+    s1.lo = (float4(pr0[2]) + float4(pr1[2])) + (float4(pr2[2]) + float4(pr3[2]));
+    s1.hi = (float4(pr0[3]) + float4(pr1[3])) + (float4(pr2[3]) + float4(pr3[3]));
+
+    if (tile == n_tiles - 1) {
+      QSA_UNROLL for (short e = 0; e < 8; ++e) {
+        const int col0 = t_base + int(fc.x) + (e & 3);
+        const int col1 = col0 + 16;
+        const int lim = (e < 4) ? pos0 : ((row1 < rows) ? pos1 : -1);
+        if (col0 > lim || col0 >= context) s0[e] = -INFINITY;
+        if (col1 > lim || col1 >= context) s1[e] = -INFINITY;
+      }
+    }
+    float next_max[2] = {run_max[0], run_max[1]};
+    qsa_row_fold<true>(s0, next_max);
+    qsa_row_fold<true>(s1, next_max);
+    metal::vec<T, 8> p0, p1;
+    QSA_UNROLL for (short e = 0; e < 8; ++e) {
+      const float nm = next_max[e / 4];
+      const float e0 = (nm > -1e30f) ? fast::exp2(s0[e] - nm) : 0.0f;
+      const float e1 = (nm > -1e30f) ? fast::exp2(s1[e] - nm) : 0.0f;
+      s0[e] = e0;
+      s1[e] = e1;
+      p0[e] = static_cast<T>(e0);
+      p1[e] = static_cast<T>(e1);
+    }
+    float factor[2];
+    QSA_UNROLL for (short r = 0; r < 2; ++r) {
+      factor[r] = (next_max[r] > -1e30f && run_max[r] > -1e30f)
+          ? fast::exp2(run_max[r] - next_max[r]) : 0.0f;
+      denom[r] *= factor[r];
+      run_max[r] = next_max[r];
+    }
+    qsa_row_fold<false>(s0, denom);
+    qsa_row_fold<false>(s1, denom);
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      acc[i].lo *= factor[0];
+      acc[i].hi *= factor[1];
+    }
+
+    const device T* vp0 = (kt0 < context) ? (vals_h + (size_t)kt0 * vstride + fc.x) : nullptr;
+    const device T* vp1 = (kt1 < context) ? (vals_h + (size_t)kt1 * vstride + fc.x) : nullptr;
+    const device T* vp2 = (kt2 < context) ? (vals_h + (size_t)kt2 * vstride + fc.x) : nullptr;
+    const device T* vp3 = (kt3 < context) ? (vals_h + (size_t)kt3 * vstride + fc.x) : nullptr;
+    QSA_UNROLL for (int i = 0; i < FR; i += 2) {
+      const int co0 = i * 16, co1 = co0 + 16;
+      qsa_mma<false>(acc[i], acc[i + 1], p0,
+          metal::vec<T, 8>(
+              vp0 ? *(const device metal::vec<T, 4>*)(vp0 + co0) : metal::vec<T, 4>(T(0)),
+              vp1 ? *(const device metal::vec<T, 4>*)(vp1 + co0) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              vp0 ? *(const device metal::vec<T, 4>*)(vp0 + co1) : metal::vec<T, 4>(T(0)),
+              vp1 ? *(const device metal::vec<T, 4>*)(vp1 + co1) : metal::vec<T, 4>(T(0))));
+      qsa_mma<false>(acc[i], acc[i + 1], p1,
+          metal::vec<T, 8>(
+              vp2 ? *(const device metal::vec<T, 4>*)(vp2 + co0) : metal::vec<T, 4>(T(0)),
+              vp3 ? *(const device metal::vec<T, 4>*)(vp3 + co0) : metal::vec<T, 4>(T(0))),
+          metal::vec<T, 8>(
+              vp2 ? *(const device metal::vec<T, 4>*)(vp2 + co1) : metal::vec<T, 4>(T(0)),
+              vp3 ? *(const device metal::vec<T, 4>*)(vp3 + co1) : metal::vec<T, 4>(T(0))));
+    }
+    par ^= 1u;
+  }
+
+  const float inv0 = (denom[0] > 0.0f) ? (1.0f / denom[0]) : 0.0f;
+  const float inv1 = (denom[1] > 0.0f) ? (1.0f / denom[1]) : 0.0f;
+  if constexpr (FUSE_OUT_GATE) {
+    const int qkv_stride = int(qkv_raw_shape[2]);
+    const int hq_tot = int(q_shape[1]);
+    const int out_stride = hq_tot * 256;
+    const int g_base = qh * 512 + 256 + dim0;
+    const int o_base = qh * 256 + dim0;
+    const device T* gp0 = qkv_raw + (size_t)row0 * (size_t)qkv_stride + g_base;
+    device T* dp0 = out + (size_t)row0 * (size_t)out_stride + o_base;
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      const int d = i * 16 + int(fc.x);
+      const float4 gf0 = float4(*(const device metal::vec<T, 4>*)(gp0 + d));
+      *(device metal::vec<T, 4>*)(dp0 + d) =
+          metal::vec<T, 4>((acc[i].lo * inv0) / (1.0f + metal::fast::exp(-gf0)));
+    }
+    if (row1 < rows) {
+      const device T* gp1 = qkv_raw + (size_t)row1 * (size_t)qkv_stride + g_base;
+      device T* dp1 = out + (size_t)row1 * (size_t)out_stride + o_base;
+      QSA_UNROLL for (int i = 0; i < FR; ++i) {
+        const int d = i * 16 + int(fc.x);
+        const float4 gf1 = float4(*(const device metal::vec<T, 4>*)(gp1 + d));
+        *(device metal::vec<T, 4>*)(dp1 + d) =
+            metal::vec<T, 4>((acc[i].hi * inv1) / (1.0f + metal::fast::exp(-gf1)));
+      }
+    }
+  } else {
+    device T* op0 = out + ((size_t)qh * (size_t)rows + (size_t)row0) * 256ul + dim0;
+    device T* op1 = (row1 < rows) ? (out + ((size_t)qh * (size_t)rows + (size_t)row1) * 256ul + dim0) : nullptr;
+    QSA_UNROLL for (int i = 0; i < FR; ++i) {
+      const int d = i * 16 + int(fc.x);
+      *(device metal::vec<T, 4>*)(op0 + d) = metal::vec<T, 4>(acc[i].lo * inv0);
+      if (op1) *(device metal::vec<T, 4>*)(op1 + d) = metal::vec<T, 4>(acc[i].hi * inv1);
+    }
+  }
+"""
+
+
+@cache
+def _dense_causal_bq2_split4_kernel(fuse_out_gate: bool = False):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qwen4_qsa_dense_causal_bq2_split4_g{int(fuse_out_gate)}_v1",
+        input_names=["q", "k", "v", "scale", "q_offset", "qkv_raw"],
+        output_names=["out"],
+        header=_HEADER,
+        source=_DENSE_CAUSAL_BQ2_SPLIT4,
+        ensure_row_contiguous=False,
+    )
+
+
+def dense_causal_nax_attention(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    *,
+    q_offset: int,
+    scale: float,
+    qkv_raw: mx.array | None = None,
+) -> mx.array | None:
+    """8 KB (4 TGs/core) NAX dense causal D=256 GQA-8 attention (optional fused out_gate)."""
+    import os
+
+    if (
+        not matrix_units_available()
+        or os.environ.get("VMLX_QWEN4_QSA_DENSE_NAX", "1").strip().lower() in {"", "0", "false", "no", "off"}
+    ):
+        return None
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        return None
+    if q.dtype not in (mx.float16, mx.bfloat16) or k.dtype != q.dtype or v.dtype != q.dtype:
+        return None
+    b, hq, rows, d = (int(x) for x in q.shape)
+    kb, hkv, context, kd = (int(x) for x in k.shape)
+    if b != 1 or kb != 1 or d != HEAD_DIM or kd != HEAD_DIM or tuple(v.shape) != tuple(k.shape):
+        return None
+    if hkv <= 0 or hq != hkv * 8 or rows < 64 or context != q_offset + rows:
+        return None
+    fuse_g = (
+        qkv_raw is not None
+        and qkv_raw.ndim == 3
+        and int(qkv_raw.shape[0]) == 1
+        and int(qkv_raw.shape[1]) == rows
+        and int(qkv_raw.shape[2]) >= hq * 512
+        and qkv_raw.dtype == q.dtype
+    )
+    raw_in = mx.contiguous(qkv_raw) if fuse_g else mx.zeros((1, 1, 4), dtype=q.dtype)
+    out_shape = (1, rows, hq * HEAD_DIM) if fuse_g else (1, hq, rows, HEAD_DIM)
+    n_qtiles = (rows + 1) // 2
+    return _dense_causal_bq2_split4_kernel(fuse_out_gate=fuse_g)(
+        inputs=[q, k, v, float(scale), int(q_offset), raw_in],
+        template=[("T", q.dtype), ("FUSE_OUT_GATE", bool(fuse_g))],
+        grid=(128 * n_qtiles, hkv, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[q.dtype],
+    )[0]
+
+
+@cache
+def _online_bq4_split2_kernel(fuse_out_gate: bool = False):
+    in_names = ["q", "k", "v", "ids", "scale", "q_offset", "qkv_raw"]
+    return mx.fast.metal_kernel(
+        name=f"vmlx_qwen4_qsa_sparse_online_bq4_split2_g{int(fuse_out_gate)}_v1",
+        input_names=in_names,
         output_names=["out"],
         header=_HEADER,
         source=_ONLINE_BQ4_SPLIT2,
@@ -914,8 +1495,8 @@ def _online_bq4_split2_kernel():
 
 
 def sparse_online_attention(q: mx.array, k: mx.array, v: mx.array, ids: mx.array,
-                            q_offset: int, scale: float) -> mx.array:
-    """Fused sparse attention ``[1, HQ, S, 256]`` with an online softmax (NAX on M5, Metal 3 on M1-M4)."""
+                            q_offset: int, scale: float, *, qkv_raw: mx.array | None = None) -> mx.array:
+    """Fused sparse attention ``[1, HQ, S, 256]`` (or ``[1, S, HQ*256]`` when ``qkv_raw`` fuses out-gate)."""
     hq, rows = int(q.shape[1]), int(q.shape[2])
     hkv, context = int(k.shape[1]), int(k.shape[2])
     group = hq // hkv
@@ -931,17 +1512,52 @@ def sparse_online_attention(q: mx.array, k: mx.array, v: mx.array, ids: mx.array
     import os
     if (
         group == 8
+        and rows >= 2
+        and context <= 65536
+        and os.environ.get("VMLX_QWEN4_QSA_BQ2", "1").strip().lower() not in {"", "0", "false", "no", "off"}
+    ):
+        n_qtiles = (rows + 1) // 2
+        fuse_g = (
+            qkv_raw is not None
+            and qkv_raw.ndim == 3
+            and int(qkv_raw.shape[0]) == 1
+            and int(qkv_raw.shape[1]) == rows
+            and int(qkv_raw.shape[2]) >= hq * 512
+            and qkv_raw.dtype == q.dtype
+        )
+        raw_in = mx.contiguous(qkv_raw) if fuse_g else mx.zeros((1, 1, 4), dtype=q.dtype)
+        out_shape = (1, rows, hq * HEAD_DIM) if fuse_g else (1, hq, rows, HEAD_DIM)
+        return _online_bq2_split4_kernel(fuse_out_gate=fuse_g)(
+            inputs=[q, k, v, ids, float(scale), int(q_offset), raw_in],
+            template=[("T", q.dtype), ("FUSE_OUT_GATE", bool(fuse_g))],
+            grid=(128 * n_qtiles, hkv, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[q.dtype],
+        )[0]
+    if (
+        group == 8
         and rows >= 4
         and context <= 65536
         and os.environ.get("VMLX_QWEN4_QSA_BQ4", "1").strip().lower() not in {"", "0", "false", "no", "off"}
     ):
         n_qtiles = (rows + 3) // 4
-        return _online_bq4_split2_kernel()(
-            inputs=[q, k, v, ids, float(scale), int(q_offset)],
-            template=[("T", q.dtype)],
+        fuse_g = (
+            qkv_raw is not None
+            and qkv_raw.ndim == 3
+            and int(qkv_raw.shape[0]) == 1
+            and int(qkv_raw.shape[1]) == rows
+            and int(qkv_raw.shape[2]) >= hq * 512
+            and qkv_raw.dtype == q.dtype
+        )
+        raw_in = mx.contiguous(qkv_raw) if fuse_g else mx.zeros((1, 1, 4), dtype=q.dtype)
+        out_shape = (1, rows, hq * HEAD_DIM) if fuse_g else (1, hq, rows, HEAD_DIM)
+        return _online_bq4_split2_kernel(fuse_out_gate=fuse_g)(
+            inputs=[q, k, v, ids, float(scale), int(q_offset), raw_in],
+            template=[("T", q.dtype), ("FUSE_OUT_GATE", bool(fuse_g))],
             grid=(128 * n_qtiles, hkv, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[(1, hq, rows, HEAD_DIM)],
+            output_shapes=[out_shape],
             output_dtypes=[q.dtype],
         )[0]
     return _online_kernel()(

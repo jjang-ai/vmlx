@@ -241,3 +241,220 @@ def test_dsv41_decode_mla_split_s_parity():
         ref_g = ref.reshape(S, 8, 8, D).transpose(1, 0, 2, 3).reshape(8, S, 4096)
         mx.eval(got_g, ref_g)
         assert float(mx.max(mx.abs(got_g.astype(mx.float32) - ref_g))) < 2e-2
+
+
+def test_affine_moe_int8_nax_and_unsort_shared_parity():
+    import mlx.nn as nn
+    from vmlx_engine.metal.affine_moe_expert_tiles import (
+        affine_projs_prefill,
+        expert_counting_plan,
+        weighted_unsort_fast,
+    )
+
+    mx.random.seed(51)
+    rows, H, I, E, top_k = 1024, 128, 128, 16, 8  # M = 8192 exercises INT8 NAX path!
+    x = mx.random.normal((rows, H)).astype(mx.float16) * 0.2
+    inds = mx.random.randint(0, E, (rows, top_k), dtype=mx.uint32)
+    scores = mx.softmax(mx.random.normal((rows, top_k)), axis=-1).astype(mx.float16)
+    shared = mx.random.normal((rows, H)).astype(mx.float16) * 0.2
+    shared_gate = mx.sigmoid(mx.random.normal((rows, 1)) * 0.5).astype(mx.float16)
+
+    class QuantizedSwitchLinear(nn.Module):
+        def __init__(self, w_f):
+            super().__init__()
+            wq, sc, bi = mx.quantize(w_f, group_size=64, bits=4)
+            self.weight = wq
+            self.scales = sc
+            self.biases = bi
+            self.bits = 4
+            self.group_size = 64
+            self.mode = "affine"
+            self.input_dims = int(w_f.shape[2])
+            self.output_dims = int(w_f.shape[1])
+
+    wg_f = mx.random.normal((E, I, H)).astype(mx.float16) * 0.1
+    wu_f = mx.random.normal((E, I, H)).astype(mx.float16) * 0.1
+    wd_f = mx.random.normal((E, H, I)).astype(mx.float16) * 0.1
+    gp, up, dp = QuantizedSwitchLinear(wg_f), QuantizedSwitchLinear(wu_f), QuantizedSwitchLinear(wd_f)
+    mx.eval(x, inds, scores, shared, shared_gate, gp.weight, up.weight, dp.weight)
+
+    got = affine_projs_prefill(
+        gp, up, dp, x, inds, scores, act_mode=0, shared=shared, shared_gate=shared_gate
+    )
+    assert got is not None and got.shape == (rows, H)
+
+    # Exact dequantized reference on first 16 rows
+    wg_dq = mx.dequantize(gp.weight, gp.scales, gp.biases, group_size=64, bits=4).astype(mx.float32)
+    wu_dq = mx.dequantize(up.weight, up.scales, up.biases, group_size=64, bits=4).astype(mx.float32)
+    wd_dq = mx.dequantize(dp.weight, dp.scales, dp.biases, group_size=64, bits=4).astype(mx.float32)
+    r_sub = 16
+    x_f = x[:r_sub].astype(mx.float32)
+    ref = mx.zeros((r_sub, H), dtype=mx.float32)
+    for k_i in range(top_k):
+        ei = inds[:r_sub, k_i]
+        g = mx.einsum("rh,rih->ri", x_f, wg_dq[ei])
+        u = mx.einsum("rh,rih->ri", x_f, wu_dq[ei])
+        a = nn.silu(g) * u
+        d = mx.einsum("ri,rhi->rh", a, wd_dq[ei])
+        ref = ref + d * scores[:r_sub, k_i : k_i + 1].astype(mx.float32)
+    ref = ref + shared[:r_sub].astype(mx.float32) * shared_gate[:r_sub].astype(mx.float32)
+    mx.eval(got, ref)
+    diff = float(mx.max(mx.abs(got[:r_sub].astype(mx.float32) - ref)))
+    assert diff < 2e-2
+
+    # Direct weighted_unsort_fast top_k=8 vec8 + fused shared parity
+    order, inv, _, _ = expert_counting_plan(inds.reshape(-1), E, bm=64)
+    ys = mx.random.normal((rows * top_k, H)).astype(mx.float16) * 0.2
+    mx.eval(order, inv, ys)
+    u_got = weighted_unsort_fast(
+        ys, inv, scores, hidden=H, top_k=top_k, shared=shared, shared_gate=shared_gate
+    )
+    u_ref = (
+        mx.sum(ys[inv].reshape(rows, top_k, H).astype(mx.float32) * scores[..., None].astype(mx.float32), axis=1)
+        + shared.astype(mx.float32) * shared_gate.astype(mx.float32)
+    ).astype(mx.float16)
+    mx.eval(u_got, u_ref)
+    assert float(mx.max(mx.abs(u_got.astype(mx.float32) - u_ref.astype(mx.float32)))) < 3e-3
+
+
+def test_hc_combine_rms_4s_vec8_and_ple_fused_parity():
+    from vmlx_engine.metal.qwen4_hc_norm import (
+        hc_combine_rms,
+        ple_norm_gate_value_norm_prefill,
+    )
+
+    mx.random.seed(61)
+    S, H = 64, 512
+    res = mx.random.normal((1, S, 4 * H)).astype(mx.float16) * 0.3
+    blk = mx.random.normal((1, S, H)).astype(mx.float16) * 0.3
+    inj = mx.random.normal((1, S, 4)).astype(mx.float16) * 0.5
+    mx.eval(res, blk, inj)
+
+    pair = hc_combine_rms(res, blk, inj, eps=1e-6, group_size=H, enabled=True)
+    assert pair is not None
+    comb, ir = pair
+    ref_comb = (res.reshape(1, S, 4, H) + blk[:, :, None, :] * inj[:, :, :, None]).reshape(1, S, 4 * H)
+    ref_ir = mx.rsqrt(mx.mean(ref_comb.reshape(1, S, 4, H).astype(mx.float32) ** 2, axis=-1) + 1e-6)
+    mx.eval(comb, ir, ref_comb, ref_ir)
+    assert float(mx.max(mx.abs(comb.astype(mx.float32) - ref_comb.astype(mx.float32)))) < 2e-3
+    assert float(mx.max(mx.abs(ir - ref_ir))) < 1e-4
+
+    # 1-launch fused PLE norm_key + norm_query + dot + sign*sqrt + sigmoid*value + norm_conv
+    hidden = mx.random.normal((1, S, 4 * H)).astype(mx.float16) * 0.3
+    key_raw = mx.random.normal((1, S, 4 * H)).astype(mx.float16) * 0.3
+    val = mx.random.normal((1, S, H)).astype(mx.float16) * 0.3
+    wk = (mx.random.normal((4 * H,)) * 0.2 + 1.0).astype(mx.float16)
+    wq = (mx.random.normal((4 * H,)) * 0.2 + 1.0).astype(mx.float16)
+    wc = (mx.random.normal((4 * H,)) * 0.2 + 1.0).astype(mx.float16)
+    mx.eval(hidden, key_raw, val, wk, wq, wc)
+
+    got_ple = ple_norm_gate_value_norm_prefill(
+        key_raw, hidden, val, wk, wq, wc, hc_count=4, hidden_size=H, eps=1e-6
+    )
+    assert got_ple is not None
+    gv_got, gvn_got = got_ple
+    k_n = mx.fast.rms_norm(key_raw.reshape(1, S, 4, H), None, 1e-6) * wk.reshape(1, 1, 4, H)
+    q_n = mx.fast.rms_norm(hidden.reshape(1, S, 4, H), None, 1e-6) * wq.reshape(1, 1, 4, H)
+    g = mx.sum(k_n.astype(mx.float32) * q_n.astype(mx.float32), axis=-1, keepdims=True) / (H ** 0.5)
+    g = mx.sign(g) * mx.sqrt(mx.maximum(mx.abs(g), 1e-6))
+    gv_ref = (mx.sigmoid(g).astype(mx.float16) * val[:, :, None, :]).reshape(1, S, 4 * H)
+    gvn_ref = (mx.fast.rms_norm(gv_ref.reshape(1, S, 4, H), None, 1e-6) * wc.reshape(1, 1, 4, H)).reshape(1, S, 4 * H)
+    mx.eval(gv_got, gvn_got, gv_ref, gvn_ref)
+    assert float(mx.max(mx.abs(gv_got.astype(mx.float32) - gv_ref.astype(mx.float32)))) < 5e-3
+    assert float(mx.max(mx.abs(gvn_got.astype(mx.float32) - gvn_ref.astype(mx.float32)))) < 1e-2
+
+
+def test_mpp_narrow_linear_and_router_padded_stride_parity():
+    import mlx.nn as nn
+    from vmlx_engine.metal.moe_combine import sorted_combine
+    from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
+    from vmlx_engine.metal.qwen4_moe_epilogue import moe_router_topk
+
+    mx.random.seed(71)
+    M, K, N = 512, 256, 320
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.1).astype(mx.float16)
+    x = (mx.random.normal((1, M, K)) * 0.2).astype(mx.float16)
+    mx.eval(lin.weight, x)
+
+    got = narrow_linear(lin, x)
+    ref = mx.matmul(x.astype(mx.float32), lin.weight.T.astype(mx.float32)).astype(mx.float16)
+    mx.eval(got, ref)
+    assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)))) < 2e-2
+
+    # Padded-stride router [M, 320] with num_experts=256 (col 256 = shared_gate)
+    logits = mx.random.normal((M, 320)).astype(mx.float16)
+    mx.eval(logits)
+    inds, scores, sg = moe_router_topk(logits, top_k=8, num_experts=256, has_shared_gate=True)
+    inds_u, scores_u, sg_u = moe_router_topk(
+        mx.contiguous(logits[:, :257]), top_k=8, num_experts=256, has_shared_gate=True
+    )
+    mx.eval(inds, scores, sg, inds_u, scores_u, sg_u)
+    assert bool(mx.all(inds == inds_u))
+    assert float(mx.max(mx.abs(scores.astype(mx.float32) - scores_u.astype(mx.float32)))) == 0.0
+    assert float(mx.max(mx.abs(sg.astype(mx.float32) - sg_u.astype(mx.float32)))) == 0.0
+
+    # 128-bit vec8 sorted_combine parity (D % 8 == 0)
+    top_k, D = 8, 256
+    ys = mx.random.normal((M * top_k, D)).astype(mx.float16) * 0.2
+    inv = mx.arange(M * top_k, dtype=mx.uint32)
+    w = mx.softmax(mx.random.normal((M, top_k)), axis=-1).astype(mx.float16)
+    mx.eval(ys, inv, w)
+    sc_got = sorted_combine(ys, inv, w)
+    sc_ref = mx.sum(ys.reshape(M, top_k, D).astype(mx.float32) * w[..., None].astype(mx.float32), axis=1).astype(mx.float16)
+    mx.eval(sc_got, sc_ref)
+    assert float(mx.max(mx.abs(sc_got.astype(mx.float32) - sc_ref.astype(mx.float32)))) < 2e-3
+
+
+def test_qsa_bq2_split4_and_dense_causal_nax_parity():
+    from vmlx_engine.jangh.kernels import nax_available as has_nax
+    from vmlx_engine.metal import qwen4_qsa_direct_prefill as qdp
+    from vmlx_engine.metal.qwen4_qsa_sparse_kernels import (
+        dense_causal_nax_attention,
+        sparse_online_attention,
+    )
+
+    mx.random.seed(81)
+    S, HQ, HKV, D = 128, 16, 2, 256
+    scale = D ** -0.5
+    q = mx.random.normal((1, HQ, S, D)).astype(mx.float16) * 0.1
+    k = mx.random.normal((1, HKV, S, D)).astype(mx.float16) * 0.1
+    v = mx.random.normal((1, HKV, S, D)).astype(mx.float16) * 0.1
+    qkv_raw = mx.random.normal((1, S, HQ * 512 + HKV * 512)).astype(mx.float16) * 0.2
+    mx.eval(q, k, v, qkv_raw)
+
+    # 1. Dense causal NAX (with & without fused out_gate)
+    ref_sdpa = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+    gate = qkv_raw[..., : HQ * 512].reshape(1, S, HQ, 512)[..., 256:].reshape(1, S, HQ * D)
+    ref_gated = (ref_sdpa.transpose(0, 2, 1, 3).reshape(1, S, HQ * D).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(mx.float16)
+
+    got_d = dense_causal_nax_attention(q, k, v, q_offset=0, scale=scale)
+    got_dg = dense_causal_nax_attention(q, k, v, q_offset=0, scale=scale, qkv_raw=qkv_raw)
+    if not has_nax():
+        assert got_d is None and got_dg is None
+    else:
+        assert got_d is not None and got_dg is not None
+        mx.eval(ref_sdpa, ref_gated, got_d, got_dg)
+        assert float(mx.max(mx.abs(got_d.astype(mx.float32) - ref_sdpa.astype(mx.float32)))) < 5e-4
+        assert float(mx.max(mx.abs(got_dg.astype(mx.float32) - ref_gated.astype(mx.float32)))) < 1e-3
+
+    # 2. Sparse BQ2-Split4 NAX with fused out_gate (context > 2052)
+    T = 2060
+    offset = T - S
+    k_long = mx.random.normal((1, HKV, T, D)).astype(mx.float16) * 0.1
+    v_long = mx.random.normal((1, HKV, T, D)).astype(mx.float16) * 0.1
+    positions = mx.arange(offset, T)
+    complete = (positions + 1) // 4
+    ids = (mx.arange(512)[None] * complete[:, None] // 512).astype(mx.int32)
+    valid = mx.ones(ids.shape, dtype=mx.bool_)
+    selected = qdp.selected_block_buffer(ids, valid, pos_start=offset)
+    mx.eval(k_long, v_long, selected)
+
+    got_sp = sparse_online_attention(q, k_long, v_long, selected, offset, scale)
+    got_spg = sparse_online_attention(q, k_long, v_long, selected, offset, scale, qkv_raw=qkv_raw)
+    mx.eval(got_sp, got_spg)
+    if has_nax():
+        assert got_sp.shape == (1, HQ, S, D) and got_spg.shape == (1, S, HQ * D)
+        ref_spg = (got_sp.transpose(0, 2, 1, 3).reshape(1, S, HQ * D).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(mx.float16)
+        mx.eval(ref_spg)
+        assert float(mx.max(mx.abs(got_spg.astype(mx.float32) - ref_spg.astype(mx.float32)))) < 2e-3

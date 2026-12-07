@@ -59,9 +59,9 @@ def _hardware_allowed():
         return False
 
 
-def _call(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
+def _call(q, k, v, ids, valid, *, pos_start, total_tokens, scale, qkv_raw=None):
     selected = direct.selected_block_buffer(ids, valid, pos_start=pos_start)
-    return kernels.sparse_online_attention(q, k, v, selected, pos_start, scale)
+    return kernels.sparse_online_attention(q, k, v, selected, pos_start, scale, qkv_raw=qkv_raw)
 
 
 def _preflight(hq: int = 24, hkv: int = 2, dtype: mx.Dtype = mx.float16):
@@ -176,13 +176,13 @@ def supported(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
     return ready(int(q.shape[1]), int(k.shape[1]), q.dtype)
 
 
-def attention(q, k, v, ids, valid, *, pos_start, total_tokens, scale):
+def attention(q, k, v, ids, valid, *, pos_start, total_tokens, scale, qkv_raw=None):
     global DISPATCH_COUNT, _first_dispatch, _state
     if not supported(q, k, v, ids, valid, pos_start=pos_start,
                      total_tokens=total_tokens, scale=scale):
         raise ValueError("unsupported sparse fused QSA prefill")
     out = _call(q, k, v, ids, valid, pos_start=pos_start,
-                total_tokens=total_tokens, scale=scale)
+                total_tokens=total_tokens, scale=scale, qkv_raw=qkv_raw)
     if not _first_dispatch:
         try:
             mx.eval(out)
