@@ -53,9 +53,11 @@ def _loader_win_packed(K, L: int) -> str:
 
 def _loader(K, L: int) -> str:
     mu, isd = VL.code_stats(L, K); so = VL.step_offsets(K, 9); MU = VL.MULTS[K]
+    span = int(so[7]) + L
     PL16 = int(VL.step_offsets(K, 17)[16]) // 2          # bits per 16 columns (8 steps)
     M2 = MASK | (MASK << 16); O2 = ORB | (ORB << 16)
     ld = _loader_win_packed(K, L)
+    ret_a1 = "a1" if span > 32 else "0u"
     # Vectorized 2-step (4-weight) unpack with hardware extract_bits + 8-byte ushort4 TG store for 16-bit T.
     # Keep exact `((float(v) - mu) * isd) * s_row` FP32 order for bit-exact parity with decode kernels.
     steps_vec = []
@@ -82,32 +84,76 @@ def _loader(K, L: int) -> str:
     return f'''
 template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size>
 struct JTBlockLoader_K{_tag(K)} {{
-  static_assert(BCOLS == 64 && tgp_size == 128, "JANGT loader: 64-column tiles, 128 threads");
-  const short thread_idx; const short bi; const short hf;
+  static_assert(BCOLS == 64 && ((BROWS == 64 && tgp_size == 128) || (BROWS == 32 && (tgp_size == 128 || tgp_size == 64))),
+                "JANGT loader: 64-col tiles, BROWS in {{32, 64}}");
+  MLX_MTL_CONST short SPLITS = tgp_size / BROWS;   // 2 (32 cols/thread) or 4 (16 cols/thread)
+  MLX_MTL_CONST short COLS_T = 64 / SPLITS;
+  const short thread_idx; const short bi; const short hf; const int dst_off;
   threadgroup T* dst; const device uint32_t* src; float s_row; uint bitpos;
+  uint st_a0_[COLS_T == 32 ? 2 : 1];
+  uint st_a1_[COLS_T == 32 ? 2 : 1];
   JTBlockLoader_K{_tag(K)}(const device uint32_t* src_, const device float* scales_, const int src_ld_,
                 threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id)
-      : thread_idx(simd_group_id * 32 + simd_lane_id), bi(thread_idx / 2), hf(thread_idx % 2),
-        dst(dst_ + bi * dst_ld + hf * 32), src(src_ + size_t(bi) * size_t(src_ld_)),
-        s_row((bi < BROWS) ? scales_[bi] : 0.0f), bitpos(uint(hf) * {2 * PL16}u) {{}}
+      : thread_idx(simd_group_id * 32 + simd_lane_id), bi(thread_idx / SPLITS), hf(thread_idx % SPLITS),
+        dst_off(int(bi) * int(dst_ld) + int(hf) * int(COLS_T)),
+        dst(dst_ + dst_off), src(src_ + size_t(bi) * size_t(src_ld_)),
+        s_row((bi < BROWS) ? scales_[bi] : 0.0f), bitpos(uint(hf) * uint(COLS_T == 32 ? {2 * PL16} : {PL16})) {{}}
+  METAL_FUNC uint2 fetch_sub_(uint b) const {{
+    const device uint32_t* r = src; uint wi = b >> 5; uint sh = b & 31u; (void)sh;
+    {ld}
+    return uint2(a0, {ret_a1});
+  }}
+  METAL_FUNC void unpack_sub_(uint a0, uint a1, threadgroup T* d) const {{
+    (void)a1;
+    {body}
+  }}
   METAL_FUNC void sub_(uint b, threadgroup T* d) const {{
     const device uint32_t* r = src; uint wi = b >> 5; uint sh = b & 31u; (void)sh;
     {ld}
     {body}
   }}
-  void load_unsafe() const {{ if (bi >= BROWS) return; sub_(bitpos, dst); sub_(bitpos + {PL16}u, dst + 16); }}
+  METAL_FUNC void fetch_staged(bool full_n, short tgp_bn) {{
+    if (bi >= BROWS || (!full_n && bi >= tgp_bn)) return;
+    uint2 p0 = fetch_sub_(bitpos);
+    st_a0_[0] = p0.x; st_a1_[0] = p0.y;
+    if constexpr (COLS_T == 32) {{
+      uint2 p1 = fetch_sub_(bitpos + {PL16}u);
+      st_a0_[1] = p1.x; st_a1_[1] = p1.y;
+    }}
+  }}
+  METAL_FUNC void store_staged(threadgroup T* buf_base, bool full_n, short tgp_bn) const {{
+    if (bi >= BROWS) return;
+    threadgroup T* d = buf_base + dst_off;
+    if (!full_n && bi >= tgp_bn) {{
+      if constexpr (sizeof(T) == 2) {{
+        threadgroup ushort4* d4 = (threadgroup ushort4*)d;
+        for (short i = 0; i < COLS_T / 4; i++) d4[i] = ushort4(0u);
+      }} else {{
+        for (short i = 0; i < COLS_T; i++) d[i] = T(0);
+      }}
+      return;
+    }}
+    unpack_sub_(st_a0_[0], st_a1_[0], d);
+    if constexpr (COLS_T == 32) unpack_sub_(st_a0_[1], st_a1_[1], d + 16);
+  }}
+  void load_unsafe() const {{
+    if (bi >= BROWS) return;
+    sub_(bitpos, dst);
+    if constexpr (COLS_T == 32) sub_(bitpos + {PL16}u, dst + 16);
+  }}
   void load_safe(short2 src_tile_dim) const {{
     if (bi >= BROWS) return;
     if (bi >= src_tile_dim.y) {{
       if constexpr (sizeof(T) == 2) {{
         threadgroup ushort4* d4 = (threadgroup ushort4*)dst;
-        for (short i = 0; i < 8; i++) d4[i] = ushort4(0u);
+        for (short i = 0; i < COLS_T / 4; i++) d4[i] = ushort4(0u);
       }} else {{
-        for (short i = 0; i < 32; i++) dst[i] = T(0);
+        for (short i = 0; i < COLS_T; i++) dst[i] = T(0);
       }}
       return;
     }}
-    sub_(bitpos, dst); sub_(bitpos + {PL16}u, dst + 16);
+    sub_(bitpos, dst);
+    if constexpr (COLS_T == 32) sub_(bitpos + {PL16}u, dst + 16);
   }}
   void next() {{ bitpos += {4 * PL16}u; }}
 }};
@@ -230,37 +276,45 @@ def _impl(K, act: str = "silu", alpha=0.0) -> str:
     return s.replace(f"jt_gather_qmm_nax_K{_tag(K)}(", f"jt_gather_qmm_nax_K{_tag(K)}{a}(", 1)
 
 
-def _tail_args(expert: bool, h32: bool) -> str:
-    """Trailing template arguments of the expert-aligned schedule (tiles never span two experts: JK.expert_tile_plan)
-    and of the H32 output epilogue (rotate the activations for a JANGH down unit before the store)."""
-    return (", expert_offsets, tile_offsets, meta[4]" if expert else "") + (", scale[0]" if h32 else "")
+def _tail_args(expert: bool, h32: bool, indirect: bool = False) -> str:
+    """Trailing arguments of the expert-aligned schedule, H32 output epilogue, and indirect row_idx gather."""
+    if not expert:
+        return ""
+    if indirect:
+        return f", expert_offsets, tile_offsets, meta[4], {'scale[0]' if h32 else '0.0f'}, row_idx, Xs"
+    return ", expert_offsets, tile_offsets, meta[4]" + (", scale[0]" if h32 else "")
 
 
-def _tail_inputs(expert: bool, h32: bool) -> list:
-    return (["expert_offsets", "tile_offsets"] if expert else []) + (["scale"] if h32 else [])
+def _tail_inputs(expert: bool, h32: bool, indirect: bool = False) -> list:
+    return (["expert_offsets", "tile_offsets"] if expert else []) + (["scale"] if h32 else []) + (["row_idx"] if (expert and indirect) else [])
 
 
-def _variant(fused: bool, expert: bool, h32: bool) -> str:
-    return f"{'fused' if fused else 'single'}{'_et' if expert else ''}{'_h32' if h32 else ''}"
+def _variant(fused: bool, expert: bool, h32: bool, bm: int = 64, bn: int = 64, indirect: bool = False) -> str:
+    t_sfx = "" if (bm == 64 and bn == 64) else f"_m{bm}n{bn}"
+    i_sfx = "_ind" if indirect else ""
+    return f"{'fused' if fused else 'single'}{'_et' if expert else ''}{'_h32' if h32 else ''}{t_sfx}{i_sfx}"
 
 
 @functools.lru_cache(maxsize=None)
 def _kernel(K, fused: bool, tname: str, expert: bool = False, h32: bool = False, act: str = "silu",
-            alpha=0.0):
+            alpha=0.0, bm: int = 64, bn: int = 64, wm: int = 4, wn: int = 1, indirect: bool = False):
     a = _act_suffix(act, alpha)
     header = JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"]) + \
         _loader(K, 12) + _impl(K, act, alpha)
+    use_ind = bool(expert and indirect)
+    nbuf = 2 if (not use_ind and tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if use_ind else ""
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[64 * BK_padded];
-  threadgroup {tname} Wu[{'64' if fused else '1'} * BK_padded];
-  jt_gather_qmm_nax_K{_tag(K)}{a}<{tname}, 2, {'true' if fused else 'false'}, {'true' if expert else 'false'}, {'true' if h32 else 'false'}>(
+  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
+{xs_decl}  jt_gather_qmm_nax_K{_tag(K)}{a}<{tname}, 2, {'true' if fused else 'false'}, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
-      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32)});
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind)});
 '''
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax41s_K{_tag(K)}_{_variant(fused, expert, h32)}_{tname}{a}",
-                                input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"] + _tail_inputs(expert, h32),
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax42stg_K{_tag(K)}_{_variant(fused, expert, h32, bm, bn, use_ind)}_{tname}{a}",
+                                input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"] + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)
 
 
@@ -271,32 +325,35 @@ def _pad_idx(idx_sorted):
     return idx
 
 
-def _launch(M: int, N: int, E: int, plan, rotate_output: bool):
+def _launch(M: int, N: int, E: int, plan, rotate_output: bool, bm: int = 64, row_idx=None):
     """meta, extra inputs and grid for the row-tiled (plan None) or expert-aligned schedule."""
     if plan is None:
         if rotate_output:
             raise ValueError("JANGT H32 output epilogue needs the expert-aligned schedule")
-        return [], (M + 63) // 64, []
+        return [], (M + bm - 1) // bm, []
     starts, tiles = plan
     if int(starts.size) < 8:
         starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
     if int(tiles.size) < 8:
         tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
     extra = [starts, tiles] + ([JK._h32_scale()] if rotate_output else [])
-    return [E], (M + 63) // 64 + E, extra
+    if row_idx is not None:
+        extra.append(_pad_idx(row_idx))
+    return [E], (M + bm - 1) // bm + E, extra
 
 
 def gather_qmm_sorted_jt(x, P: dict, idx_sorted, Pu: dict | None = None, limit: float = 0.0, plan=None,
-                         rotate_output: bool = False, act: str = "silu", alpha=0.0):
-    """x (M, K_in) bf16 rows sorted by expert, ROTATED basis; P = unit projection dict (packed (E,N,W), scale (E,N)).
-    Returns (M, N) x.dtype. Outlier columns are NOT included (caller adds them). plan = JK.expert_tile_plan(idx, E):
-    tiles never span two experts (the JANGH prefill schedule). rotate_output (fused bf16 + plan): the activations come
-    back Hadamard-32 rotated, the input basis of a JANGH down unit. Fused (Pu given): act / alpha / limit select the
-    SwiGLU variant (moe_kernels.act_value_metal; default clamped / plain SiLU)."""
-    M, Kin = x.shape; E, N, W = P["packed"].shape
+                         rotate_output: bool = False, act: str = "silu", alpha=0.0,
+                         bm: int = 64, bn: int | None = None, row_idx=None):
+    """x (M, K_in) bf16 rows sorted by expert (or [T, K_in] unsorted when row_idx (M,) is passed), ROTATED basis."""
+    Kin = int(x.shape[1])
+    M = int(row_idx.size) if row_idx is not None else int(x.shape[0])
+    E, N, W = P["packed"].shape
     idx = _pad_idx(idx_sorted)
     fused = Pu is not None
     if not JK.nax_available():
+        if row_idx is not None:
+            x = x[row_idx]
         g = gather_qmm_sorted_jt_steel(x, P, idx)
         if not fused:
             return g
@@ -306,13 +363,24 @@ def gather_qmm_sorted_jt(x, P: dict, idx_sorted, Pu: dict | None = None, limit: 
         if rotate_output:
             out = JK.h32_rows(out, x.dtype)
         return out
-    meta_x, gy, extra = _launch(M, N, E, plan, rotate_output)
+    if bn is None:
+        bn = 32 if fused else 64
+    if bm == 32:
+        wm, wn = (2, 1) if bn == 32 else (2, 2)
+    else:
+        wm, wn = 4, 1
+    tg = wm * wn * 32
+    use_ind = (row_idx is not None and plan is not None and x.dtype in (mx.bfloat16, mx.float16) and Kin % 64 == 0 and wm * wn == 4)
+    if row_idx is not None and not use_ind:
+        x = x[row_idx]
+        row_idx = None
+    meta_x, gy, extra = _launch(M, N, E, plan, rotate_output, bm=bm, row_idx=row_idx if use_ind else None)
     variant = MK.check_act(act) if fused else "silu"         # a single-weight pass has no activation
     k = _kernel(P["K"], fused, JK._TNAME[x.dtype], plan is not None, bool(rotate_output),
-                variant, MK.act_param(variant, alpha))
+                variant, MK.act_param(variant, alpha), bm, bn, wm, wn, use_ind)
     return k(inputs=[x, P["packed"], P["scale"], Pu["packed"] if fused else P["packed"], Pu["scale"] if fused else P["scale"], idx,
                      mx.array([M, N, Kin, W] + meta_x, dtype=mx.int32), mx.array([float(limit)], dtype=mx.float32)] + extra,
-             grid=(gy * 128, (N + 63) // 64, 1), threadgroup=(128, 1, 1),
+             grid=(gy * tg, (N + bn - 1) // bn, 1), threadgroup=(tg, 1, 1),
              output_shapes=[(M, N)], output_dtypes=[x.dtype])[0]
 
 
@@ -328,7 +396,8 @@ _EPI = """
         const int r_rel = int(idx_x / uint(n_out));
         const int j = int(idx_x - uint(r_rel) * uint(n_out));
         const int r_abs = offset + r_rel;
-        xo_tg[r_abs * n_out + j] = xo[size_t(y_row + r_abs) * n_out + j];
+        const size_t xo_row = use_indirect ? size_t(row_idx[y_row + r_abs]) : size_t(y_row + r_abs);
+        xo_tg[r_abs * n_out + j] = xo[xo_row * n_out + j];
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (sg_active) {
@@ -368,23 +437,26 @@ def _impl_out(K, wtname: str = "half", act: str = "silu", alpha=0.0) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _kernel_out(K, tname: str, expert: bool = False, h32: bool = False, wtname: str = "half",
-                act: str = "silu", alpha=0.0):
+                act: str = "silu", alpha=0.0, bm: int = 64, bn: int = 32, wm: int = 4, wn: int = 1, indirect: bool = False):
     a = _act_suffix(act, alpha)
     header = JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"]) + \
         _loader(K, 12) + _impl_out(K, wtname, act, alpha)
     no_meta_idx = 5 if expert else 4
+    use_ind = bool(expert and indirect)
+    nbuf = 2 if (not use_ind and tname != "float" and bn <= 32) else 1
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if use_ind else ""
     src = f"""
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[64 * BK_padded];
-  threadgroup {tname} Wu[64 * BK_padded];
-  jt_gather_qmm_nax_out_K{_tag(K)}{a}<{tname}, 2, true, {'true' if expert else 'false'}, {'true' if h32 else 'false'}>(
+  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wu[{nbuf * bn} * BK_padded];
+{xs_decl}  jt_gather_qmm_nax_out_K{_tag(K)}{a}<{tname}, 2, true, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], meta[{no_meta_idx}], xo, wog, wou, Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
-      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32)});
+      simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind)});
 """
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax41s_out_K{_tag(K)}_{_variant(True, expert, h32)}_{tname}_wo{wtname}{a}",
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax42stg_out_K{_tag(K)}_{_variant(True, expert, h32, bm, bn, use_ind)}_{tname}_wo{wtname}{a}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim", "xo", "wog", "wou"]
-                                + _tail_inputs(expert, h32),
+                                + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)
 
 
@@ -392,14 +464,17 @@ _WOUT_TNAME = {mx.float16: "half", mx.bfloat16: "bfloat16_t", mx.float32: "float
 
 
 def gather_gate_up_sorted_jt(x, xo, Pg: dict, Pu: dict, idx_sorted, limit: float = 0.0, plan=None,
-                             rotate_output: bool = False, act: str = "silu", alpha=0.0):
-    """h = act(g, u) for expert-sorted rows in ONE NAX pass (act = SwiGLU, clamped at `limit` when > 0 like JANGH tq_act;
-    act "oai" = SwiGLU-OAI with alpha, "inkling" = soft-capped with alpha = the caps; moe_kernels.act_value_metal). x (M, D) bf16 ROTATED rows; xo (M, NO) fp32 raw-basis
-    outlier activations (NO = Pg n_out; gate and up share the layer-wide columns). Returns (M, I) bf16. plan /
-    rotate_output: as gather_qmm_sorted_jt."""
-    M, Kin = x.shape; E, N, W = Pg["packed"].shape; NO = int(Pg["n_out"])
+                             rotate_output: bool = False, act: str = "silu", alpha=0.0,
+                             bm: int = 64, bn: int = 32, row_idx=None):
+    """h = act(g, u) for expert-sorted rows in ONE NAX pass (BN=32 default => 9.2KB TG SRAM = 3 TGs/core!)."""
+    Kin = int(x.shape[1])
+    M = int(row_idx.size) if row_idx is not None else int(x.shape[0])
+    E, N, W = Pg["packed"].shape; NO = int(Pg["n_out"])
     idx = _pad_idx(idx_sorted)
     if not JK.nax_available():
+        if row_idx is not None:
+            x = x[row_idx]
+            xo = xo[row_idx]
         g = gather_qmm_sorted_jt_steel(x, Pg, idx).astype(mx.float32)
         u = gather_qmm_sorted_jt_steel(x, Pu, idx).astype(mx.float32)
         if NO > 0:
@@ -411,15 +486,25 @@ def gather_gate_up_sorted_jt(x, xo, Pg: dict, Pu: dict, idx_sorted, limit: float
         if rotate_output:
             out = JK.h32_rows(out, x.dtype)
         return out
-    meta_x, gy, extra = _launch(M, N, E, plan, rotate_output)
+    if bm == 32:
+        wm, wn = (2, 1) if bn == 32 else (2, 2)
+    else:
+        wm, wn = 4, 1
+    tg = wm * wn * 32
+    use_ind = (row_idx is not None and plan is not None and x.dtype in (mx.bfloat16, mx.float16) and Kin % 64 == 0 and wm * wn == 4)
+    if row_idx is not None and not use_ind:
+        x = x[row_idx]
+        xo = xo[row_idx]
+        row_idx = None
+    meta_x, gy, extra = _launch(M, N, E, plan, rotate_output, bm=bm, row_idx=row_idx if use_ind else None)
     wog, wou = Pg["wout"], Pu["wout"]
     if wou.dtype != wog.dtype:
         wou = wou.astype(wog.dtype)
     k = _kernel_out(Pg["K"], JK._TNAME[x.dtype], plan is not None, bool(rotate_output), _WOUT_TNAME[wog.dtype],
-                    MK.check_act(act), MK.act_param(act, alpha))
+                    MK.check_act(act), MK.act_param(act, alpha), bm, bn, wm, wn, use_ind)
     return k(inputs=[x, Pg["packed"], Pg["scale"], Pu["packed"], Pu["scale"], idx, mx.array([M, N, Kin, W] + meta_x + [NO], dtype=mx.int32),
                      mx.array([float(limit)], dtype=mx.float32), xo.astype(mx.float32), wog, wou] + extra,
-             grid=(gy * 128, (N + 63) // 64, 1), threadgroup=(128, 1, 1),
+             grid=(gy * tg, (N + bn - 1) // bn, 1), threadgroup=(tg, 1, 1),
              output_shapes=[(M, N)], output_dtypes=[x.dtype])[0]
 
 
@@ -434,15 +519,16 @@ _EPI_SINGLE_OUT = """
     if (n_out > 0) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       threadgroup float* xo_tg = (threadgroup float*)Wg;
+      threadgroup int* oc_sh = (threadgroup int*)(xo_tg + 64 * 16);
       const device int* oc_e = ocol + size_t(index) * n_out;
-      int oc_reg[16];
-      for (int j = 0; j < n_out; ++j) oc_reg[j] = oc_e[j];
       const uint lin_t = simd_group_id * 32u + simd_lane_id;
+      if (lin_t < uint(n_out)) oc_sh[lin_t] = oc_e[lin_t];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
       const uint n_xo = uint(offset_next - offset) * uint(n_out);
       for (uint idx_x = lin_t; idx_x < n_xo; idx_x += 128u) {
         const int r_rel = int(idx_x / uint(n_out));
         const int j = int(idx_x - uint(r_rel) * uint(n_out));
-        const int c = oc_reg[j];
+        const int c = oc_sh[j];
         const int r_abs = offset + r_rel;
         xo_tg[r_abs * n_out + j] = (c >= 0) ? float(xraw[size_t(y_row + r_abs) * K + c]) : 0.0f;
       }
@@ -494,24 +580,26 @@ def _impl_single_out(K, xtname: str = "float", wtname: str = "half") -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel_single_out(K, tname: str, expert: bool, xtname: str, wtname: str):
+def _kernel_single_out(K, tname: str, expert: bool, xtname: str, wtname: str,
+                       bm: int = 64, wm: int = 4, wn: int = 1):
     header = (
         JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"])
         + _loader(K, 12)
         + _impl_single_out(K, xtname, wtname)
     )
     no_meta_idx = 5 if expert else 4
+    nbuf = 2 if tname != "float" else 1
     src = f"""
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[64 * BK_padded];
+  threadgroup {tname} Wg[{nbuf * 64} * BK_padded];
   threadgroup {tname} Wu[1 * BK_padded];
-  jt_gather_qmm_nax_sout_K{_tag(K)}<{tname}, 2, false, {'true' if expert else 'false'}, false>(
+  jt_gather_qmm_nax_sout_K{_tag(K)}<{tname}, 2, false, {'true' if expert else 'false'}, false, {bm}, 64, {wm}, {wn}>(
       x, wg, sg, wg, sg, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], meta[{no_meta_idx}], xraw, ocol, wog, Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, False)});
 """
     return mx.fast.metal_kernel(
-        name=f"jt_qmm_nax41s_sout_f32_K{_tag(K)}_{_variant(False, expert, False)}_{tname}_x{xtname}_wo{wtname}",
+        name=f"jt_qmm_nax42stg_sout_f32_K{_tag(K)}_{_variant(False, expert, False, bm)}_{tname}_x{xtname}_wo{wtname}",
         input_names=["x", "wg", "sg", "indices", "meta", "lim", "xraw", "ocol", "wog"] + _tail_inputs(expert, False),
         output_names=["y"],
         header=header,
@@ -519,13 +607,13 @@ def _kernel_single_out(K, tname: str, expert: bool, xtname: str, wtname: str):
     )
 
 
-def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None):
+def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None, bm: int = 64):
     """Single-pass expert-sorted JANGT projection with per-expert outlier columns fused in the NAX epilogue (fp32 out)."""
     M, Kin = x_rot.shape
     E, N, W = P["packed"].shape
     NO = int(P["n_out"])
     if NO <= 0:
-        return gather_qmm_sorted_jt(x_rot, P, idx_sorted, plan=plan).astype(mx.float32)
+        return gather_qmm_sorted_jt(x_rot, P, idx_sorted, plan=plan, bm=bm).astype(mx.float32)
     if not JK.nax_available():
         out = gather_qmm_sorted_jt_steel(x_rot, P, _pad_idx(idx_sorted)).astype(mx.float32)
         oc = P["ocol"][idx_sorted]
@@ -541,12 +629,13 @@ def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None):
     if NO > 16:
         raise ValueError(f"gather_down_sorted_jt supports n_out <= 16, got {NO}")
     idx = _pad_idx(idx_sorted)
-    meta_x, gy, extra = _launch(M, N, E, plan, False)
+    wm, wn = (2, 2) if bm == 32 else (4, 1)
+    meta_x, gy, extra = _launch(M, N, E, plan, False, bm=bm)
     wo = P["wout"]
     xr_raw = x_raw if x_raw.dtype in _WOUT_TNAME else x_raw.astype(mx.float32)
     k = _kernel_single_out(
         P["K"], JK._TNAME[x_rot.dtype], plan is not None,
-        _WOUT_TNAME[xr_raw.dtype], _WOUT_TNAME[wo.dtype],
+        _WOUT_TNAME[xr_raw.dtype], _WOUT_TNAME[wo.dtype], bm, wm, wn,
     )
     ocol_i32 = P["ocol"].astype(mx.int32).reshape(-1)
     if ocol_i32.size < 8:

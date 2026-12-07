@@ -607,6 +607,45 @@ class HCAAttention(nn.Module):
                 out = self.wo_a(out_grp).transpose(0, 2, 1, 3).flatten(-2)
                 return ernie_mxfp8_linear(self.wo_b, out * (ogate if ogate_is_sig else mx.sigmoid(ogate)))
 
+        # Register-resident NAX dsplit HCA prefill megakernel (L >= 17):
+        # Fuses Q_RMSNorm + FwdRoPE(Q) + SlidingWindow+Pool+Sink MQA + InvRoPE(O) in 1 dispatch!
+        if (
+            B == 1
+            and L >= 17
+            and self.n_heads == 64
+            and self.head_dim == 512
+            and self.rope.dims == 64
+            and self.rope.freq_scale == 1
+        ):
+            from vmlx_engine.metal.dsv41_mla_nax import window_pool_mqa_nax_prefill
+
+            w_f = self.rope._freqs
+            o_wp = window_pool_mqa_nax_prefill(
+                q_flat.reshape(L, 64, 512),
+                kv[0, 0],
+                pooled[0] if has_pool else None,
+                self.attn_sink,
+                float(self.scale),
+                start=int(offset),
+                base_raw=int(offset - (S_local - L)),
+                window=int(self.config.sliding_window),
+                compress_ratio=int(self.compress_ratio) if has_pool else 0,
+                q_rms_eps=float(self.config.rms_norm_eps),
+                q_wavelen=w_f,
+                o_neg_wavelen=-w_f,
+                rope_start=int(offset),
+                rope_step=1,
+                out_groups=0,
+            )
+            if o_wp is not None:
+                out_grp = self.vha(o_wp[None]).reshape(B, L, self.o_groups, -1).transpose(0, 2, 1, 3)
+                if isinstance(self.wo_a, MXFP8MultiLinear):
+                    out_gated = self.wo_a.forward_gated(out_grp, ogate, apply_sigmoid=not ogate_is_sig)
+                    if out_gated is not None:
+                        return ernie_mxfp8_linear(self.wo_b, out_gated)
+                out = self.wo_a(out_grp).transpose(0, 2, 1, 3).flatten(-2)
+                return ernie_mxfp8_linear(self.wo_b, out * (ogate if ogate_is_sig else mx.sigmoid(ogate)))
+
         q = q_flat.reshape(B, L, self.n_heads, self.head_dim)
         q = mx.fast.rms_norm(q, None, self.config.rms_norm_eps).transpose(0, 2, 1, 3)
         q = self.rope(q, offset)
@@ -888,25 +927,40 @@ class MLAAttention(nn.Module):
         elif L >= 512:
             k_full = self.embed_q(kv, transpose=False)
             v_full = self.unembed_out(kv)
-            strip = 512
-            prefix_len = S - L
-            outs = []
-            for s0 in range(0, L, strip):
-                s1 = min(L, s0 + strip)
-                k_end = prefix_len + s1
-                qn_s = q_nope[:, :, s0:s1, :]
-                qp_s = q_pe[:, :, s0:s1, :]
-                ks = k_full[:, :, :k_end, :]
-                vs = v_full[:, :, :k_end, :]
-                kpe_s = k_pe[:, :, :k_end, :]
-                pe_s = (qp_s * self.scale) @ kpe_s.swapaxes(-1, -2)
-                if mask is not None:
-                    ms = mask[:, :, s0:s1, :k_end]
-                    pe_s = mx.where(ms, pe_s, -mx.inf)
-                outs.append(_scaled_dot_product_attention(
-                    qn_s, ks, vs, scale=self.scale, mask=pe_s, sinks=sinks
-                ))
-            out = mx.concatenate(outs, axis=2)
+            out = None
+            if indices is None and q_nope.shape[-1] == 192 and q_pe.shape[-1] == 64 and v_full.shape[-1] == 256:
+                from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+                out = nax_attention_bdv(
+                    q_nope,
+                    k_full,
+                    v_full,
+                    scale=float(self.scale),
+                    mask="causal",
+                    sinks=sinks,
+                    q_pe=q_pe,
+                    k_pe=k_pe,
+                )
+            if out is None:
+                strip = 512
+                prefix_len = S - L
+                outs = []
+                for s0 in range(0, L, strip):
+                    s1 = min(L, s0 + strip)
+                    k_end = prefix_len + s1
+                    qn_s = q_nope[:, :, s0:s1, :]
+                    qp_s = q_pe[:, :, s0:s1, :]
+                    ks = k_full[:, :, :k_end, :]
+                    vs = v_full[:, :, :k_end, :]
+                    kpe_s = k_pe[:, :, :k_end, :]
+                    pe_s = (qp_s * self.scale) @ kpe_s.swapaxes(-1, -2)
+                    if mask is not None:
+                        ms = mask[:, :, s0:s1, :k_end]
+                        pe_s = mx.where(ms, pe_s, -mx.inf)
+                    outs.append(_scaled_dot_product_attention(
+                        qn_s, ks, vs, scale=self.scale, mask=pe_s, sinks=sinks
+                    ))
+                out = mx.concatenate(outs, axis=2)
         else:
             pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
             if mask is not None:

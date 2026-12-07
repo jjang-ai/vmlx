@@ -143,11 +143,15 @@ _E4M3_INLINE_EXPR = r"""
 
 
 @lru_cache(maxsize=16)
-def _e4m3_rot128_kernel(K: int, dtype_name: str, per_row_signs: bool):
+def _e4m3_rot128_kernel(
+    K: int, dtype_name: str, per_row_signs: bool, out_dtype_name: str = "f32", want_xq: bool = True
+):
     sidx = "sidx[r]" if per_row_signs else "0u"
+    write_xq = "xq[base + i] = T(v[i]);" if want_xq else ""
+    outs = ["xq", "xr"] if want_xq else ["xr"]
     src = f"""
   // Fused E4M3FN per-128 rounding + JANGT sign multiply + H128 butterfly in 1 dispatch!
-  // Also writes rounded x_q (for outlier columns) AND rotated xr (f32).
+  // Also writes optional rounded x_q (for outlier columns) AND rotated xr.
   const uint lane = thread_index_in_simdgroup;
   const uint blk  = threadgroup_position_in_grid.x;
   const uint r    = threadgroup_position_in_grid.y;
@@ -165,7 +169,7 @@ def _e4m3_rot128_kernel(K: int, dtype_name: str, per_row_signs: bool):
   const device float* sv = s + size_t({sidx}) * {K}u + blk * 128u + lane * 4u;
   #pragma unroll
   for (uint i = 0; i < 4u; i++) {{
-    xq[base + i] = T(v[i]);
+    {write_xq}
     v[i] *= sv[i];
   }}
   {{ float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2]; b = v[3]; v[2] = a + b; v[3] = a - b; }}
@@ -179,32 +183,40 @@ def _e4m3_rot128_kernel(K: int, dtype_name: str, per_row_signs: bool):
     }}
   }}
   #pragma unroll
-  for (uint i = 0; i < 4u; i++) xr[base + i] = v[i] * 0.08838834764831845f;
+  for (uint i = 0; i < 4u; i++) xr[base + i] = OT(v[i] * 0.08838834764831845f);
 """
     ins = ["x", "s"] + (["sidx"] if per_row_signs else [])
     return mx.fast.metal_kernel(
-        name=f"ernie_e4m3_rot128_k{K}_{dtype_name}_{int(per_row_signs)}",
+        name=f"ernie_e4m3_rot128_k{K}_{dtype_name}_{out_dtype_name}_{int(per_row_signs)}_q{int(want_xq)}",
         input_names=ins,
-        output_names=["xq", "xr"],
+        output_names=outs,
         source=src,
     )
 
 
-def round_e4m3_and_rot128(x: mx.array, signs: mx.array, sidx: mx.array | None = None) -> Tuple[mx.array, mx.array]:
-    """Single-dispatch per-128 E4M3 rounding + JANGT H128 rotation -> (x_q, xr_f32)."""
+def round_e4m3_and_rot128(
+    x: mx.array,
+    signs: mx.array,
+    sidx: mx.array | None = None,
+    *,
+    out_dtype: mx.Dtype = mx.float32,
+    want_xq: bool = True,
+) -> Tuple[Optional[mx.array], mx.array]:
+    """Single-dispatch per-128 E4M3 rounding + JANGT H128 rotation -> (x_q_or_None, xr)."""
     R, K = x.shape
     xc = mx.contiguous(x)
     dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[xc.dtype]
+    oname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[out_dtype]
     ins = [xc, signs] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
-    xq, xr = _e4m3_rot128_kernel(K, dname, sidx is not None)(
+    res = _e4m3_rot128_kernel(K, dname, sidx is not None, oname, want_xq)(
         inputs=ins,
-        template=[("T", xc.dtype)],
+        template=[("T", xc.dtype), ("OT", out_dtype)],
         grid=(32 * (K // 128), R, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(R, K), (R, K)],
-        output_dtypes=[xc.dtype, mx.float32],
+        output_shapes=[(R, K), (R, K)] if want_xq else [(R, K)],
+        output_dtypes=[xc.dtype, out_dtype] if want_xq else [out_dtype],
     )
-    return xq, xr
+    return (res[0], res[1]) if want_xq else (None, res[0])
 
 
 @lru_cache(maxsize=8)
@@ -717,7 +729,7 @@ def ernie_mhc_collapse_norm(
     B, L, H, D = x.shape
     T = B * L
     dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[x.dtype]
-    if 1 <= T <= 16 and H == 4 and D == 4096 and fn.dtype in (mx.float32, mx.bfloat16):
+    if 1 <= T <= 16384 and H == 4 and D == 4096 and fn.dtype in (mx.float32, mx.bfloat16):
         fn_dn = "bf16" if fn.dtype == mx.bfloat16 else "f32"
         partials = _mhc_splitk_s1_kernel(dname, fn_dn, H * D)(
             inputs=[x, fn],
@@ -778,7 +790,7 @@ def ernie_hc_expand_collapse_norm(
     B, L, H, D = residual.shape
     T = B * L
     dname = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[residual.dtype]
-    if 1 <= T <= 16 and H == 4 and D == 4096 and fn.dtype in (mx.float32, mx.bfloat16):
+    if 1 <= T <= 16384 and H == 4 and D == 4096 and fn.dtype in (mx.float32, mx.bfloat16):
         fn_dn = "bf16" if fn.dtype == mx.bfloat16 else "f32"
         x_new, partials = _mhc_exp_splitk_s1_kernel(dname, fn_dn, D)(
             inputs=[sub, residual, prev_post, prev_comb, fn],

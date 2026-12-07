@@ -476,8 +476,11 @@ class ErnieSwitchGLU(nn.Module):
             U = self._jt_gu_bundle
             assert U is not None
             if self._jt_gu_fused_ok and self._jt_gu_layer_su is not None:
-                x_q, xr_f32 = round_e4m3_and_rot128(x2, self._jt_gu_layer_su)
-                xr_s = xr_f32.astype(mx.bfloat16)[tok_idx]
+                need_gu_xq = U["gate"]["n_out"] > 0
+                x_q, xr_bf = round_e4m3_and_rot128(
+                    x2, self._jt_gu_layer_su, out_dtype=mx.bfloat16, want_xq=need_gu_xq
+                )
+                xr_s = xr_bf[tok_idx]
                 act_caps = (self.beta, self.linear_beta)
                 if use_nax and U["gate"]["n_out"] > 0 and self._jt_gu_cols is not None:
                     xo = x_q[:, self._jt_gu_cols].astype(mx.float32)[tok_idx]
@@ -507,28 +510,64 @@ class ErnieSwitchGLU(nn.Module):
         else:
             gp, up = self.gate_proj, self.up_proj
             x_rot = (round_e4m3_and_h32(x2, dtype) if gp.rotated else round_e4m3_per128(x2))[tok_idx]
-            if plan is not None:
-                g_out = jh_kernels.gather_qmm_expert_sorted(
-                    x_rot, gp.tq2_packed, gp.tq2_scales, s_routes, gp.bits, plan,
-                )
-                u_out = jh_kernels.gather_qmm_expert_sorted(
-                    x_rot, up.tq2_packed, up.tq2_scales, s_routes, up.bits, plan,
-                )
+            same_jh = (
+                gp.tq2_packed.shape == up.tq2_packed.shape
+                and gp.tq2_scales.shape == up.tq2_scales.shape
+                and gp.bits == up.bits
+            )
+            act_caps = (self.beta, self.linear_beta)
+            if same_jh and plan is not None and jh_kernels.nax_available():
+                mid = jh_kernels.gather_qmm_expert_sorted(
+                    x_rot,
+                    gp.tq2_packed,
+                    gp.tq2_scales,
+                    s_routes,
+                    gp.bits,
+                    plan,
+                    packed_u=up.tq2_packed,
+                    scales_u=up.tq2_scales,
+                    act="inkling",
+                    alpha=act_caps,
+                    bn=32,
+                ).astype(dtype)
+            elif same_jh:
+                mid = jh_kernels.gather_qmm_sorted(
+                    x_rot,
+                    gp.tq2_packed,
+                    gp.tq2_scales,
+                    gp._cb,
+                    s_routes,
+                    gp.bits,
+                    packed_u=up.tq2_packed,
+                    scales_u=up.tq2_scales,
+                    act="inkling",
+                    alpha=act_caps,
+                ).astype(dtype)
             else:
-                g_out = jh_kernels.gather_qmm_sorted(
-                    x_rot, gp.tq2_packed, gp.tq2_scales, gp._cb, s_routes, gp.bits,
-                )
-                u_out = jh_kernels.gather_qmm_sorted(
-                    x_rot, up.tq2_packed, up.tq2_scales, up._cb, s_routes, up.bits,
-                )
-            mid = fused_situ(u_out, g_out, self.beta, self.linear_beta).astype(dtype)
+                if plan is not None:
+                    g_out = jh_kernels.gather_qmm_expert_sorted(
+                        x_rot, gp.tq2_packed, gp.tq2_scales, s_routes, gp.bits, plan,
+                    )
+                    u_out = jh_kernels.gather_qmm_expert_sorted(
+                        x_rot, up.tq2_packed, up.tq2_scales, s_routes, up.bits, plan,
+                    )
+                else:
+                    g_out = jh_kernels.gather_qmm_sorted(
+                        x_rot, gp.tq2_packed, gp.tq2_scales, gp._cb, s_routes, gp.bits,
+                    )
+                    u_out = jh_kernels.gather_qmm_sorted(
+                        x_rot, up.tq2_packed, up.tq2_scales, up._cb, s_routes, up.bits,
+                    )
+                mid = fused_situ(u_out, g_out, self.beta, self.linear_beta).astype(dtype)
 
         # --- Down (FUSED E4M3+ROT + TG-CACHED OUTLIER NAX PREFILL!) ---
         if self._dn_is_jt:
             Ud = self._jt_dn_bundle
             assert Ud is not None
-            mid_q, hr_f32 = round_e4m3_and_rot128(mid, self._jt_dn_signs, s_routes)
-            hr_bf = hr_f32.astype(mx.bfloat16)
+            need_dn_xq = Ud["down"]["n_out"] > 0
+            mid_q, hr_bf = round_e4m3_and_rot128(
+                mid, self._jt_dn_signs, s_routes, out_dtype=mx.bfloat16, want_xq=need_dn_xq
+            )
             if use_nax and 0 < Ud["down"]["n_out"] <= 16 and hr_bf.shape[0] <= 131072:
                 dn_sorted = gather_down_sorted_jt(hr_bf, mid_q, Ud["down"], s_routes, plan=plan).astype(dtype)
             else:
@@ -603,6 +642,25 @@ class ErnieMXFP4SwitchGLU(nn.Module):
         idx_2d = indices.reshape(T, top_k).astype(mx.uint32)
         rw_2d = route_weights.reshape(T, top_k).astype(mx.float32)
 
+        if T >= 32:
+            from vmlx_engine.metal.mxfp4_moe_expert_tiles import mxfp4_packed_moe_prefill
+
+            nax_out = mxfp4_packed_moe_prefill(
+                x2,
+                idx_2d,
+                rw_2d,
+                self.gu_weight,
+                self.gu_scales,
+                self.down_weight,
+                self.down_scales,
+                act_mode=2,
+                beta=self.beta,
+                linear_beta=self.linear_beta,
+                min_rows=32,
+            )
+            if nax_out is not None:
+                return nax_out.reshape(*lead, K_in)
+
         if T * top_k >= self.SORT_THRESHOLD:
             routes = idx_2d.reshape(-1)
             order = mx.argsort(routes)
@@ -664,6 +722,11 @@ class ErnieMXFP4SwitchGLU(nn.Module):
             bits=4,
             mode="mxfp4",
         )[:, :, 0, :]
+        from vmlx_engine.models.hy_v4_flash.kernels import hy4_weighted_sum_topk
+
+        wsum = hy4_weighted_sum_topk(dn, rw_2d, dtype)
+        if wsum is not None:
+            return wsum.reshape(*lead, K_in)
         out = (dn.astype(mx.float32) * rw_2d[..., None]).sum(axis=1)
         return out.astype(dtype).reshape(*lead, K_in)
 

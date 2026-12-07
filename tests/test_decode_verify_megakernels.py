@@ -1248,3 +1248,184 @@ def test_hy4_engram_host_cache_and_dfly2_packed_parity(tmp_path):
     a_packed = attn(x, c_mla, 16)
     mx.eval(a_unpacked, a_packed)
     assert float(mx.max(mx.abs(a_packed.astype(mx.float32) - a_unpacked.astype(mx.float32))).item()) < 3e-2
+
+
+def test_mxfp4_staged_nax_moe_prefill_parity(monkeypatch):
+    import numpy as np
+    from vmlx_engine.jangh import kernels as jk
+    from vmlx_engine.metal.mxfp4_moe_expert_tiles import mxfp4_packed_moe_prefill
+    from vmlx_engine.models.ernie5_5_moe.kernels import fused_situ
+    from vmlx_engine.models.hy_v4_flash.kernels import hy4_clamped_swiglu
+
+    rng = np.random.default_rng(2026)
+    E, D, I, topk, T = 16, 128, 128, 4, 48
+    gu_w = mx.array(rng.integers(0, 2**32, size=(E, 2 * I, D // 8), dtype=np.uint32))
+    gu_s = mx.array(rng.integers(125, 129, size=(E, 2 * I, D // 32), dtype=np.uint8))
+    dn_w = mx.array(rng.integers(0, 2**32, size=(E, D, I // 8), dtype=np.uint32))
+    dn_s = mx.array(rng.integers(125, 129, size=(E, D, I // 32), dtype=np.uint8))
+    x = (mx.array(rng.standard_normal((1, T, D)).astype(np.float32)) * 0.2).astype(mx.bfloat16)
+    # Route exclusively to experts 0..5 out of E=16 so trailing experts are empty and t_row >= tile_offsets[E] is exercised!
+    idx = mx.array(rng.integers(0, 6, size=(1, T, topk), dtype=np.uint32))
+    rw = mx.softmax(mx.array(rng.standard_normal((1, T, topk)).astype(np.float32)), axis=-1)
+    mx.eval(gu_w, gu_s, dn_w, dn_s, x, idx, rw)
+
+    for act_mode in (0, 2):
+        x_exp = x.reshape(T, D)[:, None, None, :]
+        gu_ref = mx.gather_qmm(
+            x_exp, gu_w, scales=gu_s, rhs_indices=idx.reshape(T, topk),
+            transpose=True, group_size=32, bits=4, mode="mxfp4", sorted_indices=False,
+        )[:, :, 0, :]
+        if act_mode == 0:
+            act_ref = hy4_clamped_swiglu(gu_ref, 10.0)
+        else:
+            act_ref = fused_situ(gu_ref[..., I:], gu_ref[..., :I], 4.0, 25.0)
+        dn_ref = mx.gather_qmm(
+            act_ref[:, :, None, :], dn_w, scales=dn_s, rhs_indices=idx.reshape(T, topk),
+            transpose=True, group_size=32, bits=4, mode="mxfp4", sorted_indices=False,
+        )[:, :, 0, :]
+        ref = mx.sum(dn_ref.astype(mx.float32) * rw.reshape(T, topk)[..., None], axis=1).astype(mx.bfloat16)[None]
+        mx.eval(ref)
+
+        got = mxfp4_packed_moe_prefill(
+            x, idx, rw, gu_w, gu_s, dn_w, dn_s,
+            act_mode=act_mode, limit=10.0, beta=4.0, linear_beta=25.0, min_rows=32,
+        )
+        if jk.nax_available():
+            assert got is not None
+            mx.eval(got)
+            rel = float(
+                (
+                    mx.linalg.norm((got.astype(mx.float32) - ref.astype(mx.float32)).reshape(-1))
+                    / mx.linalg.norm(ref.astype(mx.float32).reshape(-1))
+                ).item()
+            )
+            assert rel < 1.5e-2
+        else:
+            assert got is None
+
+    monkeypatch.setenv("VMLX_EMULATE_NO_NAX", "1")
+    assert mxfp4_packed_moe_prefill(x, idx, rw, gu_w, gu_s, dn_w, dn_s) is None
+
+
+def test_nax_attention_bdv_split_pe_and_fused_hca_mqa_parity(monkeypatch):
+    from vmlx_engine.jangh import kernels as jk
+    from vmlx_engine.metal.dsv41_mla_nax import window_pool_mqa_nax_prefill
+    from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv, reference_attention
+    from vmlx_engine.models.ernie5_5_moe.language import ErnieRoPE
+
+    mx.random.seed(991)
+    B, H, L, T = 1, 8, 64, 512
+    qn = (0.3 * mx.random.normal((B, H, L, 192))).astype(mx.bfloat16)
+    qp = (0.3 * mx.random.normal((B, H, L, 64))).astype(mx.bfloat16)
+    kn = (0.3 * mx.random.normal((B, H, T, 192))).astype(mx.bfloat16)
+    kp = (0.3 * mx.random.normal((B, 1, T, 64))).astype(mx.bfloat16)
+    vf = (0.3 * mx.random.normal((B, H, T, 256))).astype(mx.bfloat16)
+    sinks = (0.2 * mx.random.normal((H,))).astype(mx.float32)
+    mx.eval(qn, qp, kn, kp, vf, sinks)
+
+    got_pe = nax_attention_bdv(
+        qn, kn, vf, scale=256**-0.5, mask="causal", sinks=sinks, window=128, q_pe=qp, k_pe=kp
+    )
+    if jk.nax_available():
+        assert got_pe is not None
+        q_cat = mx.concatenate([qn, qp], axis=-1)
+        k_cat = mx.concatenate([kn, mx.broadcast_to(kp, (B, H, T, 64))], axis=-1)
+        ref_pe = reference_attention(q_cat, k_cat, vf, 256**-0.5, mask="causal", sinks=sinks, window=128)
+        mx.eval(got_pe, ref_pe)
+        assert float(mx.max(mx.abs(got_pe.astype(mx.float32) - ref_pe)).item()) < 2e-2
+
+        # Fused Q_RMSNorm + FwdRoPE + Window+Pool+Sink MQA + InvRoPE (64 heads x 512 dim)
+        rope = ErnieRoPE(64, 10000.0)
+        q64 = (0.3 * mx.random.normal((32, 64, 512))).astype(mx.bfloat16)
+        kv_raw = (0.3 * mx.random.normal((64, 512))).astype(mx.bfloat16)
+        pool_kv = (0.3 * mx.random.normal((2, 512))).astype(mx.bfloat16)
+        sk64 = (0.1 * mx.random.normal((64,))).astype(mx.float32)
+        wf = rope._freqs
+        mx.eval(q64, kv_raw, pool_kv, sk64, wf)
+        o_wp = window_pool_mqa_nax_prefill(
+            q64, kv_raw, pool_kv, sk64, 512**-0.5,
+            start=256, base_raw=224, window=64, compress_ratio=128,
+            q_rms_eps=1e-6, q_wavelen=wf, o_neg_wavelen=-wf, rope_start=256, rope_step=1, out_groups=0,
+        )
+        assert o_wp is not None and o_wp.shape == (32, 64, 512)
+
+        q_ref = rope(mx.fast.rms_norm(q64[None], None, 1e-6).transpose(0, 2, 1, 3), 256)
+        o_unfused = window_pool_mqa_nax_prefill(
+            q_ref.transpose(0, 2, 1, 3)[0], kv_raw, pool_kv, sk64, 512**-0.5,
+            start=256, base_raw=224, window=64, compress_ratio=128,
+        )
+        o_ref = rope(o_unfused[None].transpose(0, 2, 1, 3), 256, inverse=True).transpose(0, 2, 1, 3)[0]
+        mx.eval(o_wp, o_ref)
+        rel_wp = float(
+            (
+                mx.linalg.norm((o_wp.astype(mx.float32) - o_ref.astype(mx.float32)).reshape(-1))
+                / mx.linalg.norm(o_ref.astype(mx.float32).reshape(-1))
+            ).item()
+        )
+        assert rel_wp < 5e-3
+
+    monkeypatch.setenv("VMLX_EMULATE_NO_NAX", "1")
+    assert nax_attention_bdv(qn, kn, vf, scale=256**-0.5, mask="causal", q_pe=qp, k_pe=kp) is None
+
+
+def test_dsv41_mhc_dual_post_and_hy4_prefill_super_ihc_parity():
+    from vmlx_engine.metal.dsv41_decode_kernels import dsv41_clamped_swiglu_pair_bf16
+    from vmlx_engine.metal.dsv41_mhc_prefill import dsv41_mhc_post_prefill
+    from vmlx_engine.models.ernie5_5_moe.kernels import round_e4m3_and_rot128
+    from vmlx_engine.models.hy_v4_flash.kernels import hy4_ihc_post, hy4_ihc_post_and_pre, hy4_ihc_pre
+
+    mx.random.seed(992)
+    # 1. dsv41_clamped_swiglu_pair_bf16 & dsv41_mhc_post_prefill(..., h2=sh)
+    g = (mx.random.normal((16, 256)) * 4.0).astype(mx.bfloat16)
+    u = (mx.random.normal((16, 256)) * 4.0).astype(mx.bfloat16)
+    mx.eval(g, u)
+    sw_got = dsv41_clamped_swiglu_pair_bf16(g, u, 7.0)
+    assert sw_got is not None
+    sw_ref = (nn.silu(mx.minimum(g.astype(mx.float32), 7.0)) * mx.clip(u.astype(mx.float32), -7.0, 7.0)).astype(mx.bfloat16)
+    mx.eval(sw_got, sw_ref)
+    assert float(mx.max(mx.abs(sw_got.astype(mx.float32) - sw_ref.astype(mx.float32))).item()) < 5e-2
+
+    x_hc = (0.2 * mx.random.normal((1, 16, 4, 256))).astype(mx.bfloat16)
+    h1 = (0.2 * mx.random.normal((1, 16, 256))).astype(mx.bfloat16)
+    h2 = (0.2 * mx.random.normal((1, 16, 256))).astype(mx.bfloat16)
+    post = mx.ones((1, 16, 4), dtype=mx.float32) * 0.5
+    comb = mx.ones((1, 16, 4, 4), dtype=mx.float32) * 0.25
+    mx.eval(x_hc, h1, h2, post, comb)
+    got_p2 = dsv41_mhc_post_prefill(h1, x_hc, post, comb, h2=h2)
+    ref_p2 = dsv41_mhc_post_prefill((h1.astype(mx.float32) + h2.astype(mx.float32)).astype(mx.bfloat16), x_hc, post, comb)
+    mx.eval(got_p2, ref_p2)
+    assert float(mx.max(mx.abs(got_p2.astype(mx.float32) - ref_p2.astype(mx.float32))).item()) < 2e-2
+
+    # 2. round_e4m3_and_rot128 direct BF16 + want_xq=False
+    xr_in = (0.3 * mx.random.normal((32, 256))).astype(mx.bfloat16)
+    signs = mx.ones((256,), dtype=mx.float32)
+    mx.eval(xr_in, signs)
+    _, xr_f32 = round_e4m3_and_rot128(xr_in, signs)
+    xq_none, xr_bf = round_e4m3_and_rot128(xr_in, signs, out_dtype=mx.bfloat16, want_xq=False)
+    mx.eval(xr_f32, xr_bf)
+    assert xq_none is None and xr_bf.dtype == mx.bfloat16
+    assert mx.array_equal(xr_bf, xr_f32.astype(mx.bfloat16))
+
+    # 3. Hy4 1-dispatch Super-iHC at prefill row counts (L=48 > 16, D=1024)
+    xh = (0.2 * mx.random.normal((1, 48, 4, 1024))).astype(mx.bfloat16)
+    py = (0.2 * mx.random.normal((1, 48, 1024))).astype(mx.bfloat16)
+    pgp = mx.ones((1, 48, 4), dtype=mx.float32) * 0.5
+    fn = (0.02 * mx.random.normal((8, 4096))).astype(mx.float32)
+    base = mx.zeros((8,), dtype=mx.float32)
+    sc = mx.ones((2,), dtype=mx.float32)
+    nw = mx.ones((1024,), dtype=mx.bfloat16)
+    pnw = mx.ones((1024,), dtype=mx.bfloat16) * 0.9
+    mx.eval(xh, py, pgp, fn, base, sc, nw, pnw)
+    xo, uo, gpo = hy4_ihc_post_and_pre(xh, py, pgp, fn, base, sc, norm_weight=nw, post_norm_weight=pnw)
+    xo_ref = hy4_ihc_post(xh, mx.fast.rms_norm(py, pnw, 1e-5), pgp)
+    uo_ref, gpo_ref = hy4_ihc_pre(xo_ref, fn, base, sc, norm_weight=nw)
+    mx.eval(xo, uo, gpo, xo_ref, uo_ref, gpo_ref)
+    uo_rel = float(
+        (
+            mx.linalg.norm((uo.astype(mx.float32) - uo_ref.astype(mx.float32)).reshape(-1))
+            / mx.linalg.norm(uo_ref.astype(mx.float32).reshape(-1))
+        ).item()
+    )
+    assert uo_rel < 5e-3
+    assert float(mx.max(mx.abs(uo.astype(mx.float32) - uo_ref.astype(mx.float32))).item()) <= 0.03125
+    assert float(mx.max(mx.abs(gpo - gpo_ref)).item()) < 1e-2

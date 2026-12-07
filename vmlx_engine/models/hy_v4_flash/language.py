@@ -523,7 +523,7 @@ class HyV4MLAAttention(nn.Module):
                         out_lat = mx.fast.scaled_dot_product_attention(
                             q_abs, c_kv, c_kv, scale=self.scale, mask=pe_scores, sinks=sinks
                         )
-                gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+                gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
                 out_gated = hy4_unembed_and_gate(out_lat, self.unembed_out, gate_sig)
                 if out_gated is None:
                     out = out_lat @ self.unembed_out.swapaxes(-1, -2)
@@ -576,18 +576,31 @@ class HyV4MLAAttention(nn.Module):
                 if q_nope.shape[-1] + q_pe.shape[-1] == 256 and v_full.shape[-1] == 256:
                     from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
 
-                    k_pe_rep = mx.broadcast_to(k_pe, (B, self.n_heads, S, q_pe.shape[-1]))
-                    q_256 = mx.concatenate([q_nope, q_pe], axis=-1)
-                    k_256 = mx.concatenate([k_full, k_pe_rep], axis=-1)
-                    out = nax_attention_bdv(
-                        q_256,
-                        k_256,
-                        v_full,
-                        scale=float(self.scale),
-                        mask="causal",
-                        sinks=sinks,
-                        window=int(self.sliding_window) if self.sliding_window > 0 else 0,
-                    )
+                    if q_nope.shape[-1] == 192 and q_pe.shape[-1] == 64:
+                        out = nax_attention_bdv(
+                            q_nope,
+                            k_full,
+                            v_full,
+                            scale=float(self.scale),
+                            mask="causal",
+                            sinks=sinks,
+                            window=int(self.sliding_window) if self.sliding_window > 0 else 0,
+                            q_pe=q_pe,
+                            k_pe=k_pe,
+                        )
+                    else:
+                        k_pe_rep = mx.broadcast_to(k_pe, (B, self.n_heads, S, q_pe.shape[-1]))
+                        q_256 = mx.concatenate([q_nope, q_pe], axis=-1)
+                        k_256 = mx.concatenate([k_full, k_pe_rep], axis=-1)
+                        out = nax_attention_bdv(
+                            q_256,
+                            k_256,
+                            v_full,
+                            scale=float(self.scale),
+                            mask="causal",
+                            sinks=sinks,
+                            window=int(self.sliding_window) if self.sliding_window > 0 else 0,
+                        )
                 if out is None:
                     strip = 512
                     prefix = S - L
@@ -618,7 +631,7 @@ class HyV4MLAAttention(nn.Module):
                     out = mx.concatenate(outs, axis=2)
 
         # Fused linear_gate+sigmoid (1 exp/output!) + native o_proj (+ optional deferred post_proj_norm!)
-        gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+        gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
         out_flat = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim)
         o_out = self.o_proj(out_flat * gate_sig)
         return o_out if skip_post_norm else self.post_proj_norm(o_out)
@@ -774,10 +787,18 @@ class HyV4DecoderLayer(nn.Module):
 
         u_a, gp_a = self.hc_attn_layer.pre(hidden_hc, norm_weight=self.input_layernorm.weight)
         y_a = self.self_attn(
-            u_a, cache=cache, position_ids_3d=position_ids_3d, shared_swa_vis=shared_swa_vis
+            u_a,
+            cache=cache,
+            position_ids_3d=position_ids_3d,
+            shared_swa_vis=shared_swa_vis,
+            skip_post_norm=True,
         )
         hidden_hc, u_m, gp_m = self.hc_mlp_layer.post_and_pre(
-            hidden_hc, y_a, gp_a, norm_weight=self.post_attention_layernorm.weight
+            hidden_hc,
+            y_a,
+            gp_a,
+            norm_weight=self.post_attention_layernorm.weight,
+            post_norm_weight=self.self_attn.post_proj_norm.weight,
         )
         y_m = self.mlp(u_m)
         hidden_hc = self.hc_mlp_layer.post(hidden_hc, y_m, gp_m)
@@ -860,7 +881,7 @@ class HyV4FlashModel(nn.Module):
 
         _early = early_layer_submit_enabled(B * L)
         _can_1d_ihc = (
-            1 <= B * L <= 16
+            1 <= B * L <= 65535
             and self.config.hc_mult == 4
             and D in (1024, 2048, 3072, 4096)
             and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
@@ -910,11 +931,15 @@ class HyV4FlashModel(nn.Module):
                     )
                     if _early:
                         early_submit_layer(hidden_hc, u_a, gp_a)
+                    elif (i + 1) in engram_futures:
+                        mx.async_eval(hidden_hc, u_a, gp_a)
                 else:
                     hidden_hc = layer.hc_mlp_layer.post(hidden_hc, y_m, gp_m)
                     u_a, gp_a = None, None
                     if _early:
                         early_submit_layer(hidden_hc)
+                    elif (i + 1) in engram_futures:
+                        mx.async_eval(hidden_hc)
             else:
                 hidden_hc = layer(
                     hidden_hc,

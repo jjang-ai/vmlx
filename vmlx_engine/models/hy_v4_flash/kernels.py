@@ -660,7 +660,7 @@ def hy4_ihc_pre(
         base_f32 = hc_base if hc_base.dtype == mx.float32 else hc_base.astype(mx.float32)
         scale_f32 = hc_scale if hc_scale.dtype == mx.float32 else hc_scale.astype(mx.float32)
         apply_norm = norm_weight is not None and D <= 4096
-        if B * L <= 16 and D in (1024, 2048, 3072, 4096):
+        if D in (1024, 2048, 3072, 4096):
             ins = [x_2d, fn_f32, base_f32, scale_f32, params] + ([norm_weight] if apply_norm else [])
             u, gp = _ihc_1disp_pre_kernel(dn, int(D), apply_norm)(
                 inputs=ins,
@@ -741,7 +741,7 @@ def hy4_ihc_post_and_pre(
     if (
         C == 4
         and D % 256 == 0
-        and 1 <= B * L <= 16
+        and 1 <= B * L <= 65535
         and D >= 1024
         and x.dtype == prev_y.dtype
         and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
@@ -759,6 +759,15 @@ def hy4_ihc_post_and_pre(
         scale_f32 = hc_scale if hc_scale.dtype == mx.float32 else hc_scale.astype(mx.float32)
         apply_norm = norm_weight is not None and D <= 4096
         apply_post_norm = post_norm_weight is not None and D <= 4096
+        if B * L > 16 and D not in (1024, 2048, 3072, 4096):
+            if post_norm_weight is not None:
+                prev_y = mx.fast.rms_norm(prev_y, post_norm_weight, rms_eps)
+            x_out = hy4_ihc_post(x, prev_y, prev_g_post)
+            u, gp = hy4_ihc_pre(
+                x_out, hc_fn, hc_base, hc_scale,
+                rms_eps=rms_eps, hc_eps=hc_eps, hc_magnitude=hc_magnitude, norm_weight=norm_weight,
+            )
+            return x_out, u, gp
         if D in (1024, 2048, 3072, 4096):
             ins = [x_2d, fn_f32, base_f32, scale_f32, params, y_2d, gp_2d]
             if apply_norm:
@@ -1785,41 +1794,36 @@ def hy4_embed_q_and_rope(
 
 _HY4_UNEMBED_GATE_SRC = r"""
   // Grid: (n_tg * 128, H, 1), TG: (128, 1, 1) -> 4 SGs x RPS rows of unembed_out [H, 256, 512].
-  // Zero-spill weight-first loop + inline * gate_sig -> contiguous [R, H * 256] ready for o_proj!
+  // Caches out_lat [H, R, 512] in 4 float4 registers ONCE per lane across RPS rows + inline * gate_sig!
   const uint h    = threadgroup_position_in_grid.y;
   const uint tg_x = threadgroup_position_in_grid.x;
   const uint sg   = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
   const uint row0 = (tg_x * 4u + sg) * uint(RPS);
 
-  const device bfloat16_t* wbase = unembed_out + size_t(h) * (256u * 512u);
-  const device bfloat16_t* xbase = out_lat + size_t(h) * (uint(R_EXACT) * 512u);
+  const device bfloat16_t* xbase = out_lat + size_t(h) * (uint(R_EXACT) * 512u) + lane * 8u;
+  float4 x0[R_EXACT], x1[R_EXACT], x2[R_EXACT], x3[R_EXACT];
+  #pragma clang loop unroll(full)
+  for (uint v = 0u; v < uint(R_EXACT); ++v) {
+    const device bfloat16_t* xv = xbase + size_t(v) * 512u;
+    x0[v] = float4(*(const device vec<bfloat16_t, 4>*)(xv));
+    x1[v] = float4(*(const device vec<bfloat16_t, 4>*)(xv + 4u));
+    x2[v] = float4(*(const device vec<bfloat16_t, 4>*)(xv + 256u));
+    x3[v] = float4(*(const device vec<bfloat16_t, 4>*)(xv + 260u));
+  }
 
+  const device bfloat16_t* wbase = unembed_out + size_t(h) * (256u * 512u) + lane * 8u;
   #pragma clang loop unroll(full)
   for (uint ri = 0u; ri < uint(RPS); ++ri) {
     const uint row = row0 + ri;
-    const device bfloat16_t* wr = wbase + size_t(row) * 512u + lane * 8u;
-    float acc[R_EXACT];
-    #pragma clang loop unroll(full)
-    for (uint v = 0u; v < uint(R_EXACT); ++v) acc[v] = 0.0f;
-
-    // K = 512 -> 2 steps of 256 elements (8 elements per lane per step)
-    #pragma clang loop unroll(full)
-    for (uint step = 0u; step < 2u; ++step) {
-      const uint k_off = step * 256u;
-      float4 wlo = float4(*(const device vec<bfloat16_t, 4>*)(wr + k_off));
-      float4 whi = float4(*(const device vec<bfloat16_t, 4>*)(wr + k_off + 4u));
-      #pragma clang loop unroll(full)
-      for (uint v = 0u; v < uint(R_EXACT); ++v) {
-        const device bfloat16_t* xv = xbase + size_t(v) * 512u + k_off + lane * 8u;
-        float4 xlo = float4(*(const device vec<bfloat16_t, 4>*)(xv));
-        float4 xhi = float4(*(const device vec<bfloat16_t, 4>*)(xv + 4u));
-        acc[v] += dot(xlo, wlo) + dot(xhi, whi);
-      }
-    }
+    const device bfloat16_t* wr = wbase + size_t(row) * 512u;
+    float4 w0 = float4(*(const device vec<bfloat16_t, 4>*)(wr));
+    float4 w1 = float4(*(const device vec<bfloat16_t, 4>*)(wr + 4u));
+    float4 w2 = float4(*(const device vec<bfloat16_t, 4>*)(wr + 256u));
+    float4 w3 = float4(*(const device vec<bfloat16_t, 4>*)(wr + 260u));
     #pragma clang loop unroll(full)
     for (uint v = 0u; v < uint(R_EXACT); ++v) {
-      float tot = simd_sum(acc[v]);
+      float tot = simd_sum(dot(x0[v], w0) + dot(x1[v], w1) + dot(x2[v], w2) + dot(x3[v], w3));
       if (lane == 0u) {
         const size_t oidx = (size_t(v) * uint(H) + h) * 256u + row;
         float ov = float(bfloat16_t(tot));
@@ -1866,7 +1870,7 @@ def hy4_unembed_and_gate(
         or gate_sig.shape != (1, R, H * 256)
     ):
         return None
-    rps = 2 if R <= 8 else 1
+    rps = 8 if R <= 2 else (4 if R <= 6 else (2 if R <= 8 else 1))
     n_tg = 256 // (4 * rps)
     out = _hy4_unembed_gate_kernel(R, rps, H)(
         inputs=[out_lat[0], unembed_out, gate_sig.reshape(R, H * 256)],
@@ -2243,6 +2247,24 @@ class HyV4MXFP4SwitchGLU(nn.Module):
             )
             if dedup_out is not None:
                 return dedup_out.reshape(*lead, K_in)
+
+        if T >= 32:
+            from vmlx_engine.metal.mxfp4_moe_expert_tiles import mxfp4_packed_moe_prefill
+
+            nax_out = mxfp4_packed_moe_prefill(
+                x2,
+                idx_2d,
+                rw_2d,
+                self.gu_weight,
+                self.gu_scales,
+                self.down_weight,
+                self.down_scales,
+                act_mode=0,
+                limit=self.swiglu_limit,
+                min_rows=32,
+            )
+            if nax_out is not None:
+                return nax_out.reshape(*lead, K_in)
 
         # Sorting expert assignments enables MLX's native hardware mxfp4 batched gather_qmm
         # (measured -1.20 ms at R=6 and -2.38 ms at R=10 across 41 layers on M5 Ultra).

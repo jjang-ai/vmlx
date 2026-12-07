@@ -223,17 +223,30 @@ def _sinkhorn_split_kernel(iters: int):
     )
 
 
-@lru_cache(maxsize=4)
-def _post_kernel(D: int):
-    """Vectorized vec4-per-thread hc_post(h, residual, post, comb) -> new_streams [1, S, 4, D]."""
+@lru_cache(maxsize=16)
+def _post_kernel(D: int, has_h2: bool = False):
+    """Vectorized vec4-per-thread hc_post(h [+ h2], residual, post, comb) -> new_streams [1, S, 4, D]."""
     assert D % 4 == 0
     D4 = D // 4
+    if has_h2:
+        h_load = (
+            f"const device vec<HT, 4>* hp4 = (const device vec<HT, 4>*)(h + (size_t)t * {D}u);\n"
+            f"    const device vec<H2T, 4>* h2p4 = (const device vec<H2T, 4>*)(h2 + (size_t)t * {D}u);\n"
+            f"    const float4 hv = float4(vec<T, 4>(float4(hp4[d4]) + float4(h2p4[d4])));"
+        )
+        in_names = ["h", "h2", "residual", "post", "comb", "n_rows"]
+    else:
+        h_load = (
+            f"const device vec<HT, 4>* hp4 = (const device vec<HT, 4>*)(h + (size_t)t * {D}u);\n"
+            f"    const float4 hv = float4(vec<T, 4>(hp4[d4]));"
+        )
+        in_names = ["h", "residual", "post", "comb", "n_rows"]
     src = f"""
     const uint gid = thread_position_in_grid.x;
     const uint t = gid / {D4}u;
     const uint d4 = gid - t * {D4}u;
     if (t >= (uint)n_rows[0]) return;
-    const device vec<T, 4>* hp4 = (const device vec<T, 4>*)(h + (size_t)t * {D}u);
+    {h_load}
     const device vec<T, 4>* rp4 = (const device vec<T, 4>*)(residual + (size_t)t * {4 * D}u);
     device vec<T, 4>* op4 = (device vec<T, 4>*)(out_s + (size_t)t * {4 * D}u);
     float pv[4], cb[16];
@@ -241,7 +254,6 @@ def _post_kernel(D: int):
     for (uint s = 0; s < 4u; ++s) pv[s] = post[(size_t)t * 4u + s];
     #pragma unroll
     for (uint i = 0; i < 16u; ++i) cb[i] = comb[(size_t)t * 16u + i];
-    const float4 hv = float4(hp4[d4]);
     const float4 r0 = float4(rp4[0u * {D4}u + d4]);
     const float4 r1 = float4(rp4[1u * {D4}u + d4]);
     const float4 r2 = float4(rp4[2u * {D4}u + d4]);
@@ -254,8 +266,8 @@ def _post_kernel(D: int):
     }}
 """
     return mx.fast.metal_kernel(
-        name=f"vmlx_dsv41_mhc_post_v4_d{D}",
-        input_names=["h", "residual", "post", "comb", "n_rows"],
+        name=f"vmlx_dsv41_mhc_post_v5_d{D}_h2{int(has_h2)}",
+        input_names=in_names,
         output_names=["out_s"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=src,
@@ -387,21 +399,47 @@ def dsv41_mhc_post_mix_norm_prefill(
     return xo, pre_out, post_out, comb_out, normalized
 
 
-def dsv41_mhc_post_prefill(h: mx.array, residual: mx.array, post: mx.array, comb: mx.array):
-    """Vectorized hc_post(h [1,S,D], residual [1,S,4,D], post [1,S,4], comb [1,S,4,4]) -> [1,S,4,D]."""
+def dsv41_mhc_post_prefill(
+    h: mx.array,
+    residual: mx.array,
+    post: mx.array,
+    comb: mx.array,
+    h2: Optional[mx.array] = None,
+):
+    """Vectorized hc_post(h [+ h2], residual [1,S,4,D], post [1,S,4], comb [1,S,4,4]) -> [1,S,4,D]."""
     if not dsv41_mhc_prefill_enabled():
         return None
     if residual.ndim != 4 or residual.shape[0] != 1 or residual.shape[2] != 4:
         return None
-    if residual.dtype not in (mx.bfloat16, mx.float16) or h.dtype != residual.dtype:
+    allowed_h = (mx.bfloat16, mx.float16, mx.float32)
+    if residual.dtype not in (mx.bfloat16, mx.float16) or h.dtype not in allowed_h:
         return None
     S, D = int(residual.shape[1]), int(residual.shape[3])
-    if S < 1 or D % 4 != 0 or h.shape != (1, S, D):
+    if S < 1 or D % 4 != 0:
+        return None
+    if h.shape == (S, D):
+        h = h.reshape(1, S, D)
+    if h.shape != (1, S, D):
         return None
     n_threads = S * (D // 4)
-    return _post_kernel(D)(
+    if h2 is not None:
+        if h2.dtype not in allowed_h:
+            return None
+        if h2.shape == (S, D):
+            h2 = h2.reshape(1, S, D)
+        if h2.shape != (1, S, D):
+            return None
+        return _post_kernel(D, True)(
+            inputs=[h, h2, residual, post.astype(mx.float32), comb.astype(mx.float32), mx.array([S], dtype=mx.int32)],
+            template=[("T", residual.dtype), ("HT", h.dtype), ("H2T", h2.dtype)],
+            grid=(n_threads, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, S, 4, D)],
+            output_dtypes=[residual.dtype],
+        )[0]
+    return _post_kernel(D, False)(
         inputs=[h, residual, post.astype(mx.float32), comb.astype(mx.float32), mx.array([S], dtype=mx.int32)],
-        template=[("T", residual.dtype)],
+        template=[("T", residual.dtype), ("HT", h.dtype)],
         grid=(n_threads, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, S, 4, D)],

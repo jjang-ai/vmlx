@@ -140,39 +140,92 @@ def _decode_lane(K, L: int, W: int, wexpr: str, acc0: str, acc1: str, xt: str) -
 
 # ------------------------------------------------------------------------------------------- 1/3: row rotation
 @functools.lru_cache(maxsize=None)
-def _rot_rows_kernel(K: int, xdt: str, per_row_signs: bool, odt: str = "float"):
+def _rot_rows_kernel(K: int, xdt: str, per_row_signs: bool, odt: str = "float", multi4: bool = False):
     """out[r] = H128_blockwise(x[r] * s) in odt (f32 or bf16/f16). s = su (K,) shared, or s = sv[idx_row] (E, K)."""
-    sidx = "sidx[r]" if per_row_signs else "0u"
-    store = (
-        "for (uint i = 0; i < 4u; i++) out[base + i] = v[i] * 0.08838834764831845f;"
-        if odt == "float"
-        else f"for (uint i = 0; i < 4u; i++) out[base + i] = static_cast<{odt}>(v[i] * 0.08838834764831845f);"
-    )
-    src = f"""
-    uint lane = thread_index_in_simdgroup; uint blk = threadgroup_position_in_grid.x; uint r = threadgroup_position_in_grid.y;
-    size_t base = (size_t)r * {K}u + blk * 128u + lane * 4u;
+    if odt == "float":
+        store = (
+            "*(device float4*)(out + base) = float4("
+            "v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f, "
+            "v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);"
+        )
+    else:
+        store = (
+            f"*(device vec<{odt}, 4>*)(out + base) = vec<{odt}, 4>("
+            f"static_cast<{odt}>(v[0] * 0.08838834764831845f), static_cast<{odt}>(v[1] * 0.08838834764831845f), "
+            f"static_cast<{odt}>(v[2] * 0.08838834764831845f), static_cast<{odt}>(v[3] * 0.08838834764831845f));"
+        )
+    if multi4 and per_row_signs:
+        src = f"""
+    const uint r0 = thread_position_in_grid.y * 4u;
+    const uint R = uint(x_shape[0]);
+    if (r0 >= R) return;
+    const uint lane = thread_index_in_simdgroup;
+    const uint col = (thread_position_in_grid.x >> 5) * 128u + lane * 4u;
+    uint cur_e = uint(sidx[r0]);
+    float4 sv4 = *(const device float4*)(s + (size_t)cur_e * {K}u + col);
+    for (uint sub = 0u; sub < 4u; ++sub) {{
+      const uint r = r0 + sub;
+      if (r >= R) break;
+      if (sub > 0u) {{
+        const uint e_r = uint(sidx[r]);
+        if (e_r != cur_e) {{
+          cur_e = e_r;
+          sv4 = *(const device float4*)(s + (size_t)cur_e * {K}u + col);
+        }}
+      }}
+      const size_t base = (size_t)r * {K}u + col;
+      const vec<{xdt}, 4> xv = *(const device vec<{xdt}, 4>*)(x + base);
+      float v[4] = {{ float(xv[0]) * sv4.x, float(xv[1]) * sv4.y, float(xv[2]) * sv4.z, float(xv[3]) * sv4.w }};
+      {{ float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2], b = v[3]; v[2] = a + b; v[3] = a - b; }}
+      {{ float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1], b = v[3]; v[1] = a + b; v[3] = a - b; }}
+      #pragma clang loop unroll(full)
+      for (uint d = 1u; d < 32u; d <<= 1) {{
+        bool upper = (lane & d) != 0u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(v[i], d); v[i] = upper ? (o - v[i]) : (v[i] + o); }}
+      }}
+      {store}
+    }}
+    """
+    else:
+        sidx = "sidx[r]" if per_row_signs else "0u"
+        src = f"""
+    const uint r = thread_position_in_grid.y;
+    if (r >= uint(x_shape[0])) return;
+    const uint lane = thread_index_in_simdgroup;
+    const uint blk = thread_position_in_grid.x >> 5;
+    const size_t base = (size_t)r * {K}u + blk * 128u + lane * 4u;
     const device float* sv = s + (size_t)({sidx}) * {K}u;
-    float v[4];
-    for (uint i = 0; i < 4u; i++) v[i] = float(x[base + i]) * sv[blk * 128u + lane * 4u + i];
-    {{ float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2]; b = v[3]; v[2] = a + b; v[3] = a - b; }}
-    {{ float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1]; b = v[3]; v[1] = a + b; v[3] = a - b; }}
+    const vec<{xdt}, 4> xv = *(const device vec<{xdt}, 4>*)(x + base);
+    const float4 sv4 = *(const device float4*)(sv + blk * 128u + lane * 4u);
+    float v[4] = {{ float(xv[0]) * sv4.x, float(xv[1]) * sv4.y, float(xv[2]) * sv4.z, float(xv[3]) * sv4.w }};
+    {{ float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2], b = v[3]; v[2] = a + b; v[3] = a - b; }}
+    {{ float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1], b = v[3]; v[1] = a + b; v[3] = a - b; }}
+    #pragma clang loop unroll(full)
     for (uint d = 1u; d < 32u; d <<= 1) {{
       bool upper = (lane & d) != 0u;
+      #pragma clang loop unroll(full)
       for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(v[i], d); v[i] = upper ? (o - v[i]) : (v[i] + o); }}
     }}
     {store}
     """
     ins = ["x", "s"] + (["sidx"] if per_row_signs else [])
-    sfx = "" if odt == "float" else f"_{odt}"
-    return mx.fast.metal_kernel(name=f"jt_rotrows_k{K}_{xdt}_{int(per_row_signs)}{sfx}", input_names=ins, output_names=["out"], source=src)
+    sfx = ("" if odt == "float" else f"_{odt}") + ("_m4" if multi4 else "")
+    return mx.fast.metal_kernel(name=f"jt_rotrows_v2_k{K}_{xdt}_{int(per_row_signs)}{sfx}", input_names=ins, output_names=["out"], source=src)
 
 
 def rotate_rows(x: mx.array, s: mx.array, sidx: mx.array | None = None, out_dtype=mx.float32) -> mx.array:
     R, K = x.shape
     ins = [x, s] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
     odt = _dt(mx.zeros((1,), dtype=out_dtype)) if out_dtype != mx.float32 else "float"
-    return _rot_rows_kernel(K, _dt(x), sidx is not None, odt)(
-        inputs=ins, grid=(32 * (K // 128), R, 1), threadgroup=(32, 1, 1),
+    n_blks = K // 128
+    blks_tg = 4 if (n_blks % 4 == 0) else (2 if (n_blks % 2 == 0) else 1)
+    multi4 = (sidx is not None and R >= 64)
+    n_y = (R + 3) // 4 if multi4 else R
+    rows_tg = min(8 // blks_tg, max(1, n_y))
+    gy = ((n_y + rows_tg - 1) // rows_tg) * rows_tg
+    return _rot_rows_kernel(K, _dt(x), sidx is not None, odt, multi4)(
+        inputs=ins, grid=(32 * n_blks, gy, 1), threadgroup=(32 * blks_tg, rows_tg, 1),
         output_shapes=[(R, K)], output_dtypes=[out_dtype],
     )[0]
 

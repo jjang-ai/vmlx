@@ -25,6 +25,7 @@ enum GeomSlot : int {
   kQueryOffset,    // kL - qL: bottom-right alignment of query positions
   kBlockBegin,     // first key block of this dispatch
   kBlockEnd,       // one past its last key block
+  kGqaPe,          // H / H_kpe when BD_PE > 0
   kGeomSlots
 };
 
@@ -55,6 +56,7 @@ template <
     int BQ,
     int BD,
     int BDV,
+    int BD_PE,
     int WM,
     int WN,
     bool ALIGN_Q,
@@ -74,12 +76,16 @@ METAL_FUNC void split_value_attention(
     const device T* q,
     const device T* k,
     const device T* v,
+    const device T* q_pe,
+    const device T* k_pe,
     device T* out,
     GeomPtr geom,
     const float scale,
     Strides q_str,
     Strides k_str,
     Strides v_str,
+    Strides qp_str,
+    Strides kp_str,
     Strides m_str,
     MaskPtr mask,
     SinkPtr sinks,
@@ -99,6 +105,9 @@ METAL_FUNC void split_value_attention(
   static_assert(WN == 1 || WN == 2, "head dims split over one or two simdgroups");
   static_assert(QKF * F * WN == BD && VF * F * WN == BDV, "head dims split evenly");
   static_assert(VF % 2 == 0 && KF % 2 == 0, "fragments are multiplied in pairs");
+  static_assert(BD_PE == 0 || (WN == 2 && BD_PE % F == 0 && BD_PE < (BD / WN)),
+                "split PE tail must fit inside part==1 of WN==2");
+  constexpr short NF1 = BD_PE > 0 ? ((BD - BD_PE) - (BD / WN)) / F : (QKF > 1 ? QKF - 1 : 1);
 
   using acc_t = NAXTile<float, 1, VF>;
   using score_t = NAXTile<float, 1, KF>;
@@ -117,12 +126,19 @@ METAL_FUNC void split_value_attention(
   const int q_ld = int(q_str[2]);
   const int k_ld = int(k_str[2]);
   const int v_ld = int(v_str[2]);
+  const int qp_ld = BD_PE > 0 ? int(qp_str[2]) : 0;
+  const int kp_ld = BD_PE > 0 ? int(kp_str[2]) : 0;
   const int out_ld = heads * BDV; // output rows are [B, qL, H, BDV]
 
   q += int64_t(batch) * q_str[0] + int64_t(head) * q_str[1] + int64_t(q_tile * BQ + group_row) * q_str[2] +
       part * (BD / WN);
   k += int64_t(batch) * k_str[0] + int64_t(kv_head) * k_str[1] + part * (BD / WN);
   v += int64_t(batch) * v_str[0] + int64_t(kv_head) * v_str[1] + part * (BDV / WN);
+  if constexpr (BD_PE > 0) {
+    const int kpe_head = head / geom[kGqaPe];
+    q_pe += int64_t(batch) * qp_str[0] + int64_t(head) * qp_str[1] + int64_t(q_tile * BQ + group_row) * qp_str[2];
+    k_pe += int64_t(batch) * kp_str[0] + int64_t(kpe_head) * kp_str[1];
+  }
   out += (int64_t(batch) * q_len + q_tile * BQ + group_row) * out_ld + head * BDV + part * (BDV / WN);
   if (HAS_MASK) {
     mask += int64_t(batch) * m_str[0] + int64_t(head) * m_str[1];
@@ -180,16 +196,45 @@ METAL_FUNC void split_value_attention(
   const short key_tail = short(geom[kKeyTail]);
 
   NAXTile<T, 1, QKF> q_frags; // loaded once, reused for every key block
-  if (tail_tile) {
-    q_frags.load_rows(q, q_ld, tail_rows);
+  if constexpr (BD_PE > 0) {
+    if (part == 0) {
+      if (tail_tile) {
+        q_frags.load_rows(q, q_ld, tail_rows);
+      } else {
+        q_frags.load(q, q_ld);
+      }
+    } else {
+      NAXTile<T, 1, NF1> q_lo;
+      NAXTile<T, 1, QKF - NF1> q_hi;
+      if (tail_tile) {
+        q_lo.load_rows(q, q_ld, tail_rows);
+        q_hi.load_rows(q_pe, qp_ld, tail_rows);
+      } else {
+        q_lo.load(q, q_ld);
+        q_hi.load(q_pe, qp_ld);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short d = 0; d < NF1; ++d) {
+        q_frags.frag_at(0, d) = q_lo.frag_at(0, d);
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short d = 0; d < QKF - NF1; ++d) {
+        q_frags.frag_at(0, NF1 + d) = q_hi.frag_at(0, d);
+      }
+    }
   } else {
-    q_frags.load(q, q_ld);
+    if (tail_tile) {
+      q_frags.load_rows(q, q_ld, tail_rows);
+    } else {
+      q_frags.load(q, q_ld);
+    }
   }
 
   for (int kb = kb_lo; kb < kb_hi; kb++) {
     // 32-bit offsets within one (batch, kv head): rows * row stride stays far below 2^32 elements. (64-bit block
     // offsets measured ~1 % slower on the long single-dispatch loop.)
     const device T* kblk = k + uint(kb) * uint(BK * k_ld);
+    const device T* kpe_blk = BD_PE > 0 ? (k_pe + uint(kb) * uint(BK * kp_ld)) : nullptr;
     const device T* vblk = v + uint(kb) * uint(BK * v_ld);
     const bool tail_block = !ALIGN_K && kb == geom[kFullKeyBlocks];
 
@@ -200,11 +245,15 @@ METAL_FUNC void split_value_attention(
     for (short kf = 0; kf < KF; kf += 2) {
       auto qk_step = [&](short d) {
         NAXTile<T, 2, 1> kt;
-        const device T* src = kblk + kf * F * k_ld + d * F;
+        const bool use_pe = (BD_PE > 0) && (part == 1) && (d >= NF1);
+        const int cur_kld = use_pe ? kp_ld : k_ld;
+        const device T* src = use_pe
+            ? (kpe_blk + kf * F * kp_ld + (d - NF1) * F)
+            : (kblk + kf * F * k_ld + d * F);
         if (tail_block) {
-          kt.load_rows(src, k_ld, short(key_tail - kf * F));
+          kt.load_rows(src, cur_kld, short(key_tail - kf * F));
         } else {
-          kt.load(src, k_ld);
+          kt.load(src, cur_kld);
         }
         score_t::NAXFrag_t::mma(
             scores.frag_at(0, kf),

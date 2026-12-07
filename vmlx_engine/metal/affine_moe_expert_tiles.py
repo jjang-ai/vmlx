@@ -93,6 +93,56 @@ METAL_FUNC void affine_decode_16(
   }
 }
 
+template <typename T, short bits>
+METAL_FUNC void affine_decode_16_words(
+    uint w0, uint w1, uint w2, uint w3,
+    ushort h0, ushort h1, ushort h2,
+    float s, float b,
+    threadgroup ushort4* dst4) {
+  (void)w0; (void)w1; (void)w2; (void)w3; (void)h0; (void)h1; (void)h2;
+  if constexpr (bits == 2) {
+    const ushort l0 = as_type<ushort>(T(b));
+    const ushort l1 = as_type<ushort>(T(s + b));
+    const ushort l2 = as_type<ushort>(T(fma(2.0f, s, b)));
+    const ushort l3 = as_type<ushort>(T(fma(3.0f, s, b)));
+    auto p2 = [&](uint q) -> ushort {
+      ushort lo = (q & 1u) ? l1 : l0;
+      ushort hi = (q & 1u) ? l3 : l2;
+      return (q & 2u) ? hi : lo;
+    };
+    dst4[0] = ushort4(p2(w0), p2(w0 >> 2), p2(w0 >> 4), p2(w0 >> 6));
+    dst4[1] = ushort4(p2(w0 >> 8), p2(w0 >> 10), p2(w0 >> 12), p2(w0 >> 14));
+    dst4[2] = ushort4(p2(w0 >> 16), p2(w0 >> 18), p2(w0 >> 20), p2(w0 >> 22));
+    dst4[3] = ushort4(p2(w0 >> 24), p2(w0 >> 26), p2(w0 >> 28), p2(w0 >> 30));
+  } else if constexpr (bits == 3) {
+    const uint g0 = uint(h0) | ((uint(h1) & 0xffu) << 16);
+    const uint g1 = (uint(h1) >> 8) | (uint(h2) << 8);
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q & 7u), s, b))); };
+    dst4[0] = ushort4(dl(g0), dl(g0 >> 3), dl(g0 >> 6), dl(g0 >> 9));
+    dst4[1] = ushort4(dl(g0 >> 12), dl(g0 >> 15), dl(g0 >> 18), dl(g0 >> 21));
+    dst4[2] = ushort4(dl(g1), dl(g1 >> 3), dl(g1 >> 6), dl(g1 >> 9));
+    dst4[3] = ushort4(dl(g1 >> 12), dl(g1 >> 15), dl(g1 >> 18), dl(g1 >> 21));
+  } else if constexpr (bits == 4) {
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(w0 & 15u), dl((w0 >> 4) & 15u), dl((w0 >> 8) & 15u), dl((w0 >> 12) & 15u));
+    dst4[1] = ushort4(dl((w0 >> 16) & 15u), dl((w0 >> 20) & 15u), dl((w0 >> 24) & 15u), dl((w0 >> 28) & 15u));
+    dst4[2] = ushort4(dl(w1 & 15u), dl((w1 >> 4) & 15u), dl((w1 >> 8) & 15u), dl((w1 >> 12) & 15u));
+    dst4[3] = ushort4(dl((w1 >> 16) & 15u), dl((w1 >> 20) & 15u), dl((w1 >> 24) & 15u), dl((w1 >> 28) & 15u));
+  } else if constexpr (bits == 6) {
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(w0 & 63u), dl((w0 >> 6) & 63u), dl((w0 >> 12) & 63u), dl((w0 >> 18) & 63u));
+    dst4[1] = ushort4(dl((w0 >> 24) & 63u), dl(((w0 >> 30) | (w1 << 2)) & 63u), dl((w1 >> 4) & 63u), dl((w1 >> 10) & 63u));
+    dst4[2] = ushort4(dl((w1 >> 16) & 63u), dl((w1 >> 22) & 63u), dl(((w1 >> 28) | (w2 << 4)) & 63u), dl((w2 >> 2) & 63u));
+    dst4[3] = ushort4(dl((w2 >> 8) & 63u), dl((w2 >> 14) & 63u), dl((w2 >> 20) & 63u), dl((w2 >> 26) & 63u));
+  } else if constexpr (bits == 8) {
+    auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q), s, b))); };
+    dst4[0] = ushort4(dl(w0 & 255u), dl((w0 >> 8) & 255u), dl((w0 >> 16) & 255u), dl((w0 >> 24) & 255u));
+    dst4[1] = ushort4(dl(w1 & 255u), dl((w1 >> 8) & 255u), dl((w1 >> 16) & 255u), dl((w1 >> 24) & 255u));
+    dst4[2] = ushort4(dl(w2 & 255u), dl((w2 >> 8) & 255u), dl((w2 >> 16) & 255u), dl((w2 >> 24) & 255u));
+    dst4[3] = ushort4(dl(w3 & 255u), dl((w3 >> 8) & 255u), dl((w3 >> 16) & 255u), dl((w3 >> 24) & 255u));
+  }
+}
+
 template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size, short bits, short group_size>
 struct AffineBlockLoader {
   static_assert(BCOLS == 32 || BCOLS == 64, "BCOLS must be 32 or 64");
@@ -111,12 +161,19 @@ struct AffineBlockLoader {
   static constant constexpr const short group_steps = (group_size > BCOLS) ? (group_size / BCOLS) : 1;
   static constant constexpr const short groups_per_tile = (BCOLS >= group_size) ? (BCOLS / group_size) : 1;
 
+  static constant constexpr const short chunks_per_thread = elems_per_thread / 16;
+  static constant constexpr const short words_per_chunk = (bits == 2) ? 1 : ((bits == 4) ? 2 : ((bits == 6) ? 3 : 4));
+
   const short bi;
+  const int dst_off4;
   short group_step_cnt;
   threadgroup ushort4* dst4;
   const device uint8_t* src;
   const device T* scales;
   const device T* biases;
+  uint st_w_[chunks_per_thread * words_per_chunk];
+  ushort st_h_[chunks_per_thread * 3];
+  float st_s0_, st_b0_, st_s1_, st_b1_;
 
   AffineBlockLoader(
       const device uint8_t* src_,
@@ -127,16 +184,81 @@ struct AffineBlockLoader {
       ushort simd_group_id,
       ushort simd_lane_id)
       : bi((simd_group_id * 32 + simd_lane_id) / threads_per_row),
+        dst_off4((int(((simd_group_id * 32 + simd_lane_id) / threads_per_row)) * int(dst_ld)
+                  + int(((simd_group_id * 32 + simd_lane_id) % threads_per_row) * elems_per_thread)) / 4),
         group_step_cnt(0) {
     const short lane = (simd_group_id * 32 + simd_lane_id) % threads_per_row;
     const int k_bytes = (K * bits) >> 3;
     const int n_groups = K / group_size;
     const short col = lane * elems_per_thread;
     const short g_init = col / group_size;
-    dst4 = reinterpret_cast<threadgroup ushort4*>(dst_ + bi * dst_ld + col);
+    dst4 = reinterpret_cast<threadgroup ushort4*>(dst_) + dst_off4;
     src = src_ + size_t(bi) * size_t(k_bytes) + lane * bytes_per_thread;
     scales = scales_ + size_t(bi) * size_t(n_groups) + g_init;
     biases = biases_ + size_t(bi) * size_t(n_groups) + g_init;
+  }
+
+  METAL_FUNC void fetch_chunk_(short c) {
+    const device uint8_t* p = src + c * bytes_per_16;
+    if constexpr (bits == 2) {
+      st_w_[c] = *(const device uint*)p;
+    } else if constexpr (bits == 3) {
+      const device ushort* p16 = reinterpret_cast<const device ushort*>(p);
+      st_h_[c * 3 + 0] = p16[0]; st_h_[c * 3 + 1] = p16[1]; st_h_[c * 3 + 2] = p16[2];
+    } else if constexpr (bits == 4) {
+      const uint2 pk = *(const device uint2*)p;
+      st_w_[c * 2 + 0] = pk.x; st_w_[c * 2 + 1] = pk.y;
+    } else if constexpr (bits == 6) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(p);
+      st_w_[c * 3 + 0] = p32[0]; st_w_[c * 3 + 1] = p32[1]; st_w_[c * 3 + 2] = p32[2];
+    } else if constexpr (bits == 8) {
+      const uint4 pk = *(const device uint4*)p;
+      st_w_[c * 4 + 0] = pk.x; st_w_[c * 4 + 1] = pk.y; st_w_[c * 4 + 2] = pk.z; st_w_[c * 4 + 3] = pk.w;
+    }
+  }
+
+  METAL_FUNC void unpack_chunk_(short c, float s, float b, threadgroup ushort4* out4) const {
+    if constexpr (bits == 2) {
+      affine_decode_16_words<T, 2>(st_w_[c], 0u, 0u, 0u, 0u, 0u, 0u, s, b, out4);
+    } else if constexpr (bits == 3) {
+      affine_decode_16_words<T, 3>(0u, 0u, 0u, 0u, st_h_[c * 3], st_h_[c * 3 + 1], st_h_[c * 3 + 2], s, b, out4);
+    } else if constexpr (bits == 4) {
+      affine_decode_16_words<T, 4>(st_w_[c * 2], st_w_[c * 2 + 1], 0u, 0u, 0u, 0u, 0u, s, b, out4);
+    } else if constexpr (bits == 6) {
+      affine_decode_16_words<T, 6>(st_w_[c * 3], st_w_[c * 3 + 1], st_w_[c * 3 + 2], 0u, 0u, 0u, 0u, s, b, out4);
+    } else if constexpr (bits == 8) {
+      affine_decode_16_words<T, 8>(st_w_[c * 4], st_w_[c * 4 + 1], st_w_[c * 4 + 2], st_w_[c * 4 + 3], 0u, 0u, 0u, s, b, out4);
+    }
+  }
+
+  METAL_FUNC void fetch_staged(bool full_n, short tgp_bn) {
+    if (!full_n && bi >= tgp_bn) return;
+    st_s0_ = float(scales[0]);
+    st_b0_ = float(biases[0]);
+    if constexpr (elems_per_thread == 64 && group_size == 32) {
+      st_s1_ = float(scales[1]);
+      st_b1_ = float(biases[1]);
+    } else {
+      st_s1_ = st_s0_;
+      st_b1_ = st_b0_;
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < chunks_per_thread; ++c) fetch_chunk_(c);
+  }
+
+  METAL_FUNC void store_staged(threadgroup T* buf_base, bool full_n, short tgp_bn) const {
+    threadgroup ushort4* out4 = reinterpret_cast<threadgroup ushort4*>(buf_base) + dst_off4;
+    if (!full_n && bi >= tgp_bn) {
+      constexpr short n_v4 = elems_per_thread / 4;
+      for (short i = 0; i < n_v4; ++i) out4[i] = ushort4(0);
+      return;
+    }
+    unpack_chunk_(0, st_s0_, st_b0_, out4);
+    if constexpr (chunks_per_thread >= 2) unpack_chunk_(1, st_s0_, st_b0_, out4 + 4);
+    if constexpr (chunks_per_thread >= 4) {
+      unpack_chunk_(2, st_s1_, st_b1_, out4 + 8);
+      unpack_chunk_(3, st_s1_, st_b1_, out4 + 12);
+    }
   }
 
   METAL_FUNC void decode_() const {
@@ -288,40 +410,163 @@ METAL_FUNC void affine_expert_qmm_nax(
   if constexpr (FUSED) Ut.clear();
 
   const int K_it = K / BK;
-  dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
-    for (int k = 0; k < K_it; ++k) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (full_n) {
-        lg.load_unsafe();
-        if constexpr (FUSED) lu.load_unsafe();
-      } else {
-        lg.load_safe(tgp_bn);
-        if constexpr (FUSED) lu.load_safe(tgp_bn);
+  constexpr bool CAN_STAGE = (sizeof(T) == 2) && (!FUSED || BN <= 32) && (BN <= 64);
+  if constexpr (CAN_STAGE) {
+    if (K_it > 0) {
+      constexpr int tile_size = BN * BK_padded;
+      using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+      const short2 sc = BaseNAXFrag::get_coord();
+      const int tile_rows = min(BM, row_end - y_row);
+      const int clamp_max = max(0, tile_rows - 1);
+      const device T* x0[TM];
+      const device T* x1[TM];
+      STEEL_PRAGMA_UNROLL
+      for (short m = 0; m < TM; ++m) {
+        const int r0 = min(int(tm) + m * 16 + int(sc.y), clamp_max);
+        const int r1 = min(int(tm) + m * 16 + int(sc.y) + 8, clamp_max);
+        x0[m] = x + size_t(y_row + r0) * size_t(K) + sc.x;
+        x1[m] = x + size_t(y_row + r1) * size_t(K) + sc.x;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      vec<T, 4> a_cur[BK / 16][TM][2];
+      vec<T, 4> a_next[BK / 16][TM][2];
+      lg.fetch_staged(full_n, tgp_bn);
+      lg.store_staged(Wg, full_n, tgp_bn);
+      lg.next();
+      if constexpr (FUSED) {
+        lu.fetch_staged(full_n, tgp_bn);
+        lu.store_staged(Wu, full_n, tgp_bn);
+        lu.next();
+      }
       if (sg_active) {
-        STEEL_PRAGMA_NO_UNROLL
-        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-          NAXTile<T, TM, TK> Atile;
-          NAXTile<T, TN, TK> Bg;
-          volatile int compiler_barrier;
-          if constexpr (kAlignedM.value) Atile.load(xn + kk1, K);
-          else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
-          Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
-          tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
-          if constexpr (FUSED) {
-            NAXTile<T, TN, TK> Bu;
-            Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
-            tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+        STEEL_PRAGMA_UNROLL
+        for (short s = 0; s < BK / 16; ++s) {
+          STEEL_PRAGMA_UNROLL
+          for (short m = 0; m < TM; ++m) {
+            a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
+            a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
           }
-          (void)compiler_barrier;
         }
       }
-      xn += BK;
-      lg.next();
-      if constexpr (FUSED) lu.next();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int it = 0; it < K_it; ++it) {
+        const bool more = (it + 1) < K_it;
+        if (more) {
+          lg.fetch_staged(full_n, tgp_bn);
+          if constexpr (FUSED) lu.fetch_staged(full_n, tgp_bn);
+        }
+        if (sg_active) {
+          const int kn = (more ? (it + 1) : it) * BK;
+          STEEL_PRAGMA_UNROLL
+          for (short s = 0; s < BK / 16; ++s) {
+            STEEL_PRAGMA_UNROLL
+            for (short m = 0; m < TM; ++m) {
+              a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
+              a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+            }
+          }
+          const threadgroup T* wgs = Wg + (it & 1) * tile_size + (tn + sc.y) * BK_padded + sc.x;
+          const threadgroup T* wus = FUSED ? (Wu + (it & 1) * tile_size + (tn + sc.y) * BK_padded + sc.x) : wgs;
+          STEEL_PRAGMA_UNROLL
+          for (short s = 0; s < BK / 16; ++s) {
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < TN; j += 2) {
+              const threadgroup T* pg0 = wgs + (j * 16) * BK_padded + s * 16;
+              const threadgroup T* pg1 = pg0 + 16 * BK_padded;
+              frag_t bg0, bg1;
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; ++h) {
+                const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pg0 + h * 8 * BK_padded);
+                const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pg1 + h * 8 * BK_padded);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c) { bg0[h * 4 + c] = u0[c]; bg1[h * 4 + c] = u1[c]; }
+              }
+              STEEL_PRAGMA_UNROLL
+              for (short m = 0; m < TM; ++m) {
+                frag_t a;
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c) { a[c] = a_cur[s][m][0][c]; a[4 + c] = a_cur[s][m][1][c]; }
+                BaseNAXFrag::mma(Gt.frag_at(m, j), Gt.frag_at(m, j + 1), a, metal::bool_constant<false>{},
+                                 bg0, bg1, metal::bool_constant<true>{});
+              }
+              if constexpr (FUSED) {
+                const threadgroup T* pu0 = wus + (j * 16) * BK_padded + s * 16;
+                const threadgroup T* pu1 = pu0 + 16 * BK_padded;
+                frag_t bu0, bu1;
+                STEEL_PRAGMA_UNROLL
+                for (short h = 0; h < 2; ++h) {
+                  const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pu0 + h * 8 * BK_padded);
+                  const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pu1 + h * 8 * BK_padded);
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; ++c) { bu0[h * 4 + c] = u0[c]; bu1[h * 4 + c] = u1[c]; }
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short m = 0; m < TM; ++m) {
+                  frag_t a;
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; ++c) { a[c] = a_cur[s][m][0][c]; a[4 + c] = a_cur[s][m][1][c]; }
+                  BaseNAXFrag::mma(Ut.frag_at(m, j), Ut.frag_at(m, j + 1), a, metal::bool_constant<false>{},
+                                   bu0, bu1, metal::bool_constant<true>{});
+                }
+              }
+            }
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short s = 0; s < BK / 16; ++s) {
+            STEEL_PRAGMA_UNROLL
+            for (short m = 0; m < TM; ++m) {
+              a_cur[s][m][0] = a_next[s][m][0];
+              a_cur[s][m][1] = a_next[s][m][1];
+            }
+          }
+        }
+        if (more) {
+          const int nxt_off = ((it + 1) & 1) * tile_size;
+          lg.store_staged(Wg + nxt_off, full_n, tgp_bn);
+          lg.next();
+          if constexpr (FUSED) {
+            lu.store_staged(Wu + nxt_off, full_n, tgp_bn);
+            lu.next();
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
     }
-  });
+  } else {
+    dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
+      for (int k = 0; k < K_it; ++k) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (full_n) {
+          lg.load_unsafe();
+          if constexpr (FUSED) lu.load_unsafe();
+        } else {
+          lg.load_safe(tgp_bn);
+          if constexpr (FUSED) lu.load_safe(tgp_bn);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active) {
+          STEEL_PRAGMA_NO_UNROLL
+          for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+            NAXTile<T, TM, TK> Atile;
+            NAXTile<T, TN, TK> Bg;
+            volatile int compiler_barrier;
+            if constexpr (kAlignedM.value) Atile.load(xn + kk1, K);
+            else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
+            Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
+            tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
+            if constexpr (FUSED) {
+              NAXTile<T, TN, TK> Bu;
+              Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
+              tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+            }
+            (void)compiler_barrier;
+          }
+        }
+        xn += BK;
+        lg.next();
+        if constexpr (FUSED) lu.next();
+      }
+    });
+  }
 
   if (sg_active) {
     if constexpr (FUSED) {
@@ -503,10 +748,11 @@ def _expert_nax_kernel(
     wn: int = 1,
     act_mode: int = 0,
 ):
+    nbuf = 2 if ((not fused or bn <= 32) and bn <= 64) else 1
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[{bn} * BK_padded];
-  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
+  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
   affine_expert_qmm_nax<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {bm}, {bn}, {wm}, {wn}, {act_mode}>(
       x, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
       meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
@@ -516,7 +762,7 @@ def _expert_nax_kernel(
     act_tag = f"a{act_mode}_" if act_mode != 0 else ""
     tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}s{bits_g}x{gs_g}"
     return mx.fast.metal_kernel(
-        name=f"vmlx_affine_expert_nax_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
+        name=f"vmlx_affine_expert_nax42stg_{bm}x{bn}_w{wm}x{wn}_{tag}_{tname}",
         input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
         output_names=["y"],
         header=_nax_header(),
@@ -685,7 +931,7 @@ def _check_proj(proj: Any, input_dims: int, output_dims: int, dtype: mx.Dtype, n
         return False
     if proj.biases is None or proj.scales.dtype != proj.biases.dtype:
         return False
-    if proj.scales.dtype != dtype and not (dtype == mx.bfloat16 and proj.scales.dtype == mx.float16):
+    if proj.scales.dtype not in (mx.float16, mx.bfloat16, mx.float32):
         return False
     if proj.scales.shape != (num_experts, output_dims, input_dims // gs) or proj.biases.shape != proj.scales.shape:
         return False
@@ -757,20 +1003,22 @@ def affine_projs_prefill(
 
     lim = float(limit)
     use_nax = JK.nax_available()
+    flat_x = mx.contiguous(x.reshape(rows, hidden))
+    flat_ids = indices.reshape(-1).astype(mx.uint32)
+    M = int(flat_ids.size)
     if use_nax:
+        # 1-barrier double-buffered Staged NAX (BM=64, WM=4, WN=1, tg=128) keeps CAN_STAGE=true
+        # on both fused gate+up (BN=32, 18.4 KB SRAM) and down_proj (BN=64, 18.4 KB SRAM),
+        # outperforming unstaged 64-thread BM=32 tiles down to 1.0 row/expert.
         bm = 64
-        bn_gu, wm_gu, wn_gu, tg_gu = 64, 4, 1, 128
-        bn_dn = 128 if (hidden >= 128 and d_bits >= 4) else 64
-        wm_dn, wn_dn, tg_dn = 4, 1, 128
+        bn_gu, wm_gu, wn_gu, tg_gu = 32, 4, 1, 128
+        bn_dn, wm_dn, wn_dn, tg_dn = 64, 4, 1, 128
     else:
         bm = 16
         bn_gu = bn_dn = 32
         tg_gu = tg_dn = 64
     tname = _TNAME[x.dtype]
 
-    flat_x = mx.contiguous(x.reshape(rows, hidden))
-    flat_ids = indices.reshape(-1).astype(mx.uint32)
-    M = int(flat_ids.size)
     order = mx.argsort(flat_ids)
     idx_s = flat_ids[order]
     inv = JK.invert_permutation(order)
@@ -930,10 +1178,10 @@ def affine_switchmlp_prefill(
         return None
 
     use_nax = JK.nax_available()
-    bm = 64 if use_nax else 16
     flat_x = mx.contiguous(x.reshape(rows, hidden))
     flat_ids = indices.reshape(-1).astype(mx.uint32)
     M = int(flat_ids.size)
+    bm = (32 if M < 20 * num_experts else 64) if use_nax else 16
     order = mx.argsort(flat_ids)
     idx_s = flat_ids[order]
     inv = JK.invert_permutation(order)
@@ -946,10 +1194,10 @@ def affine_switchmlp_prefill(
     tname = _TNAME[x.dtype]
 
     if use_nax:
-        bn_fc1 = 128 if (inter >= 128 and int(fc1.bits) >= 4) else 64
-        bn_fc2 = 128 if (hidden >= 128 and int(fc2.bits) >= 4) else 64
-        wm_1, wn_1, tg_1 = 4, 1, 128
-        wm_2, wn_2, tg_2 = 4, 1, 128
+        bn_fc1 = 64
+        bn_fc2 = 64
+        wm_1, wn_1, tg_1 = (2, 2, 128) if bm == 32 else (4, 1, 128)
+        wm_2, wn_2, tg_2 = (2, 2, 128) if bm == 32 else (4, 1, 128)
         k1 = _expert_nax_kernel(
             int(fc1.bits), int(fc1.group_size), int(fc1.bits), int(fc1.group_size),
             False, tname, bn_fc1, bm, wm_1, wn_1, act_mode,

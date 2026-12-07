@@ -114,16 +114,20 @@ struct TQBlockLoader {
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
   MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS < tgp_size) ? 1 : (BCOLS_PACKED * BROWS) / tgp_size;
   MLX_MTL_CONST short NCB = 1 << bits;
-  const int src_ld; const int tile_stride; const short thread_idx; const short bi; const short bj;
+  MLX_MTL_CONST short kStageWords = (n_reads * bytes_per_pack + 3) / 4;
+  const int src_ld; const int tile_stride; const short thread_idx; const short bi; const short bj; const int dst_off;
   threadgroup T* dst; const device uint8_t* src; float s_row;
   ushort l0_, l1_, l2_, l3_, l4_, l5_, l6_, l7_;
+  uint stage_w_[kStageWords > 0 ? kStageWords : 1];
+  ushort stage_s_[3];
   TQBlockLoader(const device uint8_t* src_, const device half* scales_, const int src_ld_,
                 threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id)
       : src_ld(src_ld_), tile_stride(BCOLS_PACKED * bytes_per_pack),
         thread_idx(simd_group_id * 32 + simd_lane_id),
         bi(n_reads * thread_idx / BCOLS_PACKED), bj((n_reads * thread_idx) % BCOLS_PACKED),
-        dst(dst_ + bi * dst_ld + bj * pack_factor),
-        src(src_ + bi * src_ld * bytes_per_pack / pack_factor + bj * bytes_per_pack) {
+        dst_off(int(bi) * int(dst_ld) + int(bj) * int(pack_factor)),
+        dst(dst_ + dst_off),
+        src(src_ + size_t(bi) * size_t(src_ld) * bytes_per_pack / pack_factor + bj * bytes_per_pack) {
     s_row = (bi < BROWS) ? float(scales_[bi]) : 0.0f;
     if constexpr (bits == 2 && sizeof(T) == 2) {
       l0_ = as_type<ushort>(T(s_row * tq_level<2>(0)));
@@ -218,12 +222,117 @@ struct TQBlockLoader {
   METAL_FUNC void unpack8_word_(uint v, threadgroup ushort4* d4) const {
     d4[0] = ushort4(dec8_(v), dec8_(v >> 8), dec8_(v >> 16), dec8_(v >> 24));
   }
-  METAL_FUNC void decode_(short i) const {
+  METAL_FUNC void decode_At_(short i, threadgroup T* d) const {
     uint v = src[i * bytes_per_pack];
     if (bytes_per_pack > 1) v |= uint(src[i * bytes_per_pack + 1]) << 8;
     if (bytes_per_pack > 2) v |= uint(src[i * bytes_per_pack + 2]) << 16;
     for (short j = 0; j < pack_factor; j++)
-      dst[i * pack_factor + j] = T(s_row * tq_level<bits>((v >> (j * bits)) & (NCB - 1)));
+      d[i * pack_factor + j] = T(s_row * tq_level<bits>((v >> (j * bits)) & (NCB - 1)));
+  }
+  METAL_FUNC void decode_(short i) const { decode_At_(i, dst); }
+  METAL_FUNC void fetch_staged(bool full_n, short tgp_bn) {
+    if ((BCOLS_PACKED * BROWS < tgp_size && bi >= BROWS) || (!full_n && bi >= tgp_bn)) return;
+    if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      uint4 pk = *(const device uint4*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y; stage_w_[2] = pk.z; stage_w_[3] = pk.w;
+    } else if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      uint2 pk = *(const device uint2*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y;
+    } else if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      stage_w_[0] = *(const device uint*)src;
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      STEEL_PRAGMA_UNROLL for (short i = 0; i < 6; ++i) stage_w_[i] = p32[i];
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      stage_w_[0] = p32[0]; stage_w_[1] = p32[1]; stage_w_[2] = p32[2];
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 2 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 2 == 0)) {
+      const device ushort* p16 = reinterpret_cast<const device ushort*>(src);
+      stage_s_[0] = p16[0]; stage_s_[1] = p16[1]; stage_s_[2] = p16[2];
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      uint4 pk = *(const device uint4*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y; stage_w_[2] = pk.z; stage_w_[3] = pk.w;
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      uint2 pk = *(const device uint2*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y;
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      stage_w_[0] = *(const device uint*)src;
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      STEEL_PRAGMA_UNROLL for (short i = 0; i < 12; ++i) stage_w_[i] = p32[i];
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      STEEL_PRAGMA_UNROLL for (short i = 0; i < 6; ++i) stage_w_[i] = p32[i];
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      stage_w_[0] = p32[0]; stage_w_[1] = p32[1]; stage_w_[2] = p32[2];
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      uint4 pk = *(const device uint4*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y; stage_w_[2] = pk.z; stage_w_[3] = pk.w;
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      uint2 pk = *(const device uint2*)src;
+      stage_w_[0] = pk.x; stage_w_[1] = pk.y;
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      stage_w_[0] = *(const device uint*)src;
+    }
+  }
+  METAL_FUNC void store_staged(threadgroup T* buf_base, bool full_n, short tgp_bn) const {
+    if (BCOLS_PACKED * BROWS < tgp_size && bi >= BROWS) return;
+    threadgroup T* d = buf_base + dst_off;
+    if (!full_n && bi >= tgp_bn) {
+      for (short i = 0; i < n_reads * pack_factor; i++) d[i] = T(0);
+      return;
+    }
+    if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack2_word_(stage_w_[0], d4); unpack2_word_(stage_w_[1], d4 + 4);
+      unpack2_word_(stage_w_[2], d4 + 8); unpack2_word_(stage_w_[3], d4 + 12);
+    } else if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack2_word_(stage_w_[0], d4); unpack2_word_(stage_w_[1], d4 + 4);
+    } else if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      unpack2_word_(stage_w_[0], reinterpret_cast<threadgroup ushort4*>(d));
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack3_3words_(stage_w_[0], stage_w_[1], stage_w_[2], d4);
+      unpack3_3words_(stage_w_[3], stage_w_[4], stage_w_[5], d4 + 8);
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      unpack3_3words_(stage_w_[0], stage_w_[1], stage_w_[2], reinterpret_cast<threadgroup ushort4*>(d));
+    } else if constexpr (bits == 3 && sizeof(T) == 2 && n_reads == 2 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 2 == 0)) {
+      unpack3_3shorts_(stage_s_[0], stage_s_[1], stage_s_[2], reinterpret_cast<threadgroup ushort4*>(d));
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack4_word_(stage_w_[0], d4); unpack4_word_(stage_w_[1], d4 + 2);
+      unpack4_word_(stage_w_[2], d4 + 4); unpack4_word_(stage_w_[3], d4 + 6);
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack4_word_(stage_w_[0], d4); unpack4_word_(stage_w_[1], d4 + 2);
+    } else if constexpr (bits == 4 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      unpack4_word_(stage_w_[0], reinterpret_cast<threadgroup ushort4*>(d));
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack6_3words_(stage_w_[0], stage_w_[1], stage_w_[2], d4);
+      unpack6_3words_(stage_w_[3], stage_w_[4], stage_w_[5], d4 + 4);
+      unpack6_3words_(stage_w_[6], stage_w_[7], stage_w_[8], d4 + 8);
+      unpack6_3words_(stage_w_[9], stage_w_[10], stage_w_[11], d4 + 12);
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack6_3words_(stage_w_[0], stage_w_[1], stage_w_[2], d4);
+      unpack6_3words_(stage_w_[3], stage_w_[4], stage_w_[5], d4 + 4);
+    } else if constexpr (bits == 6 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0) && (BCOLS_PACKED % 4 == 0)) {
+      unpack6_3words_(stage_w_[0], stage_w_[1], stage_w_[2], reinterpret_cast<threadgroup ushort4*>(d));
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack8_word_(stage_w_[0], d4); unpack8_word_(stage_w_[1], d4 + 1);
+      unpack8_word_(stage_w_[2], d4 + 2); unpack8_word_(stage_w_[3], d4 + 3);
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 8 && (dst_ld % 4 == 0)) {
+      threadgroup ushort4* d4 = reinterpret_cast<threadgroup ushort4*>(d);
+      unpack8_word_(stage_w_[0], d4); unpack8_word_(stage_w_[1], d4 + 1);
+    } else if constexpr (bits == 8 && sizeof(T) == 2 && n_reads == 4 && (dst_ld % 4 == 0)) {
+      unpack8_word_(stage_w_[0], reinterpret_cast<threadgroup ushort4*>(d));
+    } else {
+      for (short i = 0; i < n_reads; i++) decode_At_(i, d);
+    }
   }
   METAL_FUNC void decode_row_() const {
     if constexpr (bits == 2 && sizeof(T) == 2 && n_reads == 16 && (dst_ld % 4 == 0)) {
@@ -354,7 +463,8 @@ METAL_FUNC void tq_gather_qmm_nax(
     const device T* x, const device uint32_t* wg, const device half* sg, const device uint32_t* wu, const device half* su,
     const device uint32_t* indices, device T* y, const int M, const int N, const int K, const float lim,
     threadgroup T* Wg, threadgroup T* Wu, uint3 tid, uint simd_group_id, uint simd_lane_id,
-    const device int* expert_offsets = nullptr, const device int* tile_offsets = nullptr, const int E = 0, const float h32_scale = 0.0f) {
+    const device int* expert_offsets = nullptr, const device int* tile_offsets = nullptr, const int E = 0, const float h32_scale = 0.0f,
+    const device uint32_t* row_idx = nullptr, threadgroup T* Xs = nullptr) {
   static_assert(!H32 || (FUSED && EXPERT_ALIGNED && (metal::is_same<T, bfloat16_t>::value || metal::is_same<T, half>::value)),
                 "H32 requires FP16/BF16 fused expert tiles");
   constexpr int BM = BM_, BK = 64, BN = BN_, WM = WM_, WN = WN_;
@@ -381,9 +491,23 @@ METAL_FUNC void tq_gather_qmm_nax(
   const int y_col = tid.x * BN;
   const short tgp_bm = short(min(BM, row_end - y_row));
   const short tgp_bn = short(min(BN, N - y_col));
+  const bool use_indirect = (sizeof(T) == 2) && (WM * WN == 4) && (row_idx != nullptr) && (Xs != nullptr);
+  const device T* x_base = x;
   auto wgl = (const device uint8_t*)wg; auto wul = (const device uint8_t*)wu;
-  x += size_t(y_row) * K; y += size_t(y_row) * N + y_col;
+  if (!use_indirect) x += size_t(y_row) * K;
+  y += size_t(y_row) * N + y_col;
   wgl += size_t(y_col) * K_w; if (FUSED) wul += size_t(y_col) * K_w;
+  const uint lin_x = simd_group_id * 32u + simd_lane_id;
+  const int rx0 = int(lin_x >> 3);
+  const int cx8 = int(lin_x & 7u) * 8;
+  int tok_r[4] = {-1, -1, -1, -1};
+  if (use_indirect) {
+    #pragma clang loop unroll(full)
+    for (int q = 0; q < BM / 16; ++q) {
+      const int rr = rx0 + q * 16;
+      tok_r[q] = (rr < int(tgp_bm)) ? int(row_idx[y_row + rr]) : -1;
+    }
+  }
   constexpr short SM = BM / WM, SN = BN / WN, SK = 32;
   constexpr short TM = SM / 16, TN = SN / 16, TK = SK / 16;
   static_assert(TN % 2 == 0, "tile_matmad_nax requires even TN to avoid silent no-op");
@@ -402,36 +526,200 @@ METAL_FUNC void tq_gather_qmm_nax(
     thread loader_w_t lu(FUSED ? wul + index * stride_w : wgl, FUSED ? su + size_t(index) * N + y_col : sg, K,
                          FUSED ? Wu : Wg, simd_group_id, simd_lane_id);
     const bool full_n = (tgp_bn == BN);
-    // MLX 0.32 optimization: a simdgroup whose rows lie outside this expert segment skips the MMA
-    // (it still helps load the shared weight tile and joins every barrier).
+    // MLX 0.33 software-pipelined 1-barrier staged NAX when 2 double-buffered tiles fit <= 18.4 KB TG SRAM.
     const short m_lo_lim = min(int(sgp_sm), max(0, offset - tm));
     const short m_hi_lim = min(int(sgp_sm), max(0, offset_next - tm));
     const bool sg_active = (m_hi_lim > m_lo_lim) && (sgp_sn > 0);
-    dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
-      for (int k = 0; k < K_it; k++) {
+    constexpr bool CAN_STAGE = (sizeof(T) == 2) && (!FUSED || BN <= 32) && (BN <= 64);
+    if constexpr (CAN_STAGE) {
+      if (!use_indirect && K_it > 0) {
+        constexpr int tile_size = BN * BK_padded;
+        using frag_t = typename BaseNAXFrag::template dtype_frag_t<T>;
+        const short2 sc = BaseNAXFrag::get_coord();
+        const int clamp_max = max(0, int(tgp_bm) - 1);
+        const device T* x0[TM];
+        const device T* x1[TM];
+        STEEL_PRAGMA_UNROLL
+        for (short m = 0; m < TM; ++m) {
+          const int r0 = min(int(tm) + m * 16 + int(sc.y), clamp_max);
+          const int r1 = min(int(tm) + m * 16 + int(sc.y) + 8, clamp_max);
+          x0[m] = x + size_t(r0) * size_t(K) + sc.x;
+          x1[m] = x + size_t(r1) * size_t(K) + sc.x;
+        }
+        vec<T, 4> a_cur[BK / 16][TM][2];
+        vec<T, 4> a_next[BK / 16][TM][2];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (full_n) { lg.load_unsafe(); if (FUSED) lu.load_unsafe(); }
-        else { lg.load_safe(short2(BK, tgp_bn)); if (FUSED) lu.load_safe(short2(BK, tgp_bn)); }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        lg.fetch_staged(full_n, tgp_bn);
+        lg.store_staged(Wg, full_n, tgp_bn);
+        lg.next();
+        if constexpr (FUSED) {
+          lu.fetch_staged(full_n, tgp_bn);
+          lu.store_staged(Wu, full_n, tgp_bn);
+          lu.next();
+        }
         if (sg_active) {
-          STEEL_PRAGMA_NO_UNROLL
-          for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-            NAXTile<T, TM, TK> Atile; NAXTile<T, TN, TK> Bg;
-            volatile int compiler_barrier;
-            if constexpr (kAlignedM.value) Atile.load(xn + kk1, K); else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
-            Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
-            tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
-            if (FUSED) {
-              NAXTile<T, TN, TK> Bu;
-              Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
-              tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+          STEEL_PRAGMA_UNROLL
+          for (short s = 0; s < BK / 16; ++s) {
+            STEEL_PRAGMA_UNROLL
+            for (short m = 0; m < TM; ++m) {
+              a_cur[s][m][0] = *(const device vec<T, 4>*)(x0[m] + s * 16);
+              a_cur[s][m][1] = *(const device vec<T, 4>*)(x1[m] + s * 16);
             }
-            (void)compiler_barrier;
           }
         }
-        xn += BK; lg.next(); if (FUSED) lu.next();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int it = 0; it < K_it; ++it) {
+          const bool more = (it + 1) < K_it;
+          if (more) {
+            lg.fetch_staged(full_n, tgp_bn);
+            if constexpr (FUSED) lu.fetch_staged(full_n, tgp_bn);
+          }
+          if (sg_active) {
+            const int kn = (more ? (it + 1) : it) * BK;
+            STEEL_PRAGMA_UNROLL
+            for (short s = 0; s < BK / 16; ++s) {
+              STEEL_PRAGMA_UNROLL
+              for (short m = 0; m < TM; ++m) {
+                a_next[s][m][0] = *(const device vec<T, 4>*)(x0[m] + kn + s * 16);
+                a_next[s][m][1] = *(const device vec<T, 4>*)(x1[m] + kn + s * 16);
+              }
+            }
+            const threadgroup T* wgs = Wg + (it & 1) * tile_size + (tn + sc.y) * BK_padded + sc.x;
+            const threadgroup T* wus = FUSED ? (Wu + (it & 1) * tile_size + (tn + sc.y) * BK_padded + sc.x) : wgs;
+            STEEL_PRAGMA_UNROLL
+            for (short s = 0; s < BK / 16; ++s) {
+              STEEL_PRAGMA_UNROLL
+              for (short j = 0; j < TN; j += 2) {
+                const threadgroup T* pg0 = wgs + (j * 16) * BK_padded + s * 16;
+                const threadgroup T* pg1 = pg0 + 16 * BK_padded;
+                frag_t bg0, bg1;
+                STEEL_PRAGMA_UNROLL
+                for (short h = 0; h < 2; ++h) {
+                  const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pg0 + h * 8 * BK_padded);
+                  const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pg1 + h * 8 * BK_padded);
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; ++c) { bg0[h * 4 + c] = u0[c]; bg1[h * 4 + c] = u1[c]; }
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short m = 0; m < TM; ++m) {
+                  frag_t a;
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; ++c) { a[c] = a_cur[s][m][0][c]; a[4 + c] = a_cur[s][m][1][c]; }
+                  BaseNAXFrag::mma(Gt.frag_at(m, j), Gt.frag_at(m, j + 1), a, metal::bool_constant<false>{},
+                                   bg0, bg1, metal::bool_constant<true>{});
+                }
+                if constexpr (FUSED) {
+                  const threadgroup T* pu0 = wus + (j * 16) * BK_padded + s * 16;
+                  const threadgroup T* pu1 = pu0 + 16 * BK_padded;
+                  frag_t bu0, bu1;
+                  STEEL_PRAGMA_UNROLL
+                  for (short h = 0; h < 2; ++h) {
+                    const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pu0 + h * 8 * BK_padded);
+                    const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pu1 + h * 8 * BK_padded);
+                    STEEL_PRAGMA_UNROLL
+                    for (short c = 0; c < 4; ++c) { bu0[h * 4 + c] = u0[c]; bu1[h * 4 + c] = u1[c]; }
+                  }
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; ++m) {
+                    frag_t a;
+                    STEEL_PRAGMA_UNROLL
+                    for (short c = 0; c < 4; ++c) { a[c] = a_cur[s][m][0][c]; a[4 + c] = a_cur[s][m][1][c]; }
+                    BaseNAXFrag::mma(Ut.frag_at(m, j), Ut.frag_at(m, j + 1), a, metal::bool_constant<false>{},
+                                     bu0, bu1, metal::bool_constant<true>{});
+                  }
+                }
+              }
+            }
+            STEEL_PRAGMA_UNROLL
+            for (short s = 0; s < BK / 16; ++s) {
+              STEEL_PRAGMA_UNROLL
+              for (short m = 0; m < TM; ++m) {
+                a_cur[s][m][0] = a_next[s][m][0];
+                a_cur[s][m][1] = a_next[s][m][1];
+              }
+            }
+          }
+          if (more) {
+            const int nxt_off = ((it + 1) & 1) * tile_size;
+            lg.store_staged(Wg + nxt_off, full_n, tgp_bn);
+            lg.next();
+            if constexpr (FUSED) {
+              lu.store_staged(Wu + nxt_off, full_n, tgp_bn);
+              lu.next();
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+      } else {
+        dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
+          for (int k = 0; k < K_it; k++) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (full_n) { lg.load_unsafe(); if (FUSED) lu.load_unsafe(); }
+            else { lg.load_safe(short2(BK, tgp_bn)); if (FUSED) lu.load_safe(short2(BK, tgp_bn)); }
+            if constexpr (sizeof(T) == 2) {
+              if (use_indirect) {
+                const int k_base = k * 64 + cx8;
+                #pragma clang loop unroll(full)
+                for (int q = 0; q < BM / 16; ++q) {
+                  const int rr = rx0 + q * 16;
+                  const int tk = tok_r[q];
+                  *(threadgroup uint4*)(Xs + rr * BK_padded + cx8) =
+                      (tk >= 0) ? *(const device uint4*)(x_base + size_t(tk) * size_t(K) + k_base) : uint4(0);
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_active) {
+              STEEL_PRAGMA_NO_UNROLL
+              for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+                NAXTile<T, TM, TK> Atile; NAXTile<T, TN, TK> Bg;
+                volatile int compiler_barrier;
+                if (use_indirect) {
+                  Atile.template load<T, BK_padded, 1>(Xs + tm * BK_padded + kk1);
+                } else {
+                  if constexpr (kAlignedM.value) Atile.load(xn + kk1, K); else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
+                }
+                Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
+                tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
+                if (FUSED) {
+                  NAXTile<T, TN, TK> Bu;
+                  Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
+                  tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+                }
+                (void)compiler_barrier;
+              }
+            }
+            xn += BK; lg.next(); if (FUSED) lu.next();
+          }
+        });
       }
-    });
+    } else {
+      dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
+        for (int k = 0; k < K_it; k++) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (full_n) { lg.load_unsafe(); if (FUSED) lu.load_unsafe(); }
+          else { lg.load_safe(short2(BK, tgp_bn)); if (FUSED) lu.load_safe(short2(BK, tgp_bn)); }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sg_active) {
+            STEEL_PRAGMA_NO_UNROLL
+            for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+              NAXTile<T, TM, TK> Atile; NAXTile<T, TN, TK> Bg;
+              volatile int compiler_barrier;
+              if constexpr (kAlignedM.value) Atile.load(xn + kk1, K); else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
+              Bg.template load<T, BK_padded, 1>(Wg + tn * BK_padded + kk1);
+              tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
+              if (FUSED) {
+                NAXTile<T, TN, TK> Bu;
+                Bu.template load<T, BK_padded, 1>(Wu + tn * BK_padded + kk1);
+                tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+              }
+              (void)compiler_barrier;
+            }
+          }
+          xn += BK; lg.next(); if (FUSED) lu.next();
+        }
+      });
+    }
     if (FUSED) {
       for (short i = 0; i < decltype(Gt)::kNumFrags; i++)
         for (short e = 0; e < decltype(Gt)::kElemsPerFrag; e++)
@@ -522,39 +810,47 @@ def _nax_header(act: str = "silu", alpha=0.0) -> str:
 @functools.lru_cache(maxsize=None)
 def _nax_kernel(bits: int, fused: bool, tname: str, act: str = "silu", alpha=0.0):
     _, tag = _act_metal_and_tag(act, alpha) if fused else ("", "")
+    bn = 32 if fused else 64
+    nbuf = 2 if (tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[64 * BK_padded];
-  threadgroup {tname} Wu[{'64' if fused else '1'} * BK_padded];
-  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}>(
+  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
+  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}, false, false, 64, {bn}, 4, 1>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
     return mx.fast.metal_kernel(
-        name=f"jangtq2i_qmm_nax41s_b{bits}_{'fused' if fused else 'single'}_{tname}{tag}",
+        name=f"jangtq2i_qmm_nax42stg_b{bits}_{'fused' if fused else 'single'}_{tname}{tag}",
         input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"],
         output_names=["y"], header=_nax_header(act if fused else "silu", alpha if fused else 0.0), source=src)
 
 
 @functools.lru_cache(maxsize=None)
 def _expert_nax_kernel(bits: int, fused: bool, tname: str, h32: bool = False, act: str = "silu", alpha=0.0,
-                       bm: int = 64, bn: int = 64, wm: int = 4, wn: int = 1):
+                       bm: int = 64, bn: int = 64, wm: int = 4, wn: int = 1, indirect: bool = False):
     _, tag = _act_metal_and_tag(act, alpha) if fused else ("", "")
     tile_tag = "" if (bm, bn, wm, wn) == (64, 64, 4, 1) else f"_t{bm}x{bn}_{wm}x{wn}"
+    ind_tag = "_ind" if indirect else ""
+    nbuf = 2 if (not indirect and tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
+    xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if indirect else ""
+    h32_arg = "scale[0]" if h32 else "0.0f"
+    ind_args = f", {h32_arg}, row_idx, Xs" if indirect else (f", {h32_arg}" if h32 else "")
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[{bn} * BK_padded];
-  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
-  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}, true, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
+  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
+{xs_decl}  tq_gather_qmm_nax<{tname}, {bits}, {'true' if fused else 'false'}, true, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup,
-      expert_offsets, tile_offsets, meta[3]{", scale[0]" if h32 else ""});
+      expert_offsets, tile_offsets, meta[3]{ind_args});
 '''
     return mx.fast.metal_kernel(
-        name=f"jangh_expert_qmm_nax41s_b{bits}_{fused}_{tname}{tile_tag}" + ("_h32" if h32 else "") + tag,
-        input_names=["x", "wg", "sg", "wu", "su", "indices", "expert_offsets", "tile_offsets", "meta", "lim"] + (["scale"] if h32 else []),
+        name=f"jangh_expert_qmm_nax42stg_b{bits}_{fused}_{tname}{tile_tag}{ind_tag}" + ("_h32" if h32 else "") + tag,
+        input_names=["x", "wg", "sg", "wu", "su", "indices", "expert_offsets", "tile_offsets", "meta", "lim"]
+        + (["scale"] if h32 else []) + (["row_idx"] if indirect else []),
         output_names=["y"], header=_nax_header(act if fused else "silu", alpha if fused else 0.0), source=src)
 
 
@@ -573,12 +869,25 @@ def _h32_scale():
 
 def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=None, scales_u=None, limit=0.0,
                              rotate_output=False, act: str = "silu", alpha=0.0,
-                             bm: int = BM, bn: int = BN, wm: int = 4, wn: int = 1):
+                             bm: int = BM, bn: int | None = None, wm: int = 4, wn: int = 1,
+                             row_idx=None):
     """Internal NAX route, admitted only for qualified geometry by the switch."""
-    M, width = x.shape
+    width = int(x.shape[1])
+    M = int(row_idx.size) if row_idx is not None else int(x.shape[0])
     experts, columns = packed.shape[:2]
     fused = packed_u is not None
+    if bn is None:
+        bn = 32 if fused else BN
     starts, tiles = plan
+    use_ind = (
+        row_idx is not None
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and (wm * wn == 4)
+        and (width % 64 == 0)
+    )
+    if row_idx is not None and not use_ind:
+        x = x[row_idx]
+        row_idx = None
     if rotate_output:
         expected_packed = (experts, columns, width * bits // 32)
         if not (fused and scales_u is not None and bits in (2, 3, 4)
@@ -603,11 +912,17 @@ def gather_qmm_expert_sorted(x, packed, scales, idx, bits, plan, *, packed_u=Non
         starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
     if int(tiles.size) < 8:
         tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
+    extra_ins = ([_h32_scale()] if rotate_output else [])
+    if use_ind:
+        ri = row_idx.astype(mx.uint32).reshape(-1)
+        if int(ri.size) < 8:
+            ri = mx.concatenate([ri, mx.broadcast_to(ri[-1:], (8 - int(ri.size),))])
+        extra_ins.append(ri)
     tg = wm * wn * 32
-    return _expert_nax_kernel(bits, fused, _TNAME[x.dtype], rotate_output, act, alpha, bm, bn, wm, wn)(
+    return _expert_nax_kernel(bits, fused, _TNAME[x.dtype], rotate_output, act, alpha, bm, bn, wm, wn, use_ind)(
         inputs=[x, packed, scales, packed_u if fused else packed, scales_u if fused else scales,
                 idx, starts, tiles, mx.array([M, columns, width, experts], dtype=mx.int32),
-                _consts(float(limit), dtype=mx.float32)] + ([_h32_scale()] if rotate_output else []),
+                _consts(float(limit), dtype=mx.float32)] + extra_ins,
         grid=(((M + bm - 1) // bm + experts) * tg, (columns + bn - 1) // bn, 1),
         threadgroup=(tg, 1, 1), output_shapes=[(M, columns)], output_dtypes=[x.dtype])[0]
 
@@ -900,10 +1215,11 @@ def gather_qmm_sorted(x, packed, scales, cb_unused, idx_sorted, bits, *, packed_
         return MK.act_mlx(g, u, act, limit, alpha).astype(x.dtype)
     if K % BK:
         raise ValueError(f"jangtq2 prefill requires K % {BK} == 0 (K={K})")
+    bn_nax = 32 if fused else BN
     k = _nax_kernel(bits, fused, _TNAME[x.dtype], act, alpha)
     return k(inputs=[x, packed, scales, packed_u if fused else packed, scales_u if fused else scales, idx,
                      mx.array([M, N, K], dtype=mx.int32), _consts(float(limit), dtype=mx.float32)],
-             grid=(((M + BM - 1) // BM) * 128, (N + BN - 1) // BN, 1), threadgroup=(128, 1, 1),
+             grid=(((M + BM - 1) // BM) * 128, (N + bn_nax - 1) // bn_nax, 1), threadgroup=(128, 1, 1),
              output_shapes=[(M, N)], output_dtypes=[x.dtype])[0]
 
 

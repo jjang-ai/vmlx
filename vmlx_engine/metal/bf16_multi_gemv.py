@@ -122,7 +122,7 @@ def bf16_multi_gemv(
     K = int(x.shape[-1])
     R = int(x.size) // K
     N = int(weight.shape[0])
-    min_r = 1 if (allow_r1 or apply_sigmoid) else 2
+    min_r = 1 if (allow_r1 or (apply_sigmoid and K <= 1024)) else 2
     max_r = 10 if N >= 8192 else 8
     if (
         not (min_r <= R <= max_r)

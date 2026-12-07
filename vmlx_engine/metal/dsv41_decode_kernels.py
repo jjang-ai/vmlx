@@ -468,6 +468,56 @@ def dsv41_clamped_swiglu_split_bf16(w13_out: mx.array, limit: float) -> Optional
     )[0]
 
 
+_CLAMPED_SWIGLU_PAIR_SRC = r"""
+  const uint idx = thread_position_in_grid.x;
+  const uint total = uint(g_in_shape[0]) * uint(g_in_shape[1]);
+  if (idx >= total) return;
+  float g = float(g_in[idx]);
+  float u = float(u_in[idx]);
+  if (LIM > 0.0f) {
+    u = metal::clamp(u, -LIM, LIM);
+    g = metal::min(g, LIM);
+  }
+  float sg = g / (1.0f + metal::exp(-g));
+  out[idx] = static_cast<bfloat16_t>(sg * u);
+"""
+
+
+@lru_cache(maxsize=16)
+def _clamped_swiglu_pair_kernel(limit: float, x_dn: str):
+    hdr = (
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        f"constant float LIM = {float(limit)!r}f;\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsv41_cswiglu_pair_l{int(round(limit * 100))}_{x_dn}",
+        input_names=["g_in", "u_in"],
+        output_names=["out"],
+        header=hdr,
+        source=_CLAMPED_SWIGLU_PAIR_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dsv41_clamped_swiglu_pair_bf16(g_out: mx.array, u_out: mx.array, limit: float) -> Optional[mx.array]:
+    """Single-dispatch fused clamped SwiGLU on separate (w1(x), w3(x)) [R, I] -> [R, I] bf16 (Affine JANG_2K)."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if g_out.ndim != 2 or g_out.shape != u_out.shape or g_out.dtype != u_out.dtype:
+        return None
+    if g_out.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return None
+    x_dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[g_out.dtype]
+    total = int(g_out.size)
+    return _clamped_swiglu_pair_kernel(float(limit), x_dn)(
+        inputs=[g_out, u_out],
+        grid=(((total + 255) // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[g_out.shape],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
 # ---------------------------------------------------------------------------
 # 5. Zero-Transpose, Zero-Concat Trailing-64 Partial RoPE (traditional pairs)
 #    Directly operates on [B, L, H, D] or [B, L, D] without 448-dim concat!
