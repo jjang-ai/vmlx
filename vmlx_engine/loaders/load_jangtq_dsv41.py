@@ -78,22 +78,41 @@ def _maybe_warmup_dsv41(model) -> None:
         mx.eval(lg)
         tok_id = int(mx.argmax(lg.reshape(-1)).item())
         # Compile decode/verify pure-Metal3 PSOs (R=1 AR + every DSpark verify width R=2..6)
-        for r_w in (1, 2, 3, 4, 5, 6):
-            out = rt.forward([tok_id] * r_w, sess, all_logits=(r_w > 1), return_hidden=True)
-            mx.eval(out[0], out[1])
+        # plus capture_verify / commit_prefix and seed_windows(R=1..6) so Request #1 has ZERO cold JIT!
         ds_inst = getattr(model, "_dspark", None)
+        for r_w in (1, 2, 3, 4, 5, 6):
+            ck = sess.checkpoint() if (r_w > 1 and hasattr(sess, "checkpoint")) else None
+            kw_cap = {"capture_verify": True} if (r_w > 1 and hasattr(rt, "commit_prefix")) else {}
+            out = rt.forward([tok_id] * r_w, sess, all_logits=(r_w > 1), return_hidden=True, **kw_cap)
+            mx.eval(out[0], out[1])
+            if ds_inst is not None and hasattr(ds_inst, "seed_windows") and out[1] is not None:
+                try:
+                    ds_inst.seed_windows(out[1][None], range(0, r_w))
+                    mx.eval([st.attn.window.buf for st in getattr(ds_inst, "stages", ())])
+                except Exception:
+                    pass
+            if ck is not None and r_w == 3 and hasattr(rt, "commit_prefix"):
+                try:
+                    rt.commit_prefix(sess, ck, 2)
+                    from jang_tools.dsv41.dspark import _session_arrays
+                    mx.eval(_session_arrays(sess))
+                except Exception:
+                    pass
         if ds_inst is not None and hasattr(ds_inst, "draft") and hasattr(ds_inst, "seed_windows"):
             try:
                 D = int(getattr(getattr(rt, "args", None), "hidden_size", 5120))
-                ds_inst.seed_windows(mx.zeros((1, 4, D), dtype=mx.bfloat16), range(0, 4))
+                ds_inst.seed_windows(mx.zeros((1, 4, D * max(1, len(getattr(ds_inst, "targets", (1, 2, 3))))), dtype=mx.bfloat16), range(0, 4))
                 ds_inst.draft(tok_id, 3)
                 # Clear scratch windows so Request #1 starts clean
-                for st in getattr(ds_inst, "stages", ()):
-                    win = getattr(getattr(st, "attn", None), "window", None)
-                    if win is not None and hasattr(win, "clear"):
-                        win.clear()
-                    elif win is not None and hasattr(win, "reset"):
-                        win.reset()
+                if hasattr(ds_inst, "reset_windows"):
+                    ds_inst.reset_windows()
+                else:
+                    for st in getattr(ds_inst, "stages", ()):
+                        win = getattr(getattr(st, "attn", None), "window", None)
+                        if win is not None and hasattr(win, "clear"):
+                            win.clear()
+                        elif win is not None and hasattr(win, "reset"):
+                            win.reset()
             except Exception as exc:
                 logger.debug("DSV4.1: DSpark draft prewarm skipped: %s", exc)
         del sess, lg, out
@@ -1150,26 +1169,13 @@ def _install_dsv41_fast_hooks(model) -> None:
                 head_mod = p_head if p_head is not None else self.head
                 logits = head_mod(last.norm(xc)).astype(mx.float32)[0]
                 inv_t = 1.0 / float(temperature) if noise is not None else 1.0
-                # Single-TG Top-256 Markov chain (uses row-major last.markov_head [V, 256] directly!)
-                mh_cache = getattr(self, "_vmlx_markov_head_bf16", None)
-                if mh_cache is None or mh_cache[0] is not last.markov_head:
-                    mh_bf16 = (
-                        last.markov_head
-                        if last.markov_head.dtype == mx.bfloat16
-                        else last.markov_head.astype(mx.bfloat16)
-                    )
-                    mx.eval(mh_bf16)
-                    mh_cache = (last.markov_head, mh_bf16)
-                    object.__setattr__(self, "_vmlx_markov_head_bf16", mh_cache)
-                res = dsv41_markov_topk_chain(
-                    logits, last.markov_embed, mh_cache[1], seed_tok, noise=noise, inv_temp=inv_t
+                # Exact full-vocab fused Metal Markov argmax (~0.65 ms across all 5 steps).
+                # Note: DSV4.1 markov delta spans [-22, +14] (std ~3.5), so true argmax winners
+                # routinely sit at rank 1,000-18,000 in raw logits; top-256 prefiltering drops
+                # prose/code acceptance sharply and must NOT be enabled by default.
+                drafted, me = ds.markov_chain(
+                    logits, last.markov_embed, self._markov_head_t(), seed_tok, noise, inv_t
                 )
-                if res is not None:
-                    drafted, me = res
-                else:
-                    drafted, me = ds.markov_chain(
-                        logits, last.markov_embed, self._markov_head_t(), seed_tok, noise, inv_t
-                    )
                 conf = (mx.concatenate([xc[0], me], axis=-1) @ last.conf_proj.T)[:, 0]
                 mx.eval(drafted, conf)
                 return [int(seed_tok)] + [int(t) for t in drafted.tolist()], conf
@@ -1540,7 +1546,7 @@ def _install_dsv41_fast_hooks(model) -> None:
 
                     is_first_w = W not in seen_widths
                     seen_widths.add(W)
-                    last = ("spec", len(emit), now, is_first_w and t_v_ms > 90.0)
+                    last = ("spec", len(emit), now, is_first_w and t_v_ms > 55.0)
                     for t in emit:
                         yield t
                         n_emitted += 1
@@ -1555,9 +1561,16 @@ def _install_dsv41_fast_hooks(model) -> None:
     except Exception as exc:
         logger.debug("DSV4.1: DSparkRunner turbo hook skipped: %s", exc)
 
-    # 8. Parallel Engram NVMe prefetch + async Engram on decode/verify (ENGRAM_LAZY_MIN = 1).
+    # 8. Parallel Engram NVMe prefetch + F_RDAHEAD=0 pread + 1-dispatch FP8 dequant + fused Engram gate+add
+    #    + lazy k==0 (overlaps Layer 0 GPU compute with Layer 1 SSD I/O) + fast zero-pool decode gather.
     try:
+        import ctypes
+        import fcntl
+        from concurrent.futures import ThreadPoolExecutor
+        import numpy as np
+        import jang_tools.dsv41.engram as _eng
         import jang_tools.dsv41.model as dm
+        from vmlx_engine.metal.dsv41_decode_kernels import dsv41_engram_dequant_fp8, dsv41_engram_gate_add
 
         if hasattr(dm, "DSV41") and not getattr(dm.DSV41._read_ahead, "_vmlx_parallel_engram", False):
             def _parallel_read_ahead(self, hashes):
@@ -1571,19 +1584,192 @@ def _install_dsv41_fast_hooks(model) -> None:
             _parallel_read_ahead._vmlx_parallel_engram = True
             dm.DSV41._read_ahead = _parallel_read_ahead
             logger.info("DSV4.1: enabled parallel Engram NVMe prefetch hook (removed serial after=prev chain)")
+
+        # 8a. Lazy k==0 in DSV41._engram_rows so Layer 0 runs on the GPU while Layer 1 SSD gather finishes!
+        if hasattr(dm, "DSV41") and not getattr(dm.DSV41._engram_rows, "_vmlx_lazy_k0", False):
+            def _lazy_engram_rows(self, ids, start_pos, sess=None, keep=None, lazy=False):
+                sess = sess or self.session
+                ahead = getattr(sess, "engram_ahead", None)
+                sess.engram_ahead = None
+                if ahead is not None and keep is None and ahead[0] == start_pos and np.array_equal(ahead[1], ids):
+                    _, _, pending, sess.history = ahead
+                else:
+                    hashes, sess.history = self.hasher.hash(ids, start_pos, sess.history, keep)
+                    if not lazy:
+                        return {lid: self.tables[lid].lookup(hashes[:, j])[None] for j, lid in enumerate(self.layout.layer_ids)}
+                    pending = self._read_ahead(hashes)
+                return {
+                    lid: (lambda t=t, f=f, shape=shape: t.finish(shape, f.result())[None])
+                    for lid, (t, f, shape) in zip(self.layout.layer_ids, pending)
+                }
+
+            _lazy_engram_rows._vmlx_lazy_k0 = True
+            dm.DSV41._engram_rows = _lazy_engram_rows
+
+        # 8b. F_RDAHEAD=0 32-lane GIL-free pread for cold prefill (>256 unique rows: 1.56x faster than mmap!)
+        #     and direct zero-ThreadPool gather for small decode/verify batches (<=256 rows: 6x faster!).
+        if (
+            os.environ.get("VMLX_DSV41_ENGRAM_PREAD", "1").strip().lower() not in _OFF_VALUES
+            and hasattr(_eng, "DiskEngramTable")
+            and not getattr(_eng.DiskEngramTable._gather, "_vmlx_pread_patched", False)
+        ):
+            _libc = ctypes.CDLL("libc.dylib")
+            _libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+            _libc.pread.restype = ctypes.c_ssize_t
+            _libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_ubyte)]
+            _libc.mincore.restype = ctypes.c_int
+            _PAGE_SIZE = int(os.sysconf("SC_PAGESIZE"))
+            _PAGE_MASK = ~(_PAGE_SIZE - 1)
+            _F_RDAHEAD = 45  # macOS fcntl.h
+            _PREAD_LANES = 32
+            _PREAD_POOL = ThreadPoolExecutor(_PREAD_LANES, thread_name_prefix="engram-pread")
+            _orig_gather = _eng.DiskEngramTable._gather
+
+            def _is_warm_mmap(tbl, uniq):
+                n = len(uniq)
+                if n == 0:
+                    return True
+                base_addr = int(tbl.rows.ctypes.data)
+                dim = int(tbl.dim)
+                stride = max(1, n // 32)
+                sample = uniq[::stride][:32].tolist()
+                vec = ctypes.c_ubyte(0)
+                vec_ref = ctypes.byref(vec)
+                mincore_fn = _libc.mincore
+                res = 0
+                for rid in sample:
+                    page_addr = (base_addr + int(rid) * dim) & _PAGE_MASK
+                    if mincore_fn(ctypes.c_void_p(page_addr), _PAGE_SIZE, vec_ref) == 0 and (vec.value & 1):
+                        res += 1
+                return res * 2 >= len(sample)
+
+            def _table_fd(tbl):
+                fd = getattr(tbl, "_vmlx_pread_fd", None)
+                if fd is None:
+                    fname = getattr(tbl.rows, "filename", None)
+                    if not fname:
+                        tbl._vmlx_pread_fd = -1
+                        return -1
+                    fd = os.open(fname, os.O_RDONLY)
+                    try:
+                        fcntl.fcntl(fd, _F_RDAHEAD, 0)
+                    except OSError:
+                        pass
+                    tbl._vmlx_pread_fd = fd
+                return fd
+
+            def _fast_gather(self, uniq):
+                n = len(uniq)
+                dim = self.dim
+                sdim = self.sdim
+                # Warm OS page cache (>=50% resident via ~0.02-0.08ms mincore probe):
+                #   - Small decode/verify batches (<=256 rows): zero-ThreadPool inline np.take (~0.03ms)!
+                #   - Large prefill batches (>256 rows): stock parallel mmap np.take (~7.8ms @ 4K)!
+                # Cold NVMe/TB SSD (<50% resident):
+                #   - Parallel F_RDAHEAD=0 pread across BOTH decode (eliminates serial page-fault stalls
+                #     on cold 128 GB M5 Max prompts!) and prefill (1.19-1.56x faster than mmap!).
+                if _is_warm_mmap(self, uniq):
+                    if n <= 256:
+                        rows = np.empty((n, dim), np.uint8)
+                        scales = np.empty((n, sdim), np.uint8)
+                        np.take(self.rows, uniq, axis=0, out=rows)
+                        np.take(self.scales, uniq, axis=0, out=scales)
+                        return rows, scales
+                    return _orig_gather(self, uniq)
+                fd = _table_fd(self)
+                if fd < 0:
+                    if n <= 256:
+                        rows = np.empty((n, dim), np.uint8)
+                        scales = np.empty((n, sdim), np.uint8)
+                        np.take(self.rows, uniq, axis=0, out=rows)
+                        np.take(self.scales, uniq, axis=0, out=scales)
+                        return rows, scales
+                    return _orig_gather(self, uniq)
+                rows = np.empty((n, dim), np.uint8)
+                scales = np.empty((n, sdim), np.uint8)
+                r_ptr = rows.ctypes.data
+                s_ptr = scales.ctypes.data
+                w_off = int(self.rows.offset)
+                s_off = int(self.scales.offset)
+                lanes = min(_PREAD_LANES, n)
+                step = max(1, -(-n // lanes))
+                pread_fn = _libc.pread
+
+                def _worker(lo):
+                    hi = min(n, lo + step)
+                    u_list = uniq[lo:hi].tolist()
+                    for idx_i, row_id in enumerate(u_list):
+                        k = lo + idx_i
+                        pread_fn(fd, r_ptr + k * dim, dim, w_off + row_id * dim)
+                        pread_fn(fd, s_ptr + k * sdim, sdim, s_off + row_id * sdim)
+
+                list(_PREAD_POOL.map(_worker, range(0, n, step)))
+                return rows, scales
+
+            _fast_gather._vmlx_pread_patched = True
+            _eng.DiskEngramTable._gather = _fast_gather
+
+        # 8c. 1-dispatch Metal FP8 E4M3 x E8M0 gather-dequant in DiskEngramTable.finish
+        if hasattr(_eng, "DiskEngramTable") and not getattr(_eng.DiskEngramTable.finish, "_vmlx_deq_patched", False):
+            _orig_finish = _eng.DiskEngramTable.finish
+
+            def _fast_finish(self, shape, got):
+                inv, rr, ss = got
+                out = dsv41_engram_dequant_fp8(
+                    mx.array(rr), mx.array(ss), mx.array(inv.astype(np.int32)), tuple(shape), int(self.block)
+                )
+                if out is not None:
+                    return out
+                return _orig_finish(self, shape, got)
+
+            _fast_finish._vmlx_deq_patched = True
+            _eng.DiskEngramTable.finish = _fast_finish
+
+        # 8d. 1-dispatch fused Engram post-wkv RMSNorm + weighted dot + signed-sqrt sigmoid gate + add!
+        if hasattr(dm, "Engram") and not getattr(dm.Engram.__call__, "_vmlx_fused_patched", False):
+            _orig_engram_call = dm.Engram.__call__
+
+            def _fast_engram_call(self, h, rows, text_mask=None):
+                kv = self.wkv(rows.reshape(*rows.shape[:2], -1))
+                qk_w = getattr(self, "_vmlx_qk_weight_f32", None)
+                if qk_w is None:
+                    qk_w = self.q_weight.astype(mx.float32) * self.k_weight.astype(mx.float32)
+                    mx.eval(qk_w)
+                    object.__setattr__(self, "_vmlx_qk_weight_f32", qk_w)
+                out = dsv41_engram_gate_add(h, kv, qk_w, float(self.eps), text_mask)
+                if out is not None:
+                    return out
+                return _orig_engram_call(self, h, rows, text_mask)
+
+            _fast_engram_call._vmlx_fused_patched = True
+            dm.Engram.__call__ = _fast_engram_call
+            # Eagerly pre-multiply q_weight * k_weight once at load time (zero Request #1 alloc)
+            rt = getattr(model, "runtime", None)
+            if rt is not None and hasattr(rt, "model") and hasattr(rt.model, "layers"):
+                for layer in rt.model.layers:
+                    eg = getattr(layer, "engram", None)
+                    if eg is not None and getattr(eg, "_vmlx_qk_weight_f32", None) is None:
+                        qkw = eg.q_weight.astype(mx.float32) * eg.k_weight.astype(mx.float32)
+                        mx.eval(qkw)
+                        object.__setattr__(eg, "_vmlx_qk_weight_f32", qkw)
+
         try:
-            lazy_min = int(os.environ.get("VMLX_DSV41_ENGRAM_LAZY_MIN", "1"))
+            lazy_min = int(os.environ.get("VMLX_DSV41_ENGRAM_LAZY_MIN", "16"))
         except ValueError:
-            lazy_min = 1
-        if lazy_min >= 1 and hasattr(dm, "ENGRAM_LAZY_MIN") and dm.ENGRAM_LAZY_MIN > lazy_min:
+            lazy_min = 16
+        if lazy_min >= 1 and hasattr(dm, "ENGRAM_LAZY_MIN"):
             dm.ENGRAM_LAZY_MIN = lazy_min
-            logger.info("DSV4.1: enabled async Engram NVMe overlap (ENGRAM_LAZY_MIN=%d)", lazy_min)
+            logger.info(
+                "DSV4.1: enabled turbo Engram (F_RDAHEAD=0 pread, lazy k=0, 1-dispatch FP8 dequant & gate-add, ENGRAM_LAZY_MIN=%d)",
+                lazy_min,
+            )
     except Exception as exc:
         logger.debug("DSV4.1: parallel Engram prefetch hook skipped: %s", exc)
 
     # 9. Pure Metal 3 Multi-Row mHC Mix, Constant-XOR Sinkhorn Boundary, Multi-Row Router & Zero-Alloc Route
     try:
         import jang_tools.dsv41.metal_decode as md
+        import jang_tools.dsv41.model as dm
         from vmlx_engine.metal.dsv41_decode_kernels import (
             dsv41_hc_boundary_decode_fast,
             dsv41_hc_mix_decode_fast,
@@ -1640,6 +1826,8 @@ def _install_dsv41_fast_hooks(model) -> None:
 
             _fast_route_decode._vmlx_zeroalloc_patched = True
             md.route_decode = _fast_route_decode
+        if hasattr(dm, "_HC_BOUNDARY_OK") and isinstance(dm._HC_BOUNDARY_OK, dict):
+            dm._HC_BOUNDARY_OK.clear()
         logger.info("DSV4.1: enabled multi-row mHC mix/router + constant-XOR Sinkhorn + zero-alloc route hooks")
     except Exception as exc:
         logger.debug("DSV4.1: metal_decode multi-row hooks skipped: %s", exc)
@@ -1776,6 +1964,43 @@ def _install_dsv41_fast_hooks(model) -> None:
 
             _fast_shared._vmlx_w13_patched = True
             dm.Block._shared = _fast_shared
+
+        if hasattr(dm.Attention, "source_rows") and not getattr(dm.Attention.source_rows, "_vmlx_wqkv_patched", False):
+            orig_source_rows = dm.Attention.source_rows
+
+            def _fast_source_rows(self, x, seg):
+                wqkv = getattr(self, "_vmlx_wqkv", None)
+                if wqkv is None:
+                    return orig_source_rows(self, x, seg)
+                start, cache, shared = seg.start, seg.caches[self.layer_id], seg.shared
+                q_rank = int(self._vmlx_q_lora_rank)
+                if isinstance(wqkv, nn.QuantizedLinear):
+                    bi = getattr(wqkv, "biases", None)
+                    kv_raw = mx.quantized_matmul(
+                        x,
+                        wqkv.weight[q_rank:],
+                        wqkv.scales[q_rank:],
+                        None if bi is None else bi[q_rank:],
+                        transpose=True,
+                        group_size=wqkv.group_size,
+                        bits=wqkv.bits,
+                        mode=getattr(wqkv, "mode", "affine"),
+                    )
+                else:
+                    kv_raw = x @ wqkv.weight[q_rank:].T
+                kv = self._rope(self.kv_norm(kv_raw), (start, 1))
+                prev = cache.window
+                raw = kv if prev is None else mx.concatenate([prev, kv], axis=1)
+                cache.window = raw[:, -self.window:]
+                latent, g0 = self.compressor(x, start, cache)
+                shared.compress_kv = cache.compress_kv
+                if self.is_index_source:
+                    self.indexer.append_keys(latent, g0, self._rope, cache, shared)
+                if latent is not None:
+                    cache.compress_kv.append(self._rope(latent, (g0, self.ratio)))
+
+            _fast_source_rows._vmlx_wqkv_patched = True
+            dm.Attention.source_rows = _fast_source_rows
 
         if not getattr(dm.Attention.__call__, "_vmlx_wqkv_patched", False):
             from vmlx_engine.metal.dsv41_decode_kernels import (

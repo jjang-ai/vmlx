@@ -458,3 +458,160 @@ def test_qsa_bq2_split4_and_dense_causal_nax_parity():
         ref_spg = (got_sp.transpose(0, 2, 1, 3).reshape(1, S, HQ * D).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(mx.float16)
         mx.eval(ref_spg)
         assert float(mx.max(mx.abs(got_spg.astype(mx.float32) - ref_spg.astype(mx.float32)))) < 2e-3
+
+
+def test_dsv41_engram_gate_add_and_fp8_dequant_parity():
+    """Single-dispatch Engram gate+add (with & without VL text_mask) and FP8 E4M3xE8M0 gather-dequant."""
+    from vmlx_engine.metal.dsv41_decode_kernels import dsv41_engram_dequant_fp8, dsv41_engram_gate_add
+
+    mx.random.seed(141)
+    S, HC, D, eps = 24, 4, 1024, 1e-6
+    h = (mx.random.normal((1, S, HC, D)) * 0.5).astype(mx.bfloat16)
+    kv = (mx.random.normal((1, S, (HC + 1) * D)) * 0.5).astype(mx.bfloat16)
+    qw = (mx.random.normal((HC, D)) * 0.5 + 1.0).astype(mx.bfloat16)
+    kw = (mx.random.normal((HC, D)) * 0.5 + 1.0).astype(mx.bfloat16)
+    qk_w = qw.astype(mx.float32) * kw.astype(mx.float32)
+    mask = (mx.arange(S) % 3 != 0).astype(mx.float32)[None, :]
+    mx.eval(h, kv, qw, kw, qk_w, mask)
+
+    def ref_engram(h_in, kv_in, tmask):
+        hf = h_in.astype(mx.float32)
+        kf = kv_in[:, :, : HC * D].reshape(1, S, HC, D).astype(mx.float32)
+        vf = kv_in[:, :, HC * D :].reshape(1, S, 1, D).astype(mx.float32)
+        h_n = hf * mx.rsqrt(mx.mean(hf * hf, axis=-1, keepdims=True) + eps) * qw.astype(mx.float32)
+        k_n = kf * mx.rsqrt(mx.mean(kf * kf, axis=-1, keepdims=True) + eps) * kw.astype(mx.float32)
+        d = mx.sum(h_n * k_n, axis=-1, keepdims=True) * (D ** -0.5)
+        g = mx.sigmoid(mx.sign(d) * mx.sqrt(mx.maximum(mx.abs(d), 1e-6)))
+        if tmask is not None:
+            g = g * tmask[:, :, None, None]
+        return (hf + g * vf).astype(mx.bfloat16)
+
+    for tm in (None, mask):
+        got = dsv41_engram_gate_add(h, kv, qk_w, eps, tm)
+        assert got is not None and got.shape == h.shape and got.dtype == mx.bfloat16
+        ref = ref_engram(h, kv, tm)
+        mx.eval(got, ref)
+        err = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
+        assert err <= 1.6e-2, f"engram_gate_add err={err}"
+
+    # FP8 E4M3 x E8M0 gather-dequant parity vs MLX mx.dequantize(..., mode='mxfp8')
+    U, dim, blk = 17, 256, 32
+    raw_f = (mx.random.normal((U, dim)) * 0.75).astype(mx.bfloat16)
+    wq, sc = mx.quantize(raw_f, group_size=blk, bits=8, mode="mxfp8")
+    rr = wq.view(mx.uint8).reshape(U, dim)
+    ss = sc.reshape(U, dim // blk)
+    inv = mx.random.randint(0, U, (4, 6), dtype=mx.int32)
+    mx.eval(rr, ss, inv)
+    got_deq = dsv41_engram_dequant_fp8(rr, ss, inv, (4, 6), blk)
+    ref_u = mx.dequantize(wq, sc, group_size=blk, bits=8, mode="mxfp8").astype(mx.bfloat16)
+    ref_deq = ref_u[inv.reshape(-1)].reshape(4, 6, dim)
+    mx.eval(got_deq, ref_deq)
+    assert got_deq is not None and got_deq.shape == (4, 6, dim) and got_deq.dtype == mx.bfloat16
+    assert float(mx.max(mx.abs(got_deq.astype(mx.float32) - ref_deq.astype(mx.float32))).item()) == 0.0
+
+
+def test_dsv41_hc_mix_expand_bit_exact_and_topk6_unsort():
+    """Verify non-FMA-contracted mHC expanded mix matches hc_post_decode bit-for-bit, and top_k=6 vec8 unsort."""
+    from vmlx_engine.metal.affine_moe_expert_tiles import expert_counting_plan, weighted_unsort_fast
+    from vmlx_engine.metal.dsv41_decode_kernels import dsv41_hc_mix_decode_fast
+
+    mx.random.seed(142)
+    R, D = 4, 512
+    x = (mx.random.normal((R, 4, D)) * 0.5).astype(mx.bfloat16)
+    h = (mx.random.normal((R, D)) * 0.5).astype(mx.bfloat16)
+    fn = (mx.random.normal((24, 4 * D)) * 0.05).astype(mx.float32)
+    post = (mx.random.normal((R, 4)) * 0.5 + 0.5).astype(mx.float32)
+    comb = (mx.random.normal((R, 4, 4)) * 0.25 + 0.25).astype(mx.float32)
+    mx.eval(x, h, fn, post, comb)
+
+    xo, part = dsv41_hc_mix_decode_fast(x, fn, h, post, comb, tf32=False)
+    # Exact non-contracted reference matching hc_post_decode
+    xf = x.astype(mx.float32)
+    hf = h.astype(mx.float32)
+    p0 = comb[:, 0, :, None] * xf[:, 0:1, :]
+    p1 = comb[:, 1, :, None] * xf[:, 1:2, :]
+    p2 = comb[:, 2, :, None] * xf[:, 2:3, :]
+    p3 = comb[:, 3, :, None] * xf[:, 3:4, :]
+    ref_xo = ((post[:, :, None] * hf[:, None, :]) + ((p0 + p1) + (p2 + p3))).astype(mx.bfloat16)
+    mx.eval(xo, ref_xo, part)
+    assert float(mx.max(mx.abs(xo.astype(mx.float32) - ref_xo.astype(mx.float32))).item()) == 0.0
+
+    # top_k=6 128-bit uint4 vectorized weighted unsort
+    S, E, K_top, H_dim = 64, 32, 6, 512
+    ids = mx.random.randint(0, E, (S, K_top), dtype=mx.int32)
+    w = mx.softmax(mx.random.normal((S, K_top)), axis=-1).astype(mx.float32)
+    order, inv, _, _ = expert_counting_plan(ids.reshape(-1).astype(mx.uint32), E, bm=64)
+    y_sorted = (mx.random.normal((S * K_top, H_dim)) * 0.5).astype(mx.bfloat16)
+    mx.eval(ids, w, order, inv, y_sorted)
+    got_u = weighted_unsort_fast(y_sorted, inv, w.astype(mx.bfloat16), hidden=H_dim, top_k=K_top)
+    ref_u = mx.sum(y_sorted.astype(mx.float32)[inv].reshape(S, K_top, H_dim) * w.astype(mx.bfloat16).astype(mx.float32)[:, :, None], axis=1).astype(mx.bfloat16)
+    mx.eval(got_u, ref_u)
+    assert got_u.dtype == mx.bfloat16
+    assert float(mx.max(mx.abs(got_u.astype(mx.float32) - ref_u.astype(mx.float32))).item()) <= 1e-2
+
+
+def test_dsv41_mla_nax_half_s_xchg_and_win_pool_kcache_parity():
+    """Verify prescaled-half 2-barrier sparse MLA NAX and 1x-load Kcache window-pool MQA NAX."""
+    from vmlx_engine.chip_caps import has_nax
+    from vmlx_engine.metal.dsv41_mla_nax import dsv41_prefill_mla_nax, window_pool_mqa_nax_prefill
+
+    mx.random.seed(143)
+    S, H, D = 32, 64, 512
+    q = (mx.random.normal((S, H, D)) * 0.25).astype(mx.bfloat16)
+    raw = (mx.random.normal((S, D)) * 0.25).astype(mx.bfloat16)
+    comp = (mx.random.normal((16, D)) * 0.25).astype(mx.bfloat16)
+    sink = mx.random.normal((H,)).astype(mx.float32)
+    widx = mx.broadcast_to(mx.arange(16, dtype=mx.int32)[None, :], (S, 16))
+    cidx = mx.broadcast_to(mx.arange(16, dtype=mx.int32)[None, :], (S, 16))
+    mx.eval(q, raw, comp, sink, widx, cidx)
+
+    o_wp = window_pool_mqa_nax_prefill(q, raw, comp, sink, D ** -0.5, start=0, base_raw=0, window=16, compress_ratio=2)
+    o_sp = dsv41_prefill_mla_nax(q, raw, widx, cidx, comp, sink, D ** -0.5)
+    if not has_nax():
+        assert o_wp is None and o_sp is None
+        return
+    assert o_wp is not None and o_sp is not None
+    # Reference for last row s=31: win=[16..31], pool=[0..15]
+    kv_wp = mx.concatenate([raw[16:32].astype(mx.float32), comp[:16].astype(mx.float32)], axis=0)
+    sc_wp = (q[31].astype(mx.float32) @ kv_wp.T) * (D ** -0.5)
+    m_wp = mx.maximum(mx.max(sc_wp, axis=-1, keepdims=True), sink[:, None])
+    p_wp = mx.exp(sc_wp - m_wp)
+    ref_wp = (p_wp @ kv_wp) / (mx.sum(p_wp, axis=-1, keepdims=True) + mx.exp(sink[:, None] - m_wp))
+
+    kv_sp = mx.concatenate([raw[:16].astype(mx.float32), comp[:16].astype(mx.float32)], axis=0)
+    sc_sp = (q[31].astype(mx.float32) @ kv_sp.T) * (D ** -0.5)
+    m_sp = mx.maximum(mx.max(sc_sp, axis=-1, keepdims=True), sink[:, None])
+    p_sp = mx.exp(sc_sp - m_sp)
+    ref_sp = (p_sp @ kv_sp) / (mx.sum(p_sp, axis=-1, keepdims=True) + mx.exp(sink[:, None] - m_sp))
+    mx.eval(o_wp, o_sp, ref_wp, ref_sp)
+    assert float(mx.max(mx.abs(o_wp[31].astype(mx.float32) - ref_wp)).item()) < 5e-3
+    assert float(mx.max(mx.abs(o_sp[31].astype(mx.float32) - ref_sp)).item()) < 5e-3
+
+
+def test_jangt_1buf_hoisted_fma_prefill_parity():
+    """Verify low-register 1-buffer 9.2KB JANGT NAX prefill + hoisted FMA matches Metal 3 reference."""
+    import math
+    from vmlx_engine.jangh import kernels as JK
+    from vmlx_engine.jangt import prefill as JP, v2l as VL
+
+    mx.random.seed(144)
+    E, N, K, M_rows = 4, 128, 128, 96
+    K_bits = 1.5
+    W = int(math.ceil(int(VL.step_offsets(K_bits, K // 2 + 1)[K // 2]) / 32.0)) + 2
+    packed = mx.random.randint(0, 1 << 30, (E, N, W), dtype=mx.uint32)
+    scale = (mx.random.normal((E, N)) * 0.02 + 0.05).astype(mx.float32)
+    P = {"packed": packed, "scale": scale, "K": K_bits, "n_out": 0}
+    idx_raw = mx.random.randint(0, E, (M_rows,), dtype=mx.int32)
+    order = mx.argsort(idx_raw)
+    idx_sorted = idx_raw[order].astype(mx.uint32)
+    x = (mx.random.normal((M_rows, K)) * 0.25).astype(mx.bfloat16)
+    plan = JK.expert_tile_plan(idx_sorted, E, bm=64)
+    mx.eval(packed, scale, idx_sorted, x, plan[0], plan[1])
+
+    got = JP.gather_qmm_sorted_jt(x, P, idx_sorted, plan=plan)
+    ref = JP.gather_qmm_sorted_jt_steel(x, P, JP._pad_idx(idx_sorted))
+    mx.eval(got, ref)
+    assert got.shape == (M_rows, N) and got.dtype == mx.bfloat16
+    rel = float((mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))) / mx.maximum(mx.max(mx.abs(ref.astype(mx.float32))), 1e-4)).item())
+    assert rel < 2.5e-2, f"jangt 1buf rel err={rel}"
+

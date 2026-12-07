@@ -38,6 +38,7 @@ _HC_MIX_PLAIN_BRANCH = r"""
 
 _HC_MIX_EXPAND_BRANCH = r"""
     {
+      #pragma clang fp contract(off)
       const uint k = col / uint(D);
       const uint d0 = col % uint(D);
       #pragma clang loop unroll(full)
@@ -59,8 +60,10 @@ _HC_MIX_EXPAND_BRANCH = r"""
           float4 r1 = float4(*(const device vec<bfloat16_t, 4>*)(xp1));
           float4 r2 = float4(*(const device vec<bfloat16_t, 4>*)(xp2));
           float4 r3 = float4(*(const device vec<bfloat16_t, 4>*)(xp3));
-          float4 e = (c0 * r0 + c1 * r1) + (c2 * r2 + c3 * r3);
-          vec<bfloat16_t, 4> y = vec<bfloat16_t, 4>(pk * hv + e);
+          float4 p0 = c0 * r0, p1 = c1 * r1, p2 = c2 * r2, p3 = c3 * r3;
+          float4 e = (p0 + p1) + (p2 + p3);
+          float4 t = pk * hv;
+          vec<bfloat16_t, 4> y = vec<bfloat16_t, 4>(t + e);
           *(device vec<bfloat16_t, 4>*)(xop) = y;
           v0[r] = float4(y);
         }
@@ -70,8 +73,10 @@ _HC_MIX_EXPAND_BRANCH = r"""
           float4 r1 = float4(*(const device vec<bfloat16_t, 4>*)(xp1 + 4u));
           float4 r2 = float4(*(const device vec<bfloat16_t, 4>*)(xp2 + 4u));
           float4 r3 = float4(*(const device vec<bfloat16_t, 4>*)(xp3 + 4u));
-          float4 e = (c0 * r0 + c1 * r1) + (c2 * r2 + c3 * r3);
-          vec<bfloat16_t, 4> y = vec<bfloat16_t, 4>(pk * hv + e);
+          float4 p0 = c0 * r0, p1 = c1 * r1, p2 = c2 * r2, p3 = c3 * r3;
+          float4 e = (p0 + p1) + (p2 + p3);
+          float4 t = pk * hv;
+          vec<bfloat16_t, 4> y = vec<bfloat16_t, 4>(t + e);
           *(device vec<bfloat16_t, 4>*)(xop + 4u) = y;
           v1[r] = float4(y);
         }
@@ -1576,3 +1581,205 @@ def dsv41_decode_mla_split_s(
         output_shapes=[out_shape],
         output_dtypes=[out_dt],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# 9. Single-Dispatch Fused Engram Gate+Add (eliminates 4.8 GB FP32 traffic @ 4K!)
+#    AND Single-Dispatch Fused Metal FP8 E4M3 x E8M0 Engram Gather-Dequant!
+# ---------------------------------------------------------------------------
+_DSV41_ENGRAM_GATE_ADD_SRC = r"""
+  // Grid: (256 * HC, S, 1), threadgroup: (256, 1, 1).
+  // One 256-thread TG per (t, s) stream: reads h[t, s], key[t, s], qk_w[s], value[t] ONCE!
+  const uint s = threadgroup_position_in_grid.x;
+  const uint t = threadgroup_position_in_grid.y;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+
+  constexpr uint D4 = uint(D) / 4u;
+  constexpr uint PER = D4 / 256u;
+  using T4 = vec<T, 4>;
+
+  const device T4* hp = reinterpret_cast<const device T4*>(h + ((size_t)t * uint(HC) + s) * uint(D));
+  const device T4* kp = reinterpret_cast<const device T4*>(kv + (size_t)t * (uint(HC) + 1u) * uint(D) + s * uint(D));
+  const device T4* vp = reinterpret_cast<const device T4*>(kv + (size_t)t * (uint(HC) + 1u) * uint(D) + uint(HC) * uint(D));
+  const device float4* wp = reinterpret_cast<const device float4*>(qk_w + (size_t)s * uint(D));
+  device T4* op = reinterpret_cast<device T4*>(out + ((size_t)t * uint(HC) + s) * uint(D));
+
+  float4 hf_reg[PER];
+  float ss_h = 0.0f;
+  float ss_k = 0.0f;
+  float dot_hk = 0.0f;
+  #pragma clang loop unroll(full)
+  for (uint j = 0u; j < PER; ++j) {
+    const uint d4 = tid + j * 256u;
+    const float4 hv = float4(hp[d4]);
+    const float4 kvv = float4(kp[d4]);
+    const float4 wv = wp[d4];
+    hf_reg[j] = hv;
+    ss_h += dot(hv, hv);
+    ss_k += dot(kvv, kvv);
+    dot_hk += dot(hv * wv, kvv);
+  }
+
+  ss_h = simd_sum(ss_h);
+  ss_k = simd_sum(ss_k);
+  dot_hk = simd_sum(dot_hk);
+
+  threadgroup float red_h[8];
+  threadgroup float red_k[8];
+  threadgroup float red_d[8];
+  threadgroup float gate_sh;
+  if (lane == 0u) {
+    red_h[sg] = ss_h;
+    red_k[sg] = ss_k;
+    red_d[sg] = dot_hk;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    float th = 0.0f, tk = 0.0f, td = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < 8u; ++g) {
+      th += red_h[g];
+      tk += red_k[g];
+      td += red_d[g];
+    }
+    const float eps = meta[0];
+    const float inv_d = meta[1];
+    const float inv_sqrt_d = meta[2];
+    const float rstd = metal::precise::rsqrt(th * inv_d + eps) * metal::precise::rsqrt(tk * inv_d + eps);
+    const float dval = td * rstd * inv_sqrt_d;
+    const float ad = metal::abs(dval);
+    const float sgn = (dval > 0.0f) ? 1.0f : ((dval < 0.0f) ? -1.0f : 0.0f);
+    const float x_g = sgn * metal::sqrt(metal::max(ad, 1e-6f));
+    float gate = 1.0f / (1.0f + metal::precise::exp(-x_g));
+    if constexpr (HAS_MASK) {
+      gate *= text_mask[t];
+    }
+    gate_sh = gate;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const float gv = gate_sh;
+  #pragma clang loop unroll(full)
+  for (uint j = 0u; j < PER; ++j) {
+    const uint d4 = tid + j * 256u;
+    const float4 vv = float4(vp[d4]);
+    op[d4] = T4(fma(gv, vv, hf_reg[j]));
+  }
+"""
+
+
+@lru_cache(maxsize=8)
+def _dsv41_engram_gate_add_kernel(D: int, HC: int, has_mask: bool, dn: str):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsv41_engram_gate_add_d{D}_h{HC}_m{int(has_mask)}_{dn}",
+        input_names=["h", "kv", "qk_w", "text_mask", "meta"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DSV41_ENGRAM_GATE_ADD_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+_ENGRAM_DUMMY_MASK: Optional[mx.array] = None
+_ENGRAM_META_CACHE: dict[tuple[int, float], mx.array] = {}
+
+
+def dsv41_engram_gate_add(
+    h: mx.array,
+    kv: mx.array,
+    qk_weight_f32: mx.array,
+    eps: float,
+    text_mask: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """Single-dispatch fused Engram post-wkv RMSNorm + weighted dot + signed-sqrt sigmoid gate + add."""
+    global _ENGRAM_DUMMY_MASK
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if h.ndim != 4 or kv.ndim != 3 or int(h.shape[0]) != 1 or int(kv.shape[0]) != 1:
+        return None
+    if h.dtype not in (mx.bfloat16, mx.float16) or kv.dtype != h.dtype:
+        return None
+    S, HC, D = int(h.shape[1]), int(h.shape[2]), int(h.shape[3])
+    if (D % 1024) != 0 or D > 8192 or int(kv.shape[1]) != S or int(kv.shape[2]) != (HC + 1) * D:
+        return None
+    if tuple(qk_weight_f32.shape) != (HC, D) or qk_weight_f32.dtype != mx.float32:
+        return None
+    has_mask = text_mask is not None
+    if has_mask:
+        mask_in = text_mask.reshape(S).astype(mx.float32)
+    else:
+        if _ENGRAM_DUMMY_MASK is None:
+            _ENGRAM_DUMMY_MASK = mx.ones((1,), dtype=mx.float32)
+            mx.eval(_ENGRAM_DUMMY_MASK)
+        mask_in = _ENGRAM_DUMMY_MASK
+    mkey = (D, float(eps))
+    meta = _ENGRAM_META_CACHE.get(mkey)
+    if meta is None:
+        meta = mx.array([float(eps), 1.0 / float(D), float(D) ** -0.5], dtype=mx.float32)
+        mx.eval(meta)
+        _ENGRAM_META_CACHE[mkey] = meta
+    dn = "bf16" if h.dtype == mx.bfloat16 else "f16"
+    return _dsv41_engram_gate_add_kernel(D, HC, has_mask, dn)(
+        inputs=[h, kv, qk_weight_f32, mask_in, meta],
+        template=[("T", h.dtype), ("D", D), ("HC", HC), ("HAS_MASK", bool(has_mask))],
+        grid=(256 * HC, S, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, S, HC, D)],
+        output_dtypes=[h.dtype],
+    )[0]
+
+
+_DSV41_ENGRAM_DEQ_SRC = r"""
+  // Grid: (64, N_OUT, 1), threadgroup: (64, 1, 1) -> 1 TG per output row (256 FP8 -> 64 x float4 -> bf16)!
+  // Each thread handles 4 contiguous FP8 elements (1 uint32 word), 8 threads share 1 E8M0 scale (block=32).
+  const uint tid = thread_position_in_threadgroup.x;  // 0..63
+  const uint out_row = threadgroup_position_in_grid.y;
+  const uint u_row = uint(inv[out_row]);
+  const uint p = ((const device uint*)(rr + (size_t)u_row * uint(DIM)))[tid];
+  const uchar sc_byte = ss[(size_t)u_row * uint(SDIM) + (tid * 4u) / uint(BLK)];
+  const float sc256 = e8m0_256(sc_byte);
+  const float4 v = e4m3x4_f(p, sc256);
+  ((device vec<bfloat16_t, 4>*)(out + (size_t)out_row * uint(DIM)))[tid] = vec<bfloat16_t, 4>(v);
+"""
+
+
+@lru_cache(maxsize=8)
+def _dsv41_engram_deq_kernel(dim: int, sdim: int, blk: int):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsv41_engram_deq_d{dim}_s{sdim}_b{blk}",
+        input_names=["rr", "ss", "inv"],
+        output_names=["out"],
+        header=_DSV41_E4M3_ALU_HDR,
+        source=_DSV41_ENGRAM_DEQ_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dsv41_engram_dequant_fp8(rr: mx.array, ss: mx.array, inv: mx.array, shape: tuple[int, ...], block: int) -> Optional[mx.array]:
+    """Single-dispatch Metal FP8 E4M3 x E8M0 gather-dequant for DiskEngramTable.finish -> (*shape, dim) bf16."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if rr.ndim != 2 or ss.ndim != 2 or rr.dtype != mx.uint8 or ss.dtype != mx.uint8:
+        return None
+    dim, sdim = int(rr.shape[1]), int(ss.shape[1])
+    if (dim % 4) != 0 or (dim // 4) > 1024 or dim != sdim * int(block):
+        return None
+    n_out = int(inv.size)
+    if n_out <= 0:
+        return None
+    tg_x = dim // 4
+    inv_i32 = inv.reshape(n_out)
+    if inv_i32.dtype != mx.int32:
+        inv_i32 = inv_i32.astype(mx.int32)
+    out = _dsv41_engram_deq_kernel(dim, sdim, int(block))(
+        inputs=[rr, ss, inv_i32],
+        template=[("DIM", dim), ("SDIM", sdim), ("BLK", int(block))],
+        grid=(tg_x, n_out, 1),
+        threadgroup=(tg_x, 1, 1),
+        output_shapes=[(n_out, dim)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out.reshape(*shape, dim)

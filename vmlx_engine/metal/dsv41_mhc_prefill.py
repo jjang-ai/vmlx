@@ -275,6 +275,9 @@ def _post_kernel(D: int, has_h2: bool = False):
     )
 
 
+_HC_FN_T_CACHE: dict[tuple[int, str], tuple[mx.array, mx.array]] = {}
+
+
 def _run_mix_gemm_and_split(
     streams_4d: mx.array,
     inv_rms: mx.array,
@@ -286,7 +289,15 @@ def _run_mix_gemm_and_split(
 ):
     S = int(streams_4d.shape[1])
     flat = streams_4d.reshape(S, -1)
-    w_t = hc_fn.astype(flat.dtype).T
+    ckey = (id(hc_fn), str(flat.dtype))
+    cached = _HC_FN_T_CACHE.get(ckey)
+    if cached is not None and cached[0] is hc_fn:
+        w_t = cached[1]
+    else:
+        w_t = mx.contiguous(hc_fn.astype(flat.dtype).T)
+        if len(_HC_FN_T_CACHE) > 256:
+            _HC_FN_T_CACHE.clear()
+        _HC_FN_T_CACHE[ckey] = (hc_fn, w_t)
     mix_raw = (flat @ w_t).astype(mx.float32)
     tpg = min(256, max(32, ((S + 31) // 32) * 32))
     gx = ((S + tpg - 1) // tpg) * tpg

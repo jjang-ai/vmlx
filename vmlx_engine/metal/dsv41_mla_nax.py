@@ -653,7 +653,8 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
   constexpr short kEPF = stile_t::NAXFrag_t::kElemsPerFrag;
   constexpr short kRowsPT = otile_t::kRowsPerThread;
 
-  threadgroup float s_xchg[WM][WN][TK * kEPF * 32];
+  threadgroup half s_xchg[WM][WN][TK * kEPF * 32];
+  threadgroup float qnorm_sh[WM][WN][16];
 
   otile_t Otile;
   Otile.clear();
@@ -689,17 +690,16 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
     sq0 += simd_shuffle_xor(sq0, 8u);
     sq1 += simd_shuffle_xor(sq1, 8u);
     if (sn == 0) {
-      s_xchg[row_group][d_group][sm] = sq0;
-      s_xchg[row_group][d_group][sm + 8] = sq1;
+      qnorm_sh[row_group][d_group][sm] = sq0;
+      qnorm_sh[row_group][d_group][sm + 8] = sq1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float tot0 = (s_xchg[row_group][0][sm] + s_xchg[row_group][1][sm])
-                     + (s_xchg[row_group][2][sm] + s_xchg[row_group][3][sm]);
-    const float tot1 = (s_xchg[row_group][0][sm + 8] + s_xchg[row_group][1][sm + 8])
-                     + (s_xchg[row_group][2][sm + 8] + s_xchg[row_group][3][sm + 8]);
+    const float tot0 = (qnorm_sh[row_group][0][sm] + qnorm_sh[row_group][1][sm])
+                     + (qnorm_sh[row_group][2][sm] + qnorm_sh[row_group][3][sm]);
+    const float tot1 = (qnorm_sh[row_group][0][sm + 8] + qnorm_sh[row_group][1][sm + 8])
+                     + (qnorm_sh[row_group][2][sm + 8] + qnorm_sh[row_group][3][sm + 8]);
     const float rstd0 = metal::rsqrt(tot0 * (1.0f / 512.0f) + q_rms_eps);
     const float rstd1 = metal::rsqrt(tot1 * (1.0f / 512.0f) + q_rms_eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     STEEL_PRAGMA_UNROLL
     for (short id = 0; id < TDh; ++id) {
       thread auto& qf = Qtiles[id].frag_at(0, 0);
@@ -763,27 +763,24 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
       Stile.clear();
 
       const device bfloat16_t* k_ptr = kv_base + (size_t)k0 * 512u;
+      NAXTile<bfloat16_t, 2, 1> Kcache[TDh];
       STEEL_PRAGMA_UNROLL
-      for (short ik = 0; ik < TK; ik += 2) {
-        STEEL_PRAGMA_UNROLL
-        for (short id = 0; id < TDh; ++id) {
-          NAXTile<bfloat16_t, 2, 1> Ktile;
-          if (full_k) Ktile.load(k_ptr + ik * kU * 512 + id * kU, 512);
-          else Ktile.load_rows(k_ptr + ik * kU * 512 + id * kU, 512, short(rem_k - ik * kU));
-          stile_t::NAXFrag_t::mma(
-              Stile.frag_at(0, ik), Stile.frag_at(0, ik + 1),
-              Qtiles[id].frag_at(0, 0), metal::false_type{},
-              Ktile.frag_at(0, 0), Ktile.frag_at(1, 0), metal::true_type{});
-        }
+      for (short id = 0; id < TDh; ++id) {
+        if (full_k) Kcache[id].load(k_ptr + id * kU, 512);
+        else Kcache[id].load_rows(k_ptr + id * kU, 512, short(rem_k));
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+            Qtiles[id].frag_at(0, 0), metal::false_type{},
+            Kcache[id].frag_at(0, 0), Kcache[id].frag_at(1, 0), metal::true_type{});
       }
 
-      threadgroup float* slot = s_xchg[row_group][d_group];
+      threadgroup half* slot = s_xchg[row_group][d_group];
       const short base = lane * (TK * kEPF);
       STEEL_PRAGMA_UNROLL
       for (short ik = 0; ik < TK; ++ik) {
         thread auto& s = Stile.frag_at(0, ik);
         STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < kEPF; ++i) slot[base + ik * kEPF + i] = s[i];
+        for (short i = 0; i < kEPF; ++i) slot[base + ik * kEPF + i] = half(s[i] * scale2);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       STEEL_PRAGMA_UNROLL
@@ -791,17 +788,15 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
         thread auto& s = Stile.frag_at(0, ik);
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < kEPF; ++i) {
-          s[i] = (s_xchg[row_group][0][base + ik * kEPF + i] + s_xchg[row_group][1][base + ik * kEPF + i])
-               + (s_xchg[row_group][2][base + ik * kEPF + i] + s_xchg[row_group][3][base + ik * kEPF + i]);
+          const short off = base + ik * kEPF + i;
+          s[i] = (float(s_xchg[row_group][0][off]) + float(s_xchg[row_group][1][off]))
+               + (float(s_xchg[row_group][2][off]) + float(s_xchg[row_group][3][off]));
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
       constexpr float neg_inf = Limits<float>::finite_min;
-      if (full_k) {
-        STEEL_PRAGMA_UNROLL
-        for (short ii = 0; ii < stile_t::kElemsPerTile; ++ii) Stile.elems()[ii] *= scale2;
-      } else {
+      if (!full_k) {
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ++ik) {
           thread auto& fg = Stile.frag_at(0, ik);
@@ -811,7 +806,7 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
             for (short jj = 0; jj < 4; ++jj) {
               const int c = ik * kU + jj + sn;
               const auto loc = ii * 4 + jj;
-              fg[loc] = (c < rem_k) ? (fg[loc] * scale2) : neg_inf;
+              if (c >= rem_k) fg[loc] = neg_inf;
             }
           }
         }
@@ -837,13 +832,10 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
       for (short id = 0; id < TDh; id += 2) {
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ++ik) {
-          NAXTile<bfloat16_t, 1, 2> Vtile;
-          if (full_k) Vtile.load(k_ptr + ik * kU * 512 + id * kU, 512);
-          else Vtile.load_rows(k_ptr + ik * kU * 512 + id * kU, 512, short(rem_k - ik * kU));
           otile_t::NAXFrag_t::mma(
               Otile.frag_at(0, id), Otile.frag_at(0, id + 1),
               Stile.frag_at(0, ik), metal::false_type{},
-              Vtile.frag_at(0, 0), Vtile.frag_at(0, 1), metal::false_type{});
+              Kcache[id].frag_at(ik, 0), Kcache[id + 1].frag_at(ik, 0), metal::false_type{});
         }
       }
     }
@@ -1001,7 +993,7 @@ def window_pool_mqa_nax_prefill(
     )
     scl = mx.array([float(scale), float(q_rms_eps)], dtype=mx.float32)
     sink_f = sink if sink.dtype == mx.float32 else sink.astype(mx.float32)
-    wm = 2 if has_pool else 1
+    wm = 2 if (has_pool or S >= 256) else 1
     tg_threads = wm * 4 * 32
     n_h_tg = 64 // (16 * wm)
     out_shape = (8, S, 4096) if out_groups == 8 else (S, 64, 512)
@@ -1055,9 +1047,9 @@ _DSPLIT_SPARSE_PF_SRC = r"""
   constexpr short kEPF = stile_t::NAXFrag_t::kElemsPerFrag;
   constexpr short kRowsPT = otile_t::kRowsPerThread;
 
-  threadgroup float s_xchg[WM][WN][TK * kEPF * 32];
-  threadgroup int idx_sh[32];
-  threadgroup uint any_valid_sh;
+  threadgroup half s_xchg[WM][WN][TK * kEPF * 32];
+  threadgroup int idx_sh[2][32];
+  threadgroup uint any_valid_sh[2];
 
   otile_t Otile;
   Otile.clear();
@@ -1110,6 +1102,7 @@ _DSPLIT_SPARSE_PF_SRC = r"""
   const device int* crow = cidx + (size_t)s_rg * (size_t)metal::max(KC, 1);
 
   for (int kb = 0; kb < n_kb; ++kb) {
+    const int buf = kb & 1;
     const int k0 = kb * BK;
     if (tid < 32u) {
       const int j = k0 + int(tid);
@@ -1123,18 +1116,18 @@ _DSPLIT_SPARSE_PF_SRC = r"""
           if (ci >= 0) enc = -ci - 2;
         }
       }
-      idx_sh[tid] = enc;
+      idx_sh[buf][tid] = enc;
       const uint ok_any = simd_any(enc != -1) ? 1u : 0u;
-      if (tid == 0u) any_valid_sh = ok_any;
+      if (tid == 0u) any_valid_sh[buf] = ok_any;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (any_valid_sh == 0u) continue;
+    if (any_valid_sh[buf] == 0u) continue;
 
     const device bfloat16_t* kp[4];
     const short r_off[4] = {sm, short(sm + 8), short(16 + sm), short(24 + sm)};
     STEEL_PRAGMA_UNROLL
     for (short h = 0; h < 4; ++h) {
-      const int enc = idx_sh[r_off[h]];
+      const int enc = idx_sh[buf][r_off[h]];
       if (enc >= 0) {
         kp[h] = raw + (size_t)enc * 512u + d_group * 128;
       } else if (HAS_POOL && enc <= -2) {
@@ -1168,37 +1161,35 @@ _DSPLIT_SPARSE_PF_SRC = r"""
           kf0, kf1, metal::true_type{});
     }
 
-    threadgroup float* slot = s_xchg[row_group][d_group];
+    threadgroup half* slot = s_xchg[row_group][d_group];
     const short base = lane * (TK * kEPF);
     STEEL_PRAGMA_UNROLL
     for (short ik = 0; ik < TK; ++ik) {
       thread auto& s = Stile.frag_at(0, ik);
       STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kEPF; ++i) slot[base + ik * kEPF + i] = s[i];
+      for (short i = 0; i < kEPF; ++i) slot[base + ik * kEPF + i] = half(s[i] * scale2);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    STEEL_PRAGMA_UNROLL
-    for (short ik = 0; ik < TK; ++ik) {
-      thread auto& s = Stile.frag_at(0, ik);
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kEPF; ++i) {
-        s[i] = (s_xchg[row_group][0][base + ik * kEPF + i] + s_xchg[row_group][1][base + ik * kEPF + i])
-             + (s_xchg[row_group][2][base + ik * kEPF + i] + s_xchg[row_group][3][base + ik * kEPF + i]);
-      }
-    }
-
     constexpr float neg_inf = Limits<float>::finite_min;
     STEEL_PRAGMA_UNROLL
     for (short ik = 0; ik < TK; ++ik) {
       thread auto& fg = Stile.frag_at(0, ik);
       STEEL_PRAGMA_UNROLL
       for (short jj = 0; jj < 4; ++jj) {
-        const bool ok = (idx_sh[ik * kU + int(sn) + jj] != -1);
-        fg[0 * 4 + jj] = ok ? (fg[0 * 4 + jj] * scale2) : neg_inf;
-        fg[1 * 4 + jj] = ok ? (fg[1 * 4 + jj] * scale2) : neg_inf;
+        const bool ok = (idx_sh[buf][ik * kU + int(sn) + jj] != -1);
+        const short off0 = base + ik * kEPF + jj;
+        const short off1 = off0 + 4;
+        if (ok) {
+          fg[jj]     = (float(s_xchg[row_group][0][off0]) + float(s_xchg[row_group][1][off0]))
+                     + (float(s_xchg[row_group][2][off0]) + float(s_xchg[row_group][3][off0]));
+          fg[4 + jj] = (float(s_xchg[row_group][0][off1]) + float(s_xchg[row_group][1][off1]))
+                     + (float(s_xchg[row_group][2][off1]) + float(s_xchg[row_group][3][off1]));
+        } else {
+          fg[jj] = neg_inf;
+          fg[4 + jj] = neg_inf;
+        }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     metal::vec<float, kRowsPT> new_max;
     metal::vec<float, kRowsPT> factor;
@@ -1382,7 +1373,7 @@ def dsv41_prefill_mla_nax(
     dims = mx.array([W, KC, S, int(rope_start), int(rope_step)], dtype=mx.int32)
     scl = mx.array([float(scale)], dtype=mx.float32)
     sink_f = sink if sink.dtype == mx.float32 else sink.astype(mx.float32)
-    wm = 2 if has_pool else 1
+    wm = 2 if (has_pool or S >= 256) else 1
     tg_threads = wm * 4 * 32
     n_h_tg = 64 // (16 * wm)
     out_shape = (8, S, 4096) if out_groups == 8 else (S, 64, 512)

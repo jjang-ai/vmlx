@@ -731,6 +731,7 @@ METAL_FUNC void affine_expert_qmm_steel_16x32(
 
 
 _AFFINE_INT_NAX_IMPL = r'''
+// Signed 8-bit integer loader for 2-bit and 3-bit affine weights (matching QuantizedBlockLoaderInt's
 template <typename T, int group_size, int bits, bool GATHER_X, bool DUAL_Z>
 METAL_FUNC void affine_expert_int_nax_64x64(
     const device int8_t* x,
@@ -1310,9 +1311,10 @@ for (uint c4 = tid; c4 < h4; c4 += tg_size) {
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _weighted_unsort_vec8_kernel(add_shared: bool = False):
-    """128-bit uint4 (vec<T,8>) weighted unsort for top_k==8 with optional fused shared-expert add."""
+@functools.lru_cache(maxsize=8)
+def _weighted_unsort_vec8_kernel(add_shared: bool = False, top_k: int = 8):
+    """128-bit uint4 (vec<T,8>) weighted unsort for top_k in {6, 8} with optional fused shared-expert add."""
+    tk = int(top_k)
     in_names = ["Y", "INV", "S", "META", "SH", "SG"] if add_shared else ["Y", "INV", "S", "META"]
     sh_add = r"""
     const device uint4* sh8 = reinterpret_cast<const device uint4*>(SH + (size_t)row * H);
@@ -1324,7 +1326,7 @@ def _weighted_unsort_vec8_kernel(add_shared: bool = False):
 """ if add_shared else ""
     sg_load = "const float sg_val = float(SG[row]);" if add_shared else ""
     return mx.fast.metal_kernel(
-        name=f"vmlx_weighted_unsort_vec8_s{int(add_shared)}_v1",
+        name=f"vmlx_weighted_unsort_vec8_k{tk}_s{int(add_shared)}_v1",
         input_names=in_names,
         output_names=["OUT"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -1338,17 +1340,17 @@ const uint tid = thread_index_in_threadgroup;
 const uint tg_size = threads_per_threadgroup.x;
 if (row >= rows) return;
 
-threadgroup uint tg_src[8];
-threadgroup float tg_w[8];
+threadgroup uint tg_src[{tk}];
+threadgroup float tg_w[{tk}];
 threadgroup uint tg_oob;
 if (tid == 0u) tg_oob = 0u;
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const uint max_src = rows * 8u;
-if (tid < 8u) {{
-    uint s_idx = INV[(size_t)row * 8u + tid];
+const uint max_src = rows * {tk}u;
+if (tid < {tk}u) {{
+    uint s_idx = INV[(size_t)row * {tk}u + tid];
     tg_src[tid] = s_idx;
-    tg_w[tid] = float(S[(size_t)row * 8u + tid]);
+    tg_w[tid] = float(S[(size_t)row * {tk}u + tid]);
     if (s_idx >= max_src) tg_oob = 1u;
 }}
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1368,7 +1370,7 @@ for (uint c8 = tid; c8 < h8; c8 += tg_size) {{
     float4 a0 = float4(0.0f);
     float4 a1 = float4(0.0f);
     #pragma clang loop unroll(full)
-    for (uint r = 0u; r < 8u; ++r) {{
+    for (uint r = 0u; r < {tk}u; ++r) {{
         const device uint4* y8 = reinterpret_cast<const device uint4*>(Y + (size_t)tg_src[r] * H);
         uint4 raw = y8[c8];
         vec<T, 4> lo = as_type<vec<T, 4>>(raw.xy);
@@ -1408,7 +1410,7 @@ def weighted_unsort_fast(
         and int(shared_gate.size) == rows
     )
     if (
-        top_k == 8
+        top_k in (6, 8)
         and hidden % 8 == 0
         and y.dtype in (mx.float16, mx.bfloat16)
         and y.dtype == scores.dtype
@@ -1417,7 +1419,7 @@ def weighted_unsort_fast(
         tg = 256 if (hidden // 8) >= 256 else 128
         if can_fuse_shared:
             sg_in = shared_gate if shared_gate.dtype == scores.dtype else shared_gate.astype(scores.dtype)
-            return _weighted_unsort_vec8_kernel(add_shared=True)(
+            return _weighted_unsort_vec8_kernel(add_shared=True, top_k=top_k)(
                 inputs=[y, inverse.astype(mx.uint32), scores, meta, mx.contiguous(shared), mx.contiguous(sg_in)],
                 template=[("T", scores.dtype)],
                 grid=(rows * tg, 1, 1),
@@ -1425,7 +1427,7 @@ def weighted_unsort_fast(
                 output_shapes=[(*scores.shape[:-1], hidden)],
                 output_dtypes=[scores.dtype],
             )[0]
-        return _weighted_unsort_vec8_kernel(add_shared=False)(
+        return _weighted_unsort_vec8_kernel(add_shared=False, top_k=top_k)(
             inputs=[y, inverse.astype(mx.uint32), scores, meta],
             template=[("T", scores.dtype)],
             grid=(rows * tg, 1, 1),
@@ -1433,7 +1435,7 @@ def weighted_unsort_fast(
             output_shapes=[(*scores.shape[:-1], hidden)],
             output_dtypes=[scores.dtype],
         )[0]
-    if hidden % 4 != 0 or top_k > 32 or y.dtype not in (mx.float16, mx.bfloat16):
+    if hidden % 4 != 0 or top_k > 32 or y.dtype not in (mx.float16, mx.bfloat16) or y.dtype != scores.dtype:
         unsorted = y[inverse].reshape(*scores.shape, hidden)
         out = (unsorted * scores[..., None]).sum(axis=-2)
         if can_fuse_shared:

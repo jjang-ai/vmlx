@@ -58,8 +58,7 @@ def _loader(K, L: int) -> str:
     M2 = MASK | (MASK << 16); O2 = ORB | (ORB << 16)
     ld = _loader_win_packed(K, L)
     ret_a1 = "a1" if span > 32 else "0u"
-    # Vectorized 2-step (4-weight) unpack with hardware extract_bits + 8-byte ushort4 TG store for 16-bit T.
-    # Keep exact `((float(v) - mu) * isd) * s_row` FP32 order for bit-exact parity with decode kernels.
+    # Vectorized 2-step (4-weight) unpack with hardware extract_bits + hoisted FMA + 8-byte ushort4 TG store.
     steps_vec = []
     for p in range(4):
         j0, j1 = 2 * p, 2 * p + 1
@@ -69,15 +68,15 @@ def _loader(K, L: int) -> str:
             f"{{ uint s0 = {ex0}; uint s1 = {ex1};"
             f" half2 v0 = as_type<half2>(((s0 * {MU}u) & {M2}u) | {O2}u);"
             f" half2 v1 = as_type<half2>(((s1 * {MU}u) & {M2}u) | {O2}u);"
+            f" float2 w0 = fma(float2(v0), sc2, bi2);"
+            f" float2 w1 = fma(float2(v1), sc2, bi2);"
             f" if constexpr (sizeof(T) == 2) {{"
             f" ((threadgroup ushort4*)d)[{p}] = ushort4("
-            f"   as_type<ushort>(T((float(v0.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v0.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v1.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v1.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row)));"
+            f"   as_type<ushort>(T(w0.x)), as_type<ushort>(T(w0.y)),"
+            f"   as_type<ushort>(T(w1.x)), as_type<ushort>(T(w1.y)));"
             f" }} else {{"
-            f" d[{2*j0}] = T((float(v0.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row); d[{2*j0+1}] = T((float(v0.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row);"
-            f" d[{2*j1}] = T((float(v1.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row); d[{2*j1+1}] = T((float(v1.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row);"
+            f" d[{2*j0}] = T(w0.x); d[{2*j0+1}] = T(w0.y);"
+            f" d[{2*j1}] = T(w1.x); d[{2*j1+1}] = T(w1.y);"
             f" }} }}"
         )
     body = " ".join(steps_vec)
@@ -89,7 +88,7 @@ struct JTBlockLoader_K{_tag(K)} {{
   MLX_MTL_CONST short SPLITS = tgp_size / BROWS;   // 2 (32 cols/thread) or 4 (16 cols/thread)
   MLX_MTL_CONST short COLS_T = 64 / SPLITS;
   const short thread_idx; const short bi; const short hf; const int dst_off;
-  threadgroup T* dst; const device uint32_t* src; float s_row; uint bitpos;
+  threadgroup T* dst; const device uint32_t* src; float2 sc2; float2 bi2; uint bitpos;
   uint st_a0_[COLS_T == 32 ? 2 : 1];
   uint st_a1_[COLS_T == 32 ? 2 : 1];
   JTBlockLoader_K{_tag(K)}(const device uint32_t* src_, const device float* scales_, const int src_ld_,
@@ -97,7 +96,9 @@ struct JTBlockLoader_K{_tag(K)} {{
       : thread_idx(simd_group_id * 32 + simd_lane_id), bi(thread_idx / SPLITS), hf(thread_idx % SPLITS),
         dst_off(int(bi) * int(dst_ld) + int(hf) * int(COLS_T)),
         dst(dst_ + dst_off), src(src_ + size_t(bi) * size_t(src_ld_)),
-        s_row((bi < BROWS) ? scales_[bi] : 0.0f), bitpos(uint(hf) * uint(COLS_T == 32 ? {2 * PL16} : {PL16})) {{}}
+        sc2(float2({float(isd[0])}f, {float(isd[1])}f) * ((bi < BROWS) ? scales_[bi] : 0.0f)),
+        bi2(float2({float(-mu[0] * isd[0])}f, {float(-mu[1] * isd[1])}f) * ((bi < BROWS) ? scales_[bi] : 0.0f)),
+        bitpos(uint(hf) * uint(COLS_T == 32 ? {2 * PL16} : {PL16})) {{}}
   METAL_FUNC uint2 fetch_sub_(uint b) const {{
     const device uint32_t* r = src; uint wi = b >> 5; uint sh = b & 31u; (void)sh;
     {ld}
@@ -270,6 +271,70 @@ def _impl(K, act: str = "silu", alpha=0.0) -> str:
     elif MK.check_act(act) != "silu":
         assert s.count(_ACT_SILU) == 1, "tq_act anchor"
         s = s.replace(_ACT_SILU, f"  return {MK.act_value_metal(act, alpha)};\n}}")
+    # Use low-register 1-buffer 9.2 KB TG SRAM (3 TGs/core!) direct-X loop instead of 2-buffer 18.4 KB (1 TG/core)
+    # with double-buffered a_cur/a_next + fetch_staged regs (measured -1.31 ms/layer on 4K MoE!).
+    _s_loop = s.index("        vec<T, 4> a_cur[BK / 16][TM][2];")
+    _e_loop = s.index("        }\n      } else {", _s_loop) + len("        }")
+    _jt_1buf_loop = """        for (int it = 0; it < K_it; ++it) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (full_n) { lg.load_unsafe(); if constexpr (FUSED) lu.load_unsafe(); }
+          else { lg.load_safe(short2(BK, tgp_bn)); if constexpr (FUSED) lu.load_safe(short2(BK, tgp_bn)); }
+          lg.next();
+          if constexpr (FUSED) lu.next();
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (sg_active) {
+            const int kc = it * BK;
+            const threadgroup T* wgs = Wg + (tn + sc.y) * BK_padded + sc.x;
+            const threadgroup T* wus = FUSED ? (Wu + (tn + sc.y) * BK_padded + sc.x) : wgs;
+            STEEL_PRAGMA_UNROLL
+            for (short s = 0; s < BK / 16; ++s) {
+              frag_t a_m[TM];
+              STEEL_PRAGMA_UNROLL
+              for (short m = 0; m < TM; ++m) {
+                const vec<T, 4> xlo = *(const device vec<T, 4>*)(x0[m] + kc + s * 16);
+                const vec<T, 4> xhi = *(const device vec<T, 4>*)(x1[m] + kc + s * 16);
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; ++c) { a_m[m][c] = xlo[c]; a_m[m][4 + c] = xhi[c]; }
+              }
+              STEEL_PRAGMA_UNROLL
+              for (short j = 0; j < TN; j += 2) {
+                const threadgroup T* pg0 = wgs + (j * 16) * BK_padded + s * 16;
+                const threadgroup T* pg1 = pg0 + 16 * BK_padded;
+                frag_t bg0, bg1;
+                STEEL_PRAGMA_UNROLL
+                for (short h = 0; h < 2; ++h) {
+                  const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pg0 + h * 8 * BK_padded);
+                  const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pg1 + h * 8 * BK_padded);
+                  STEEL_PRAGMA_UNROLL
+                  for (short c = 0; c < 4; ++c) { bg0[h * 4 + c] = u0[c]; bg1[h * 4 + c] = u1[c]; }
+                }
+                STEEL_PRAGMA_UNROLL
+                for (short m = 0; m < TM; ++m) {
+                  BaseNAXFrag::mma(Gt.frag_at(m, j), Gt.frag_at(m, j + 1), a_m[m], metal::bool_constant<false>{},
+                                   bg0, bg1, metal::bool_constant<true>{});
+                }
+                if constexpr (FUSED) {
+                  const threadgroup T* pu0 = wus + (j * 16) * BK_padded + s * 16;
+                  const threadgroup T* pu1 = pu0 + 16 * BK_padded;
+                  frag_t bu0, bu1;
+                  STEEL_PRAGMA_UNROLL
+                  for (short h = 0; h < 2; ++h) {
+                    const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(pu0 + h * 8 * BK_padded);
+                    const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(pu1 + h * 8 * BK_padded);
+                    STEEL_PRAGMA_UNROLL
+                    for (short c = 0; c < 4; ++c) { bu0[h * 4 + c] = u0[c]; bu1[h * 4 + c] = u1[c]; }
+                  }
+                  STEEL_PRAGMA_UNROLL
+                  for (short m = 0; m < TM; ++m) {
+                    BaseNAXFrag::mma(Ut.frag_at(m, j), Ut.frag_at(m, j + 1), a_m[m], metal::bool_constant<false>{},
+                                     bu0, bu1, metal::bool_constant<true>{});
+                  }
+                }
+              }
+            }
+          }
+        }"""
+    s = s[:_s_loop] + _jt_1buf_loop + s[_e_loop:]
     # keep only the gather function (the radix helper + act are reused under new names to avoid symbol clashes)
     a = _act_suffix(act, alpha)
     s = s.replace("jangh_h32_radix", f"jt_h32_radix_K{_tag(K)}{a}").replace("tq_act(", f"jt_act_K{_tag(K)}{a}(")
@@ -302,19 +367,19 @@ def _kernel(K, fused: bool, tname: str, expert: bool = False, h32: bool = False,
     header = JK._mlx_headers(["steel/gemm/gemm.h", "steel/gemm/nax.h", "steel/gemm/loader.h", "quantized_nax.h"]) + \
         _loader(K, 12) + _impl(K, act, alpha)
     use_ind = bool(expert and indirect)
-    nbuf = 2 if (tname != "float" and (not fused or bn <= 32) and bn <= 64) else 1
-    need_xs = bool(use_ind and nbuf == 1)
+    can_1buf_direct = (tname != "float" and (not fused or bn <= 32) and bn <= 64)
+    need_xs = bool(use_ind and not can_1buf_direct)
     xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if need_xs else ""
     src = f'''
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
-  threadgroup {tname} Wu[{(nbuf * bn) if fused else 1} * BK_padded];
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
 {xs_decl}  jt_gather_qmm_nax_K{_tag(K)}{a}<{tname}, 2, {'true' if fused else 'false'}, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind, need_xs)});
 '''
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax43stg_K{_tag(K)}_{_variant(fused, expert, h32, bm, bn, use_ind)}_{tname}{a}",
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax44_1b_K{_tag(K)}_{_variant(fused, expert, h32, bm, bn, use_ind)}_{tname}{a}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"] + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)
 
@@ -444,19 +509,19 @@ def _kernel_out(K, tname: str, expert: bool = False, h32: bool = False, wtname: 
         _loader(K, 12) + _impl_out(K, wtname, act, alpha)
     no_meta_idx = 5 if expert else 4
     use_ind = bool(expert and indirect)
-    nbuf = 2 if (tname != "float" and bn <= 32) else 1
-    need_xs = bool(use_ind and nbuf == 1)
+    can_1buf_direct = (tname != "float" and bn <= 32)
+    need_xs = bool(use_ind and not can_1buf_direct)
     xs_decl = f"  threadgroup {tname} Xs[{bm} * BK_padded];\n" if need_xs else ""
     src = f"""
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[{nbuf * bn} * BK_padded];
-  threadgroup {tname} Wu[{nbuf * bn} * BK_padded];
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn} * BK_padded];
 {xs_decl}  jt_gather_qmm_nax_out_K{_tag(K)}{a}<{tname}, 2, true, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], meta[{no_meta_idx}], xo, wog, wou, Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, h32, use_ind, need_xs)});
 """
-    return mx.fast.metal_kernel(name=f"jt_qmm_nax43stg_out_K{_tag(K)}_{_variant(True, expert, h32, bm, bn, use_ind)}_{tname}_wo{wtname}{a}",
+    return mx.fast.metal_kernel(name=f"jt_qmm_nax44_1b_out_K{_tag(K)}_{_variant(True, expert, h32, bm, bn, use_ind)}_{tname}_wo{wtname}{a}",
                                 input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim", "xo", "wog", "wou"]
                                 + _tail_inputs(expert, h32, use_ind),
                                 output_names=["y"], header=header, source=src)
@@ -590,10 +655,9 @@ def _kernel_single_out(K, tname: str, expert: bool, xtname: str, wtname: str,
         + _impl_single_out(K, xtname, wtname)
     )
     no_meta_idx = 5 if expert else 4
-    nbuf = 2 if tname != "float" else 1
     src = f"""
   constexpr int BK_padded = (64 + 16 / sizeof({tname}));
-  threadgroup {tname} Wg[{nbuf * 64} * BK_padded];
+  threadgroup {tname} Wg[64 * BK_padded];
   threadgroup {tname} Wu[1 * BK_padded];
   jt_gather_qmm_nax_sout_K{_tag(K)}<{tname}, 2, false, {'true' if expert else 'false'}, false, {bm}, 64, {wm}, {wn}>(
       x, wg, sg, wg, sg, indices, y, meta[0], meta[1], meta[2], meta[3], lim[0], meta[{no_meta_idx}], xraw, ocol, wog, Wg, Wu,
@@ -601,7 +665,7 @@ def _kernel_single_out(K, tname: str, expert: bool, xtname: str, wtname: str,
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup{_tail_args(expert, False)});
 """
     return mx.fast.metal_kernel(
-        name=f"jt_qmm_nax42stg_sout_f32_K{_tag(K)}_{_variant(False, expert, False, bm)}_{tname}_x{xtname}_wo{wtname}",
+        name=f"jt_qmm_nax44_1b_sout_f32_K{_tag(K)}_{_variant(False, expert, False, bm)}_{tname}_x{xtname}_wo{wtname}",
         input_names=["x", "wg", "sg", "indices", "meta", "lim", "xraw", "ocol", "wog"] + _tail_inputs(expert, False),
         output_names=["y"],
         header=header,
