@@ -1202,8 +1202,10 @@ def _install_dsv41_fast_hooks(model) -> None:
                 except Exception:
                     pass
 
-        # 6b. Fused DSparkAttention.attend via gather-free sparse MLA (M5 MPP + M1-M4 Metal 3)
+        # 6b. Fused DSparkAttention.attend via pure Metal 3 split-K MLA (bs<=8, zero MPP switch!) or NAX
         if mla_sparse_available() and hasattr(ds, "DSparkAttention") and not getattr(ds.DSparkAttention.attend, "_vmlx_mla_patched", False):
+            from vmlx_engine.metal.dsv41_decode_kernels import dsv41_decode_mla_split_s
+
             orig_ds_attend = ds.DSparkAttention.attend
 
             def _fast_ds_attend(self, x, positions):
@@ -1223,6 +1225,35 @@ def _install_dsv41_fast_hooks(model) -> None:
                     full = mx.concatenate([win, kv], axis=1) if win is not None else kv
                     L = int(full.shape[1])
                     idxs = mx.broadcast_to(mx.arange(L, dtype=mx.int32)[None, :], (bs, L))
+                    # Pure Metal 3 split-K MLA with fused inv_rope + [8, bs, 4096] grouping for bs<=8
+                    # (eliminates 3 M5 MPP pipeline-switch barriers per DSpark.draft round!)
+                    if (
+                        bs <= 8
+                        and isinstance(positions, tuple)
+                        and self.n_heads == 64
+                        and self.n_groups == 8
+                        and self._rope.dim == 64
+                    ):
+                        og_grp = dsv41_decode_mla_split_s(
+                            q[0].astype(mx.bfloat16),
+                            full[0].astype(mx.bfloat16),
+                            idxs,
+                            None,
+                            None,
+                            self.attn_sink,
+                            self.scale,
+                            dm.GROUP_SIZE,
+                            neg_wavelen=self._rope.neg_wavelen,
+                            rope_start=int(positions[0]),
+                            rope_step=int(positions[1]),
+                            out_groups=self.n_groups,
+                        )
+                        if og_grp is not None:
+                            if isinstance(self.wo_a, nn.Module):
+                                o = dm.grouped_qmm(og_grp, self.wo_a, self.n_groups, self.o_lora_rank).transpose(1, 0, 2)
+                            else:
+                                o = mx.einsum("gsd,grd->sgr", og_grp, self.wo_a)
+                            return self.wo_b(o.reshape(1, bs, -1))
                     o = dsv41_sparse_mla_nax(
                         q[0].astype(mx.bfloat16), full[0].astype(mx.bfloat16), idxs,
                         None, None, self.attn_sink, self.scale, dm.GROUP_SIZE,
@@ -1769,9 +1800,9 @@ def _install_dsv41_fast_hooks(model) -> None:
                         object.__setattr__(eg, "_vmlx_qk_weight_f32", qkw)
 
         try:
-            lazy_min = int(os.environ.get("VMLX_DSV41_ENGRAM_LAZY_MIN", "16"))
+            lazy_min = int(os.environ.get("VMLX_DSV41_ENGRAM_LAZY_MIN", "1"))
         except ValueError:
-            lazy_min = 16
+            lazy_min = 1
         if lazy_min >= 1 and hasattr(dm, "ENGRAM_LAZY_MIN"):
             dm.ENGRAM_LAZY_MIN = lazy_min
             logger.info(
@@ -1889,8 +1920,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                 if b is not None:
                     out.biases = b
                 return out
-            if type(lin_a) is nn.Linear:
-                if lin_a.weight.shape[-1] != lin_b.weight.shape[-1]:
+            if type(lin_a) is nn.Linear or lin_a.__class__.__name__ == "DenseLinear":
+                if lin_a.weight.shape[-1] != lin_b.weight.shape[-1] or lin_a.weight.dtype != lin_b.weight.dtype:
                     return None
                 w = mx.concatenate([lin_a.weight, lin_b.weight], axis=0)
                 mx.eval(w)
@@ -1912,16 +1943,29 @@ def _install_dsv41_fast_hooks(model) -> None:
                     and getattr(se, "_vmlx_w13", None) is None
                     and hasattr(se, "w1")
                     and hasattr(se, "w3")
-                    and (
+                ):
+                    keep_views = not (
                         getattr(sw, "is_jangt", False)
                         or getattr(se.w1, "mode", "affine") == "mxfp8"
                     )
-                ):
+                    inter_sh = int(se.w1.weight.shape[0])
                     w13 = _pack_two_linears(se.w1, se.w3)
                     if w13 is not None:
                         se._vmlx_w13 = w13
-                        del se["w1"]
-                        del se["w3"]
+                        if keep_views:
+                            # Zero-copy axis-0 views keep R=1..2 Affine md.moe_decode working with 0 extra RAM,
+                            # while prefill & R>=3 verify use single-GEMM _vmlx_w13 + 1-dispatch clamped SwiGLU!
+                            se.w1.weight = w13.weight[:inter_sh]
+                            se.w3.weight = w13.weight[inter_sh:]
+                            if hasattr(w13, "scales"):
+                                se.w1.scales = w13.scales[:inter_sh]
+                                se.w3.scales = w13.scales[inter_sh:]
+                            if getattr(w13, "biases", None) is not None:
+                                se.w1.biases = w13.biases[:inter_sh]
+                                se.w3.biases = w13.biases[inter_sh:]
+                        else:
+                            del se["w1"]
+                            del se["w3"]
                         n_w13 += 1
                 att = getattr(layer, "attn", None)
                 if (
@@ -1940,6 +1984,26 @@ def _install_dsv41_fast_hooks(model) -> None:
                         n_wqkv += 1
         ds_inst = getattr(model, "_dspark", None)
         if ds_inst is not None and hasattr(ds_inst, "stages"):
+            try:
+                ds_prop_bits = int(os.environ.get("VMLX_DSV41_DSPARK_PROPOSAL_BITS", "4"))
+            except ValueError:
+                ds_prop_bits = 4
+            n_ds_q = 0
+
+            def _quantize_dspark_linear(lin, bits: int):
+                if bits not in (4, 8) or isinstance(lin, nn.QuantizedLinear) or not hasattr(lin, "weight"):
+                    return lin
+                w = lin.weight
+                if w.ndim != 2 or w.dtype not in (mx.bfloat16, mx.float16, mx.float32) or (int(w.shape[-1]) % 64) != 0:
+                    return lin
+                qw, sc, bi = mx.quantize(w, group_size=64, bits=bits, mode="affine")
+                mx.eval(qw, sc, bi)
+                ql = nn.QuantizedLinear(int(w.shape[-1]), int(w.shape[0]), bias=False, group_size=64, bits=bits, mode="affine")
+                ql.weight = qw
+                ql.scales = sc
+                ql.biases = bi
+                return ql
+
             for st in ds_inst.stages:
                 moe = getattr(st, "moe", None)
                 if moe is not None and getattr(moe, "_vmlx_sw13", None) is None and hasattr(moe, "sw1") and hasattr(moe, "sw3"):
@@ -1949,6 +2013,61 @@ def _install_dsv41_fast_hooks(model) -> None:
                         del moe["sw1"]
                         del moe["sw3"]
                         n_w13 += 1
+                if ds_prop_bits in (4, 8):
+                    # Proposal-only quantization of uncompressed BF16 DSpark stage weights (target verify is untouched!).
+                    att_ds = getattr(st, "attn", None)
+                    if att_ds is not None:
+                        for attr in ("wq_a", "wq_b", "wkv", "wo_b"):
+                            if hasattr(att_ds, attr):
+                                orig_l = getattr(att_ds, attr)
+                                q_l = _quantize_dspark_linear(orig_l, ds_prop_bits)
+                                if q_l is not orig_l:
+                                    setattr(att_ds, attr, q_l)
+                                    n_ds_q += 1
+                        # Quantize raw 3D BF16 wo_a [n_groups, o_lora_rank, head_dim*8] -> 2D QuantizedLinear for grouped_qmm!
+                        wo_a = getattr(att_ds, "wo_a", None)
+                        if (
+                            isinstance(wo_a, mx.array)
+                            and wo_a.ndim == 3
+                            and wo_a.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                            and (int(wo_a.shape[-1]) % 64) == 0
+                        ):
+                            w2d = wo_a.reshape(-1, int(wo_a.shape[-1]))
+                            qw, sc, bi = mx.quantize(w2d, group_size=64, bits=ds_prop_bits, mode="affine")
+                            mx.eval(qw, sc, bi)
+                            ql = nn.QuantizedLinear(int(w2d.shape[-1]), int(w2d.shape[0]), bias=False, group_size=64, bits=ds_prop_bits, mode="affine")
+                            ql.weight = qw
+                            ql.scales = sc
+                            ql.biases = bi
+                            att_ds.wo_a = ql
+                            n_ds_q += 1
+                        # Pack [wq_a; wkv] with zero-copy views so seed() keeps using att_ds.wkv while attend() fuses 1 GEMM!
+                        if getattr(att_ds, "_vmlx_wqkv", None) is None and hasattr(att_ds, "wq_a") and hasattr(att_ds, "wkv"):
+                            q_rank_ds = int(att_ds.wq_a.weight.shape[0])
+                            wqkv_ds = _pack_two_linears(att_ds.wq_a, att_ds.wkv)
+                            if wqkv_ds is not None:
+                                att_ds._vmlx_wqkv = wqkv_ds
+                                att_ds._vmlx_q_lora_rank = q_rank_ds
+                                att_ds.wq_a.weight = wqkv_ds.weight[:q_rank_ds]
+                                att_ds.wkv.weight = wqkv_ds.weight[q_rank_ds:]
+                                if hasattr(wqkv_ds, "scales"):
+                                    att_ds.wq_a.scales = wqkv_ds.scales[:q_rank_ds]
+                                    att_ds.wkv.scales = wqkv_ds.scales[q_rank_ds:]
+                                if getattr(wqkv_ds, "biases", None) is not None:
+                                    att_ds.wq_a.biases = wqkv_ds.biases[:q_rank_ds]
+                                    att_ds.wkv.biases = wqkv_ds.biases[q_rank_ds:]
+                                n_wqkv += 1
+                    if moe is not None:
+                        for attr in ("_vmlx_sw13", "sw2"):
+                            if hasattr(moe, attr):
+                                orig_l = getattr(moe, attr)
+                                q_l = _quantize_dspark_linear(orig_l, ds_prop_bits)
+                                if q_l is not orig_l:
+                                    setattr(moe, attr, q_l)
+                                    n_ds_q += 1
+            if n_ds_q:
+                mx.clear_cache()
+                logger.info("DSV4.1: quantized %d proposal-only DSpark BF16 matrices to q%d g64 (target verify untouched)", n_ds_q, ds_prop_bits)
 
         if not getattr(dm.Block._shared, "_vmlx_w13_patched", False):
             from vmlx_engine.metal.dsv41_decode_kernels import (
@@ -2111,24 +2230,48 @@ def _install_dsv41_fast_hooks(model) -> None:
                     og = dm.grouped_qmm(o.reshape(B * N, self.n_groups, -1).transpose(1, 0, 2), self.wo_a, self.n_groups, self.o_lora_rank)
                     return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
 
-                if q is None and is_fast_dec and N == 1 and len(segs) == 1 and self.n_heads == 64 and self.head_dim == 512 and self._rope.dim == 64 and self.n_groups == 8:
-                    # R=1 AR: fuse inv_rope + [8, 1, 4096] into dsv41_decode_mla_split_s merge!
-                    q_r1 = self._rope(self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim), pos)
+                if q is None and is_fast_dec and len(segs) == 1 and self.n_heads == 64 and self.head_dim == 512 and self._rope.dim == 64 and self.n_groups == 8:
+                    # R=1..8 Affine (q8 wq_b): fused partial RoPE + defer inv_rope & [8, R, 4096] grouping into MLA merge!
+                    q_unrot = self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim)
+                    q_dec = (
+                        dsv41_partial_rope_fast(
+                            q_unrot, self._rope.dim, int(pos[0]), int(pos[1]), self._rope.wavelen,
+                            out_dtype=mx.bfloat16,
+                        )
+                        if q_unrot.dtype == mx.bfloat16
+                        else None
+                    )
+                    if q_dec is None:
+                        q_dec = self._rope(q_unrot, pos)
                     s0 = segs[0]
                     sl0 = slice(s0.lo, s0.lo + s0.n)
                     dec_defer = (int(pos[0]), int(pos[1]), None, self._rope.neg_wavelen, self.n_groups)
                     core_res = self._core(
-                        x[:, sl0], qr[:, sl0], q_r1[:, sl0], kv[:, sl0],
+                        x[:, sl0], qr[:, sl0], q_dec[:, sl0], kv[:, sl0],
                         s0.start, s0.caches[self.layer_id], s0.shared,
                         _rope_defer=dec_defer,
                     )
                     if isinstance(core_res, tuple) and len(core_res) == 2 and core_res[0] == "_vmlx_og_grp":
-                        o_grp = core_res[1].reshape(1, self.n_groups, 1, -1)
-                        o_out = dm.grouped_qmm(o_grp, self.wo_a, self.n_groups, self.o_lora_rank)
-                        return self.wo_b(o_out.reshape(B, N, -1))
+                        if N == 1:
+                            o_grp = core_res[1].reshape(1, self.n_groups, 1, -1)
+                            o_out = dm.grouped_qmm(o_grp, self.wo_a, self.n_groups, self.o_lora_rank)
+                            return self.wo_b(o_out.reshape(B, N, -1))
+                        og = dm.grouped_qmm(core_res[1], self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
+                    if N == 1:
+                        o = self._rope(core_res, pos, inverse=True).astype(mx.bfloat16)
+                        o = dm.grouped_qmm(o.reshape(1, self.n_groups, 1, -1), self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(o.reshape(B, N, -1))
+                    og_grp = dsv41_partial_rope_fast(
+                        core_res, self._rope.dim, int(pos[0]), int(pos[1]), self._rope.neg_wavelen,
+                        out_dtype=mx.bfloat16, out_groups=self.n_groups,
+                    )
+                    if og_grp is not None:
+                        og = dm.grouped_qmm(og_grp, self.wo_a, self.n_groups, self.o_lora_rank)
+                        return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
                     o = self._rope(core_res, pos, inverse=True).astype(mx.bfloat16)
-                    o = dm.grouped_qmm(o.reshape(1, self.n_groups, 1, -1), self.wo_a, self.n_groups, self.o_lora_rank)
-                    return self.wo_b(o.reshape(B, N, -1))
+                    og = dm.grouped_qmm(o.reshape(B * N, self.n_groups, -1).transpose(1, 0, 2), self.wo_a, self.n_groups, self.o_lora_rank)
+                    return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
 
                 rope_defer = None
                 if q is None:
@@ -2215,6 +2358,7 @@ def _install_dsv41_fast_hooks(model) -> None:
             dm.Attention.__call__ = _fast_attn_call
 
         if n_w13 or n_wqkv:
+            mx.clear_cache()
             logger.info("DSV4.1: packed zero-RAM-delta [w1;w3]=%d and [wq_a;wkv]=%d linears", n_w13, n_wqkv)
     except Exception as exc:
         logger.debug("DSV4.1: weight packing hook skipped: %s", exc)

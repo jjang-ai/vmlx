@@ -93,6 +93,40 @@ METAL_FUNC void affine_decode_16(
   }
 }
 
+template <typename T>
+METAL_FUNC void affine_decode_16_b2_lut(
+    uint w0, ushort l0, ushort l1, ushort l2, ushort l3, threadgroup ushort4* dst4) {
+  auto p2 = [&](uint q) -> ushort {
+    ushort lo = (q & 1u) ? l1 : l0;
+    ushort hi = (q & 1u) ? l3 : l2;
+    return (q & 2u) ? hi : lo;
+  };
+  dst4[0] = ushort4(p2(w0), p2(w0 >> 2), p2(w0 >> 4), p2(w0 >> 6));
+  dst4[1] = ushort4(p2(w0 >> 8), p2(w0 >> 10), p2(w0 >> 12), p2(w0 >> 14));
+  dst4[2] = ushort4(p2(w0 >> 16), p2(w0 >> 18), p2(w0 >> 20), p2(w0 >> 22));
+  dst4[3] = ushort4(p2(w0 >> 24), p2(w0 >> 26), p2(w0 >> 28), p2(w0 >> 30));
+}
+
+template <typename T>
+METAL_FUNC void affine_decode_32_b3_u3(
+    uint w0, uint w1, uint w2,
+    float s, float b,
+    threadgroup ushort4* dst4) {
+  auto dl = [&](uint q) -> ushort { return as_type<ushort>(T(fma(float(q & 7u), s, b))); };
+  const uint g0 = w0;
+  const uint g1 = (w0 >> 24) | (w1 << 8);
+  const uint g2 = (w1 >> 16) | (w2 << 16);
+  const uint g3 = w2 >> 8;
+  dst4[0] = ushort4(dl(g0), dl(g0 >> 3), dl(g0 >> 6), dl(g0 >> 9));
+  dst4[1] = ushort4(dl(g0 >> 12), dl(g0 >> 15), dl(g0 >> 18), dl(g0 >> 21));
+  dst4[2] = ushort4(dl(g1), dl(g1 >> 3), dl(g1 >> 6), dl(g1 >> 9));
+  dst4[3] = ushort4(dl(g1 >> 12), dl(g1 >> 15), dl(g1 >> 18), dl(g1 >> 21));
+  dst4[4] = ushort4(dl(g2), dl(g2 >> 3), dl(g2 >> 6), dl(g2 >> 9));
+  dst4[5] = ushort4(dl(g2 >> 12), dl(g2 >> 15), dl(g2 >> 18), dl(g2 >> 21));
+  dst4[6] = ushort4(dl(g3), dl(g3 >> 3), dl(g3 >> 6), dl(g3 >> 9));
+  dst4[7] = ushort4(dl(g3 >> 12), dl(g3 >> 15), dl(g3 >> 18), dl(g3 >> 21));
+}
+
 template <typename T, short bits>
 METAL_FUNC void affine_decode_16_words(
     uint w0, uint w1, uint w2, uint w3,
@@ -174,7 +208,7 @@ struct AffineBlockLoader {
   static constant constexpr const short groups_per_tile = (BCOLS >= group_size) ? (BCOLS / group_size) : 1;
 
   static constant constexpr const short chunks_per_thread = elems_per_thread / 16;
-  static constant constexpr const short words_per_chunk = (bits == 2) ? 1 : ((bits == 4) ? 2 : ((bits == 6) ? 3 : 4));
+  static constant constexpr const short words_per_chunk = (bits == 2) ? 1 : ((bits == 4) ? 2 : ((bits == 6) ? 3 : ((bits == 3) ? 2 : 4)));
 
   const short bi;
   const int dst_off4;
@@ -254,8 +288,16 @@ struct AffineBlockLoader {
       st_s1_ = st_s0_;
       st_b1_ = st_b0_;
     }
-    STEEL_PRAGMA_UNROLL
-    for (short c = 0; c < chunks_per_thread; ++c) fetch_chunk_(c);
+    if constexpr (bits == 3 && chunks_per_thread >= 2) {
+      const device uint* p32 = reinterpret_cast<const device uint*>(src);
+      st_w_[0] = p32[0]; st_w_[1] = p32[1]; st_w_[2] = p32[2];
+      if constexpr (chunks_per_thread >= 4) {
+        st_w_[3] = p32[3]; st_w_[4] = p32[4]; st_w_[5] = p32[5];
+      }
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short c = 0; c < chunks_per_thread; ++c) fetch_chunk_(c);
+    }
   }
 
   METAL_FUNC void store_staged(threadgroup T* buf_base, bool full_n, short tgp_bn) const {
@@ -263,6 +305,35 @@ struct AffineBlockLoader {
     if (!full_n && bi >= tgp_bn) {
       constexpr short n_v4 = elems_per_thread / 4;
       for (short i = 0; i < n_v4; ++i) out4[i] = ushort4(0);
+      return;
+    }
+    if constexpr (bits == 2) {
+      const ushort l0 = as_type<ushort>(T(st_b0_));
+      const ushort l1 = as_type<ushort>(T(st_s0_ + st_b0_));
+      const ushort l2 = as_type<ushort>(T(fma(2.0f, st_s0_, st_b0_)));
+      const ushort l3 = as_type<ushort>(T(fma(3.0f, st_s0_, st_b0_)));
+      affine_decode_16_b2_lut<T>(st_w_[0], l0, l1, l2, l3, out4);
+      if constexpr (chunks_per_thread >= 2) affine_decode_16_b2_lut<T>(st_w_[1], l0, l1, l2, l3, out4 + 4);
+      if constexpr (chunks_per_thread >= 4) {
+        if constexpr (group_size == 32) {
+          const ushort m0 = as_type<ushort>(T(st_b1_));
+          const ushort m1 = as_type<ushort>(T(st_s1_ + st_b1_));
+          const ushort m2 = as_type<ushort>(T(fma(2.0f, st_s1_, st_b1_)));
+          const ushort m3 = as_type<ushort>(T(fma(3.0f, st_s1_, st_b1_)));
+          affine_decode_16_b2_lut<T>(st_w_[2], m0, m1, m2, m3, out4 + 8);
+          affine_decode_16_b2_lut<T>(st_w_[3], m0, m1, m2, m3, out4 + 12);
+        } else {
+          affine_decode_16_b2_lut<T>(st_w_[2], l0, l1, l2, l3, out4 + 8);
+          affine_decode_16_b2_lut<T>(st_w_[3], l0, l1, l2, l3, out4 + 12);
+        }
+      }
+      return;
+    }
+    if constexpr (bits == 3 && chunks_per_thread >= 2) {
+      affine_decode_32_b3_u3<T>(st_w_[0], st_w_[1], st_w_[2], st_s0_, st_b0_, out4);
+      if constexpr (chunks_per_thread >= 4) {
+        affine_decode_32_b3_u3<T>(st_w_[3], st_w_[4], st_w_[5], st_s1_, st_b1_, out4 + 8);
+      }
       return;
     }
     unpack_chunk_(0, st_s0_, st_b0_, out4);
