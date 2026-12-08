@@ -70,9 +70,10 @@ _DEFAULT_STEP = 2048       # vMLX's --prefill-step-size default; a smaller confi
 _GC_RESERVE_BYTES = int(2.8 * _GiB)
 # Transient of one chunk (peak active minus active before it), draft resident:
 #   _T_BASE + rows * _T_ROW + context * _T_CTX
-# (upper envelope of the measured chunks, both bundles).
-_T_BASE = int(1.0 * _GiB)
-_T_ROW = int(1.4 * _GiB) // 1024
+# Calibrated upper envelope for fused DSV4.1 prefill (measured on 256 GB M5 Ultra JANG_2K with draft resident:
+# 1.14 GiB at 2048 rows, 1.89-2.28 GiB at 4096 rows across 4K-32K context; scale learning widens if needed).
+_T_BASE = int(0.45 * _GiB)
+_T_ROW = int(0.55 * _GiB) // 1024
 _T_CTX = int(0.9 * _GiB) // 100_000
 _SCALE_WINDOW = 8          # observations the learned scale keeps (their median is the scale)
 _OBSERVE_MIN_ROWS = 256    # shorter prefills are dominated by the base term; not used for learning

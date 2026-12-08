@@ -703,7 +703,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                             comp_bf = comp_bf.astype(mx.bfloat16)
                         if T == 0 or getattr(shared, "_vmlx_contig_pool_ok", False):
                             if _rope_defer is not None:
-                                r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer
+                                r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
+                                out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
                                 og_wp = window_pool_mqa_nax_prefill(
                                     q[0],
                                     raw_bf,
@@ -719,8 +720,11 @@ def _install_dsv41_fast_hooks(model) -> None:
                                     rope_start=int(r_start),
                                     rope_step=int(r_step),
                                     out_groups=int(out_grp),
+                                    out_int8_g64=out_i8,
                                 )
                                 if og_wp is not None:
+                                    if out_i8:
+                                        return ("_vmlx_og_i8", og_wp[0], og_wp[1])
                                     return ("_vmlx_og_grp", og_wp)
                                 q = self._rope(q, (int(r_start), int(r_step)))
                                 _rope_defer = None
@@ -749,7 +753,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                                 comp_pad = mx.concatenate([comp_bf, _get_zero_row_512_bf16()], axis=0)
                                 shared._vmlx_comp_pad_cache = (pkey, comp_bf, comp_pad)
                         if _rope_defer is not None:
-                            r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer
+                            r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
+                            out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
                             og_pf = dsv41_prefill_mla_nax(
                                 q[0],
                                 raw_bf,
@@ -767,8 +772,11 @@ def _install_dsv41_fast_hooks(model) -> None:
                                 rope_start=int(r_start),
                                 rope_step=int(r_step),
                                 out_groups=int(out_grp),
+                                out_int8_g64=out_i8,
                             )
                             if og_pf is not None:
+                                if out_i8:
+                                    return ("_vmlx_og_i8", og_pf[0], og_pf[1])
                                 return ("_vmlx_og_grp", og_pf)
                             q = self._rope(q, (int(r_start), int(r_step)))
                             _rope_defer = None
@@ -1020,6 +1028,48 @@ def _install_dsv41_fast_hooks(model) -> None:
             dm.Block.__call__ = _fast_block_call
             logger.info("DSV4.1: enabled fused mHC prefill hook (mix_norm + post_mix_norm + cross-layer unsort_post_mix_norm)")
 
+        def _attn_source_rows_fallback(attn, x, seg):
+            start, cache, shared = seg.start, seg.caches[attn.layer_id], seg.shared
+            wqkv = getattr(attn, "_vmlx_wqkv", None)
+            if wqkv is not None:
+                q_rank = int(attn._vmlx_q_lora_rank)
+                x_in = x[0] if (x.ndim == 3 and x.shape[0] == 1 and x.shape[1] >= 16) else x
+                if isinstance(wqkv, nn.QuantizedLinear):
+                    bi = getattr(wqkv, "biases", None)
+                    kv_raw = mx.quantized_matmul(
+                        x_in,
+                        wqkv.weight[q_rank:],
+                        wqkv.scales[q_rank:],
+                        None if bi is None else bi[q_rank:],
+                        transpose=True,
+                        group_size=wqkv.group_size,
+                        bits=wqkv.bits,
+                        mode=getattr(wqkv, "mode", "affine"),
+                    )
+                else:
+                    kv_raw = x_in @ wqkv.weight[q_rank:].T
+                if x_in.ndim == 2:
+                    kv_raw = kv_raw[None]
+            else:
+                kv_raw = attn.wkv(x)
+            kv = attn._rope(attn.kv_norm(kv_raw), (start, 1))
+            prev = cache.window
+            raw = kv if prev is None else mx.concatenate([prev, kv], axis=1)
+            cache.window = raw[:, -attn.window:]
+            latent, g0 = attn.compressor(x, start, cache)
+            shared.compress_kv = cache.compress_kv
+            if attn.is_index_source:
+                if hasattr(attn.indexer, "append_keys"):
+                    attn.indexer.append_keys(latent, g0, attn._rope, cache, shared)
+                else:
+                    if attn.indexer.owns_k and latent is not None:
+                        k_lat = attn.indexer.k_norm(attn.indexer.wk(latent))
+                        cache.index_k.append(attn._rope(k_lat, (g0, attn.indexer.ratio)))
+                    if attn.indexer.owns_k:
+                        shared.index_k = cache.index_k
+            if latent is not None:
+                cache.compress_kv.append(attn._rope(latent, (g0, attn.ratio)))
+
         if (
             dsv41_mhc_prefill_enabled()
             and hasattr(dm, "Model")
@@ -1066,13 +1116,30 @@ def _install_dsv41_fast_hooks(model) -> None:
                 )
                 seg0, cur = segs[0], N
                 trim_layer = getattr(self, "trim_layer", None)
+                if trim_layer is None and hasattr(self, "prune_from") and hasattr(self, "args"):
+                    _t = int(self.prune_from) - 1
+                    _kvs = getattr(self.args, "kv_source_layer_ids", ())
+                    _crs = getattr(self.args, "compress_ratios", ())
+                    if 0 <= _t < len(self.layers) and _t in _kvs and _t < len(_crs) and _crs[_t] > 0:
+                        trim_layer = _t
+                _keep_pf = (
+                    self.keep_rows(self.prune_from)
+                    if hasattr(self, "keep_rows")
+                    else (
+                        1 + (len(self.layers) - int(self.prune_from)) * (int(self.args.sliding_window) - 1)
+                        if hasattr(self, "prune_from") and hasattr(self, "args")
+                        else 0
+                    )
+                )
+                kv_trim_enabled = getattr(dm, "KV_SOURCE_TRIM", True) and (
+                    os.environ.get("VMLX_DSV41_KV_SOURCE_TRIM", "1").strip().lower() not in _OFF_VALUES
+                )
                 trim = (
                     prune
-                    and getattr(dm, "KV_SOURCE_TRIM", False)
+                    and kv_trim_enabled
                     and trim_layer is not None
-                    and hasattr(self, "keep_rows")
                     and N > dm.GATHER_MAX_QUERIES
-                    and seg0.start + N <= prompt_end - self.keep_rows(self.prune_from)
+                    and seg0.start + N <= prompt_end - _keep_pf
                 )
                 n_layers = len(self.layers)
                 pending_post = None
@@ -1118,10 +1185,16 @@ def _install_dsv41_fast_hooks(model) -> None:
                         if pending_post is not None:
                             h = _flush_pending_post(pending_post)
                             pending_post = None
-                        layer.source_rows(h, seg0, pre_mix)
+                        if hasattr(layer, "source_rows"):
+                            layer.source_rows(h, seg0, pre_mix)
+                        else:
+                            _attn_source_rows_fallback(
+                                layer.attn, layer.attn_norm(dm.Block.hc_pre(h, pre_mix)), seg0
+                            )
                         for c in seg0.caches[i + 1 :]:
                             c.window = None
-                        main_hiddens += [mx.zeros((1, N, h.shape[-1]), h.dtype) for t in self.target_layer_ids if t > i]
+                        if return_hidden:
+                            main_hiddens += [mx.zeros((1, N, h.shape[-1]), h.dtype) for t in self.target_layer_ids if t > i]
                         break
                     # Defer post-MoE unsort+hc_post into layer i+1's mHC_mix_norm whenever layer i+1
                     # won't need materialized h before its own Block.__call__!
@@ -2464,6 +2537,11 @@ def _install_dsv41_fast_hooks(model) -> None:
             dm.Attention.source_rows = _fast_source_rows
 
         if not getattr(dm.Attention.__call__, "_vmlx_wqkv_patched", False):
+            from vmlx_engine.jangh import kernels as _jk_att
+            from vmlx_engine.metal.affine_moe_expert_tiles import (
+                _int_nax_headers_available,
+                dsv41_woa_int8_nax_direct,
+            )
             from vmlx_engine.metal.dsv41_decode_kernels import (
                 dsv41_group_transpose_bf16,
                 dsv41_mxfp8_wqb_rope,
@@ -2473,6 +2551,11 @@ def _install_dsv41_fast_hooks(model) -> None:
             from vmlx_engine.models.ernie5_5_moe.kernels import ernie_mxfp8_multi_gemv
 
             orig_attn_call = dm.Attention.__call__
+            _woa_i8_allowed = (
+                _jk_att.nax_available()
+                and _int_nax_headers_available()
+                and os.environ.get("VMLX_DSV41_WOA_INT8", "1").strip().lower() not in _OFF_VALUES
+            )
 
             def _fast_attn_call(self, x, segs):
                 wqkv = getattr(self, "_vmlx_wqkv", None)
@@ -2617,12 +2700,24 @@ def _install_dsv41_fast_hooks(model) -> None:
                         and getattr(dm.Attention._core, "_vmlx_mla_nax_patched", False)
                     ):
                         q = q_unrot
+                        use_woa_i8 = (
+                            _woa_i8_allowed
+                            and use_2d_qmm
+                            and N >= 64
+                            and isinstance(self.wo_a, nn.QuantizedLinear)
+                            and getattr(self.wo_a, "mode", "affine") == "affine"
+                            and getattr(self.wo_a, "biases", None) is not None
+                            and int(getattr(self.wo_a, "bits", -1)) in (6, 8)
+                            and int(getattr(self.wo_a, "group_size", -1)) == 64
+                            and (int(self.o_lora_rank) % 64) == 0
+                        )
                         rope_defer = (
                             int(pos[0]),
                             int(pos[1]),
                             self._rope.wavelen,
                             self._rope.neg_wavelen,
                             self.n_groups,
+                            use_woa_i8,
                         )
                     else:
                         q = self._rope(q_unrot, pos)
@@ -2640,6 +2735,12 @@ def _install_dsv41_fast_hooks(model) -> None:
                         s0.shared,
                         _rope_defer=rope_defer,
                     )
+                    if isinstance(core_res, tuple) and len(core_res) == 3 and core_res[0] == "_vmlx_og_i8":
+                        oa_2d = dsv41_woa_int8_nax_direct(
+                            core_res[1], core_res[2], self.wo_a, self.n_groups, self.o_lora_rank
+                        )
+                        if oa_2d is not None:
+                            return self.wo_b(oa_2d)[None]
                     if isinstance(core_res, tuple) and len(core_res) == 2 and core_res[0] == "_vmlx_og_grp":
                         og = dm.grouped_qmm(core_res[1], self.wo_a, self.n_groups, self.o_lora_rank)
                         if use_2d_qmm:

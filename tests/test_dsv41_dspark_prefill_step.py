@@ -97,15 +97,22 @@ def test_a_prompt_that_fits_runs_as_one_chunk():
 
 
 def test_one_chunk_only_when_the_rule_would_pick_that_width():
-    tight = chooser(6.2)                       # JANG_2K on the Ultra: ~6.2 GiB under the GC line at rest
-    w = tight.widest(int(6.2 * GiB), 1_900)
-    assert w < 1_899
-    assert tight.choose(1_900, 0) == 1_024    # two chunks (1024 + 875), not one 1,899-row chunk
-    assert tight.choose(1_382, 0) == 1_381    # fits under the widest: one chunk
+    tight = chooser(4.1)                       # tight headroom where widest sits between 1,381 and 1,899
+    w = tight.widest(int(4.1 * GiB), 1_900)
+    assert 1_381 <= w < 1_899
+    assert tight.choose(1_900, 0) == 1_024     # two chunks (1024 + 875), not one 1,899-row chunk
+    assert tight.choose(1_382, 0) == 1_381     # fits under the widest: one chunk
+
+
+def test_jang2k_ultra_headroom_runs_4096_chunks():
+    ultra = chooser(6.37)                      # JANG_2K on 256 GB M5 Ultra with draft resident (~6.37 GiB headroom)
+    assert ultra.widest(int(6.37 * GiB), 4_096) == 4_096
+    assert ultra.choose(4_097, 0) == 4_096     # 4K prompt in 1 chunk
+    assert ultra.choose(16_385, 0) == 4_096    # 16K prompt in 4 x 4096 chunks
 
 
 def test_width_follows_the_headroom():
-    widths = [chooser(h).widest(int(h * GiB), 12_000) for h in (4.0, 5.0, 6.2, 7.2, 8.0, 20.0)]
+    widths = [chooser(h).widest(int(h * GiB), 12_000) for h in (3.5, 4.1, 5.0, 6.2, 7.2, 20.0)]
     assert widths == sorted(widths)
     assert widths[-1] == 2 * G._DIE_MAX_CHUNK
     assert widths[0] == G._MIN_CHUNK
@@ -138,7 +145,7 @@ def test_a_step_set_below_the_default_bounds_the_width():
     for cfg in (2048, 0, None, 8192):
         c = chooser(116.0, configured=cfg)
         assert c.choose(32_845, 0) == 3_712 and c.last["widest"] == 2 * G._DIE_MAX_CHUNK
-    assert chooser(6.2, configured=8192).choose(32_845, 0) < 2048   # still bounded by the headroom
+    assert chooser(4.1, configured=8192).choose(32_845, 0) < 2048   # still bounded by the headroom
 
 
 @pytest.mark.parametrize("n", [2, 3, 513, 1_025, 1_900, 6_563, 12_000, 32_845, 100_190, 262_144])

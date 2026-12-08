@@ -719,3 +719,120 @@ def test_dsv41_l2sw_affine_moe_verify_and_q2_lut_act8_prefill_parity():
     assert rel_pf < 2.5e-2, f"q2 LUT + act8 prefill rel={rel_pf}"
 
 
+def test_affine_moe_q2_q3_int8_nax_parity(monkeypatch):
+    import mlx.nn as nn
+    from vmlx_engine.metal.affine_moe_expert_tiles import affine_projs_prefill
+
+    class SwitchProj(nn.Module):
+        def __init__(self, w, s, b, bits, gs, inp, out):
+            super().__init__()
+            self.weight, self.scales, self.biases = w, s, b
+            self.bits, self.group_size, self.mode = bits, gs, "affine"
+            self.input_dims, self.output_dims = inp, out
+
+    mx.random.seed(91)
+    for g_bits, d_bits, gs in ((2, 3, 64), (3, 3, 64), (2, 2, 32), (3, 3, 128)):
+        E, H, I, K, S = 16, 256, 128, 6, 1408  # M = 8448 >= 8192 exercises INT8-NAX on M5+ and Steel on Metal 3
+        gw, gsc, gb = mx.quantize((mx.random.normal((E, I, H)) * 0.05).astype(mx.bfloat16), group_size=gs, bits=g_bits)
+        uw, usc, ub = mx.quantize((mx.random.normal((E, I, H)) * 0.05).astype(mx.bfloat16), group_size=gs, bits=g_bits)
+        dw, dsc, db = mx.quantize((mx.random.normal((E, H, I)) * 0.05).astype(mx.bfloat16), group_size=gs, bits=d_bits)
+        gp = SwitchProj(gw, gsc, gb, g_bits, gs, H, I)
+        up = SwitchProj(uw, usc, ub, g_bits, gs, H, I)
+        dp = SwitchProj(dw, dsc, db, d_bits, gs, I, H)
+        x = (mx.random.normal((S, H)) * 0.5).astype(mx.bfloat16)
+        inds = mx.random.randint(0, E, (S, K), dtype=mx.uint32)
+        sc = mx.softmax(mx.random.normal((S, K)), axis=-1).astype(mx.bfloat16)
+        mx.eval(gw, gsc, gb, uw, usc, ub, dw, dsc, db, x, inds, sc)
+
+        monkeypatch.setenv("VMLX_AFFINE_MOE_INT8_NAX", "0")
+        ref = affine_projs_prefill(gp, up, dp, x, inds, sc, act_mode=0, limit=7.0)
+        monkeypatch.setenv("VMLX_AFFINE_MOE_INT8_NAX", "1")
+        got = affine_projs_prefill(gp, up, dp, x, inds, sc, act_mode=0, limit=7.0)
+        assert ref is not None and got is not None
+        mx.eval(ref, got)
+        rf, gf = ref.astype(mx.float32), got.astype(mx.float32)
+        cos = float(((gf * rf).sum() / (mx.sqrt((gf * gf).sum()) * mx.sqrt((rf * rf).sum()))).item())
+        rel = float((mx.abs(gf - rf).max() / mx.maximum(mx.abs(rf).max(), 1e-6)).item())
+        assert cos > 0.9997 and rel < 0.03, f"q{g_bits}/q{d_bits} g{gs}: cos={cos} rel={rel}"
+
+
+def test_dsv41_mla_out_int8_g64_direct_woa_parity():
+    import mlx.nn as nn
+    from vmlx_engine.jangh.kernels import nax_available
+    from vmlx_engine.metal.affine_moe_expert_tiles import dsv41_woa_int8_nax_direct
+    from vmlx_engine.metal.dsv41_decode_kernels import dsv41_group_transpose_bf16
+    from vmlx_engine.metal.dsv41_mla_nax import dsv41_prefill_mla_nax, window_pool_mqa_nax_prefill
+
+    mx.random.seed(92)
+    S, H, D, W, T, KC, G, R = 128, 64, 512, 64, 64, 32, 8, 128
+    q = (mx.random.normal((S, H, D)) * 0.2).astype(mx.bfloat16)
+    raw = (mx.random.normal((S, D)) * 0.2).astype(mx.bfloat16)
+    comp = (mx.random.normal((T, D)) * 0.2).astype(mx.bfloat16)
+    comp_pad = mx.concatenate([comp, mx.zeros((1, D), dtype=mx.bfloat16)], axis=0)
+    cidx = mx.random.randint(0, T, (S, KC), dtype=mx.int32)
+    cidx = mx.where(mx.arange(KC)[None, :] < (mx.arange(S)[:, None] // 2 + 1), cidx, -1)
+    sink = (mx.random.normal((H,)) * 0.5).astype(mx.float32)
+    wl = 10000.0 ** (mx.arange(0, 64, 2, dtype=mx.float32) / 64.0)
+    nwl = -wl
+    wo_a = nn.QuantizedLinear(4096, G * R, bias=False, group_size=64, bits=8, mode="affine")
+    wo_a.weight, wo_a.scales, wo_a.biases = mx.quantize(
+        (mx.random.normal((G * R, 4096)) * 0.02).astype(mx.bfloat16), group_size=64, bits=8, mode="affine"
+    )
+    mx.eval(q, raw, comp, comp_pad, cidx, sink, wl, nwl, wo_a.weight, wo_a.scales, wo_a.biases)
+
+    if not nax_available():
+        assert window_pool_mqa_nax_prefill(
+            q, raw, comp, sink, D ** -0.5, start=0, base_raw=0, window=W, compress_ratio=2,
+            q_wavelen=wl, o_neg_wavelen=nwl, rope_start=0, rope_step=1, out_groups=8, out_int8_g64=True,
+        ) is None
+        return
+
+    def _ref_woa(og):
+        y = mx.quantized_matmul(
+            og,
+            wo_a.weight.reshape(G, R, -1),
+            wo_a.scales.reshape(G, R, -1),
+            wo_a.biases.reshape(G, R, -1),
+            transpose=True,
+            group_size=64,
+            bits=8,
+            mode="affine",
+        )
+        return dsv41_group_transpose_bf16(y)
+
+    og_wp = window_pool_mqa_nax_prefill(
+        q, raw, comp, sink, D ** -0.5, start=0, base_raw=0, window=W, compress_ratio=2,
+        q_wavelen=wl, o_neg_wavelen=nwl, rope_start=0, rope_step=1, out_groups=8,
+    )
+    ref_wp = _ref_woa(og_wp)
+    og_q, og_xs = window_pool_mqa_nax_prefill(
+        q, raw, comp, sink, D ** -0.5, start=0, base_raw=0, window=W, compress_ratio=2,
+        q_wavelen=wl, o_neg_wavelen=nwl, rope_start=0, rope_step=1, out_groups=8, out_int8_g64=True,
+    )
+    got_wp = dsv41_woa_int8_nax_direct(og_q, og_xs, wo_a, G, R)
+    assert got_wp is not None and got_wp.shape == (S, G * R)
+    mx.eval(ref_wp, got_wp)
+    rf, gf = ref_wp.astype(mx.float32), got_wp.astype(mx.float32)
+    cos = float(((gf * rf).sum() / (mx.sqrt((gf * gf).sum()) * mx.sqrt((rf * rf).sum()))).item())
+    rel = float((mx.abs(gf - rf).max() / mx.maximum(mx.abs(rf).max(), 1e-6)).item())
+    assert cos > 0.9999 and rel < 0.02, f"win_pool+wo_a: cos={cos} rel={rel}"
+
+    og_sp = dsv41_prefill_mla_nax(
+        q, raw, None, cidx, comp_pad, sink, D ** -0.5, start=0, base_raw=0, window=W, comp_padded=True,
+        q_wavelen=wl, o_neg_wavelen=nwl, rope_start=0, rope_step=1, out_groups=8,
+    )
+    ref_sp = _ref_woa(og_sp)
+    og_q2, og_xs2 = dsv41_prefill_mla_nax(
+        q, raw, None, cidx, comp_pad, sink, D ** -0.5, start=0, base_raw=0, window=W, comp_padded=True,
+        q_wavelen=wl, o_neg_wavelen=nwl, rope_start=0, rope_step=1, out_groups=8, out_int8_g64=True,
+    )
+    got_sp = dsv41_woa_int8_nax_direct(og_q2, og_xs2, wo_a, G, R)
+    assert got_sp is not None and got_sp.shape == (S, G * R)
+    mx.eval(ref_sp, got_sp)
+    rf2, gf2 = ref_sp.astype(mx.float32), got_sp.astype(mx.float32)
+    cos2 = float(((gf2 * rf2).sum() / (mx.sqrt((gf2 * gf2).sum()) * mx.sqrt((rf2 * rf2).sum()))).item())
+    rel2 = float((mx.abs(gf2 - rf2).max() / mx.maximum(mx.abs(rf2).max(), 1e-6)).item())
+    assert cos2 > 0.9999 and rel2 < 0.02, f"sparse2p+wo_a: cos={cos2} rel={rel2}"
+
+
+

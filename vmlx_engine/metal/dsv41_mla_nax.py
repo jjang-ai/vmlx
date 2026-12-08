@@ -869,7 +869,9 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
       }
     }
   }
+"""
 
+_DSPLIT_OUT_BF16_EPILOGUE = r"""
   if constexpr (OUT_GROUPS == 8) {
     const int g0 = h_rg >> 3;
     STEEL_PRAGMA_UNROLL
@@ -893,6 +895,66 @@ _DSPLIT_WIN_POOL_PF_SRC = r"""
   }
 """
 
+# In-register group-64 INT8 quantization epilogue (OUT_GROUPS == 8, K = 4096, K_g = 64):
+# Each simdgroup owns 2 groups of 64 consecutive dims (kg=0: id=0..3, kg=1: id=4..7) per head across
+# 4 lanes (xor 1, xor 8) with ZERO threadgroup memory and ZERO barriers.
+_DSPLIT_OUT_INT8_G64_EPILOGUE = r"""
+  {
+    const int g0 = h_rg >> 3;
+    STEEL_PRAGMA_UNROLL
+    for (short ii = 0; ii < 2; ++ii) {
+      const int g = g0 + int(ii);
+      const int sub_h = int(sm);
+      const size_t row_base = ((size_t)g * (size_t)S_tot + (size_t)s_rg) * 4096u;
+      const size_t col_h = (size_t)sub_h * 512u + (size_t)d_group * 128u;
+      STEEL_PRAGMA_UNROLL
+      for (short kg = 0; kg < 2; ++kg) {
+        float amax = 0.0f;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; ++j) {
+          thread auto& of = Otile.frag_at(0, kg * 4 + j);
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) {
+            amax = metal::max(amax, metal::abs(of[ii * 4 + c]));
+          }
+        }
+        amax = metal::max(amax, simd_shuffle_xor(amax, 1u));
+        amax = metal::max(amax, simd_shuffle_xor(amax, 8u));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        int qsum = 0;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; ++j) {
+          thread auto& of = Otile.frag_at(0, kg * 4 + j);
+          char4 q4;
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) {
+            const int8_t qv = static_cast<int8_t>(metal::rint(of[ii * 4 + c] * inv));
+            q4[c] = qv;
+            qsum += int(qv);
+          }
+          const size_t col = col_h + (size_t)(kg * 64 + j * 16 + int(sn));
+          *(device char4*)(out + row_base + col) = q4;
+        }
+        qsum += simd_shuffle_xor(qsum, 1u);
+        qsum += simd_shuffle_xor(qsum, 8u);
+        if (sn == 0) {
+          const int grp_idx = sub_h * 8 + int(d_group) * 2 + int(kg);
+          device float* xsp = out_xs + ((size_t)g * (size_t)S_tot + (size_t)s_rg) * 192u;
+          const float scale_q = amax / 127.0f;
+          xsp[grp_idx] = scale_q;
+          const float sum_v = scale_q * float(qsum);
+          const bfloat16_t sum_hi = static_cast<bfloat16_t>(sum_v);
+          device bfloat16_t* xt = reinterpret_cast<device bfloat16_t*>(xsp + 64);
+          const bool ov = !metal::isfinite(float(sum_hi));
+          xt[grp_idx] = ov ? bfloat16_t(0) : sum_hi;
+          xt[64 + grp_idx] = ov ? bfloat16_t(0) : static_cast<bfloat16_t>(sum_v - float(sum_hi));
+          xsp[128 + grp_idx] = ov ? float(qsum) : 0.0f;
+        }
+      }
+    }
+  }
+"""
+
 
 def _dsplit_win_pool_pf_kernel(
     wm: int,
@@ -901,8 +963,9 @@ def _dsplit_win_pool_pf_kernel(
     fuse_q_rope: bool,
     fuse_o_inv_rope: bool,
     out_groups: int,
+    out_int8_g64: bool = False,
 ):
-    key = (wm, has_pool, fuse_q_norm, fuse_q_rope, fuse_o_inv_rope, out_groups)
+    key = (wm, has_pool, fuse_q_norm, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64)
     kern = _COMPILED_WIN_POOL_PF.get(key)
     if kern is None:
         hdr = _get_naxtile_dsplit_header()
@@ -914,12 +977,14 @@ def _dsplit_win_pool_pf_kernel(
             f"  constexpr bool FUSE_O_INV_ROPE = {'true' if fuse_o_inv_rope else 'false'};\n"
             f"  constexpr int OUT_GROUPS = {int(out_groups)};\n"
         )
-        src = consts + _DSPLIT_WIN_POOL_PF_SRC
+        epil = _DSPLIT_OUT_INT8_G64_EPILOGUE if out_int8_g64 else _DSPLIT_OUT_BF16_EPILOGUE
+        src = consts + _DSPLIT_WIN_POOL_PF_SRC + epil
         h = hashlib.sha256((hdr + src).encode()).hexdigest()[:16]
+        out_names = ["out", "out_xs"] if out_int8_g64 else ["out"]
         kern = _COMPILED_WIN_POOL_PF[key] = mx.fast.metal_kernel(
             name=f"vmlx_win_pool_dsplit_{h}",
             input_names=["Q", "raw", "comp", "sink", "wavelen", "neg_wavelen", "dims", "scl"],
-            output_names=["out"],
+            output_names=out_names,
             header=hdr,
             source=src,
             ensure_row_contiguous=True,
@@ -944,7 +1009,8 @@ def window_pool_mqa_nax_prefill(
     rope_start: int | None = None,
     rope_step: int = 1,
     out_groups: int = 0,
-) -> mx.array | None:
+    out_int8_g64: bool = False,
+) -> mx.array | tuple[mx.array, mx.array] | None:
     """Register-resident-Q NAXTile dsplit MQA [S, 64, 512] prefill (DSV4.1 & ERNIE HCA).
 
     Optional in-register prologue/epilogue fusions:
@@ -956,6 +1022,8 @@ def window_pool_mqa_nax_prefill(
     if not dsv41_mla_nax_requested() or _emulate_no_nax() or not mla_nax_available():
         return None
     if q.ndim != 3 or raw.ndim != 2 or out_groups not in (0, 8):
+        return None
+    if out_int8_g64 and out_groups != 8:
         return None
     S, H, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
     S_raw = int(raw.shape[0])
@@ -999,6 +1067,16 @@ def window_pool_mqa_nax_prefill(
     tg_threads = wm * 4 * 32
     n_h_tg = 64 // (16 * wm)
     out_shape = (8, S, 4096) if out_groups == 8 else (S, 64, 512)
+    if out_int8_g64:
+        return _dsplit_win_pool_pf_kernel(
+            wm, has_pool, fuse_q_norm, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64=True
+        )(
+            inputs=[q, raw, comp_in, sink_f, wl_in, nwl_in, dims, scl],
+            grid=(tg_threads, S, n_h_tg),
+            threadgroup=(tg_threads, 1, 1),
+            output_shapes=[(8, S, 4096), (8, S, 192)],
+            output_dtypes=[mx.int8, mx.float32],
+        )
     return _dsplit_win_pool_pf_kernel(wm, has_pool, fuse_q_norm, fuse_q_rope, fuse_o_inv_rope, out_groups)(
         inputs=[q, raw, comp_in, sink_f, wl_in, nwl_in, dims, scl],
         grid=(tg_threads, S, n_h_tg),
@@ -1641,28 +1719,6 @@ _DSPLIT_SPARSE_2PHASE_PF_SRC = r"""
       }
     }
   }
-
-  if constexpr (OUT_GROUPS == 8) {
-    const int g0 = h_rg >> 3;
-    STEEL_PRAGMA_UNROLL
-    for (short id = 0; id < TDh; ++id) {
-      thread auto& of = Otile.frag_at(0, id);
-      const int col_base = d_group * 128 + id * 16 + int(sn);
-      STEEL_PRAGMA_UNROLL
-      for (short ii = 0; ii < 2; ++ii) {
-        const int r_loc = ii * 8 + int(sm);
-        const int g = g0 + (r_loc >> 3);
-        const int sub_h = r_loc & 7;
-        device bfloat16_t* dst = out + ((size_t)g * (size_t)S_tot + (size_t)s_rg) * 4096u + (size_t)sub_h * 512u + (size_t)col_base;
-        *(device v4bf_t*)dst = v4bf_t(
-            bfloat16_t(of[ii * 4 + 0]), bfloat16_t(of[ii * 4 + 1]),
-            bfloat16_t(of[ii * 4 + 2]), bfloat16_t(of[ii * 4 + 3]));
-      }
-    }
-  } else {
-    device bfloat16_t* o_ptr = out + ((size_t)s_rg * 64u + (size_t)h_rg) * 512u + d_group * 128;
-    Otile.store(o_ptr, 512);
-  }
 """
 
 
@@ -1672,8 +1728,9 @@ def _dsplit_sparse_2phase_pf_kernel(
     fuse_q_rope: bool,
     fuse_o_inv_rope: bool,
     out_groups: int,
+    out_int8_g64: bool = False,
 ):
-    key = (wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups)
+    key = (wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64)
     kern = _COMPILED_PREFILL_2PHASE.get(key)
     if kern is None:
         hdr = _get_naxtile_dsplit_header()
@@ -1684,12 +1741,14 @@ def _dsplit_sparse_2phase_pf_kernel(
             f"  constexpr bool FUSE_O_INV_ROPE = {'true' if fuse_o_inv_rope else 'false'};\n"
             f"  constexpr int OUT_GROUPS = {int(out_groups)};\n"
         )
-        src = consts + _DSPLIT_SPARSE_2PHASE_PF_SRC
+        epil = _DSPLIT_OUT_INT8_G64_EPILOGUE if out_int8_g64 else _DSPLIT_OUT_BF16_EPILOGUE
+        src = consts + _DSPLIT_SPARSE_2PHASE_PF_SRC + epil
         h = hashlib.sha256((hdr + src).encode()).hexdigest()[:16]
+        out_names = ["out", "out_xs"] if out_int8_g64 else ["out"]
         kern = _COMPILED_PREFILL_2PHASE[key] = mx.fast.metal_kernel(
             name=f"vmlx_dsv41_mla_sp2p_{h}",
             input_names=["Q", "raw", "cidx", "comp", "sink", "wavelen", "neg_wavelen", "dims", "scl"],
-            output_names=["out"],
+            output_names=out_names,
             header=hdr,
             source=src,
             ensure_row_contiguous=True,
@@ -1746,7 +1805,8 @@ def dsv41_prefill_mla_nax(
     rope_start: int = 0,
     rope_step: int = 1,
     out_groups: int = 0,
-) -> mx.array | None:
+    out_int8_g64: bool = False,
+) -> mx.array | tuple[mx.array, mx.array] | None:
     """Register-resident-Q NAXTile dsplit Sparse MLA prefill (S >= 16, H == 64, D == 512).
 
     When ``start``, ``base_raw``, and ``window`` are provided, uses the 2-phase branchless
@@ -1756,6 +1816,8 @@ def dsv41_prefill_mla_nax(
     if not dsv41_mla_nax_requested() or _emulate_no_nax() or not mla_nax_available():
         return None
     if q.ndim != 3 or raw.ndim != 2 or out_groups not in (0, 8):
+        return None
+    if out_int8_g64 and out_groups != 8:
         return None
     S, H, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
     S_raw = int(raw.shape[0])
@@ -1817,6 +1879,16 @@ def dsv41_prefill_mla_nax(
             [int(start), int(base_raw), int(window), S_raw, KC, T_pad, S, int(rope_start), int(rope_step)],
             dtype=mx.int32,
         )
+        if out_int8_g64 and out_groups == 8:
+            return _dsplit_sparse_2phase_pf_kernel(
+                wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64=True
+            )(
+                inputs=[q, raw, cidx_in, comp_in, sink_f, wl_in, nwl_in, dims, scl],
+                grid=(tg_threads, S, n_h_tg),
+                threadgroup=(tg_threads, 1, 1),
+                output_shapes=[(8, S, 4096), (8, S, 192)],
+                output_dtypes=[mx.int8, mx.float32],
+            )
         return _dsplit_sparse_2phase_pf_kernel(wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups)(
             inputs=[q, raw, cidx_in, comp_in, sink_f, wl_in, nwl_in, dims, scl],
             grid=(tg_threads, S, n_h_tg),
@@ -1824,6 +1896,8 @@ def dsv41_prefill_mla_nax(
             output_shapes=[out_shape],
             output_dtypes=[mx.bfloat16],
         )[0]
+    if out_int8_g64:
+        return None
     widx_in = widx if widx.dtype == mx.int32 else widx.astype(mx.int32)
     dims = mx.array([W, KC, S, int(rope_start), int(rope_step)], dtype=mx.int32)
     return _dsplit_sparse_pf_kernel(wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups)(
