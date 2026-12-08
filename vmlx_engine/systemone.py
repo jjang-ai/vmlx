@@ -55,14 +55,7 @@ async def _read_body(request: Request) -> bytes:
 
 
 def new_decision_engine(
-    model_path: Path,
-    *,
-    tokenizer_path: str | None = None,
-    model_name: str | None = None,
-    embedding_path: str | None = None,
-    embedding_name: str | None = None,
-    reranker_path: str | None = None,
-    reranker_name: str | None = None,
+    model_path: Path, *, tokenizer_path: str | None = None, model_name: str | None = None
 ):
     from .engine.decision import DecisionEngine
 
@@ -71,34 +64,11 @@ def new_decision_engine(
         raise ValueError("System One token limit is out of range")
     tokenizer = tokenizer_path or os.getenv("VMLX_SYSTEMONE_TOKENIZER_PATH")
     model_path = model_path.expanduser().resolve()
-    model_name = model_name or os.getenv("VMLX_SYSTEMONE_MODEL_NAME") or model_path.name
-    if not model_name.strip():
-        raise ValueError("The decision model served name must not be empty")
-
-    def encoder_path(path: str | None, name: str | None, role: str) -> Path | None:
-        if path is None and name is None:
-            return None
-        if not path or not name or not name.strip():
-            raise ValueError(f"Configure both the {role} model directory and served name")
-        directory = Path(path).expanduser().resolve()
-        if not directory.is_dir():
-            raise ValueError(f"The {role} model must be a local directory")
-        return directory
-
-    embedding = encoder_path(embedding_path, embedding_name, "embedding")
-    reranker = encoder_path(reranker_path, reranker_name, "reranker")
-    names = [name for name in (model_name, embedding_name, reranker_name) if name is not None]
-    if len(names) != len(set(names)):
-        raise ValueError("Served model names must be distinct within a session")
     return DecisionEngine(
         model_path,
         Path(tokenizer).expanduser() if tokenizer else model_path,
         max_tokens,
-        model_name=model_name,
-        embedding_path=embedding,
-        embedding_name=embedding_name,
-        reranker_path=reranker,
-        reranker_name=reranker_name,
+        model_name=model_name or os.getenv("VMLX_SYSTEMONE_MODEL_NAME") or model_path.name,
     )
 
 
@@ -130,7 +100,7 @@ async def _serve_native(
             engine = new_decision_engine(model_path)
         except ValueError as exc:
             raise HTTPException(
-                status_code=503, detail="Invalid System One configuration"
+                status_code=503, detail="Invalid System One token limit"
             ) from exc
         request.app.state.decision_engine = engine
 

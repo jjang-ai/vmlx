@@ -891,69 +891,6 @@ describe("ApiGateway single-model mode behavior", () => {
     expect(backend.bodies).toEqual([]);
   });
 
-  it("routes all three configured model aliases through one authenticated wake", async () => {
-    backend = await startOpenAiStreamingBackend();
-    const session = {
-      id: "decision-session",
-      modelPath: "/models/decision-weights",
-      modelName: "decision-weights",
-      host: "127.0.0.1",
-      port: backend.port,
-      status: "standby",
-      type: "local",
-      config: JSON.stringify({
-        servedModelName: "local-decision",
-        apiKey: "test-key",
-        additionalArgs: '--systemone --session-embedding "/models/embed weights" --session-embedding-name=local-embed --session-reranker=/models/rank --session-reranker-name local-rank',
-      }),
-    };
-    dbMock.getSetting.mockReturnValue(undefined);
-    dbMock.getSessions.mockReturnValue([session]);
-    dbMock.getSession.mockImplementation((id: string) => id === session.id ? session : undefined);
-    sessionManagerMock.preflightSessionStart.mockResolvedValue(undefined);
-    sessionManagerMock.wakeSession.mockImplementation(async () => {
-      session.status = "running";
-      return { success: true };
-    });
-    const { ApiGateway } = await import("../src/main/api-gateway");
-    gateway = new ApiGateway();
-    const port = await freePort();
-    await gateway.start(port, "127.0.0.1");
-    const base = `http://127.0.0.1:${port}`;
-    const post = async (path: string, model: string, authenticated = true) => {
-      const response = await fetch(base + path, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(authenticated ? { Authorization: "Bearer test-key" } : {}),
-        },
-        body: JSON.stringify({ model }),
-      });
-      await response.text();
-      return response.status;
-    };
-    const models = await fetch(base + "/v1/models", { headers: { Authorization: "Bearer test-key" } });
-    expect(models.status).toBe(200);
-    expect((await models.json()).data.map((row: { id: string }) => row.id).sort())
-      .toEqual(["local-decision", "local-embed", "local-rank"]);
-    expect(await post("/v1/embeddings", "local-embed", false)).toBe(401);
-    expect(await post("/v1/embeddings", "local-rank")).toBe(404);
-    expect(await post("/v1/chat/completions", "local-decision")).toBe(404);
-    expect(sessionManagerMock.wakeSession).not.toHaveBeenCalled();
-    expect(sessionManagerMock.startSession).not.toHaveBeenCalled();
-    const routes = [
-      ["/v1/embeddings", "local-embed"],
-      ["/v1/rerank", "local-rank"],
-      ["/v1/systemone", "local-decision"],
-    ];
-    expect(await Promise.all(routes.map(([path, model]) => post(path, model))))
-      .toEqual([200, 200, 200]);
-    expect(sessionManagerMock.wakeSession).toHaveBeenCalledExactlyOnceWith("decision-session");
-    expect(sessionManagerMock.startSession).not.toHaveBeenCalled();
-    expect(backend.paths.sort()).toEqual(routes.map(([path]) => path).sort());
-    expect(backend.bodies.map((body) => body.model).sort()).toEqual(routes.map(([, model]) => model).sort());
-  });
-
   it("auto-switches direct OpenAI streaming by model id without mutating payload or deltas", async () => {
     backend = await startOpenAiStreamingBackend();
     const sessions = [

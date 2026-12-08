@@ -714,12 +714,6 @@
       "removeSession": "Eliminar sesión",
       "pidLabel": "PID {pid}",
       "modelFiles": "Archivos del modelo:",
-      "sessionModels": "Modelos de esta sesión",
-      "sessionModelRole": {
-        "decision": "Decisión",
-        "embedding": "Vectorización",
-        "reranker": "Reordenación"
-      },
       "residentRam": "RAM residente:",
       "lazyResidentNote": " — los pesos de expertos se transmiten desde el SSD; la RAM residente se mantiene por debajo del tamaño del paquete"
     },

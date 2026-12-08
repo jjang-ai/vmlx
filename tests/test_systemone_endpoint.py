@@ -59,13 +59,13 @@ def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
 
     events = []
     result = {
-        "model": "custom-decision",
+        "model": "hs-decide-1-flash",
         "answers": {"q": {"type": "noul", "noul": 0.9}},
         "usage": {"input_tokens": 32, "output_tokens": 0},
     }
 
     class Engine:
-        def __init__(self, model_path, tokenizer_path, max_tokens, *, model_name, **kwargs):
+        def __init__(self, model_path, tokenizer_path, max_tokens, *, model_name):
             self.model_name = model_name
             events.append((model_path.name, tokenizer_path.name, max_tokens))
 
@@ -83,7 +83,7 @@ def test_native_backend_owns_inference_and_lifespan(client, monkeypatch):
     monkeypatch.setattr(decision, "DecisionEngine", Engine)
     monkeypatch.setattr(systemone, "proxy_systemone", unexpected_forward)
     monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_PATH", "weights")
-    monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_NAME", "custom-decision")
+    monkeypatch.setenv("VMLX_SYSTEMONE_MODEL_NAME", "hs-decide-1-flash")
     monkeypatch.setenv("VMLX_SYSTEMONE_TOKENIZER_PATH", "tokenizer")
     monkeypatch.setenv("VMLX_SYSTEMONE_MAX_TOKENS", "128")
     monkeypatch.setenv("VMLX_SYSTEMONE_BACKEND_PORT", "12345")
@@ -109,7 +109,7 @@ def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
     from vmlx_engine import server
 
     class Engine:
-        model_name = "custom-decision"
+        model_name = "local-decision"
         loaded = False
         loads = 0
 
@@ -161,125 +161,6 @@ def test_decision_session_releases_and_reloads_weights(client, monkeypatch):
         assert second.json() == first.json()
         assert engine.loads == 2
     assert not engine.loaded
-
-
-@pytest.mark.parametrize("first_route", ["embedding", "rerank", "decision"])
-def test_decision_session_releases_and_reloads_all_models(
-    client, monkeypatch, tmp_path, first_route
-):
-    from threading import get_ident
-    from types import SimpleNamespace
-
-    from starlette.datastructures import State
-
-    from vmlx_engine import embedding, reranker, server
-    from vmlx_engine.engine.decision import DecisionEngine
-
-    events = []
-
-    def record(action):
-        events.append((action, get_ident()))
-
-    def load_decision():
-        record("decision load")
-        engine._model = object()
-
-    class Embedder:
-        def __init__(self, model_path):
-            assert model_path == str(tmp_path / "embed")
-
-        def load(self):
-            record("embedding load")
-
-        def count_tokens(self, texts):
-            return 3
-
-        def embed(self, texts):
-            record("embedding infer")
-            return [[1.0, 0.0] for _ in texts]
-
-    class Reranker:
-        def __init__(self, model_path):
-            assert model_path == str(tmp_path / "rank")
-            record("rerank load")
-
-        def rerank(self, **kwargs):
-            record("rerank infer")
-            return [SimpleNamespace(index=0, relevance_score=0.75, document=None)]
-
-        def unload(self):
-            record("rerank unload")
-
-    engine = DecisionEngine(
-        tmp_path,
-        tmp_path,
-        128,
-        model_name="custom-decision",
-        embedding_path=tmp_path / "embed",
-        embedding_name="custom-embedding",
-        reranker_path=tmp_path / "rank",
-        reranker_name="custom-reranker",
-    )
-    monkeypatch.setattr(engine, "_load", load_decision)
-    monkeypatch.setattr(engine, "_score", lambda request: {"model": request.model})
-    monkeypatch.setattr(embedding, "EmbeddingEngine", Embedder)
-    monkeypatch.setattr(reranker, "Reranker", Reranker)
-    monkeypatch.setattr(server, "_model_type", "decision")
-    monkeypatch.setattr(server, "_model_name", "custom-decision")
-    monkeypatch.setattr(server, "_served_model_name", None)
-    monkeypatch.setattr(server, "_wake_lock", None)
-    monkeypatch.setattr(server, "_standby_state", None)
-    monkeypatch.setattr(server, "_pre_sleep_cache_limit", None)
-    monkeypatch.setattr(server, "_decision_requests", 0)
-    monkeypatch.setattr(server.app, "state", State({"decision_engine": engine}))
-
-    requests = {
-        "embedding": ("/v1/embeddings", {"model": "custom-embedding", "input": ["label"]}),
-        "rerank": (
-            "/v1/rerank",
-            {"model": "custom-reranker", "query": "label", "documents": ["label"]},
-        ),
-        "decision": (
-            "/v1/systemone",
-            {
-                "model": "custom-decision",
-                "state": "label",
-                "questions": {"q": {"type": "noul"}},
-            },
-        ),
-    }
-
-    def run(route):
-        path, payload = requests[route]
-        response = client.post(path, json=payload)
-        assert response.status_code == 200, response.json()
-        result = response.json()
-        if route == "rerank":
-            result.pop("id")
-        return result
-
-    with client:
-        assert {row["id"] for row in client.get("/v1/models").json()["data"]} >= {
-            "custom-embedding",
-            "custom-reranker",
-            "custom-decision",
-        }
-        before = {route: run(route) for route in requests}
-        assert before["embedding"]["data"][0]["embedding"] == [1.0, 0.0]
-        assert before["rerank"]["results"][0]["relevance_score"] == 0.75
-        assert client.post("/admin/deep-sleep").json() == {"status": "deep_sleep"}
-        assert not engine.loaded
-        assert engine._embedding is None and engine._reranker is None
-        for path, payload in requests.values():
-            assert client.post(path, json={**payload, "model": "typo"}).status_code == 404
-        assert not engine.loaded
-        assert run(first_route) == before[first_route]
-        for route in requests.keys() - {first_route}:
-            assert run(route) == before[route]
-    actions = [action for action, _ in events]
-    for action in ("decision load", "embedding load", "rerank load", "rerank unload"):
-        assert actions.count(action) == 2
-    assert len({thread for _, thread in events}) == 1
 
 
 @pytest.mark.parametrize("status", [200, 400])

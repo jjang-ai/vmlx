@@ -714,12 +714,6 @@
       "removeSession": "移除会话",
       "pidLabel": "PID {pid}",
       "modelFiles": "模型文件:",
-      "sessionModels": "此会话的模型",
-      "sessionModelRole": {
-        "decision": "决策",
-        "embedding": "向量化",
-        "reranker": "重排"
-      },
       "residentRam": "常驻内存:",
       "lazyResidentNote": " — 专家权重从 SSD 流式加载；常驻内存保持在包体大小以下"
     },

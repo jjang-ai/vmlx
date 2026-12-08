@@ -714,12 +714,6 @@
       "removeSession": "セッションを削除",
       "pidLabel": "PID {pid}",
       "modelFiles": "モデルファイル:",
-      "sessionModels": "このセッションのモデル",
-      "sessionModelRole": {
-        "decision": "判定",
-        "embedding": "埋め込み",
-        "reranker": "再ランキング"
-      },
       "residentRam": "常駐RAM:",
       "lazyResidentNote": " — エキスパート重みはSSDからストリーミングされ、常駐RAMはバンドルサイズを下回ります"
     },

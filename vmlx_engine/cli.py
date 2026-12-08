@@ -1430,14 +1430,9 @@ def serve_command(args):
 
     server._raise_nofile_soft_limit()
 
-    has_session_encoders = any(
-        getattr(args, flag, None) is not None
-        for flag in ("session_embedding", "session_embedding_name", "session_reranker", "session_reranker_name")
-    )
-    if has_session_encoders and (
-        not getattr(args, "systemone", False) or getattr(args, "embedding_model", None)
-    ):
-        logger.error("Session encoder flags require --systemone without --embedding-model")
+    encoder_role = getattr(args, "encoder_task", None)
+    if encoder_role and (_is_image or getattr(args, "embedding_model", None)):
+        logger.error("--encoder-task requires a single encoder model")
         sys.exit(2)
 
     # --text-only: set the server-global sentinel BEFORE any model-load routing so
@@ -3275,7 +3270,21 @@ def serve_command(args):
     # INFO log line, not the late `print()` error. Validation is
     # idempotent — the second check is a defensive nop.
 
-    if getattr(args, "systemone", False):
+    if encoder_role:
+        from pathlib import Path
+
+        from .engine.encoder import EncoderSessionEngine
+
+        model_path = Path(args.model).expanduser().resolve()
+        if not model_path.is_dir():
+            logger.error("--encoder-task requires a local model directory")
+            sys.exit(2)
+        app.state.encoder_engine = EncoderSessionEngine(model_path, encoder_role)
+        server._model_type = encoder_role
+        server._model_path = str(model_path)
+        server._model_name = model_path.name
+        server._served_model_name = args.served_model_name or server._model_name
+    elif getattr(args, "systemone", False):
         from pathlib import Path
 
         from .systemone import new_decision_engine
@@ -3283,13 +3292,8 @@ def serve_command(args):
         model_path = Path(args.model).expanduser().resolve()
         try:
             app.state.decision_engine = new_decision_engine(
-                model_path,
-                tokenizer_path=args.systemone_tokenizer,
-                model_name=args.served_model_name or Path(args.model).name or model_path.name,
-                embedding_path=args.session_embedding,
-                embedding_name=args.session_embedding_name,
-                reranker_path=args.session_reranker,
-                reranker_name=args.session_reranker_name,
+                model_path, tokenizer_path=args.systemone_tokenizer,
+                model_name=args.served_model_name,
             )
         except ValueError as exc:
             logger.error("Invalid System One configuration: %s", exc)
@@ -4114,18 +4118,19 @@ Examples:
         help="Custom model name exposed via /v1/models API. Clients use this name in requests. "
              "Useful for aliasing long model paths. Default: auto-extracted from model path.",
     )
-    serve_parser.add_argument(
+    specialized = serve_parser.add_mutually_exclusive_group()
+    specialized.add_argument(
+        "--encoder-task", choices=("embedding", "reranker"),
+        help="Serve a local model as a dedicated embedding or reranking session.",
+    )
+    specialized.add_argument(
         "--systemone", action="store_true",
-        help="Serve compatible local weights as a System One decision session.",
+        help="Serve compatible weights as a System One decision session.",
     )
     serve_parser.add_argument(
         "--systemone-tokenizer", default=None,
         help="Local tokenizer directory for a System One session; defaults to the model directory.",
     )
-    serve_parser.add_argument("--session-embedding", help="Local embedding model directory for --systemone.")
-    serve_parser.add_argument("--session-embedding-name", help="Served name of the session embedding model.")
-    serve_parser.add_argument("--session-reranker", help="Local reranking model directory for --systemone.")
-    serve_parser.add_argument("--session-reranker-name", help="Served name of the session reranking model.")
     serve_parser.add_argument(
         "--image-quantize", type=int, default=None, choices=[3, 4, 5, 6, 8],
         help="Quantization bits for image models (mflux). "

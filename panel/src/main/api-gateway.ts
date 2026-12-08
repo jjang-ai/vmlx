@@ -23,8 +23,7 @@ import { sessionManager } from "./sessions";
 import { detectModelConfigFromDir } from "./model-config-registry";
 import { EventEmitter } from "events";
 import { extractGatewayModelFromBody } from "./gateway-body";
-import { getDecisionSessionModels } from "../shared/decisionSessionModels";
-
+import { splitAdditionalArgs } from "../shared/launchArgValues";
 import {
   reasoningParserIsEnabled,
   resolveEffectiveReasoningParser,
@@ -37,22 +36,28 @@ import { SLOW_FAMILY_TIMEOUTS, resolveSlowFamilyTimeoutSeconds } from '../shared
 import { normalizeDetectedFamilyName } from '../shared/detectedFamilyNames';
 import { resolveEffectiveModelFamily } from '../shared/dsv4Env';
 
-type SessionModelRoutes = ReadonlyMap<string, string>;
-
-function getDecisionSessionRoutes(
-  config: { additionalArgs?: unknown; servedModelName?: string },
-  modelName: string,
-): SessionModelRoutes | undefined {
-  const models = getDecisionSessionModels(config, modelName);
-  return models.length ? new Map(models.map(({ endpoint, name }) => [endpoint, name])) : undefined;
-}
-
 const DEFAULT_PORT = 8080;
 const JIT_TIMEOUT_MS = 120_000;
 const HEALTH_POLL_MS = 2_000;
 const GENERIC_DEFAULT_TIMEOUT_SECONDS = 300;
 const PROXY_TIMEOUT_MS = GENERIC_DEFAULT_TIMEOUT_SECONDS * 1000; // generic 5 min max for a single proxied request
 const SINGLE_MODEL_MODE_KEY = GATEWAY_SINGLE_MODEL_MODE_KEY;
+
+function specializedEndpoint(raw?: string): string | undefined {
+  try {
+    const config = JSON.parse(raw || "{}");
+    const args = splitAdditionalArgs(config.additionalArgs || "");
+    const end = args.indexOf("--");
+    const options = end < 0 ? args : args.slice(0, end);
+    if (options.includes("--systemone")) return "/v1/systemone";
+    const index = options.indexOf("--encoder-task");
+    const task = index >= 0 ? options[index + 1]
+      : options.find((arg) => arg.startsWith("--encoder-task="))?.split("=", 2)[1];
+    if (task === "embedding") return "/v1/embeddings";
+    if (task === "reranker") return "/v1/rerank";
+  } catch (_) {}
+  return undefined;
+}
 
 interface ResolvedSession {
   id: string;
@@ -64,7 +69,6 @@ interface ResolvedSession {
   config?: string;
   servedModelName?: string;
   embeddingModel?: string;
-  decisionRoutes?: SessionModelRoutes;
 }
 
 type CacheIntent = "interactive" | "auxiliary" | "bypass";
@@ -1079,7 +1083,7 @@ export class ApiGateway extends EventEmitter {
       );
     }
 
-    const session = this.resolveSession(modelName, method === "POST" ? url.split("?")[0] : undefined);
+    const session = this.resolveSession(modelName);
     if (!session) {
       const available = this.getAvailableModelNames();
       return this.sendProtocolError(
@@ -1093,6 +1097,13 @@ export class ApiGateway extends EventEmitter {
     }
 
     if (!this.requireSessionAuth(req, res, session)) return;
+
+    const endpoint = specializedEndpoint(session.config);
+    const servedName = session.servedModelName || session.modelPath.split("/").filter(Boolean).pop();
+    if (method === "POST" && endpoint && (pathname !== endpoint || modelName !== servedName)) {
+      return this.sendProtocolError(req, res, 404, "Model is not available for this request",
+        "invalid_request_error", "model_not_found");
+    }
 
     // Non-waking offline capabilities check when caller passes ?no_wake=1 (e.g.
     // ApiDashboard / CodingToolIntegration) so inspecting capabilities never wakes
@@ -1202,7 +1213,7 @@ export class ApiGateway extends EventEmitter {
   // Model Resolution
   // ═══════════════════════════════════════════════════════════════
 
-  private resolveSession(modelName?: string, path?: string): ResolvedSession | undefined {
+  private resolveSession(modelName?: string): ResolvedSession | undefined {
     const sessions = db.getSessions();
     if (!sessions.length) return undefined;
 
@@ -1210,34 +1221,23 @@ export class ApiGateway extends EventEmitter {
     const localSessions = sessions.filter((s) => s.type !== "remote");
     if (!localSessions.length) return undefined;
 
-    const resolved: ResolvedSession[] = localSessions.map((s) => {
+    const candidates: ResolvedSession[] = localSessions.map((s) => {
       let config: any = {};
       try {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
-      const modelName = s.modelName || s.modelPath.split("/").filter(Boolean).pop() || "";
       return {
         id: s.id,
         host: s.host === "0.0.0.0" ? "127.0.0.1" : s.host,
         port: s.port,
         status: s.status,
-        modelName,
+        modelName: s.modelName || s.modelPath.split("/").pop() || "",
         modelPath: s.modelPath,
         config: s.config,
         servedModelName: config.servedModelName || undefined,
         embeddingModel: config.embeddingModel || undefined,
-        decisionRoutes: getDecisionSessionRoutes(config, s.modelPath.split("/").filter(Boolean).pop() || modelName),
       };
     });
-    if (path && modelName) {
-      const exact = resolved.find((session) => session.decisionRoutes?.get(path) === modelName);
-      if (exact) return exact;
-      if (resolved.some((session) =>
-        session.decisionRoutes && Array.from(session.decisionRoutes.values()).includes(modelName),
-      )) return undefined;
-    }
-    const candidates = resolved.filter((session) => !session.decisionRoutes);
-    if (!candidates.length) return undefined;
 
     // No model specified — prefer running session, then first available
     if (!modelName) {
@@ -1372,13 +1372,6 @@ export class ApiGateway extends EventEmitter {
       try {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
-      const decisionRoutes = getDecisionSessionRoutes(
-        config, s.modelPath.split("/").filter(Boolean).pop() || s.modelName || "unknown",
-      );
-      if (decisionRoutes) {
-        names.push(...decisionRoutes.values());
-        continue;
-      }
       names.push(
         config.servedModelName ||
           s.modelName ||
@@ -1872,17 +1865,6 @@ export class ApiGateway extends EventEmitter {
         config = JSON.parse(s.config || "{}");
       } catch (_) {}
 
-      const decisionRoutes = getDecisionSessionRoutes(
-        config, s.modelPath.split("/").filter(Boolean).pop() || s.modelName || "unknown",
-      );
-      if (decisionRoutes) {
-        for (const id of decisionRoutes.values()) {
-          if (seen.has(id)) continue;
-          seen.add(id);
-          models.push({ id, object: "model", created: Math.floor((s.createdAt || Date.now()) / 1000), owned_by: "vmlx-engine" });
-        }
-        continue;
-      }
       // Primary name: alias if set, otherwise basename
       const primaryName =
         config.servedModelName ||
@@ -1902,6 +1884,7 @@ export class ApiGateway extends EventEmitter {
       // Also list actual model name if alias differs
       const actualName = s.modelName || s.modelPath.split("/").pop() || "";
       if (
+        !specializedEndpoint(s.config) &&
         config.servedModelName &&
         actualName &&
         config.servedModelName !== actualName &&

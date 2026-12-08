@@ -714,12 +714,6 @@
       "removeSession": "Remove session",
       "pidLabel": "PID {pid}",
       "modelFiles": "Model files:",
-      "sessionModels": "Models in this session",
-      "sessionModelRole": {
-        "decision": "Decision",
-        "embedding": "Embedding",
-        "reranker": "Reranking"
-      },
       "residentRam": "Resident RAM:",
       "lazyResidentNote": " — expert weights stream from SSD; resident RAM stays below bundle size"
     },
