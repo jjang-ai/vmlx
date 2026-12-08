@@ -714,6 +714,12 @@
       "removeSession": "세션 제거",
       "pidLabel": "PID {pid}",
       "modelFiles": "모델 파일:",
+      "sessionModels": "이 세션의 모델",
+      "sessionModelRole": {
+        "decision": "판단",
+        "embedding": "임베딩",
+        "reranker": "재순위화"
+      },
       "residentRam": "상주 RAM:",
       "lazyResidentNote": " — 전문가 가중치는 SSD에서 스트리밍되며 상주 RAM은 번들 크기 이하로 유지됩니다"
     },

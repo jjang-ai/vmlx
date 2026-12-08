@@ -4,6 +4,7 @@ import { useSessionsContext } from "../../contexts/SessionsContext";
 import { useTranslation } from "../../i18n";
 import { compactQuantizationBadgeLabel } from "../../lib/quantizationBadge";
 import { formatModelBytes, formatResidentLoad } from './loadProgressFormat'
+import { getDecisionSessionModels } from '../../../../shared/decisionSessionModels'
 
 interface Session {
   id: string;
@@ -75,17 +76,21 @@ export function SessionCard({
     standby: t('status.sleeping'),
   };
   const isRemote = session.type === "remote";
-  const isImage = (() => {
+  const config = (() => {
     try {
-      return JSON.parse(session.config || "{}").modelType === "image";
+      return JSON.parse(session.config || "{}") || {};
     } catch {
-      return false;
+      return {};
     }
   })();
+  const isImage = config.modelType === "image";
   const shortName =
     session.modelName ||
     session.modelPath.split("/").pop() ||
     session.modelPath;
+  const configuredModels = isRemote || isImage
+    ? []
+    : getDecisionSessionModels(config, session.modelPath.split("/").filter(Boolean).pop() || shortName);
   const [jangLabel, setJangLabel] = useState<string | undefined>(undefined);
   const [loadingElapsed, setLoadingElapsed] = useState(0);
   const { loadProgress } = useSessionsContext();
@@ -276,6 +281,25 @@ export function SessionCard({
         )}
         {!isRemote && session.pid && <span>{t('sessions.card.pidLabel', { pid: session.pid })}</span>}
       </div>
+
+      {configuredModels.length > 0 && (
+        <div className="mb-3">
+          <p className="mb-1.5 text-xs font-medium text-muted-foreground">
+            {t('sessions.card.sessionModels')}
+          </p>
+          <ul className="space-y-1.5" data-vmlx-section="session-models">
+            {configuredModels.map(({ kind, name, endpoint }) => (
+              <li key={kind} className="rounded border border-border px-2.5 py-1.5 text-xs" data-vmlx-model-role={kind}>
+                <span className="block break-all font-medium">{name}</span>
+                <span className="flex flex-wrap gap-x-2 text-muted-foreground">
+                  {t(`sessions.card.sessionModelRole.${kind}`)}
+                  <code>{endpoint}</code>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Actions */}
       <div data-vmlx-section="session-card-actions" className="flex flex-wrap gap-2 [&>button]:max-w-full [&>button]:whitespace-normal [&>button]:break-words">

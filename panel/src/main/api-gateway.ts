@@ -23,7 +23,7 @@ import { sessionManager } from "./sessions";
 import { detectModelConfigFromDir } from "./model-config-registry";
 import { EventEmitter } from "events";
 import { extractGatewayModelFromBody } from "./gateway-body";
-import { splitAdditionalArgs } from "../shared/launchArgValues";
+import { getDecisionSessionModels } from "../shared/decisionSessionModels";
 
 import {
   reasoningParserIsEnabled,
@@ -43,33 +43,8 @@ function getDecisionSessionRoutes(
   config: { additionalArgs?: unknown; servedModelName?: string },
   modelName: string,
 ): SessionModelRoutes | undefined {
-  if (typeof config.additionalArgs !== "string") return undefined;
-  let args: string[];
-  try {
-    args = splitAdditionalArgs(config.additionalArgs);
-  } catch {
-    return undefined;
-  }
-  const terminator = args.indexOf("--");
-  if (terminator !== -1) args = args.slice(0, terminator);
-  if (!args.includes("--systemone")) return undefined;
-
-  function value(flag: string): string | undefined {
-    let result: string | undefined;
-    for (const [index, arg] of args.entries()) {
-      if (arg === flag) result = args[index + 1];
-      else if (arg.startsWith(`${flag}=`)) result = arg.slice(flag.length + 1);
-    }
-    return result && !result.startsWith("--") ? result : undefined;
-  }
-
-  const routes = new Map<string, string>();
-  routes.set("/v1/systemone", config.servedModelName || modelName);
-  const embedding = value("--session-embedding-name");
-  const reranker = value("--session-reranker-name");
-  if (embedding && value("--session-embedding")) routes.set("/v1/embeddings", embedding);
-  if (reranker && value("--session-reranker")) routes.set("/v1/rerank", reranker);
-  return routes;
+  const models = getDecisionSessionModels(config, modelName);
+  return models.length ? new Map(models.map(({ endpoint, name }) => [endpoint, name])) : undefined;
 }
 
 const DEFAULT_PORT = 8080;
