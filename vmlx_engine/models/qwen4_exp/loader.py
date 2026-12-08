@@ -706,6 +706,32 @@ def _install_jangh_routed_experts(model, config: dict) -> tuple[str, int]:
     return "jangh", installed
 
 
+def _normalize_ple_conv1d_weight(value: mx.array) -> mx.array:
+    """Normalize a depthwise PLE conv1d weight to 2D ``[channels, taps]``.
+
+    Accepts pre-squeezed ``[C, K]`` (JANG), PyTorch channels-first ``[C, 1, K]``
+    (official HF checkpoints), and MLX channels-last ``[C, K, 1]`` (MLX-converted
+    checkpoints) while failing closed when neither non-channel axis is a
+    singleton input channel.
+    """
+    if value.ndim == 3:
+        if value.shape[1] == 1:
+            value = value.squeeze(1)
+        elif value.shape[2] == 1:
+            value = value.squeeze(2)
+        else:
+            raise ValueError(
+                "qwen4_exp PLE convolution must have a singleton input "
+                f"channel, got {value.shape}"
+            )
+    if value.ndim != 2:
+        raise ValueError(
+            "qwen4_exp PLE convolution must resolve to [channels, taps], "
+            f"got {value.shape}"
+        )
+    return value
+
+
 def _normalize_runtime_weight_names(
     weights: dict[str, mx.array],
 ) -> dict[str, mx.array]:
@@ -760,20 +786,26 @@ def _normalize_runtime_weight_names(
             # preserves the HF layout for this passthrough tensor, so perform
             # the same one-time transform used by the established VL converters.
             value = value.transpose(0, 2, 3, 4, 1)
-        if runtime_key.endswith(".ple.conv1d.weight"):
+        if (
+            runtime_key == "ple.conv1d.weight"
+            or runtime_key.endswith(".ple.conv1d.weight")
+        ):
             runtime_key = runtime_key.removesuffix(".conv1d.weight") + ".conv1d_weight"
-            if value.ndim == 3:
-                if value.shape[1] != 1:
-                    raise ValueError(
-                        "qwen4_exp PLE convolution must have a singleton input "
-                        f"channel, got {value.shape}"
-                    )
-                value = value.squeeze(1)
-            if value.ndim != 2:
-                raise ValueError(
-                    "qwen4_exp PLE convolution must resolve to [channels, taps], "
-                    f"got {value.shape}"
-                )
+            value = _normalize_ple_conv1d_weight(value)
+        elif (
+            runtime_key == "ple.conv1d_weight"
+            or runtime_key.endswith(".ple.conv1d_weight")
+        ):
+            value = _normalize_ple_conv1d_weight(value)
+        elif (
+            runtime_key.endswith(".conv1d.weight")
+            and value.ndim == 3
+            and value.shape[1] == 1
+            and value.shape[2] != 1
+        ):
+            # Depthwise GDN conv1d weights use [C, 1, K] in PyTorch/HF checkpoints
+            # and channels-last [C, K, 1] in MLX nn.Conv1d.
+            value = value.moveaxis(2, 1)
         store(key, runtime_key, value)
 
     # The converter already unfuses every backbone MoE, but preserves the

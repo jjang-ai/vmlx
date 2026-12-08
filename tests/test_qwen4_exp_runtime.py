@@ -1294,6 +1294,163 @@ def test_qwen4_exp_converted_roots_are_normalized_and_collisions_fail_closed():
         )
 
 
+def test_qwen4_exp_ple_conv1d_accepts_pytorch_and_mlx_layouts_with_identical_taps():
+    from vmlx_engine.models.qwen4_exp.language import PLELayer
+    from vmlx_engine.models.qwen4_exp.loader import _normalize_runtime_weight_names
+
+    ple = PLELayer(_tiny_args(), 0)
+    channels, taps = ple.conv1d_weight.shape
+    expected = (
+        mx.arange(channels * taps, dtype=mx.float32).reshape(channels, taps) * 0.001
+    )
+    pytorch_layout = expected[:, None, :]  # [C, 1, K] (HF / PyTorch Conv1d)
+    mlx_layout = expected[:, :, None]  # [C, K, 1] (MLX channels-last Conv1d)
+
+    from_pytorch = _normalize_runtime_weight_names(
+        {"language_model.model.layers.1.ple.conv1d.weight": pytorch_layout}
+    )
+    from_mlx = _normalize_runtime_weight_names(
+        {"language_model.model.layers.1.ple.conv1d.weight": mlx_layout}
+    )
+    from_renamed_mlx = _normalize_runtime_weight_names(
+        {"language_model.layers.1.ple.conv1d_weight": mlx_layout}
+    )
+    from_2d = _normalize_runtime_weight_names(
+        {"language_model.model.layers.1.ple.conv1d.weight": expected}
+    )
+    for normalized in (from_pytorch, from_mlx, from_renamed_mlx, from_2d):
+        assert set(normalized) == {
+            "language_model.model.layers.1.ple.conv1d_weight"
+        }
+        weight = normalized["language_model.model.layers.1.ple.conv1d_weight"]
+        assert weight.shape == (channels, taps)
+        assert bool(mx.array_equal(weight, expected))
+
+    # Degenerate K=1 still resolves cleanly to [C, 1].
+    k1 = mx.arange(8, dtype=mx.float32).reshape(8, 1, 1)
+    from_k1 = _normalize_runtime_weight_names(
+        {"language_model.model.layers.1.ple.conv1d.weight": k1}
+    )
+    assert from_k1["language_model.model.layers.1.ple.conv1d_weight"].shape == (8, 1)
+    assert bool(
+        mx.array_equal(
+            from_k1["language_model.model.layers.1.ple.conv1d_weight"],
+            k1.reshape(8, 1),
+        )
+    )
+
+    # Non-PLE depthwise conv1d accepts both PyTorch [C, 1, K] and MLX [C, K, 1].
+    gdn_mlx = expected[:, :, None]
+    gdn_from_pt = _normalize_runtime_weight_names(
+        {"language_model.model.layers.0.linear_attn.conv1d.weight": pytorch_layout}
+    )
+    gdn_from_mlx = _normalize_runtime_weight_names(
+        {"language_model.model.layers.0.linear_attn.conv1d.weight": gdn_mlx}
+    )
+    assert gdn_from_pt[
+        "language_model.model.layers.0.linear_attn.conv1d.weight"
+    ].shape == (channels, taps, 1)
+    assert bool(
+        mx.array_equal(
+            gdn_from_pt["language_model.model.layers.0.linear_attn.conv1d.weight"],
+            gdn_mlx,
+        )
+    )
+    assert (
+        gdn_from_mlx["language_model.model.layers.0.linear_attn.conv1d.weight"]
+        is gdn_mlx
+    )
+
+    # Runtime PLE dilated conv produces identical output for both source layouts.
+    x = mx.random.normal((1, 4, channels), dtype=mx.float16)
+    ple.conv1d_weight = from_pytorch[
+        "language_model.model.layers.1.ple.conv1d_weight"
+    ].astype(mx.float16)
+    ple.prepare_runtime()
+    out_pt = ple._short_conv(x, cache=None)
+    ple.conv1d_weight = from_mlx[
+        "language_model.model.layers.1.ple.conv1d_weight"
+    ].astype(mx.float16)
+    ple.prepare_runtime()
+    out_mlx = ple._short_conv(x, cache=None)
+    mx.eval(out_pt, out_mlx)
+    assert bool(mx.array_equal(out_pt, out_mlx))
+
+    # Non-singleton 3D shapes and non-2D ranks still fail closed.
+    for bad_key in (
+        "language_model.model.layers.1.ple.conv1d.weight",
+        "language_model.model.layers.1.ple.conv1d_weight",
+    ):
+        with pytest.raises(ValueError, match="singleton input channel"):
+            _normalize_runtime_weight_names({bad_key: mx.ones((8, 2, 4))})
+        with pytest.raises(ValueError, match=r"\[channels, taps\]"):
+            _normalize_runtime_weight_names({bad_key: mx.ones((8,))})
+        with pytest.raises(ValueError, match=r"\[channels, taps\]"):
+            _normalize_runtime_weight_names({bad_key: mx.ones((8, 1, 4, 1))})
+
+
+def test_qwen4_exp_model_sanitize_handles_pytorch_and_mlx_conv1d_layouts():
+    from types import SimpleNamespace
+    from vmlx_engine.models.qwen4_exp.qwen4_exp import Model
+
+    fake_model = SimpleNamespace(
+        config=SimpleNamespace(
+            text_config=SimpleNamespace(tie_word_embeddings=False)
+        )
+    )
+    taps = mx.arange(8 * 4, dtype=mx.float32).reshape(8, 4)
+    pytorch_ple = taps[:, None, :]
+    mlx_ple = taps[:, :, None]
+    pytorch_gdn = taps[:, None, :]
+    mlx_gdn = taps[:, :, None]
+
+    sanitized_pt = Model.sanitize(
+        fake_model,
+        {
+            "model.language_model.layers.1.ple.conv1d.weight": pytorch_ple,
+            "model.language_model.layers.0.linear_attn.conv1d.weight": pytorch_gdn,
+        },
+    )
+    sanitized_mlx = Model.sanitize(
+        fake_model,
+        {
+            "language_model.model.layers.1.ple.conv1d.weight": mlx_ple,
+            "language_model.model.layers.0.linear_attn.conv1d.weight": mlx_gdn,
+        },
+    )
+    assert bool(
+        mx.array_equal(
+            sanitized_pt["language_model.model.layers.1.ple.conv1d.weight"], taps
+        )
+    )
+    assert bool(
+        mx.array_equal(
+            sanitized_mlx["language_model.model.layers.1.ple.conv1d.weight"], taps
+        )
+    )
+    assert bool(
+        mx.array_equal(
+            sanitized_pt["language_model.model.layers.0.linear_attn.conv1d.weight"],
+            mlx_gdn,
+        )
+    )
+    assert (
+        sanitized_mlx["language_model.model.layers.0.linear_attn.conv1d.weight"]
+        is mlx_gdn
+    )
+
+    with pytest.raises(ValueError, match="singleton input channel"):
+        Model.sanitize(
+            fake_model,
+            {"language_model.model.layers.1.ple.conv1d.weight": mx.ones((8, 2, 4))},
+        )
+    with pytest.raises(ValueError, match=r"\[channels, taps\]"):
+        Model.sanitize(
+            fake_model,
+            {"language_model.model.layers.1.ple.conv1d.weight": mx.ones((8,))},
+        )
+
+
 def test_qwen4_exp_ple_affine_layout_uses_exact_160_dimensional_rows():
     from vmlx_engine.models.qwen4_exp.table_reader import _validate_affine_layout
 
