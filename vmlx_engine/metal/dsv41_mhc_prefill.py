@@ -26,17 +26,56 @@ def dsv41_mhc_prefill_enabled() -> bool:
     return os.environ.get("VMLX_DSV41_MHC_PREFILL", "1").strip().lower() not in _OFF_VALUES
 
 
-@lru_cache(maxsize=8)
-def _rms_collapse_norm_kernel(D: int, fused_post: bool):
+@lru_cache(maxsize=24)
+def _rms_collapse_norm_kernel(D: int, post_mode: str = "none", top_k: int = 0):
     """One 256-thread TG per token with coalesced vec4 loads/stores:
-    (optional hc_post -> xo) + flat inv_rms + hc_pre + RMSNorm -> normalized."""
+    (optional unsort + sh_y + hc_post -> xo) + flat inv_rms + hc_pre + RMSNorm -> normalized.
+
+    ``post_mode`` in ``{"none", "h", "h_h2", "unsort"}``.
+    """
     F = 4 * D
     TH = 256
     assert D % (TH * 4) == 0 and F % (TH * 4) == 0
     D4 = D // 4       # 1280 for D=5120
     PER_V4 = D4 // TH  # 5 vec4s (20 elems) per thread
 
-    if fused_post:
+    if post_mode != "none":
+        if post_mode == "h":
+            h_setup = f"    const device vec<T, 4>* hp4 = (const device vec<T, 4>*)(h_prev + (size_t)t * {D}u);"
+            h_elem = "        const float4 hv = float4(hp4[d4]);"
+            extra_in = ["h_prev", "post_prev", "comb_prev"]
+        elif post_mode == "h_h2":
+            h_setup = (
+                f"    const device vec<HT, 4>* hp4 = (const device vec<HT, 4>*)(h_prev + (size_t)t * {D}u);\n"
+                f"    const device vec<H2T, 4>* h2p4 = (const device vec<H2T, 4>*)(h2_prev + (size_t)t * {D}u);"
+            )
+            h_elem = "        const float4 hv = float4(vec<T, 4>(float4(hp4[d4]) + float4(h2p4[d4])));"
+            extra_in = ["h_prev", "h2_prev", "post_prev", "comb_prev"]
+        elif post_mode == "unsort":
+            assert 1 <= top_k <= 16
+            h_setup = (
+                f"    const device vec<T, 4>* dn4 = (const device vec<T, 4>*)dn_out;\n"
+                f"    const device vec<H2T, 4>* h2p4 = (const device vec<H2T, 4>*)(h2_prev + (size_t)t * {D}u);\n"
+                f"    uint r_idx[{top_k}];\n"
+                f"    float r_wt[{top_k}];\n"
+                f"    #pragma unroll\n"
+                f"    for (uint k = 0; k < {top_k}u; ++k) {{\n"
+                f"        r_idx[k] = inv_perm[(size_t)t * {top_k}u + k];\n"
+                f"        r_wt[k] = float(wts[(size_t)t * {top_k}u + k]);\n"
+                f"    }}"
+            )
+            h_elem = (
+                f"        float4 acc = float4(0.0f);\n"
+                f"        #pragma unroll\n"
+                f"        for (uint k = 0; k < {top_k}u; ++k) {{\n"
+                f"            acc = fma(float4(r_wt[k]), float4(dn4[(size_t)r_idx[k] * {D4}u + d4]), acc);\n"
+                f"        }}\n"
+                f"        const float4 hv = float4(vec<T, 4>(float4(vec<T, 4>(acc)) + float4(h2p4[d4])));"
+            )
+            extra_in = ["dn_out", "inv_perm", "wts", "h2_prev", "post_prev", "comb_prev"]
+        else:
+            raise ValueError(f"Unsupported post_mode: {post_mode}")
+
         body = f"""
     const uint t = threadgroup_position_in_grid.x;
     const uint tid = thread_index_in_threadgroup;
@@ -49,7 +88,7 @@ def _rms_collapse_norm_kernel(D: int, fused_post: bool):
     threadgroup float rstd_sh[1];
 
     const device vec<T, 4>* st4 = (const device vec<T, 4>*)(streams + (size_t)t * {F}u);
-    const device vec<T, 4>* hp4 = (const device vec<T, 4>*)(h_prev + (size_t)t * {D}u);
+{h_setup}
     device vec<T, 4>* xo4 = (device vec<T, 4>*)(xo + (size_t)t * {F}u);
 
     float pv[4], cb[16], pin[4];
@@ -67,7 +106,7 @@ def _rms_collapse_norm_kernel(D: int, fused_post: bool):
     #pragma unroll
     for (uint j = 0; j < {PER_V4}u; ++j) {{
         const uint d4 = tid + j * {TH}u;
-        const float4 hv = float4(hp4[d4]);
+{h_elem}
         const float4 r0 = float4(st4[0u * {D4}u + d4]);
         const float4 r1 = float4(st4[1u * {D4}u + d4]);
         const float4 r2 = float4(st4[2u * {D4}u + d4]);
@@ -107,7 +146,7 @@ def _rms_collapse_norm_kernel(D: int, fused_post: bool):
         norm4[d4] = vec<T, 4>((xc[j] * rstd) * float4(nw4[d4]));
     }}
 """
-        in_names = ["streams", "pre_in", "rms_eps", "norm_weight", "norm_eps", "n_rows", "h_prev", "post_prev", "comb_prev"]
+        in_names = ["streams", "pre_in", "rms_eps", "norm_weight", "norm_eps", "n_rows"] + extra_in
         out_names = ["xo", "inv_rms", "normalized"]
     else:
         body = f"""
@@ -166,7 +205,7 @@ def _rms_collapse_norm_kernel(D: int, fused_post: bool):
         out_names = ["inv_rms", "normalized"]
 
     return mx.fast.metal_kernel(
-        name=f"vmlx_dsv41_mhc_v4_{'post_' if fused_post else ''}rms_col_norm_d{D}",
+        name=f"vmlx_dsv41_mhc_v5_{post_mode}_k{top_k}_rms_col_norm_d{D}",
         input_names=in_names,
         output_names=out_names,
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -175,21 +214,21 @@ def _rms_collapse_norm_kernel(D: int, fused_post: bool):
     )
 
 
-@lru_cache(maxsize=8)
-def _sinkhorn_split_kernel(iters: int):
-    """Exact hc=4 Sinkhorn split from raw `mix_raw [S, 24]` * `inv_rms [S]` (1 thread per token)."""
+@lru_cache(maxsize=16)
+def _sinkhorn_split_kernel(iters: int, mix_stride: int = 32):
+    """Exact hc=4 Sinkhorn split from padded `mix_raw [S, mix_stride]` * `inv_rms [S]` (1 thread per token)."""
     src = f"""
     const uint t = thread_position_in_grid.x;
     if (t >= (uint)n_rows[0]) return;
     const float ir = inv_rms[t];
-    const device float* m = mix_raw + (size_t)t * 24u;
+    const device MT* m = mix_raw + (size_t)t * {int(mix_stride)}u;
     const float s0 = hc_scale[0], s1 = hc_scale[1], s2 = hc_scale[2], eps = sink_eps[0];
     for (uint j = 0; j < 4u; ++j) {{
-        pre_out[(size_t)t * 4u + j] = 1.0f / (1.0f + metal::precise::exp(-(m[j] * ir * s0 + hc_base[j]))) + eps;
-        post_out[(size_t)t * 4u + j] = 2.0f / (1.0f + metal::precise::exp(-(m[4u + j] * ir * s1 + hc_base[4u + j])));
+        pre_out[(size_t)t * 4u + j] = 1.0f / (1.0f + metal::precise::exp(-(float(m[j]) * ir * s0 + hc_base[j]))) + eps;
+        post_out[(size_t)t * 4u + j] = 2.0f / (1.0f + metal::precise::exp(-(float(m[4u + j]) * ir * s1 + hc_base[4u + j])));
     }}
     float c[16];
-    for (uint i = 0; i < 16u; ++i) c[i] = m[8u + i] * ir * s2 + hc_base[8u + i];
+    for (uint i = 0; i < 16u; ++i) c[i] = float(m[8u + i]) * ir * s2 + hc_base[8u + i];
     for (uint r = 0; r < 4u; ++r) {{
         float mx_ = c[r * 4u];
         for (uint k = 1u; k < 4u; ++k) mx_ = metal::max(mx_, c[r * 4u + k]);
@@ -214,9 +253,67 @@ def _sinkhorn_split_kernel(iters: int):
     for (uint i = 0; i < 16u; ++i) comb_out[(size_t)t * 16u + i] = c[i];
 """
     return mx.fast.metal_kernel(
-        name=f"vmlx_dsv41_mhc_sinkhorn_i{int(iters)}",
+        name=f"vmlx_dsv41_mhc_sinkhorn_i{int(iters)}_s{int(mix_stride)}",
         input_names=["mix_raw", "inv_rms", "hc_scale", "hc_base", "sink_eps", "n_rows"],
         output_names=["pre_out", "post_out", "comb_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=16)
+def _unsort_post_kernel(D: int, top_k: int):
+    """One 256-thread TG per token fusing weighted_unsort(dn_out, inv, wts) + sh_y + hc_post -> out_s."""
+    TH = 256
+    assert D % (TH * 4) == 0 and 1 <= top_k <= 16
+    D4 = D // 4
+    PER_V4 = D4 // TH
+    src = f"""
+    const uint t = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    if (t >= (uint)n_rows[0]) return;
+    const device vec<T, 4>* dn4 = (const device vec<T, 4>*)dn_out;
+    const device vec<H2T, 4>* h2p4 = (const device vec<H2T, 4>*)(h2 + (size_t)t * {D}u);
+    const device vec<T, 4>* rp4 = (const device vec<T, 4>*)(residual + (size_t)t * {4 * D}u);
+    device vec<T, 4>* op4 = (device vec<T, 4>*)(out_s + (size_t)t * {4 * D}u);
+    uint r_idx[{top_k}];
+    float r_wt[{top_k}];
+    #pragma unroll
+    for (uint k = 0; k < {top_k}u; ++k) {{
+        r_idx[k] = inv_perm[(size_t)t * {top_k}u + k];
+        r_wt[k] = float(wts[(size_t)t * {top_k}u + k]);
+    }}
+    float pv[4], cb[16];
+    #pragma unroll
+    for (uint s = 0; s < 4u; ++s) pv[s] = post[(size_t)t * 4u + s];
+    #pragma unroll
+    for (uint i = 0; i < 16u; ++i) cb[i] = comb[(size_t)t * 16u + i];
+    #pragma unroll
+    for (uint j = 0; j < {PER_V4}u; ++j) {{
+        const uint d4 = tid + j * {TH}u;
+        float4 acc = float4(0.0f);
+        #pragma unroll
+        for (uint k = 0; k < {top_k}u; ++k) {{
+            acc = fma(float4(r_wt[k]), float4(dn4[(size_t)r_idx[k] * {D4}u + d4]), acc);
+        }}
+        const float4 hv = float4(vec<T, 4>(float4(vec<T, 4>(acc)) + float4(h2p4[d4])));
+        const float4 r0 = float4(rp4[0u * {D4}u + d4]);
+        const float4 r1 = float4(rp4[1u * {D4}u + d4]);
+        const float4 r2 = float4(rp4[2u * {D4}u + d4]);
+        const float4 r3 = float4(rp4[3u * {D4}u + d4]);
+        #pragma unroll
+        for (uint s = 0; s < 4u; ++s) {{
+            const float4 e = (cb[0u * 4u + s] * r0 + cb[1u * 4u + s] * r1)
+                           + (cb[2u * 4u + s] * r2 + cb[3u * 4u + s] * r3);
+            op4[s * {D4}u + d4] = vec<T, 4>(pv[s] * hv + e);
+        }}
+    }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsv41_mhc_unsort_post_d{D}_k{top_k}",
+        input_names=["dn_out", "inv_perm", "wts", "h2", "residual", "post", "comb", "n_rows"],
+        output_names=["out_s"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
         source=src,
         ensure_row_contiguous=True,
@@ -294,14 +391,19 @@ def _run_mix_gemm_and_split(
     if cached is not None and cached[0] is hc_fn:
         w_t = cached[1]
     else:
-        w_t = mx.contiguous(hc_fn.astype(flat.dtype).T)
+        # Zero-pad N=24 -> 32 for aligned NAX GEMM tiles (no partial N-tile; Sinkhorn reads stride 32).
+        w_pad = mx.concatenate(
+            [hc_fn.astype(flat.dtype), mx.zeros((8, int(hc_fn.shape[1])), dtype=flat.dtype)],
+            axis=0,
+        )
+        w_t = mx.contiguous(w_pad.T)
         if len(_HC_FN_T_CACHE) > 256:
             _HC_FN_T_CACHE.clear()
         _HC_FN_T_CACHE[ckey] = (hc_fn, w_t)
-    mix_raw = (flat @ w_t).astype(mx.float32)
+    mix_raw = flat @ w_t
     tpg = min(256, max(32, ((S + 31) // 32) * 32))
     gx = ((S + tpg - 1) // tpg) * tpg
-    pre_out, post_out, comb_out = _sinkhorn_split_kernel(int(iters))(
+    pre_out, post_out, comb_out = _sinkhorn_split_kernel(int(iters), 32)(
         inputs=[
             mix_raw,
             inv_rms,
@@ -310,6 +412,7 @@ def _run_mix_gemm_and_split(
             mx.array([float(sink_eps)], dtype=mx.float32),
             mx.array([S], dtype=mx.int32),
         ],
+        template=[("MT", mix_raw.dtype)],
         grid=(gx, 1, 1),
         threadgroup=(tpg, 1, 1),
         output_shapes=[(1, S, 4), (1, S, 4), (1, S, 4, 4)],
@@ -340,7 +443,7 @@ def dsv41_mhc_mix_norm_prefill(
     S, D = int(streams.shape[1]), int(streams.shape[3])
     if S < 2 or D % 1024 != 0 or tuple(hc_fn.shape) != (24, 4 * D) or norm_weight.shape != (D,):
         return None
-    inv_rms, normalized = _rms_collapse_norm_kernel(D, False)(
+    inv_rms, normalized = _rms_collapse_norm_kernel(D, "none", 0)(
         inputs=[
             streams,
             pre_in.astype(mx.float32),
@@ -375,18 +478,120 @@ def dsv41_mhc_post_mix_norm_prefill(
     rms_eps: float,
     sink_eps: float,
     iters: int,
+    h2_prev: mx.array | None = None,
 ):
-    """Fused hc_post(h_prev, residual, post_prev, comb_prev) -> xo + hc_mix_norm(xo, pre_in, ...) via NAX GEMM!"""
+    """Fused hc_post(h_prev [+ h2_prev], residual, post_prev, comb_prev) -> xo + hc_mix_norm(xo, pre_in, ...)."""
     if not dsv41_mhc_prefill_enabled():
         return None
     if residual.ndim != 4 or residual.shape[0] != 1 or residual.shape[2] != 4:
         return None
-    if residual.dtype not in (mx.bfloat16, mx.float16) or h_prev.dtype != residual.dtype:
+    allowed_h = (mx.bfloat16, mx.float16, mx.float32)
+    if residual.dtype not in (mx.bfloat16, mx.float16):
         return None
     S, D = int(residual.shape[1]), int(residual.shape[3])
     if S < 2 or D % 1024 != 0 or tuple(hc_fn.shape) != (24, 4 * D) or norm_weight.shape != (D,):
         return None
-    xo, inv_rms, normalized = _rms_collapse_norm_kernel(D, True)(
+    if h_prev.shape == (S, D):
+        h_prev = h_prev.reshape(1, S, D)
+    if h_prev.shape != (1, S, D):
+        return None
+    if h2_prev is not None:
+        if h_prev.dtype not in allowed_h or h2_prev.dtype not in allowed_h:
+            return None
+        if h2_prev.shape == (S, D):
+            h2_prev = h2_prev.reshape(1, S, D)
+        if h2_prev.shape != (1, S, D):
+            return None
+        xo, inv_rms, normalized = _rms_collapse_norm_kernel(D, "h_h2", 0)(
+            inputs=[
+                residual,
+                pre_in.astype(mx.float32),
+                mx.array([float(rms_eps)], dtype=mx.float32),
+                norm_weight.astype(residual.dtype),
+                mx.array([float(norm_eps)], dtype=mx.float32),
+                mx.array([S], dtype=mx.int32),
+                h_prev,
+                h2_prev,
+                post_prev.astype(mx.float32),
+                comb_prev.astype(mx.float32),
+            ],
+            template=[("T", residual.dtype), ("HT", h_prev.dtype), ("H2T", h2_prev.dtype)],
+            grid=(S * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, S, 4, D), (S,), (1, S, D)],
+            output_dtypes=[residual.dtype, mx.float32, residual.dtype],
+        )
+    else:
+        if h_prev.dtype != residual.dtype:
+            return None
+        xo, inv_rms, normalized = _rms_collapse_norm_kernel(D, "h", 0)(
+            inputs=[
+                residual,
+                pre_in.astype(mx.float32),
+                mx.array([float(rms_eps)], dtype=mx.float32),
+                norm_weight.astype(residual.dtype),
+                mx.array([float(norm_eps)], dtype=mx.float32),
+                mx.array([S], dtype=mx.int32),
+                h_prev,
+                post_prev.astype(mx.float32),
+                comb_prev.astype(mx.float32),
+            ],
+            template=[("T", residual.dtype)],
+            grid=(S * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, S, 4, D), (S,), (1, S, D)],
+            output_dtypes=[residual.dtype, mx.float32, residual.dtype],
+        )
+    pre_out, post_out, comb_out = _run_mix_gemm_and_split(
+        xo, inv_rms, hc_fn, hc_scale, hc_base, sink_eps, iters
+    )
+    return xo, pre_out, post_out, comb_out, normalized
+
+
+def dsv41_mhc_unsort_post_mix_norm_prefill(
+    dn_out: mx.array,
+    inv_perm: mx.array,
+    wts: mx.array,
+    h2_prev: mx.array,
+    residual: mx.array,
+    post_prev: mx.array,
+    comb_prev: mx.array,
+    pre_in: mx.array,
+    hc_fn: mx.array,
+    hc_scale: mx.array,
+    hc_base: mx.array,
+    norm_weight: mx.array,
+    norm_eps: float,
+    rms_eps: float,
+    sink_eps: float,
+    iters: int,
+):
+    """Fused weighted_unsort(dn_out, inv_perm, wts) + h2_prev + hc_post -> xo + next-layer hc_mix_norm!"""
+    if not dsv41_mhc_prefill_enabled():
+        return None
+    if residual.ndim != 4 or residual.shape[0] != 1 or residual.shape[2] != 4:
+        return None
+    if residual.dtype not in (mx.bfloat16, mx.float16) or dn_out.dtype != residual.dtype:
+        return None
+    S, D = int(residual.shape[1]), int(residual.shape[3])
+    if S < 2 or D % 1024 != 0 or tuple(hc_fn.shape) != (24, 4 * D) or norm_weight.shape != (D,):
+        return None
+    if wts.ndim != 2 or int(wts.shape[0]) != S:
+        return None
+    top_k = int(wts.shape[1])
+    if not (1 <= top_k <= 16) or int(inv_perm.size) != S * top_k or int(dn_out.shape[-1]) != D:
+        return None
+    if h2_prev.shape == (S, D):
+        h2_prev = h2_prev.reshape(1, S, D)
+    if h2_prev.shape != (1, S, D) or h2_prev.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return None
+    inv_u = inv_perm.reshape(-1)
+    if inv_u.dtype != mx.uint32:
+        inv_u = inv_u.astype(mx.uint32)
+    wts_f = wts.reshape(-1)
+    if wts_f.dtype != mx.float32:
+        wts_f = wts_f.astype(mx.float32)
+    xo, inv_rms, normalized = _rms_collapse_norm_kernel(D, "unsort", top_k)(
         inputs=[
             residual,
             pre_in.astype(mx.float32),
@@ -394,11 +599,14 @@ def dsv41_mhc_post_mix_norm_prefill(
             norm_weight.astype(residual.dtype),
             mx.array([float(norm_eps)], dtype=mx.float32),
             mx.array([S], dtype=mx.int32),
-            h_prev,
+            dn_out,
+            inv_u,
+            wts_f,
+            h2_prev,
             post_prev.astype(mx.float32),
             comb_prev.astype(mx.float32),
         ],
-        template=[("T", residual.dtype)],
+        template=[("T", residual.dtype), ("H2T", h2_prev.dtype)],
         grid=(S * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(1, S, 4, D), (S,), (1, S, D)],
@@ -408,6 +616,57 @@ def dsv41_mhc_post_mix_norm_prefill(
         xo, inv_rms, hc_fn, hc_scale, hc_base, sink_eps, iters
     )
     return xo, pre_out, post_out, comb_out, normalized
+
+
+def dsv41_mhc_unsort_post_prefill(
+    dn_out: mx.array,
+    inv_perm: mx.array,
+    wts: mx.array,
+    h2: mx.array,
+    residual: mx.array,
+    post: mx.array,
+    comb: mx.array,
+):
+    """Fused weighted_unsort(dn_out, inv_perm, wts) + h2 + hc_post -> out_s [1, S, 4, D]."""
+    if not dsv41_mhc_prefill_enabled():
+        return None
+    if residual.ndim != 4 or residual.shape[0] != 1 or residual.shape[2] != 4:
+        return None
+    if residual.dtype not in (mx.bfloat16, mx.float16) or dn_out.dtype != residual.dtype:
+        return None
+    S, D = int(residual.shape[1]), int(residual.shape[3])
+    if S < 1 or D % 1024 != 0 or wts.ndim != 2 or int(wts.shape[0]) != S:
+        return None
+    top_k = int(wts.shape[1])
+    if not (1 <= top_k <= 16) or int(inv_perm.size) != S * top_k or int(dn_out.shape[-1]) != D:
+        return None
+    if h2.shape == (S, D):
+        h2 = h2.reshape(1, S, D)
+    if h2.shape != (1, S, D) or h2.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return None
+    inv_u = inv_perm.reshape(-1)
+    if inv_u.dtype != mx.uint32:
+        inv_u = inv_u.astype(mx.uint32)
+    wts_f = wts.reshape(-1)
+    if wts_f.dtype != mx.float32:
+        wts_f = wts_f.astype(mx.float32)
+    return _unsort_post_kernel(D, top_k)(
+        inputs=[
+            dn_out,
+            inv_u,
+            wts_f,
+            h2,
+            residual,
+            post.astype(mx.float32),
+            comb.astype(mx.float32),
+            mx.array([S], dtype=mx.int32),
+        ],
+        template=[("T", residual.dtype), ("H2T", h2.dtype)],
+        grid=(S * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, S, 4, D)],
+        output_dtypes=[residual.dtype],
+    )[0]
 
 
 def dsv41_mhc_post_prefill(
@@ -486,13 +745,13 @@ def _route_prefill_kernel(E: int, topk: int, norm_topk: bool, per_row_bias: bool
     const uint row = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     if (row >= (uint)n_rows[0]) return;
-    const device float* lg = logits + (size_t)row * {E}u;
+    const device LT* lg = logits + (size_t)row * {E}u;
     float sc_raw[{PER}];
     float sc_key[{PER}];
     #pragma unroll
     for (uint i = 0; i < {PER}u; ++i) {{
         const uint e = lane + i * 32u;
-        const float x = lg[e];
+        const float x = float(lg[e]);
         const float sp = (x > 20.0f) ? x : metal::log(1.0f + metal::exp(x));
         const float s = metal::sqrt(metal::max(sp, 0.0f));
         sc_raw[i] = s;
@@ -584,13 +843,15 @@ def dsv41_route_topk_prefill(
         if len(_ROUTE_NROWS_CACHE) < 64:
             _ROUTE_NROWS_CACHE[R] = nrows_arr
     n_tg = (R + 3) // 4
+    lg_in = logits if logits.dtype in (mx.float32, mx.bfloat16, mx.float16) else logits.astype(mx.float32)
     idx, w = _route_prefill_kernel(E, int(topk), bool(norm_topk), per_row_bias)(
         inputs=[
-            logits if logits.dtype == mx.float32 else logits.astype(mx.float32),
+            lg_in,
             bias if bias.dtype == mx.float32 else bias.astype(mx.float32),
             scale_arr,
             nrows_arr,
         ],
+        template=[("LT", lg_in.dtype)],
         grid=(n_tg * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(R, int(topk)), (R, int(topk))],

@@ -556,6 +556,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                         idx_i = idx.astype(mx.int32)
                         return mx.where(idx_i < lens, idx_i, -1)[None]
                 elif S > 16 and T >= 32:
+                    from vmlx_engine.metal.dsa_index_scores_mpp import dsa_pool_index_scores_mpp
+
                     q = self.wq_b(qr).reshape(B, S, self.n_heads, self.head_dim)
                     q = rope(q, (start_pos, 1))[0].astype(mx.bfloat16)
                     index_k = shared.view(shared.index_k, T)[0].astype(mx.bfloat16)
@@ -565,19 +567,33 @@ def _install_dsv41_fast_hooks(model) -> None:
                     out_idx, out_cand = [], []
                     used_fast = True
                     for c in range(0, S, chunk):
-                        sc_b = dsa_pool_index_scores(
-                            q[None, c : c + chunk], index_k[None], w[None, c : c + chunk], 1.0, bf16_operands=True
+                        c_end = min(S, c + chunk)
+                        cand_sl = shared.candidates[c:c_end] if self.uses_candidates else None
+                        sc_b = dsa_pool_index_scores_mpp(
+                            q[None, c:c_end],
+                            index_k[None],
+                            w[None, c:c_end],
+                            1.0,
+                            causal_start=int(start_pos + c),
+                            causal_ratio=int(r),
+                            cand_mask=cand_sl,
                         )
+                        pre_masked = sc_b is not None
+                        if sc_b is None:
+                            sc_b = dsa_pool_index_scores(
+                                q[None, c:c_end], index_k[None], w[None, c:c_end], 1.0, bf16_operands=True
+                            )
                         if sc_b is None:
                             used_fast = False
                             break
                         sc = sc_b[0]
                         lens = ((start_pos + mx.arange(c, c + (sc.shape[0])) + 1) // r)[:, None]
-                        sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
+                        if not pre_masked:
+                            sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
+                            if self.uses_candidates:
+                                sc = mx.where(cand_sl, sc, -mx.inf)
                         if self.is_candidate_source:
                             out_cand.append(dm.select_candidate_blocks(sc, lens, self.cand_blocks, self.cand_size))
-                        elif self.uses_candidates:
-                            sc = mx.where(shared.candidates[c : c + sc.shape[0]], sc, -mx.inf)
                         idx = metal_radix_topk(sc, k)
                         if idx is None:
                             idx = dm.topk_indices(sc, k)
@@ -632,6 +648,7 @@ def _install_dsv41_fast_hooks(model) -> None:
     try:
         import jang_tools.dsv41.model as dm
         from vmlx_engine.metal.dsv41_mla_nax import (
+            _get_zero_row_512_bf16,
             dsv41_prefill_mla_nax,
             dsv41_sparse_mla_nax,
             mla_sparse_available,
@@ -654,18 +671,20 @@ def _install_dsv41_fast_hooks(model) -> None:
                 prev = cache.window
                 raw = kv if prev is None else mx.concatenate([prev, kv], axis=1)
                 base = start - (0 if prev is None else prev.shape[1])
-                K = min(win, start + S)
-                wkey = (start, S, base, K)
-                wcache = getattr(shared, "_vmlx_widx_cache", None)
-                if wcache is not None and wcache[0] == wkey:
-                    widx = wcache[1]
-                else:
-                    wpos = (start + mx.arange(S))[:, None] - (K - 1) + mx.arange(K)[None]
-                    widx = mx.where(wpos < 0, -1, wpos - base)[None].astype(mx.int32)
-                    shared._vmlx_widx_cache = (wkey, widx)
                 cache.window = raw[:, -win:]
                 if shared.capture:
                     cache.verify_kv = (start, kv)
+
+                def _get_widx():
+                    K = min(win, start + S)
+                    wkey = (start, S, base, K)
+                    wcache = getattr(shared, "_vmlx_widx_cache", None)
+                    if wcache is not None and wcache[0] == wkey:
+                        return wcache[1]
+                    wpos = (start + mx.arange(S))[:, None] - (K - 1) + mx.arange(K)[None]
+                    widx_v = mx.where(wpos < 0, -1, wpos - base)[None].astype(mx.int32)
+                    shared._vmlx_widx_cache = (wkey, widx_v)
+                    return widx_v
 
                 T = 0
                 cidx = None
@@ -718,16 +737,31 @@ def _install_dsv41_fast_hooks(model) -> None:
                             )
                             if o_wp is not None:
                                 return o_wp[None]
+                        # Memoize 1-row zero-padded `comp_bf_pad` once per KV-source view across all
+                        # consumer layers for the 2-phase branchless zero-idx_sh Sparse MLA kernel.
+                        comp_pad = None
+                        if comp_bf is not None:
+                            pcache = getattr(shared, "_vmlx_comp_pad_cache", None)
+                            pkey = (id(comp_bf), int(T))
+                            if pcache is not None and pcache[0] == pkey and pcache[1] is comp_bf:
+                                comp_pad = pcache[2]
+                            else:
+                                comp_pad = mx.concatenate([comp_bf, _get_zero_row_512_bf16()], axis=0)
+                                shared._vmlx_comp_pad_cache = (pkey, comp_bf, comp_pad)
                         if _rope_defer is not None:
                             r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer
                             og_pf = dsv41_prefill_mla_nax(
                                 q[0],
                                 raw_bf,
-                                widx[0],
+                                None,
                                 cidx[0] if T else None,
-                                comp_bf,
+                                comp_pad,
                                 self.attn_sink,
                                 self.scale,
+                                start=int(start),
+                                base_raw=int(base),
+                                window=int(win),
+                                comp_padded=True,
                                 q_wavelen=q_wl,
                                 o_neg_wavelen=o_nwl,
                                 rope_start=int(r_start),
@@ -741,17 +775,22 @@ def _install_dsv41_fast_hooks(model) -> None:
                         o_pf = dsv41_prefill_mla_nax(
                             q[0],
                             raw_bf,
-                            widx[0],
+                            None,
                             cidx[0] if T else None,
-                            comp_bf,
+                            comp_pad,
                             self.attn_sink,
                             self.scale,
+                            start=int(start),
+                            base_raw=int(base),
+                            window=int(win),
+                            comp_padded=True,
                         )
                         if o_pf is not None:
                             return o_pf[None]
                     if _rope_defer is not None:
                         q = self._rope(q, (int(_rope_defer[0]), int(_rope_defer[1])))
                         _rope_defer = None
+                    widx = _get_widx()
                     pool = shared.compress_kv
                     pool_t = (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None
                     o = dsv41_sparse_mla_nax(
@@ -765,6 +804,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                 if _rope_defer is not None and _rope_defer[2] is not None:
                     q = self._rope(q, (int(_rope_defer[0]), int(_rope_defer[1])))
                     _rope_defer = None
+
+                widx = _get_widx()
 
                 # Pure Metal 3 Shared-KV Split-K MLA decode/verify (M1-M5 Ultra, 5-10x smaller partials,
                 # optional fused inv_rope + out_groups=8 directly into wo_a!).
@@ -809,7 +850,7 @@ def _install_dsv41_fast_hooks(model) -> None:
     except Exception as exc:
         logger.debug("DSV4.1: MLA NAX hook skipped: %s", exc)
 
-    # 4. Fused mHC Prefill (mix_norm + fused post_mix_norm + post) on dm.Block.__call__ (S > 8)
+    # 4. Fused mHC Prefill (mix_norm + fused post_mix_norm + cross-layer unsort_post_mix_norm + unsort_post)
     try:
         import jang_tools.dsv41.model as dm
         from vmlx_engine.metal.dsv41_mhc_prefill import (
@@ -817,14 +858,115 @@ def _install_dsv41_fast_hooks(model) -> None:
             dsv41_mhc_post_mix_norm_prefill,
             dsv41_mhc_post_prefill,
             dsv41_mhc_prefill_enabled,
+            dsv41_mhc_unsort_post_mix_norm_prefill,
+            dsv41_mhc_unsort_post_prefill,
         )
+
+        def _flush_pending_post(pending):
+            kind = pending[0]
+            if kind == "unsort":
+                _, dn_out, inv_p, wts_p, sh_p, x_mid_p, f_post_p, f_comb_p = pending
+                out = dsv41_mhc_unsort_post_prefill(
+                    dn_out, inv_p, wts_p, sh_p, x_mid_p, f_post_p, f_comb_p,
+                )
+                if out is not None:
+                    return out
+                from vmlx_engine.metal.affine_moe_expert_tiles import weighted_unsort_fast
+
+                S_p, K_p = int(wts_p.shape[0]), int(wts_p.shape[1])
+                D_p = int(dn_out.shape[-1])
+                r_y = weighted_unsort_fast(
+                    dn_out, inv_p, wts_p.astype(dn_out.dtype), hidden=D_p, top_k=K_p,
+                )
+                return dsv41_mhc_post_prefill(r_y, x_mid_p, f_post_p, f_comb_p, h2=sh_p)
+            if kind == "h2":
+                _, r_y_p, sh_p, x_mid_p, f_post_p, f_comb_p = pending
+                return dsv41_mhc_post_prefill(r_y_p, x_mid_p, f_post_p, f_comb_p, h2=sh_p)
+            _, h_p, x_mid_p, f_post_p, f_comb_p = pending
+            return dsv41_mhc_post_prefill(h_p, x_mid_p, f_post_p, f_comb_p)
+
+        def _slice_pending_post(pending, n: int):
+            kind = pending[0]
+            if kind == "unsort":
+                _, dn_out, inv_p, wts_p, sh_p, x_mid_p, f_post_p, f_comb_p = pending
+                k_top = int(wts_p.shape[1])
+                return (
+                    "unsort",
+                    dn_out,
+                    inv_p[-n * k_top :],
+                    wts_p[-n:],
+                    sh_p[-n:],
+                    x_mid_p[:, -n:],
+                    f_post_p[:, -n:],
+                    f_comb_p[:, -n:],
+                )
+            if kind == "h2":
+                _, r_y_p, sh_p, x_mid_p, f_post_p, f_comb_p = pending
+                return (
+                    "h2",
+                    r_y_p[-n:] if r_y_p.ndim == 2 else r_y_p[:, -n:],
+                    sh_p[-n:] if sh_p.ndim == 2 else sh_p[:, -n:],
+                    x_mid_p[:, -n:],
+                    f_post_p[:, -n:],
+                    f_comb_p[:, -n:],
+                )
+            _, h_p, x_mid_p, f_post_p, f_comb_p = pending
+            return (
+                "h1",
+                h_p[-n:] if h_p.ndim == 2 else h_p[:, -n:],
+                x_mid_p[:, -n:],
+                f_post_p[:, -n:],
+                f_comb_p[:, -n:],
+            )
 
         if dsv41_mhc_prefill_enabled() and not getattr(dm.Block.__call__, "_vmlx_mhc_prefill_patched", False):
             orig_block_call = dm.Block.__call__
 
-            def _fast_block_call(self, x, segs, pre_mix, image_mask=None):
+            def _fast_block_call(self, x, segs, pre_mix, image_mask=None, *, _pending_post=None, _defer_post=False):
+                st1 = None
+                if _pending_post is not None and self.hc == 4:
+                    kind = _pending_post[0]
+                    if kind == "unsort":
+                        _, dn_out, inv_p, wts_p, sh_p, x_mid_p, f_post_p, f_comb_p = _pending_post
+                        if x_mid_p.shape[0] == 1 and x_mid_p.shape[1] > dm.GATHER_MAX_QUERIES:
+                            res = dsv41_mhc_unsort_post_mix_norm_prefill(
+                                dn_out, inv_p, wts_p, sh_p, x_mid_p, f_post_p, f_comb_p, pre_mix,
+                                self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
+                                self.attn_norm.weight, self.attn_norm.eps, self.eps, self.hc_eps, self.iters,
+                            )
+                            if res is not None:
+                                x, a_pre, a_post, a_comb, xin_a = res
+                                st1 = (a_pre, a_post, a_comb, xin_a)
+                    elif kind == "h2":
+                        _, r_y_p, sh_p, x_mid_p, f_post_p, f_comb_p = _pending_post
+                        if x_mid_p.shape[0] == 1 and x_mid_p.shape[1] > dm.GATHER_MAX_QUERIES:
+                            res = dsv41_mhc_post_mix_norm_prefill(
+                                r_y_p, x_mid_p, f_post_p, f_comb_p, pre_mix,
+                                self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
+                                self.attn_norm.weight, self.attn_norm.eps, self.eps, self.hc_eps, self.iters,
+                                h2_prev=sh_p,
+                            )
+                            if res is not None:
+                                x, a_pre, a_post, a_comb, xin_a = res
+                                st1 = (a_pre, a_post, a_comb, xin_a)
+                    else:
+                        _, h_p, x_mid_p, f_post_p, f_comb_p = _pending_post
+                        if x_mid_p.shape[0] == 1 and x_mid_p.shape[1] > dm.GATHER_MAX_QUERIES:
+                            res = dsv41_mhc_post_mix_norm_prefill(
+                                h_p, x_mid_p, f_post_p, f_comb_p, pre_mix,
+                                self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
+                                self.attn_norm.weight, self.attn_norm.eps, self.eps, self.hc_eps, self.iters,
+                            )
+                            if res is not None:
+                                x, a_pre, a_post, a_comb, xin_a = res
+                                st1 = (a_pre, a_post, a_comb, xin_a)
+                    if st1 is None:
+                        x = _flush_pending_post(_pending_post)
+
                 if (
-                    x.shape[0] == 1
+                    st1 is None
+                    and x is not None
+                    and x.shape[0] == 1
                     and x.shape[1] > dm.GATHER_MAX_QUERIES
                     and self.hc == 4
                     and x.dtype in (mx.bfloat16, mx.float16)
@@ -833,32 +975,215 @@ def _install_dsv41_fast_hooks(model) -> None:
                         x, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                         self.attn_norm.weight, self.attn_norm.eps, self.eps, self.hc_eps, self.iters,
                     )
-                    if st1 is not None:
-                        a_pre, a_post, a_comb, xin_a = st1
-                        h_a = self.attn(xin_a, segs)
-                        st2 = dsv41_mhc_post_mix_norm_prefill(
-                            h_a, x, a_post, a_comb, a_pre,
-                            self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
-                            self.ffn_norm.weight, self.ffn_norm.eps, self.eps, self.hc_eps, self.iters,
-                        )
-                        if st2 is not None:
-                            x_mid, f_pre, f_post, f_comb, xin_f = st2
-                            moe_pair_fn = getattr(self, "_vmlx_moe_pair_prefill", None)
-                            pair = moe_pair_fn(xin_f, image_mask) if moe_pair_fn is not None else None
-                            if pair is not None:
+
+                if st1 is not None:
+                    a_pre, a_post, a_comb, xin_a = st1
+                    h_a = self.attn(xin_a, segs)
+                    st2 = dsv41_mhc_post_mix_norm_prefill(
+                        h_a, x, a_post, a_comb, a_pre,
+                        self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
+                        self.ffn_norm.weight, self.ffn_norm.eps, self.eps, self.hc_eps, self.iters,
+                    )
+                    if st2 is not None:
+                        x_mid, f_pre, f_post, f_comb, xin_f = st2
+                        moe_pair_fn = getattr(self, "_vmlx_moe_pair_prefill", None)
+                        pair = moe_pair_fn(xin_f, image_mask) if moe_pair_fn is not None else None
+                        if pair is not None:
+                            if len(pair) == 5 and pair[0] == "_vmlx_unsort":
+                                _, dn_out, inv_p, wts_p, sh_y = pair
+                                if _defer_post:
+                                    return ("_vmlx_pending", ("unsort", dn_out, inv_p, wts_p, sh_y, x_mid, f_post, f_comb)), f_pre
+                                x_out = dsv41_mhc_unsort_post_prefill(
+                                    dn_out, inv_p, wts_p, sh_y, x_mid, f_post, f_comb,
+                                )
+                                if x_out is not None:
+                                    return x_out, f_pre
+                                x_out = _flush_pending_post(("unsort", dn_out, inv_p, wts_p, sh_y, x_mid, f_post, f_comb))
+                                if x_out is not None:
+                                    return x_out, f_pre
+                            else:
                                 r_y, sh_y = pair
+                                if _defer_post:
+                                    return ("_vmlx_pending", ("h2", r_y, sh_y, x_mid, f_post, f_comb)), f_pre
                                 x_out = dsv41_mhc_post_prefill(r_y, x_mid, f_post, f_comb, h2=sh_y)
                                 if x_out is not None:
                                     return x_out, f_pre
-                            h_f = self.moe(xin_f, image_mask)
-                            x_out = dsv41_mhc_post_prefill(h_f, x_mid, f_post, f_comb)
-                            if x_out is not None:
-                                return x_out, f_pre
+                        h_f = self.moe(xin_f, image_mask)
+                        if _defer_post:
+                            return ("_vmlx_pending", ("h1", h_f, x_mid, f_post, f_comb)), f_pre
+                        x_out = dsv41_mhc_post_prefill(h_f, x_mid, f_post, f_comb)
+                        if x_out is not None:
+                            return x_out, f_pre
                 return orig_block_call(self, x, segs, pre_mix, image_mask)
 
             _fast_block_call._vmlx_mhc_prefill_patched = True
             dm.Block.__call__ = _fast_block_call
-            logger.info("DSV4.1: enabled fused mHC prefill hook (mix_norm + post_mix_norm + post)")
+            logger.info("DSV4.1: enabled fused mHC prefill hook (mix_norm + post_mix_norm + cross-layer unsort_post_mix_norm)")
+
+        if (
+            dsv41_mhc_prefill_enabled()
+            and hasattr(dm, "Model")
+            and not getattr(dm.Model.__call__, "_vmlx_mhc_xlayer_patched", False)
+        ):
+            orig_model_call = dm.Model.__call__
+
+            def _fast_model_call(
+                self, tokens, segs, engram_rows, all_logits=False,
+                images=None, image_mask=None, return_hidden=False, prompt_end=None,
+            ):
+                N = int(tokens.shape[1])
+                per_layer_async = getattr(dm, "LAYER_ASYNC", False) and N <= getattr(dm, "LAYER_ASYNC_MAX_ROWS", 0)
+                if (
+                    tokens.shape[0] != 1
+                    or N <= dm.GATHER_MAX_QUERIES
+                    or len(segs) != 1
+                    or per_layer_async
+                    or self.args.hc_mult != 4
+                ):
+                    return orig_model_call(
+                        self, tokens, segs, engram_rows, all_logits=all_logits,
+                        images=images, image_mask=image_mask, return_hidden=return_hidden,
+                        prompt_end=prompt_end,
+                    )
+
+                h = self.embed(tokens)
+                if images:
+                    h = self.merge_image_embeddings(h, images)
+                hc = self.args.hc_mult
+                h = mx.repeat(h[:, :, None, :], hc, axis=2)
+                pre_mix = mx.zeros((*tokens.shape, hc), mx.float32)
+                pre_mix[..., 0] = 1.0
+                text_mask = None if image_mask is None else (~image_mask).astype(mx.float32)
+                main_hiddens = []
+                prune = (
+                    getattr(dm, "SUFFIX_PRUNE", False)
+                    and hasattr(self, "prune_from")
+                    and prompt_end is not None
+                    and len(segs) == 1
+                    and not all_logits
+                    and N > 1
+                    and prompt_end >= segs[0].start + N
+                )
+                seg0, cur = segs[0], N
+                trim_layer = getattr(self, "trim_layer", None)
+                trim = (
+                    prune
+                    and getattr(dm, "KV_SOURCE_TRIM", False)
+                    and trim_layer is not None
+                    and hasattr(self, "keep_rows")
+                    and N > dm.GATHER_MAX_QUERIES
+                    and seg0.start + N <= prompt_end - self.keep_rows(self.prune_from)
+                )
+                n_layers = len(self.layers)
+                pending_post = None
+                for i, layer in enumerate(self.layers):
+                    if prune and i >= self.prune_from:
+                        n = min(cur, self.prune_rows(i, seg0.start, N, prompt_end))
+                        if n < N:
+                            seg0.caches[i].window = None
+                        if n < cur:
+                            if pending_post is not None:
+                                pending_post = _slice_pending_post(pending_post, n)
+                            else:
+                                h = h[:, -n:]
+                            pre_mix = pre_mix[:, -n:]
+                            if image_mask is not None:
+                                image_mask = image_mask[:, -n:]
+                            sh = seg0.shared
+                            if sh.topk_idxs is not None:
+                                sh.topk_idxs = sh.topk_idxs[:, -n:]
+                            if sh.candidates is not None:
+                                sh.candidates = sh.candidates[-n:]
+                            seg = dm.Seg(0, n, seg0.start + N - n, seg0.caches)
+                            seg.shared = sh
+                            segs, cur = [seg], n
+                    if i in engram_rows:
+                        if pending_post is not None:
+                            h = _flush_pending_post(pending_post)
+                            pending_post = None
+                        rows = engram_rows[i]
+                        if callable(rows):
+                            mx.async_eval(h, pre_mix)
+                            rows = rows()
+                        h = layer.engram(h, rows, text_mask)
+                    if return_hidden and i in self.target_layer_ids:
+                        if pending_post is not None:
+                            h = _flush_pending_post(pending_post)
+                            pending_post = None
+                        mh = mx.mean(h, axis=2)
+                        if cur < N:
+                            mh = mx.pad(mh, [(0, 0), (N - cur, 0), (0, 0)])
+                        main_hiddens.append(mh)
+                    if trim and i == trim_layer:
+                        if pending_post is not None:
+                            h = _flush_pending_post(pending_post)
+                            pending_post = None
+                        layer.source_rows(h, seg0, pre_mix)
+                        for c in seg0.caches[i + 1 :]:
+                            c.window = None
+                        main_hiddens += [mx.zeros((1, N, h.shape[-1]), h.dtype) for t in self.target_layer_ids if t > i]
+                        break
+                    # Defer post-MoE unsort+hc_post into layer i+1's mHC_mix_norm whenever layer i+1
+                    # won't need materialized h before its own Block.__call__!
+                    next_i = i + 1
+                    next_n = (
+                        min(cur, self.prune_rows(next_i, seg0.start, N, prompt_end))
+                        if (prune and next_i >= self.prune_from and next_i < n_layers)
+                        else cur
+                    )
+                    defer_next = (
+                        (
+                            next_i < n_layers
+                            and next_n > dm.GATHER_MAX_QUERIES
+                            and (next_i not in engram_rows)
+                            and not (return_hidden and next_i in self.target_layer_ids)
+                            and not (trim and next_i == trim_layer)
+                        )
+                        or (
+                            next_i == n_layers
+                            and not all_logits
+                            and segs[0].lo == 0
+                            and segs[0].n == cur
+                        )
+                    )
+                    if pending_post is not None and cur <= dm.GATHER_MAX_QUERIES:
+                        h = _flush_pending_post(pending_post)
+                        pending_post = None
+                    out_h, pre_mix = layer(
+                        h, segs, pre_mix, image_mask,
+                        _pending_post=pending_post,
+                        _defer_post=defer_next,
+                    )
+                    if isinstance(out_h, tuple) and len(out_h) == 2 and out_h[0] == "_vmlx_pending":
+                        pending_post = out_h[1]
+                        h = None
+                    else:
+                        pending_post = None
+                        h = out_h
+                if not all_logits:
+                    if pending_post is not None and segs[0].lo == 0 and segs[0].n == cur:
+                        h = _flush_pending_post(_slice_pending_post(pending_post, 1))
+                        pending_post = None
+                        pre_mix = pre_mix[:, -1:]
+                    else:
+                        if pending_post is not None:
+                            h = _flush_pending_post(pending_post)
+                            pending_post = None
+                        last = mx.array([sg.lo + sg.n - 1 for sg in segs])
+                        h, pre_mix = h[:, last], pre_mix[:, last]
+                elif pending_post is not None:
+                    h = _flush_pending_post(pending_post)
+                    pending_post = None
+                h = dm.Block.hc_pre(h, pre_mix)
+                logits = self.head(self.norm(h).astype(mx.float32))[0]
+                if return_hidden:
+                    main_hidden = mx.concatenate(main_hiddens, axis=-1) if main_hiddens else None
+                    return logits, main_hidden
+                return logits
+
+            _fast_model_call._vmlx_mhc_xlayer_patched = True
+            dm.Model.__call__ = _fast_model_call
+            logger.info("DSV4.1: enabled cross-layer mHC unsort+post+mix_norm handoff in Model.__call__")
 
         # 4b. Fused prefill router (BF16 NAX logits + 1-dispatch Metal sqrt-softplus-bias-topk-norm)
         #     + Expert-aligned NAX/Steel Affine MoE prefill (S >= 33) + Multi-bit dedup Affine decode (2 <= R <= 8)
@@ -904,7 +1229,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                 return None
             g = self.ffn.gate
             if xf.dtype == g.weight.dtype and xf.dtype in (mx.bfloat16, mx.float16):
-                logits = (xf @ g.weight.T).astype(mx.float32)
+                logits = xf @ g.weight.T
             else:
                 gw = g.weight if g.weight.dtype == mx.float32 else g.weight.astype(mx.float32)
                 logits = (xf if xf.dtype == mx.float32 else xf.astype(mx.float32)) @ gw.T
@@ -925,12 +1250,14 @@ def _install_dsv41_fast_hooks(model) -> None:
                 else:
                     r_y = sw.routed(xf, idx, w)
                 return r_y, sh_y
-            aff_y = affine_projs_prefill(
+            aff_parts = affine_projs_prefill(
                 sw.gate_proj, sw.up_proj, sw.down_proj, xf, idx, w,
                 act_mode=0, limit=float(self.swiglu_limit), min_rows=33,
+                return_unsort_parts=True,
             )
-            if aff_y is not None:
-                return aff_y, sh_y
+            if aff_parts is not None:
+                dn_out, inv_p, wts_p = aff_parts
+                return ("_vmlx_unsort", dn_out, inv_p, wts_p, sh_y)
             return None
 
         dm.Block._vmlx_moe_pair_prefill = _fast_moe_pair_prefill
@@ -2138,6 +2465,7 @@ def _install_dsv41_fast_hooks(model) -> None:
 
         if not getattr(dm.Attention.__call__, "_vmlx_wqkv_patched", False):
             from vmlx_engine.metal.dsv41_decode_kernels import (
+                dsv41_group_transpose_bf16,
                 dsv41_mxfp8_wqb_rope,
                 dsv41_partial_rope_fast,
                 dsv41_qkv_norm_rope,
@@ -2156,7 +2484,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if len(segs) > 1
                     else (segs[0].start, 1)
                 )
-                qkv = wqkv(x)
+                use_2d_qmm = (B == 1 and N >= 16)
+                qkv = wqkv(x[0])[None] if use_2d_qmm else wqkv(x)
                 q_rank = self._vmlx_q_lora_rank
                 is_contig_seg = (B == 1 and isinstance(pos, tuple))
                 is_fast_dec = (is_contig_seg and 1 <= N <= 8)
@@ -2275,7 +2604,7 @@ def _install_dsv41_fast_hooks(model) -> None:
 
                 rope_defer = None
                 if q is None:
-                    q_unrot = self.wq_b(qr).reshape(B, N, self.n_heads, self.head_dim)
+                    q_unrot = (self.wq_b(qr[0]) if use_2d_qmm else self.wq_b(qr)).reshape(B, N, self.n_heads, self.head_dim)
                     if (
                         is_contig_seg
                         and len(segs) == 1
@@ -2313,6 +2642,11 @@ def _install_dsv41_fast_hooks(model) -> None:
                     )
                     if isinstance(core_res, tuple) and len(core_res) == 2 and core_res[0] == "_vmlx_og_grp":
                         og = dm.grouped_qmm(core_res[1], self.wo_a, self.n_groups, self.o_lora_rank)
+                        if use_2d_qmm:
+                            og_2d = dsv41_group_transpose_bf16(og)
+                            if og_2d is not None:
+                                return self.wo_b(og_2d)[None]
+                            return self.wo_b(og.transpose(1, 0, 2).reshape(N, -1))[None]
                         return self.wo_b(og.transpose(1, 0, 2).reshape(B, N, -1))
                     o = core_res
                 else:

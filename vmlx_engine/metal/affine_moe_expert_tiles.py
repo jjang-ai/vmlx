@@ -1832,7 +1832,8 @@ def affine_projs_prefill(
     min_rows: int = _MIN_PREFILL_ROWS,
     shared: mx.array | None = None,
     shared_gate: mx.array | None = None,
-) -> mx.array | None:
+    return_unsort_parts: bool = False,
+) -> mx.array | tuple[mx.array, mx.array, mx.array] | None:
     """Execute affine gated-MoE prefill directly on ``(gate, up, down)`` projections (NAX + Metal 3 Steel).
 
     Accepts both ``QuantizedSwitchLinear`` and ``SwitchProj`` modules (independent ``bits in {2,3,4,6,8}``,
@@ -1919,7 +1920,7 @@ def affine_projs_prefill(
     use_dual_z = (
         not use_int_nax
         and use_nax
-        and M >= 8192
+        and (M >= 8192 or (g_bits in (2, 3) and M >= 192))
         and (inter % 64) == 0
         and g_bits == u_bits
         and g_gs == u_gs
@@ -2094,6 +2095,8 @@ def affine_projs_prefill(
         )
 
     if scores is not None:
+        if return_unsort_parts:
+            return down_out, inv, scores.reshape(rows, top_k)
         sc_in = scores if scores.dtype == x.dtype else scores.astype(x.dtype)
         return weighted_unsort_fast(
             down_out, inv, sc_in, hidden=hidden, top_k=top_k,

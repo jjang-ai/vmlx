@@ -48,6 +48,52 @@ _SOURCE = r"""
   const uint tid = thread_position_in_threadgroup.x;
   const float sc = scale[0];
 
+  if constexpr (CAUSAL_MASK || HAS_CAND) {
+    bool skip_tile = false;
+    if constexpr (CAUSAL_MASK) {
+      const int c_start = causal_meta[0];
+      const int c_ratio = causal_meta[1];
+      const int max_len = (c_start + (r0 + TQ - 1) + 1) / c_ratio;
+      if (c0 >= max_len) skip_tile = true;
+    }
+    if constexpr (HAS_CAND) {
+      if (!skip_tile) {
+        threadgroup uint any_cand[1];
+        if (tid == 0u) any_cand[0] = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint local_any = 0u;
+        const int c_start = CAUSAL_MASK ? causal_meta[0] : 0;
+        const int c_ratio = CAUSAL_MASK ? causal_meta[1] : 1;
+        // 128 threads check TQ*TK = 4096 bools (32 bools/thread = 8 ulong/uint4? safe byte loop in 8x4)
+        for (uint idx = tid; idx < uint(TQ * TK); idx += uint(NSG * 32)) {
+          const int rr = int(idx / uint(TK));
+          const int cc = int(idx - uint(rr * TK));
+          if (cand[(size_t)(r0 + rr) * (size_t)T + (size_t)(c0 + cc)]) {
+            if constexpr (CAUSAL_MASK) {
+              const int len_r = (c_start + r0 + rr + 1) / c_ratio;
+              if (c0 + cc < len_r) { local_any = 1u; break; }
+            } else {
+              local_any = 1u; break;
+            }
+          }
+        }
+        if (simd_any(local_any != 0u)) {
+          if (thread_index_in_simdgroup == 0u) any_cand[0] = 1u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (any_cand[0] == 0u) skip_tile = true;
+      }
+    }
+    if (skip_tile) {
+      for (uint idx = tid; idx < uint(TQ * TK); idx += uint(NSG * 32)) {
+        const int rr = int(idx / uint(TK));
+        const int cc = int(idx - uint(rr * TK));
+        out[(size_t)(r0 + rr) * (size_t)T + (size_t)(c0 + cc)] = -INFINITY;
+      }
+      return;
+    }
+  }
+
   threadgroup float ws[TQ * H];                        // this tile's head weights, [TQ][H]
   for (uint i = tid; i < TQ * H; i += NSG * 32) ws[i] = float(w[(size_t)r0 * H + i]);
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -79,6 +125,28 @@ _SOURCE = r"""
     }
   }
 
+  if constexpr (CAUSAL_MASK || HAS_CAND) {
+    const int c_start = CAUSAL_MASK ? causal_meta[0] : 0;
+    const int c_ratio = CAUSAL_MASK ? causal_meta[1] : 1;
+    #pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+      if (acc.is_valid_element(i)) {
+        const auto idx = acc.get_multidimensional_index(i);
+        const int gr = r0 + int(idx[1]);
+        const int gc = c0 + int(idx[0]);
+        bool ok = true;
+        if constexpr (CAUSAL_MASK) {
+          const int len_r = (c_start + gr + 1) / c_ratio;
+          if (gc >= len_r) ok = false;
+        }
+        if constexpr (HAS_CAND) {
+          if (ok && !cand[(size_t)gr * (size_t)T + (size_t)gc]) ok = false;
+        }
+        if (!ok) acc[i] = -INFINITY;
+      }
+    }
+  }
+
   // The tile's [TQ][TK] block of the [S][T] output (row stride T).
   tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(
       out + (size_t)r0 * T + c0, dextents<int32_t, 2>(TK, TQ), array<int32_t, 2>{1, T});
@@ -86,32 +154,61 @@ _SOURCE = r"""
 """
 
 _COMPILED: dict = {}
+_DUMMY_CAUSAL_META: mx.array | None = None
+_DUMMY_CAND: mx.array | None = None
 
 
-def _kernel(elem: str, H: int, D: int, has_scale: bool):
-    key = (elem, H, D, has_scale)
+def _get_dummy_mask_inputs():
+    global _DUMMY_CAUSAL_META, _DUMMY_CAND
+    if _DUMMY_CAUSAL_META is None:
+        _DUMMY_CAUSAL_META = mx.array([0, 1], dtype=mx.int32)
+        _DUMMY_CAND = mx.zeros((1,), dtype=mx.bool_)
+        mx.eval(_DUMMY_CAUSAL_META, _DUMMY_CAND)
+    return _DUMMY_CAUSAL_META, _DUMMY_CAND
+
+
+def _kernel(elem: str, H: int, D: int, has_scale: bool, causal_mask: bool = False, has_cand: bool = False):
+    key = (elem, H, D, has_scale, causal_mask, has_cand)
     run = _COMPILED.get(key)
     if run is None:
         consts = (f"  using elem_t = {elem};\n"
                   + "".join(f"  constexpr int {n} = {int(v)};\n"
                             for n, v in (("H", H), ("D", D), ("TQ", TQ), ("TK", TK), ("NSG", NSG),
-                                         ("HAS_SCALE", int(has_scale)))))
+                                         ("HAS_SCALE", int(has_scale)),
+                                         ("CAUSAL_MASK", int(causal_mask)),
+                                         ("HAS_CAND", int(has_cand)))))
         source = consts + _SOURCE
         name = f"vmlx_dsa_mpp_index_scores_{hashlib.sha256((_HEADER + source).encode()).hexdigest()[:16]}"
         run = _COMPILED[key] = mx.fast.metal_kernel(
-            name=name, input_names=["q", "k", "w", "scale"], output_names=["out"], source=source, header=_HEADER)
+            name=name,
+            input_names=["q", "k", "w", "scale", "causal_meta", "cand"],
+            output_names=["out"],
+            source=source,
+            header=_HEADER,
+            ensure_row_contiguous=True,
+        )
     return run
 
 
 _ELEM = {mx.bfloat16: "bfloat", mx.float16: "half"}
 
 
-def _launch(q, k, w, scale: float):
+def _launch(q, k, w, scale: float, *, causal_meta=None, cand=None):
     S, H, D = (int(d) for d in q.shape[1:])
     T = int(k.shape[1])
-    run = _kernel(_ELEM[q.dtype], H, D, scale != 1.0)
+    use_causal = causal_meta is not None
+    use_cand = cand is not None
+    d_cm, d_cd = _get_dummy_mask_inputs()
+    run = _kernel(_ELEM[q.dtype], H, D, scale != 1.0, use_causal, use_cand)
     return run(
-        inputs=[q, k, w, mx.array([float(scale)], dtype=mx.float32)],
+        inputs=[
+            q,
+            k,
+            w,
+            mx.array([float(scale)], dtype=mx.float32),
+            causal_meta if use_causal else d_cm,
+            cand if use_cand else d_cd,
+        ],
         grid=(-(-T // TK) * 32 * NSG, -(-S // TQ), 1),
         threadgroup=(32 * NSG, 1, 1),
         output_shapes=[(1, S, T)],
@@ -154,14 +251,25 @@ def available() -> bool:
     return _AVAILABLE
 
 
-def dsa_pool_index_scores_mpp(q: mx.array, pool_keys: mx.array, head_w: mx.array, scale: float, *,
-                              enabled: bool = True):
+def dsa_pool_index_scores_mpp(
+    q: mx.array,
+    pool_keys: mx.array,
+    head_w: mx.array,
+    scale: float,
+    *,
+    enabled: bool = True,
+    causal_start: int | None = None,
+    causal_ratio: int | None = None,
+    cand_mask: mx.array | None = None,
+):
     """q (1, S, H, D), pool_keys (1, P, D) — both bf16 or both fp16 — and head_w (1, S, H) fp32/bf16/fp16 ->
     (1, S, P) fp32 = sum_h head_w * relu(scale * q . pool_key), on the matrix units; None when not admitted (callers
     fall back to ``dsa_pool_index_scores`` / the stock path).
 
-    Admitted: batch 1, D a multiple of 32, 1 <= H <= 256, S >= 1, P >= 1, scale > 0, Metal 4 tensor ops present and
-    passing ``available()``. S below one 16-row tile or P below one 256-key tile is zero-padded to one tile."""
+    When ``causal_start`` and ``causal_ratio`` (>0) are provided (and ``S >= TQ, P >= TK``), tiles strictly above the
+    causal diagonal skip all matrix-unit work and write ``-inf`` directly, and in-tile entries with
+    ``k >= (causal_start + q + 1) // causal_ratio`` (or ``cand_mask[q, k] == False``) are masked to ``-inf`` inline.
+    """
     if not enabled or not mpp_index_requested():
         return None
     if q.ndim != 4 or pool_keys.ndim != 3 or head_w.ndim != 3:
@@ -177,13 +285,21 @@ def dsa_pool_index_scores_mpp(q: mx.array, pool_keys: mx.array, head_w: mx.array
         return None
     if not available():
         return None
+    use_causal = causal_start is not None and causal_ratio is not None and int(causal_ratio) > 0
+    use_cand = cand_mask is not None
+    if use_cand:
+        if cand_mask.ndim != 2 or tuple(cand_mask.shape) != (S, P) or cand_mask.dtype != mx.bool_:
+            return None
     pad_s, pad_p = max(0, TQ - S), max(0, TK - P)
     if pad_s or pad_p:
+        if use_causal or use_cand:
+            return None
         qq = mx.pad(q, [(0, 0), (0, pad_s), (0, 0), (0, 0)]) if pad_s else q
         ww = mx.pad(head_w, [(0, 0), (0, pad_s), (0, 0)]) if pad_s else head_w
         kk = mx.pad(pool_keys, [(0, 0), (0, pad_p), (0, 0)]) if pad_p else pool_keys
         return _launch(qq, kk, ww, float(scale))[:, :S, :P]
-    return _launch(q, pool_keys, head_w, float(scale))
+    cm = mx.array([int(causal_start), int(causal_ratio)], dtype=mx.int32) if use_causal else None
+    return _launch(q, pool_keys, head_w, float(scale), causal_meta=cm, cand=cand_mask)
 
 
 # ---------------------------------------------------------------------------

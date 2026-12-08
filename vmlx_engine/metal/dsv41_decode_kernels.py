@@ -451,6 +451,43 @@ def _clamped_swiglu_split_kernel(inter: int, limit: float, x_dn: str):
     )
 
 
+_CLAMPED_SWIGLU_SPLIT_V8_SRC = r"""
+  const uint col8 = thread_position_in_grid.x;
+  const uint row = thread_position_in_grid.y;
+  const uint I8 = uint(x_shape[1]) >> 4;
+  if (col8 >= I8) return;
+  const device vec<XT, 4>* gp = (const device vec<XT, 4>*)(x + (size_t)row * (size_t)x_shape[1]);
+  const device vec<XT, 4>* up = gp + (I8 << 1);
+  device vec<bfloat16_t, 4>* op = (device vec<bfloat16_t, 4>*)(out + (size_t)row * (size_t)(I8 << 3));
+  #pragma unroll
+  for (uint p = 0; p < 2u; ++p) {
+    float4 g = float4(gp[(col8 << 1) + p]);
+    float4 u = float4(up[(col8 << 1) + p]);
+    if (LIM > 0.0f) {
+      u = metal::clamp(u, float4(-LIM), float4(LIM));
+      g = metal::min(g, float4(LIM));
+    }
+    op[(col8 << 1) + p] = vec<bfloat16_t, 4>((g / (1.0f + metal::fast::exp(-g))) * u);
+  }
+"""
+
+
+@lru_cache(maxsize=16)
+def _clamped_swiglu_split_v8_kernel(limit: float, x_dn: str):
+    hdr = (
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        f"constant float LIM = {float(limit)!r}f;\n"
+    )
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsv41_cswiglu_v8_l{int(round(limit * 100))}_{x_dn}",
+        input_names=["x"],
+        output_names=["out"],
+        header=hdr,
+        source=_CLAMPED_SWIGLU_SPLIT_V8_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
 def dsv41_clamped_swiglu_split_bf16(w13_out: mx.array, limit: float) -> Optional[mx.array]:
     """Single-dispatch fused clamped SwiGLU on concatenated [R, 2*I] output of [w1; w3] -> [R, I] bf16."""
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
@@ -462,6 +499,16 @@ def dsv41_clamped_swiglu_split_bf16(w13_out: mx.array, limit: float) -> Optional
     R, two_I = int(w13_out.shape[0]), int(w13_out.shape[1])
     I = two_I // 2
     x_dn = {mx.bfloat16: "bf16", mx.float16: "f16", mx.float32: "f32"}[w13_out.dtype]
+    if R >= 16 and (I % 8) == 0:
+        gx = ((I // 8 + 255) // 256) * 256
+        return _clamped_swiglu_split_v8_kernel(float(limit), x_dn)(
+            inputs=[w13_out],
+            template=[("XT", w13_out.dtype)],
+            grid=(gx, R, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(R, I)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
     total = R * I
     return _clamped_swiglu_split_kernel(I, float(limit), x_dn)(
         inputs=[w13_out],
@@ -470,6 +517,54 @@ def dsv41_clamped_swiglu_split_bf16(w13_out: mx.array, limit: float) -> Optional
         threadgroup=(256, 1, 1),
         output_shapes=[(R, I)],
         output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+_GROUP_TRANSPOSE_V8_SRC = r"""
+  const uint r8 = thread_position_in_grid.x;
+  const uint s = thread_position_in_grid.y;
+  const uint g = thread_position_in_grid.z;
+  const uint G = uint(x_shape[0]);
+  const uint S_v = uint(x_shape[1]);
+  const uint R = uint(x_shape[2]);
+  const uint R8 = R >> 3;
+  if (r8 >= R8) return;
+  const device uint4* src = (const device uint4*)(x + ((size_t)g * S_v + s) * R);
+  device uint4* dst = (device uint4*)(out + ((size_t)s * G + g) * R);
+  dst[r8] = src[r8];
+"""
+
+
+@lru_cache(maxsize=4)
+def _group_transpose_v8_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_group_tr_v8_bf16",
+        input_names=["x"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_GROUP_TRANSPOSE_V8_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dsv41_group_transpose_bf16(og: mx.array) -> Optional[mx.array]:
+    """Coalesced uint4 transpose [G, S, R] bf16/fp16 -> [S, G*R] contiguous."""
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        return None
+    if og.ndim != 3 or og.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    G, S, R = int(og.shape[0]), int(og.shape[1]), int(og.shape[2])
+    if S < 16 or (R % 8) != 0:
+        return None
+    r8 = R // 8
+    tg = min(64, r8)
+    gx = ((r8 + tg - 1) // tg) * tg
+    return _group_transpose_v8_kernel()(
+        inputs=[og],
+        grid=(gx, S, G),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(S, G * R)],
+        output_dtypes=[og.dtype],
     )[0]
 
 
