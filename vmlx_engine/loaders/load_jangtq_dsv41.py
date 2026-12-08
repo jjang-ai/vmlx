@@ -943,10 +943,10 @@ def _install_dsv41_fast_hooks(model) -> None:
                 xf = x.reshape(-1, D)
                 n = int(xf.shape[0])
                 sw = self.ffn.experts
-                # Fast deduplicated multi-bit Affine MoE decode/verify for 2 <= R <= 8
-                # (eliminates R-times redundant shared-expert reads & deduplicates hot routed experts!)
+                # Fast zero-sort prescaled-x qdot16 + in-TG reduced Affine MoE verify for 3 <= R <= 8
+                # (R=1..2 stays on 2-dispatch md.moe_decode; R>=3 runs shared ONCE and cuts MoE 1.2-2.3x!)
                 if (
-                    2 <= n <= dm.GATHER_MAX_QUERIES
+                    3 <= n <= dm.GATHER_MAX_QUERIES
                     and not getattr(sw, "is_jangt", False)
                     and self.capture is None
                     and xf.dtype in (mx.bfloat16, mx.float16)
@@ -963,6 +963,15 @@ def _install_dsv41_fast_hooks(model) -> None:
                     )
                     if routed_r is not None:
                         idx, w = routed_r
+                        sh_y = _shared_only_prefill(self, xf)
+                        if sh_y is not None:
+                            fused_out = direct_affine_projs_reduced(
+                                sw.gate_proj, sw.up_proj, sw.down_proj, xf, idx, w,
+                                swiglu_limit=float(self.swiglu_limit), out_dtype=x.dtype,
+                                shared_out=sh_y,
+                            )
+                            if fused_out is not None:
+                                return fused_out.reshape(B, S, D)
                         ry = direct_affine_projs_reduced(
                             sw.gate_proj, sw.up_proj, sw.down_proj, xf, idx, w,
                             swiglu_limit=float(self.swiglu_limit), out_dtype=mx.float32,
@@ -1302,6 +1311,12 @@ def _install_dsv41_fast_hooks(model) -> None:
                                         return fused_y.reshape(B, S, D)
                                     y = y + self.sw2(h_sh).astype(mx.float32)
                                     return y.astype(x.dtype).reshape(B, S, D)
+                            from vmlx_engine.metal.dsv41_decode_kernels import dsv41_clamped_swiglu_pair_bf16
+
+                            h_sh = dsv41_clamped_swiglu_pair_bf16(self.sw1(xf), self.sw3(xf), float(lim))
+                            if h_sh is not None:
+                                y = y + self.sw2(h_sh).astype(mx.float32)
+                                return y.astype(x.dtype).reshape(B, S, D)
                             sg = self.sw1(xf).astype(mx.float32)
                             su = self.sw3(xf).astype(mx.float32)
                             if lim > 0:

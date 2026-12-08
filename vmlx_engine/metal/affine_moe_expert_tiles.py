@@ -101,16 +101,19 @@ METAL_FUNC void affine_decode_16_words(
     threadgroup ushort4* dst4) {
   (void)w0; (void)w1; (void)w2; (void)w3; (void)h0; (void)h1; (void)h2;
   if constexpr (bits == 2) {
-    const float4 fs = float4(s), fb = float4(b);
-    auto d4 = [&](uint v) -> ushort4 {
-      const float4 q = float4(float(v & 3u), float((v >> 2) & 3u), float((v >> 4) & 3u), float((v >> 6) & 3u));
-      const float4 r = fma(q, fs, fb);
-      return ushort4(as_type<ushort>(T(r.x)), as_type<ushort>(T(r.y)), as_type<ushort>(T(r.z)), as_type<ushort>(T(r.w)));
+    const ushort l0 = as_type<ushort>(T(b));
+    const ushort l1 = as_type<ushort>(T(s + b));
+    const ushort l2 = as_type<ushort>(T(fma(2.0f, s, b)));
+    const ushort l3 = as_type<ushort>(T(fma(3.0f, s, b)));
+    auto p2 = [&](uint q) -> ushort {
+      ushort lo = (q & 1u) ? l1 : l0;
+      ushort hi = (q & 1u) ? l3 : l2;
+      return (q & 2u) ? hi : lo;
     };
-    dst4[0] = d4(w0);
-    dst4[1] = d4(w0 >> 8);
-    dst4[2] = d4(w0 >> 16);
-    dst4[3] = d4(w0 >> 24);
+    dst4[0] = ushort4(p2(w0), p2(w0 >> 2), p2(w0 >> 4), p2(w0 >> 6));
+    dst4[1] = ushort4(p2(w0 >> 8), p2(w0 >> 10), p2(w0 >> 12), p2(w0 >> 14));
+    dst4[2] = ushort4(p2(w0 >> 16), p2(w0 >> 18), p2(w0 >> 20), p2(w0 >> 22));
+    dst4[3] = ushort4(p2(w0 >> 24), p2(w0 >> 26), p2(w0 >> 28), p2(w0 >> 30));
   } else if constexpr (bits == 3) {
     const uint g0 = uint(h0) | ((uint(h1) & 0xffu) << 16);
     const uint g1 = (uint(h1) >> 8) | (uint(h2) << 8);
@@ -1192,6 +1195,48 @@ def _expert_nax_kernel(
 
 
 @functools.lru_cache(maxsize=16)
+def _gated_act_vec8_kernel(tname: str, act_mode: int):
+    if act_mode == 1:
+        act_body = (
+            "constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;\n"
+            "    float4 inner = SQRT_2_OVER_PI * (g + 0.044715f * g * g * g);\n"
+            "    float4 r = (0.5f * g * (1.0f + metal::precise::tanh(inner))) * u;"
+        )
+    else:
+        act_body = (
+            "if (l > 0.0f) { g = metal::min(g, float4(l)); u = metal::clamp(u, float4(-l), float4(l)); }\n"
+            "    float4 r = (g / (1.0f + metal::fast::exp(-g))) * u;"
+        )
+    src = f"""
+  const uint idx = thread_position_in_grid.x;
+  const uint n8 = uint(meta[0]);
+  if (idx >= n8) return;
+  const float l = lim[0];
+  const device uint4* gp = reinterpret_cast<const device uint4*>(gu);
+  const uint4 vg = gp[idx];
+  const uint4 vu = gp[n8 + idx];
+  auto do4 = [&](uint2 g2, uint2 u2) -> uint2 {{
+    float4 g = float4(as_type<vec<{tname}, 4>>(g2));
+    float4 u = float4(as_type<vec<{tname}, 4>>(u2));
+    {act_body}
+    return as_type<uint2>(vec<{tname}, 4>(r));
+  }};
+  uint4 ov;
+  ov.xy = do4(vg.xy, vu.xy);
+  ov.zw = do4(vg.zw, vu.zw);
+  reinterpret_cast<device uint4*>(out)[idx] = ov;
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_affine_gated_act8_{tname}_a{act_mode}",
+        input_names=["gu", "meta", "lim"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=16)
 def _gated_act_vec4_kernel(tname: str, act_mode: int):
     if act_mode == 1:
         act_expr = (
@@ -1816,7 +1861,7 @@ def affine_projs_prefill(
             gu_kern = _expert_nax_kernel(
                 g_bits, g_gs, u_bits, u_gs, False, tname, 64, bm, wm_gu, wn_gu, 0, gather_x=True, dual_z=True,
             )
-            act_kern = _gated_act_vec4_kernel(tname, act_mode)
+            act_kern = _gated_act_vec8_kernel(tname, act_mode) if ((M * inter) % 8 == 0) else _gated_act_vec4_kernel(tname, act_mode)
         else:
             gu_kern = _expert_nax_kernel(
                 g_bits, g_gs, u_bits, u_gs, True, tname, bn_gu, bm, wm_gu, wn_gu, act_mode, gather_x=True,
@@ -1897,14 +1942,24 @@ def affine_projs_prefill(
                 output_shapes=[(2, M, inter)],
                 output_dtypes=[x.dtype],
             )[0]
-            n4 = (M * inter) // 4
-            activated = act_kern(
-                inputs=[gu_out, mx.array([n4], dtype=mx.int32), lim_arr],
-                grid=(n4, 1, 1),
-                threadgroup=(min(256, n4), 1, 1),
-                output_shapes=[(M, inter)],
-                output_dtypes=[x.dtype],
-            )[0]
+            if (M * inter) % 8 == 0:
+                n8 = (M * inter) // 8
+                activated = act_kern(
+                    inputs=[gu_out, mx.array([n8], dtype=mx.int32), lim_arr],
+                    grid=(n8, 1, 1),
+                    threadgroup=(min(256, n8), 1, 1),
+                    output_shapes=[(M, inter)],
+                    output_dtypes=[x.dtype],
+                )[0]
+            else:
+                n4 = (M * inter) // 4
+                activated = act_kern(
+                    inputs=[gu_out, mx.array([n4], dtype=mx.int32), lim_arr],
+                    grid=(n4, 1, 1),
+                    threadgroup=(min(256, n4), 1, 1),
+                    output_shapes=[(M, inter)],
+                    output_dtypes=[x.dtype],
+                )[0]
         else:
             activated = gu_kern(
                 inputs=[

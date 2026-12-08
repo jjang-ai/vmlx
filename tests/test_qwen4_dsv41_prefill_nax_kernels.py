@@ -615,3 +615,107 @@ def test_jangt_1buf_hoisted_fma_prefill_parity():
     rel = float((mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))) / mx.maximum(mx.max(mx.abs(ref.astype(mx.float32))), 1e-4)).item())
     assert rel < 2.5e-2, f"jangt 1buf rel err={rel}"
 
+
+def test_dsv41_l2sw_affine_moe_verify_and_q2_lut_act8_prefill_parity():
+    """Verify multi-bit prescaled-x qdot16 L2-swapped verify (with fused shared add) and q2 LUT + act8 prefill."""
+    import mlx.nn as nn
+    from vmlx_engine.metal.affine_moe_expert_tiles import affine_projs_prefill
+    from vmlx_engine.metal.dedup_affine_moe_v3 import direct_affine_projs_reduced
+
+    class SwitchProj:
+        def __init__(self, w, s, b, bits, gs, in_d, out_d):
+            self.weight, self.scales, self.biases = w, s, b
+            self.bits, self.group_size, self.input_dims, self.output_dims = bits, gs, in_d, out_d
+            self.mode = "affine"
+
+        def __contains__(self, _k):
+            return False
+
+    mx.random.seed(145)
+    E, D, I, K_top = 16, 512, 768, 6
+    for gb, ub, db, lim, with_sh in [
+        (2, 2, 2, 7.0, True),
+        (3, 3, 3, 7.0, True),
+        (2, 3, 2, 7.0, False),
+        (4, 4, 4, 0.0, True),
+    ]:
+        gw = mx.random.randint(0, 1 << 30, (E, I, (D * gb) // 32), dtype=mx.uint32)
+        gs = (mx.random.normal((E, I, D // 64)) * 0.01).astype(mx.bfloat16)
+        gbi = (mx.random.normal((E, I, D // 64)) * 0.01).astype(mx.bfloat16)
+        uw = mx.random.randint(0, 1 << 30, (E, I, (D * ub) // 32), dtype=mx.uint32)
+        us = (mx.random.normal((E, I, D // 64)) * 0.01).astype(mx.bfloat16)
+        ubi = (mx.random.normal((E, I, D // 64)) * 0.01).astype(mx.bfloat16)
+        dw = mx.random.randint(0, 1 << 30, (E, D, (I * db) // 32), dtype=mx.uint32)
+        ds = (mx.random.normal((E, D, I // 64)) * 0.01).astype(mx.bfloat16)
+        dbi = (mx.random.normal((E, D, I // 64)) * 0.01).astype(mx.bfloat16)
+        gp = SwitchProj(gw, gs, gbi, gb, 64, D, I)
+        up = SwitchProj(uw, us, ubi, ub, 64, D, I)
+        dp = SwitchProj(dw, ds, dbi, db, 64, I, D)
+        R = 6
+        x = (mx.random.normal((R, D)) * 0.5).astype(mx.bfloat16)
+        inds = mx.random.randint(0, E, (R, K_top), dtype=mx.uint32)
+        sc = mx.softmax(mx.random.normal((R, K_top)), axis=-1).astype(mx.float32)
+        sh = (mx.random.normal((R, D)) * 0.25).astype(mx.bfloat16) if with_sh else None
+        mx.eval(gw, gs, gbi, uw, us, ubi, dw, ds, dbi, x, inds, sc)
+        if sh is not None:
+            mx.eval(sh)
+
+        got = direct_affine_projs_reduced(
+            gp, up, dp, x, inds, sc, swiglu_limit=lim, out_dtype=mx.bfloat16, shared_out=sh,
+        )
+        assert got is not None and got.shape == (R, D) and got.dtype == mx.bfloat16
+        xe = x[:, None, None, :]
+        g_r = mx.gather_qmm(xe, gw, gs, gbi, rhs_indices=inds, transpose=True, group_size=64, bits=gb).astype(mx.float32)
+        u_r = mx.gather_qmm(xe, uw, us, ubi, rhs_indices=inds, transpose=True, group_size=64, bits=ub).astype(mx.float32)
+        if lim > 0:
+            g_r = mx.minimum(g_r, lim)
+            u_r = mx.clip(u_r, -lim, lim)
+        h_r = (nn.silu(g_r) * u_r * sc[:, :, None, None]).astype(mx.bfloat16)
+        y_r = mx.gather_qmm(h_r, dw, ds, dbi, rhs_indices=inds, transpose=True, group_size=64, bits=db).astype(mx.float32)
+        ref = mx.sum(y_r.reshape(R, K_top, D), axis=1)
+        if sh is not None:
+            ref = ref + sh.astype(mx.float32)
+        ref = ref.astype(mx.bfloat16)
+        mx.eval(got, ref)
+        rel = float(
+            (mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)))
+             / mx.maximum(mx.max(mx.abs(ref.astype(mx.float32))), 1e-4)).item()
+        )
+        assert rel < 2e-2, f"l2sw affine verify ({gb},{ub},{db}) rel={rel}"
+
+    # Prefill q2 4-entry ushort LUT + 128-bit uint4 dual-Z SwiGLU (M = 1408 * 6 = 8448 >= 8192)
+    S_pf, E_pf, D_pf, I_pf = 1408, 8, 256, 256
+    gw2 = mx.random.randint(0, 1 << 30, (E_pf, I_pf, (D_pf * 2) // 32), dtype=mx.uint32)
+    gs2 = (mx.random.normal((E_pf, I_pf, D_pf // 64)) * 0.02).astype(mx.bfloat16)
+    gb2 = (mx.random.normal((E_pf, I_pf, D_pf // 64)) * 0.02).astype(mx.bfloat16)
+    uw2 = mx.random.randint(0, 1 << 30, (E_pf, I_pf, (D_pf * 2) // 32), dtype=mx.uint32)
+    us2 = (mx.random.normal((E_pf, I_pf, D_pf // 64)) * 0.02).astype(mx.bfloat16)
+    ub2 = (mx.random.normal((E_pf, I_pf, D_pf // 64)) * 0.02).astype(mx.bfloat16)
+    dw2 = mx.random.randint(0, 1 << 30, (E_pf, D_pf, (I_pf * 2) // 32), dtype=mx.uint32)
+    ds2 = (mx.random.normal((E_pf, D_pf, I_pf // 64)) * 0.02).astype(mx.bfloat16)
+    db2 = (mx.random.normal((E_pf, D_pf, I_pf // 64)) * 0.02).astype(mx.bfloat16)
+    gp2 = SwitchProj(gw2, gs2, gb2, 2, 64, D_pf, I_pf)
+    up2 = SwitchProj(uw2, us2, ub2, 2, 64, D_pf, I_pf)
+    dp2 = SwitchProj(dw2, ds2, db2, 2, 64, I_pf, D_pf)
+    xp = (mx.random.normal((S_pf, D_pf)) * 0.5).astype(mx.bfloat16)
+    ip = mx.random.randint(0, E_pf, (S_pf, K_top), dtype=mx.uint32)
+    sp = mx.softmax(mx.random.normal((S_pf, K_top)), axis=-1).astype(mx.bfloat16)
+    mx.eval(gw2, gs2, gb2, uw2, us2, ub2, dw2, ds2, db2, xp, ip, sp)
+    got_pf = affine_projs_prefill(gp2, up2, dp2, xp, ip, sp, act_mode=0, limit=7.0, min_rows=33)
+    assert got_pf is not None and got_pf.shape == (S_pf, D_pf) and got_pf.dtype == mx.bfloat16
+    xe_p = xp[:16, None, None, :]
+    ip_s = ip[:16]
+    sp_s = sp[:16].astype(mx.float32)
+    gp_r = mx.minimum(mx.gather_qmm(xe_p, gw2, gs2, gb2, rhs_indices=ip_s, transpose=True, group_size=64, bits=2).astype(mx.float32), 7.0)
+    up_r = mx.clip(mx.gather_qmm(xe_p, uw2, us2, ub2, rhs_indices=ip_s, transpose=True, group_size=64, bits=2).astype(mx.float32), -7.0, 7.0)
+    hp_r = (nn.silu(gp_r) * up_r).astype(mx.bfloat16)
+    yp_r = mx.gather_qmm(hp_r, dw2, ds2, db2, rhs_indices=ip_s, transpose=True, group_size=64, bits=2).astype(mx.float32)
+    ref_pf = mx.sum(yp_r.reshape(16, K_top, D_pf) * sp_s[:, :, None], axis=1).astype(mx.bfloat16)
+    mx.eval(got_pf, ref_pf)
+    rel_pf = float(
+        (mx.max(mx.abs(got_pf[:16].astype(mx.float32) - ref_pf.astype(mx.float32)))
+         / mx.maximum(mx.max(mx.abs(ref_pf.astype(mx.float32))), 1e-4)).item()
+    )
+    assert rel_pf < 2.5e-2, f"q2 LUT + act8 prefill rel={rel_pf}"
+
+
