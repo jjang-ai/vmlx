@@ -66,7 +66,7 @@ def new_decision_engine(
     model_path = model_path.expanduser().resolve()
     return DecisionEngine(
         model_path,
-        Path(tokenizer).expanduser() if tokenizer else model_path,
+        Path(tokenizer).expanduser().resolve() if tokenizer else model_path,
         max_tokens,
         model_name=model_name or os.getenv("VMLX_SYSTEMONE_MODEL_NAME") or model_path.name,
     )
@@ -114,6 +114,10 @@ async def _serve_native(
             status_code=400,
             detail={"error_type": "max_tokens_exceeded", "msg": str(exc)},
         ) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return JSONResponse(result)
 
 

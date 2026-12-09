@@ -43,20 +43,34 @@ const GENERIC_DEFAULT_TIMEOUT_SECONDS = 300;
 const PROXY_TIMEOUT_MS = GENERIC_DEFAULT_TIMEOUT_SECONDS * 1000; // generic 5 min max for a single proxied request
 const SINGLE_MODEL_MODE_KEY = GATEWAY_SINGLE_MODEL_MODE_KEY;
 
-function specializedEndpoint(raw?: string): string | undefined {
+function specializedEndpointFromConfig(config: any): string | undefined {
   try {
-    const config = JSON.parse(raw || "{}");
-    const args = splitAdditionalArgs(config.additionalArgs || "");
+    const args = splitAdditionalArgs(config?.additionalArgs || "");
     const end = args.indexOf("--");
     const options = end < 0 ? args : args.slice(0, end);
     if (options.includes("--systemone")) return "/v1/systemone";
-    const index = options.indexOf("--encoder-task");
-    const task = index >= 0 ? options[index + 1]
-      : options.find((arg) => arg.startsWith("--encoder-task="))?.split("=", 2)[1];
+    // Match Python argparse semantics: last occurrence of --encoder-task wins.
+    let task: string | undefined;
+    for (let i = 0; i < options.length; i++) {
+      if (options[i] === "--encoder-task") {
+        task = options[i + 1];
+        i++;
+      } else if (options[i].startsWith("--encoder-task=")) {
+        task = options[i].slice("--encoder-task=".length);
+      }
+    }
     if (task === "embedding") return "/v1/embeddings";
     if (task === "reranker") return "/v1/rerank";
   } catch (_) {}
   return undefined;
+}
+
+function specializedEndpoint(raw?: string): string | undefined {
+  try {
+    return specializedEndpointFromConfig(JSON.parse(raw || "{}"));
+  } catch (_) {
+    return undefined;
+  }
 }
 
 interface ResolvedSession {
@@ -69,6 +83,7 @@ interface ResolvedSession {
   config?: string;
   servedModelName?: string;
   embeddingModel?: string;
+  specializedEndpoint?: string;
 }
 
 type CacheIntent = "interactive" | "auxiliary" | "bypass";
@@ -978,7 +993,15 @@ export class ApiGateway extends EventEmitter {
     if (singleModelMatch && method === "GET") {
       if (!this.requireAnyGatewayAuth(req, res)) return;
       const found = this.resolveSession(modelName);
-      if (!found) {
+      if (
+        !found ||
+        (found.specializedEndpoint &&
+          modelName &&
+          modelName !==
+            (found.servedModelName ||
+              found.modelName ||
+              found.modelPath.split("/").filter(Boolean).pop()))
+      ) {
         return this.sendProtocolError(
           req,
           res,
@@ -1083,7 +1106,7 @@ export class ApiGateway extends EventEmitter {
       );
     }
 
-    const session = this.resolveSession(modelName);
+    const session = this.resolveSession(modelName, method === "POST" ? pathname : undefined);
     if (!session) {
       const available = this.getAvailableModelNames();
       return this.sendProtocolError(
@@ -1098,11 +1121,26 @@ export class ApiGateway extends EventEmitter {
 
     if (!this.requireSessionAuth(req, res, session)) return;
 
-    const endpoint = specializedEndpoint(session.config);
-    const servedName = session.servedModelName || session.modelPath.split("/").filter(Boolean).pop();
-    if (method === "POST" && endpoint && (pathname !== endpoint || modelName !== servedName)) {
-      return this.sendProtocolError(req, res, 404, "Model is not available for this request",
-        "invalid_request_error", "model_not_found");
+    const endpoint = session.specializedEndpoint;
+    const servedName =
+      session.servedModelName ||
+      session.modelName ||
+      session.modelPath.split("/").filter(Boolean).pop();
+    if (
+      method === "POST" &&
+      endpoint &&
+      (pathname !== endpoint ||
+        (modelName !== undefined && modelName !== servedName) ||
+        (endpoint !== "/v1/systemone" && !modelName))
+    ) {
+      return this.sendProtocolError(
+        req,
+        res,
+        404,
+        "Model is not available for this request",
+        "invalid_request_error",
+        "model_not_found",
+      );
     }
 
     // Non-waking offline capabilities check when caller passes ?no_wake=1 (e.g.
@@ -1213,7 +1251,10 @@ export class ApiGateway extends EventEmitter {
   // Model Resolution
   // ═══════════════════════════════════════════════════════════════
 
-  private resolveSession(modelName?: string): ResolvedSession | undefined {
+  private resolveSession(
+    modelName?: string,
+    allowedSpecializedEndpoint?: string,
+  ): ResolvedSession | undefined {
     const sessions = db.getSessions();
     if (!sessions.length) return undefined;
 
@@ -1236,15 +1277,23 @@ export class ApiGateway extends EventEmitter {
         config: s.config,
         servedModelName: config.servedModelName || undefined,
         embeddingModel: config.embeddingModel || undefined,
+        specializedEndpoint: specializedEndpointFromConfig(config),
       };
     });
 
-    // No model specified — prefer running session, then first available
+    // No model specified — prefer a compatible running/standby session so a
+    // dedicated encoder/decision session never hijacks default chat traffic.
     if (!modelName) {
+      const eligible = candidates.filter(
+        (c) =>
+          !c.specializedEndpoint ||
+          c.specializedEndpoint === allowedSpecializedEndpoint,
+      );
+      const pool = eligible.length > 0 ? eligible : candidates;
       return (
-        candidates.find((c) => c.status === "running") ||
-        candidates.find((c) => c.status === "standby") ||
-        candidates[0]
+        pool.find((c) => c.status === "running") ||
+        pool.find((c) => c.status === "standby") ||
+        pool[0]
       );
     }
 
@@ -2362,7 +2411,7 @@ export class ApiGateway extends EventEmitter {
     }
 
     const session = this.resolveSession(parsed.model);
-    if (!session) {
+    if (!session || session.specializedEndpoint) {
       return this.sendJson(res, 404, {
         error: `model '${parsed.model || "unknown"}' not found`,
       });
@@ -2756,7 +2805,7 @@ export class ApiGateway extends EventEmitter {
     }
 
     const session = this.resolveSession(parsed.model);
-    if (!session)
+    if (!session || session.specializedEndpoint)
       return this.sendJson(res, 404, {
         error: `model '${parsed.model || "unknown"}' not found`,
       });
@@ -3183,8 +3232,14 @@ export class ApiGateway extends EventEmitter {
       return this.sendJson(res, 400, { error: "Invalid JSON" });
     }
 
-    const session = this.resolveSession(parsed.model);
-    if (!session) return this.sendJson(res, 404, { error: "model not found" });
+    const session = this.resolveSession(parsed.model, "/v1/embeddings");
+    if (
+      !session ||
+      (session.specializedEndpoint &&
+        session.specializedEndpoint !== "/v1/embeddings")
+    ) {
+      return this.sendJson(res, 404, { error: "model not found" });
+    }
     if (!this.requireSessionAuth(req, res, session)) return;
 
     const cacheIntent = this.extractCacheIntent(req, parsed);
@@ -3217,7 +3272,8 @@ export class ApiGateway extends EventEmitter {
     }
 
     // Translate Ollama embeddings → OpenAI
-    const embedModel = parsed.model || routedSession.modelName;
+    const embedModel =
+      parsed.model || routedSession.servedModelName || routedSession.modelName;
     const openaiBody = JSON.stringify({
       model: embedModel,
       input: parsed.input || parsed.prompt || "",

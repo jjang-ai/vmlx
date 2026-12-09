@@ -2,6 +2,7 @@
 """Shared limits and MLX compatibility for encoder inference."""
 
 from types import MethodType
+import weakref
 
 
 def encoder_sequence_limit(tokenizer, config, fallback: int = 512) -> int:
@@ -25,17 +26,44 @@ def encoder_sequence_limit(tokenizer, config, fallback: int = 512) -> int:
 
 def apply_modernbert_attention_compat(model) -> None:
     """Keep ModernBERT padded rows finite on affected mlx-embeddings versions."""
-    from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
     config = getattr(model, "config", None)
-    if getattr(config, "model_type", None) != "modernbert":
+    model_type = (
+        config.get("model_type")
+        if isinstance(config, dict)
+        else getattr(config, "model_type", None)
+    )
+    if model_type != "modernbert":
         return
     # Keep the workaround limited to versions with a reproduced failure.
-    if version("mlx-embeddings") not in {"0.0.5", "0.1.0"}:
+    try:
+        pkg_version = version("mlx-embeddings")
+    except PackageNotFoundError:
+        return
+    if pkg_version not in {"0.0.5", "0.1.0"}:
         return
     encoder = getattr(model, "model", None)
     if encoder is not None and hasattr(encoder, "_update_attention_mask"):
-        encoder._update_attention_mask = MethodType(_finite_modernbert_attention_masks, encoder)
+        # Use a weakref closure instead of MethodType(..., encoder) so the
+        # instance attribute does not form a strong reference cycle pinning
+        # ModernBERT weights in unified memory across unloads. Fall back to
+        # MethodType for non-weak-referenceable stand-ins (e.g. SimpleNamespace).
+        try:
+            encoder_ref = weakref.ref(encoder)
+        except TypeError:
+            encoder._update_attention_mask = MethodType(
+                _finite_modernbert_attention_masks, encoder
+            )
+            return
+
+        def _bound_finite_masks(attention_mask):
+            target = encoder_ref()
+            if target is None:
+                raise RuntimeError("ModernBERT encoder has already been released")
+            return _finite_modernbert_attention_masks(target, attention_mask)
+
+        encoder._update_attention_mask = _bound_finite_masks
 
 
 def _finite_modernbert_attention_masks(encoder, attention_mask):

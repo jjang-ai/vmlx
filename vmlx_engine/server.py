@@ -1480,6 +1480,11 @@ _inference_endpoints: list[str] = [
 ]
 _wake_timeout: int = 300
 _decision_requests: int = 0
+_SPECIALIZED_PATHS: dict[str, tuple[str, ...]] = {
+    "decision": ("/v1/systemone",),
+    "embedding": ("/v1/embeddings", "/api/embed", "/api/embeddings"),
+    "reranker": ("/v1/rerank",),
+}
 _model_load_error: str | None = None  # Surfaced via /health when model fails to load
 _smelt_enabled: bool = False  # --smelt: partial expert loading for MoE
 _force_text_only: bool = False  # --text-only: force a detected-VL model to load text-only
@@ -7329,6 +7334,8 @@ async def lifespan(app: FastAPI):
     if encoder_engine is not None:
         try:
             await encoder_engine.unload()
+        except Exception as e:
+            logger.warning("Encoder engine shutdown error (continuing): %s", e)
         finally:
             del app.state.encoder_engine
     decision_engine = getattr(getattr(app, "state", None), "decision_engine", None)
@@ -7427,14 +7434,10 @@ async def track_request_time(request: Request, call_next):
     is_inference = not is_cancel and any(
         path.startswith(p) for p in _inference_endpoints
     )
-    specialized_path = {
-        "decision": "/v1/systemone",
-        "embedding": "/v1/embeddings",
-        "reranker": "/v1/rerank",
-    }.get(_model_type)
-    if specialized_path is not None:
+    specialized_paths = _SPECIALIZED_PATHS.get(_model_type)
+    if specialized_paths is not None:
         # Specialized handlers validate the payload before waking the engine.
-        if request.method == "POST" and (is_inference or path == "/v1/systemone") and path != specialized_path:
+        if request.method == "POST" and (is_inference or path == "/v1/systemone") and path not in specialized_paths:
             from starlette.responses import JSONResponse
 
             return JSONResponse(status_code=404, content={"detail": "Endpoint is not available for this model"})
@@ -15450,15 +15453,16 @@ async def health():
 
         sanitized = re.sub(r"(/[^\s:]+)+", "<path>", _model_load_error)
         result["error"] = sanitized
+    _is_text_model = _model_type not in ("image", "decision", "embedding", "reranker")
     if memory_info:
         result["memory"] = memory_info
-    if kv_quant_info and _model_type != "image":
+    if kv_quant_info and _is_text_model:
         result["kv_cache_quantization"] = kv_quant_info
-    if spec_info and _model_type != "image":
+    if spec_info and _is_text_model:
         result["speculative_decoding"] = spec_info.get(
             "speculative_decoding", spec_info
         )
-    if _model_type != "image":
+    if _is_text_model:
         result["active_parsers"] = _active_parser_health_status()
         result["gdn_dispatch"] = _loaded_gdn_dispatch_status()
     scheduler_stats: dict[str, Any] = {}
@@ -15561,11 +15565,12 @@ async def health():
         result["flash_moe"] = _flash_moe_loader.stats()
 
     # JANG format: report cached quantization metadata (populated at load time)
-    if _jang_metadata and _model_type != "image":
+    if _jang_metadata and _is_text_model:
         result["quantization_format"] = _jang_metadata
-    # Diffusion adapters publish their own loaded capabilities above. Text
-    # defaults/codec heuristics cannot infer diffusion precision or KV reuse.
-    if _model_type != "image" and (_model_path or _model_name):
+    # Diffusion and specialized encoder/decision adapters publish their own
+    # loaded capabilities above. Text defaults/codec heuristics cannot infer
+    # diffusion/encoder precision or KV reuse.
+    if _is_text_model and (_model_path or _model_name):
         bundle_key = _model_path or _model_name
         quantization = _model_quantization_status(bundle_key)
         quantization.update(_loaded_inkling_weight_quantization(_engine))
@@ -15583,9 +15588,9 @@ async def health():
         if routing_status:
             result["routing"] = routing_status
 
-    if _model_type != "image" and _max_prompt_tokens > 0:
+    if _is_text_model and _max_prompt_tokens > 0:
         result["max_prompt_tokens"] = _max_prompt_tokens
-    if _model_type != "image" and _memory_advisory_prompt_tokens > 0:
+    if _is_text_model and _memory_advisory_prompt_tokens > 0:
         result["memory_advisory_prompt_tokens"] = _memory_advisory_prompt_tokens
 
     # Nemotron-3-Nano-Omni multimodal: surface bundle status + active backend.
@@ -15595,7 +15600,7 @@ async def health():
             OmniMultimodalDispatcher,
             omni_multimodal_component_status,
         )
-        _omni_path = (_model_path or _model_name) if _model_type != "image" else None
+        _omni_path = (_model_path or _model_name) if _is_text_model else None
         _omni_status = (
             omni_multimodal_component_status(_omni_path) if _omni_path else {}
         )
@@ -19674,11 +19679,21 @@ async def create_rerank(request: Request):
     if _model_type == "reranker":
         if model != _resolve_model_name():
             raise HTTPException(status_code=404, detail="Reranker model not found")
-        async with _specialized_request():
-            results = await app.state.encoder_engine.rerank(
-                query=query, documents=doc_texts, top_n=top_n,
-                return_documents=return_documents,
-            )
+        from .reranker import UnsupportedRerankerError
+
+        try:
+            async with _specialized_request():
+                results = await app.state.encoder_engine.rerank(
+                    query=query, documents=doc_texts, top_n=top_n,
+                    return_documents=return_documents,
+                )
+        except UnsupportedRerankerError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Dedicated rerank failed: %s", e, exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
         return _rerank_response(results, model)
 
     # Serialize model load/swap — prevents two concurrent requests from

@@ -16,6 +16,7 @@ Usage:
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -485,6 +486,8 @@ class Reranker:
                 score = float(logits.reshape(-1)[0])
 
             scores.append(score)
+            del output, logits, input_ids, attention_mask
+            mx.clear_cache()
 
         return scores
 
@@ -543,6 +546,8 @@ class Reranker:
             score = yes_logit - no_logit
 
             scores.append(score)
+            del output, logits, input_ids, attention_mask
+            mx.clear_cache()
 
         return scores
 
@@ -552,4 +557,5 @@ class Reranker:
         self._tokenizer = None
         self._projector = None
         self._backend = None
+        gc.collect()
         clear_mlx_memory_cache(log=logger)

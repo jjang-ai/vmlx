@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -41,8 +42,15 @@ class DecisionEngine:
                 return await asyncio.shield(work)
             except asyncio.CancelledError:
                 # A disconnected caller cannot interrupt Metal work. Keep the
-                # request and model lock active until the worker actually drains.
-                await asyncio.gather(work, return_exceptions=True)
+                # request and model lock active until the worker actually drains,
+                # even if a second CancelledError arrives during shutdown.
+                while not work.done():
+                    try:
+                        await asyncio.shield(work)
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        break
                 raise
 
     @property
@@ -100,6 +108,7 @@ class DecisionEngine:
 
         self._model, self._tokenizer = None, None
         clear_tokenizer_caches()
+        gc.collect()
         clear_mlx_memory_cache(log=logger)
 
     def _answer(self, request: SystemOneRequest) -> dict:
@@ -127,13 +136,12 @@ class DecisionEngine:
         slots = hidden[mx.array([position for _, position, _ in questions])]
         embedding = backbone.embed_tokens
         if isinstance(embedding, nn.QuantizedEmbedding):
+            emb_biases = getattr(embedding, "biases", None)
             logits = mx.quantized_matmul(
                 slots,
                 embedding.weight[indices],
                 scales=embedding.scales[indices],
-                biases=embedding.biases[indices]
-                if embedding.biases is not None
-                else None,
+                biases=emb_biases[indices] if emb_biases is not None else None,
                 transpose=True,
                 group_size=embedding.group_size,
                 bits=embedding.bits,

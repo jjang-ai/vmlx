@@ -213,9 +213,14 @@ class EmbeddingEngine:
             attention_mask = mx.array(encoded["attention_mask"])
             output = self._model(input_ids, attention_mask=attention_mask)
             embeds: mx.array = output.text_embeds
-            values = embeds.tolist()
-            if any(not math.isfinite(value) for row in values for value in row):
-                raise RuntimeError("Embedding model returned non-finite values")
+            if isinstance(embeds, mx.array):
+                if not bool(mx.all(mx.isfinite(embeds)).item()):
+                    raise RuntimeError("Embedding model returned non-finite values")
+                values = embeds.tolist()
+            else:
+                values = embeds.tolist()
+                if any(not math.isfinite(value) for row in values for value in row):
+                    raise RuntimeError("Embedding model returned non-finite values")
             results.extend(values)
             del output, embeds, input_ids, attention_mask
             mx.clear_cache()

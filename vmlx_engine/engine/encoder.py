@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -31,7 +32,16 @@ class EncoderSessionEngine:
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
-            await asyncio.gather(work, return_exceptions=True)
+            # Keep draining the Metal thread even if a second CancelledError
+            # arrives (e.g. forced shutdown) so the lock/request counter never
+            # drops while GPU work is still active.
+            while not work.done():
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    break
             raise
 
     async def start(self) -> None:
@@ -67,14 +77,21 @@ class EncoderSessionEngine:
         if isinstance(self._encoder, Reranker):
             self._encoder.unload()
         self._encoder = None
+        gc.collect()
         clear_mlx_memory_cache()
 
     def _embed(self, texts):
+        if self._encoder is None:
+            self._load()
         encoder = self._encoder
-        assert isinstance(encoder, EmbeddingEngine)
+        if not isinstance(encoder, EmbeddingEngine):
+            raise RuntimeError("Embedding encoder is not loaded")
         return encoder.count_tokens(texts), encoder.embed(texts)
 
     def _rerank(self, **kwargs):
+        if self._encoder is None:
+            self._load()
         encoder = self._encoder
-        assert isinstance(encoder, Reranker)
+        if not isinstance(encoder, Reranker):
+            raise RuntimeError("Reranker encoder is not loaded")
         return encoder.rerank(**kwargs)

@@ -1431,9 +1431,29 @@ def serve_command(args):
     server._raise_nofile_soft_limit()
 
     encoder_role = getattr(args, "encoder_task", None)
-    if encoder_role and (_is_image or getattr(args, "embedding_model", None)):
+    is_systemone = bool(getattr(args, "systemone", False))
+    if encoder_role and (_is_image or is_systemone or getattr(args, "embedding_model", None)):
         logger.error("--encoder-task requires a single encoder model")
         sys.exit(2)
+    if is_systemone and (_is_image or getattr(args, "embedding_model", None)):
+        logger.error("--systemone cannot be combined with image or auxiliary --embedding-model sessions")
+        sys.exit(2)
+    if getattr(args, "systemone_tokenizer", None) and not is_systemone:
+        logger.error("--systemone-tokenizer requires --systemone")
+        sys.exit(2)
+    if is_systemone:
+        from pathlib import Path
+
+        _s1_model_path = Path(args.model).expanduser().resolve()
+        if not _s1_model_path.is_dir():
+            logger.error("--systemone requires a local model directory")
+            sys.exit(2)
+        if getattr(args, "systemone_tokenizer", None):
+            _s1_tok_path = Path(args.systemone_tokenizer).expanduser().resolve()
+            if not _s1_tok_path.is_dir():
+                logger.error("--systemone-tokenizer requires a local tokenizer directory")
+                sys.exit(2)
+    _is_specialized_session = bool(encoder_role or is_systemone)
 
     # --text-only: set the server-global sentinel BEFORE any model-load routing so
     # EVERY is_mllm_model() caller (incl. argless server-side VL routing) forces a
@@ -3058,15 +3078,18 @@ def serve_command(args):
             )
             args.max_num_seqs = 1
 
-    if not _is_image:
+    if not _is_image and not _is_specialized_session:
         _apply_paged_block_disk_default(args, logger)
         _configure_vision_feature_ssd(args, _block_disk_explicit)
 
-    # Diffusion does not instantiate the LLM scheduler or its KV/SSD cache.
+    # Diffusion and specialized encoder/decision sessions do not instantiate
+    # the LLM scheduler or its KV/SSD cache.
     scheduler_config = None
     if _is_image:
         print("Mode: Image generation/editing (mflux)")
         print("LLM continuous batching and KV/SSD prefix caching do not apply to this image session.")
+    elif _is_specialized_session:
+        print(f"Mode: Dedicated {encoder_role or 'decision'} session")
     elif args.continuous_batching:
         # Handle prefix cache flags
         enable_prefix_cache = args.enable_prefix_cache and not args.disable_prefix_cache
