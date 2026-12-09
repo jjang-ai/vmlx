@@ -140,7 +140,10 @@ class Model(Qwen3VLModel):
             elif key.startswith("lm_head."):
                 key = key.replace("lm_head", "language_model.lm_head", 1)
 
-            if key == "ple.conv1d.weight" or key.endswith(".ple.conv1d.weight"):
+            if (
+                key in ("ple.conv1d.weight", "ple.conv1d_weight")
+                or key.endswith((".ple.conv1d.weight", ".ple.conv1d_weight"))
+            ):
                 if value.ndim == 3:
                     if value.shape[1] == 1:
                         value = value.squeeze(1)

@@ -1415,6 +1415,7 @@ def test_qwen4_exp_model_sanitize_handles_pytorch_and_mlx_conv1d_layouts():
         fake_model,
         {
             "language_model.model.layers.1.ple.conv1d.weight": mlx_ple,
+            "language_model.model.layers.2.ple.conv1d_weight": mlx_ple,
             "language_model.model.layers.0.linear_attn.conv1d.weight": mlx_gdn,
         },
     )
@@ -1426,6 +1427,11 @@ def test_qwen4_exp_model_sanitize_handles_pytorch_and_mlx_conv1d_layouts():
     assert bool(
         mx.array_equal(
             sanitized_mlx["language_model.model.layers.1.ple.conv1d.weight"], taps
+        )
+    )
+    assert bool(
+        mx.array_equal(
+            sanitized_mlx["language_model.model.layers.2.ple.conv1d_weight"], taps
         )
     )
     assert bool(
