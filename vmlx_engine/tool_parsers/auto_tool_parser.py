@@ -137,39 +137,9 @@ class AutoToolParser(ToolParser):
         if bracket_matches:
             cleaned_text = self.QWEN_BRACKET_PATTERN.sub("", cleaned_text).strip()
 
-        # 3. Try Nemotron pattern (before Qwen XML as it's more specific)
-        nemotron_matches = self.NEMOTRON_PATTERN.findall(cleaned_text)
-        for name, params_block in nemotron_matches:
-            params = self.NEMOTRON_PARAM_PATTERN.findall(params_block)
-            arguments = {}
-            for p_name, p_value in params:
-                v = p_value.strip()
-                try:
-                    arguments[p_name.strip()] = json.loads(v)
-                except (json.JSONDecodeError, ValueError):
-                    arguments[p_name.strip()] = v
-            tool_calls.append(
-                {
-                    "id": generate_tool_id(),
-                    "name": name.strip(),
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
-                }
-            )
-
-        if nemotron_matches:
-            cleaned_text = self.NEMOTRON_PATTERN.sub("", cleaned_text).strip()
-
-        # 3.5. Try MiniMax pattern (<minimax:tool_call><invoke><parameter>)
-        if "<minimax:tool_call>" in cleaned_text:
-            from .minimax_tool_parser import MiniMaxToolParser
-
-            minimax_parser = MiniMaxToolParser()
-            minimax_result = minimax_parser.extract_tool_calls(cleaned_text)
-            if minimax_result.tools_called:
-                tool_calls.extend(minimax_result.tool_calls)
-                cleaned_text = minimax_result.content or ""
-
-        # 4. Try Qwen/Hermes XML pattern
+        # 3. Try Qwen/Hermes JSON XML pattern (<tool_call>{...}</tool_call>)
+        # Run before XML-function / GLM-4.7 delegation so JSON tool calls whose
+        # string arguments mention `<function=` or `<arg_key>` are parsed intact.
         xml_matches = self.QWEN_XML_PATTERN.findall(cleaned_text)
         for match in xml_matches:
             try:
@@ -192,7 +162,52 @@ class AutoToolParser(ToolParser):
         if xml_matches:
             cleaned_text = self.QWEN_XML_PATTERN.sub("", cleaned_text).strip()
 
-        # 5. Try Llama pattern
+        # 3.5. Try XML function pattern (<tool_call><function=...>...</function></tool_call>)
+        # Delegate to XMLFunctionToolParser so schema-declared string parameters,
+        # doubled `<function=function>` wrappers (#319), miskeyed parameters,
+        # split-key parameters, and nested `<invoke>` blocks are recovered consistently.
+        if ("<tool_call>" in cleaned_text or "</tool_call>" in cleaned_text) and (
+            "<function=" in cleaned_text
+            or "<invoke>" in cleaned_text
+            or "<tool_name>" in cleaned_text
+        ):
+            from .xml_function_tool_parser import XMLFunctionToolParser
+
+            xml_fn_parser = XMLFunctionToolParser(self.model_tokenizer)
+            xml_fn_result = xml_fn_parser.extract_tool_calls(
+                cleaned_text, request=request
+            )
+            if xml_fn_result.tools_called:
+                tool_calls.extend(xml_fn_result.tool_calls)
+                cleaned_text = xml_fn_result.content or ""
+
+        # 3.6. Try GLM-4.7 XML arg pattern (<tool_call>fn\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>)
+        if (
+            "<tool_call>" in cleaned_text
+            and "<arg_key>" in cleaned_text
+            and "<arg_value>" in cleaned_text
+        ):
+            from .glm47_tool_parser import Glm47ToolParser
+
+            glm_parser = Glm47ToolParser(self.model_tokenizer)
+            glm_result = glm_parser.extract_tool_calls(cleaned_text, request=request)
+            if glm_result.tools_called:
+                tool_calls.extend(glm_result.tool_calls)
+                cleaned_text = glm_result.content or ""
+
+        # 3.7. Try MiniMax pattern (<minimax:tool_call><invoke><parameter>)
+        if "<minimax:tool_call>" in cleaned_text:
+            from .minimax_tool_parser import MiniMaxToolParser
+
+            minimax_parser = MiniMaxToolParser(self.model_tokenizer)
+            minimax_result = minimax_parser.extract_tool_calls(
+                cleaned_text, request=request
+            )
+            if minimax_result.tools_called:
+                tool_calls.extend(minimax_result.tool_calls)
+                cleaned_text = minimax_result.content or ""
+
+        # 4. Try Llama pattern
         llama_matches = self.LLAMA_PATTERN.findall(cleaned_text)
         for name, args_str in llama_matches:
             try:
@@ -219,6 +234,25 @@ class AutoToolParser(ToolParser):
 
         if llama_matches:
             cleaned_text = self.LLAMA_PATTERN.sub("", cleaned_text).strip()
+
+        # 5. Try GPT-OSS/Harmony native commentary format
+        if not tool_calls and "to=" in cleaned_text:
+            from ..api.tool_calling import extract_harmony_tool_calls
+
+            allowed_names = self._request_tool_names(request)
+            cleaned_after_harmony, harmony_calls = extract_harmony_tool_calls(
+                cleaned_text, valid_names=allowed_names or None
+            )
+            if harmony_calls:
+                for call in harmony_calls:
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": call["name"],
+                            "arguments": call["arguments"],
+                        }
+                    )
+                cleaned_text = cleaned_after_harmony
 
         # 6. Fallback: Try raw JSON
         if not tool_calls:
@@ -355,18 +389,27 @@ class AutoToolParser(ToolParser):
             self.MISTRAL_TOKEN,
             "[Calling tool:",
             "<tool_call>",
+            "<minimax:tool_call>",
             "<function=",
         ]
 
         has_marker = any(m in current_text for m in markers)
+        has_harmony = False
+        if not has_marker and "to=" in current_text:
+            from ..api.tool_calling import has_harmony_tool_syntax
 
-        if not has_marker:
+            has_harmony = has_harmony_tool_syntax(current_text) or (
+                re.search(r"\bto=functions\.[A-Za-z_]", current_text) is not None
+            )
+
+        if not has_marker and not has_harmony:
             return {"content": delta_text}
 
         # Check for completion markers
-        end_markers = ["</tool_call>", "</function>", ")]"]
-        if any(m in delta_text for m in end_markers):
-            result = self.extract_tool_calls(current_text)
+        end_markers = ["</tool_call>", "</minimax:tool_call>", "</function>", ")]"]
+        harmony_done = has_harmony and ("}" in delta_text or "<|call|>" in delta_text)
+        if any(m in delta_text for m in end_markers) or harmony_done:
+            result = self.extract_tool_calls(current_text, request=request)
             if result.tools_called:
                 return {
                     "tool_calls": [
