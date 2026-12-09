@@ -66,6 +66,7 @@ const ENGINE_FAMILY_TO_REGISTRY: Readonly<Record<string, string>> = Object.freez
   step3p7: 'step-3.7-flash',
   gemma4_text: 'gemma4',
   kimi_k25: 'kimi-k25',
+  ernie4_5: 'ernie4.5',
 })
 
 export function normalizeDetectedFamilyName(family?: string): string | undefined {
