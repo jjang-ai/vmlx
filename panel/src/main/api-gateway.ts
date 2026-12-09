@@ -23,6 +23,7 @@ import { sessionManager } from "./sessions";
 import { detectModelConfigFromDir } from "./model-config-registry";
 import { EventEmitter } from "events";
 import { extractGatewayModelFromBody } from "./gateway-body";
+import { splitAdditionalArgs } from "../shared/launchArgValues";
 import {
   reasoningParserIsEnabled,
   resolveEffectiveReasoningParser,
@@ -41,6 +42,22 @@ const HEALTH_POLL_MS = 2_000;
 const GENERIC_DEFAULT_TIMEOUT_SECONDS = 300;
 const PROXY_TIMEOUT_MS = GENERIC_DEFAULT_TIMEOUT_SECONDS * 1000; // generic 5 min max for a single proxied request
 const SINGLE_MODEL_MODE_KEY = GATEWAY_SINGLE_MODEL_MODE_KEY;
+
+function specializedEndpoint(raw?: string): string | undefined {
+  try {
+    const config = JSON.parse(raw || "{}");
+    const args = splitAdditionalArgs(config.additionalArgs || "");
+    const end = args.indexOf("--");
+    const options = end < 0 ? args : args.slice(0, end);
+    if (options.includes("--systemone")) return "/v1/systemone";
+    const index = options.indexOf("--encoder-task");
+    const task = index >= 0 ? options[index + 1]
+      : options.find((arg) => arg.startsWith("--encoder-task="))?.split("=", 2)[1];
+    if (task === "embedding") return "/v1/embeddings";
+    if (task === "reranker") return "/v1/rerank";
+  } catch (_) {}
+  return undefined;
+}
 
 interface ResolvedSession {
   id: string;
@@ -1081,6 +1098,13 @@ export class ApiGateway extends EventEmitter {
 
     if (!this.requireSessionAuth(req, res, session)) return;
 
+    const endpoint = specializedEndpoint(session.config);
+    const servedName = session.servedModelName || session.modelPath.split("/").filter(Boolean).pop();
+    if (method === "POST" && endpoint && (pathname !== endpoint || modelName !== servedName)) {
+      return this.sendProtocolError(req, res, 404, "Model is not available for this request",
+        "invalid_request_error", "model_not_found");
+    }
+
     // Non-waking offline capabilities check when caller passes ?no_wake=1 (e.g.
     // ApiDashboard / CodingToolIntegration) so inspecting capabilities never wakes
     // a sleeping model or triggers a single-model swap.
@@ -1860,6 +1884,7 @@ export class ApiGateway extends EventEmitter {
       // Also list actual model name if alias differs
       const actualName = s.modelName || s.modelPath.split("/").pop() || "";
       if (
+        !specializedEndpoint(s.config) &&
         config.servedModelName &&
         actualName &&
         config.servedModelName !== actualName &&

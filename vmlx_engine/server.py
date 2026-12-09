@@ -1478,6 +1478,7 @@ _inference_endpoints: list[str] = [
     "/api/embed",  # Ollama inference endpoints
 ]
 _wake_timeout: int = 300
+_decision_requests: int = 0
 _model_load_error: str | None = None  # Surfaced via /health when model fails to load
 _smelt_enabled: bool = False  # --smelt: partial expert loading for MoE
 _force_text_only: bool = False  # --text-only: force a detected-VL model to load text-only
@@ -7231,6 +7232,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Failed to start caffeinate process: {e}")
 
+    decision_engine = getattr(getattr(app, "state", None), "decision_engine", None)
+    if decision_engine is not None and _model_type == "decision":
+        await decision_engine.start()
+    encoder_engine = getattr(getattr(app, "state", None), "encoder_engine", None)
+    if encoder_engine is not None:
+        await encoder_engine.start()
+
     # Startup: Start engine if loaded (needed for BatchedEngine in uvicorn's event loop)
     if _engine is not None and hasattr(_engine, "_loaded") and not _engine._loaded:
         await _engine.start()
@@ -7285,7 +7293,12 @@ async def lifespan(app: FastAPI):
 
     # The readiness barrier: uvicorn starts serving only after this yield, so
     # ready=true is reported exactly when requests can actually be answered.
-    if _engine is not None or (_image_gen is not None and _image_gen.is_loaded):
+    if (
+        decision_engine is not None
+        or encoder_engine is not None
+        or _engine is not None
+        or (_image_gen is not None and _image_gen.is_loaded)
+    ):
         _lifecycle_progress.report(model_loaded=True, ready=True)
 
     yield
@@ -7312,6 +7325,19 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"Image engine shutdown error (continuing): {e}")
     _shutdown_image_gen_executor()
+    if encoder_engine is not None:
+        try:
+            await encoder_engine.unload()
+        finally:
+            del app.state.encoder_engine
+    decision_engine = getattr(getattr(app, "state", None), "decision_engine", None)
+    if decision_engine is not None:
+        try:
+            await decision_engine.unload()
+        except Exception as e:
+            logger.warning("Decision engine shutdown error: %s", e)
+        finally:
+            del app.state.decision_engine
     if caffeinate_process is not None:
         try:
             caffeinate_process.terminate()
@@ -7400,6 +7426,18 @@ async def track_request_time(request: Request, call_next):
     is_inference = not is_cancel and any(
         path.startswith(p) for p in _inference_endpoints
     )
+    specialized_path = {
+        "decision": "/v1/systemone",
+        "embedding": "/v1/embeddings",
+        "reranker": "/v1/rerank",
+    }.get(_model_type)
+    if specialized_path is not None:
+        # Specialized handlers validate the payload before waking the engine.
+        if request.method == "POST" and (is_inference or path == "/v1/systemone") and path != specialized_path:
+            from starlette.responses import JSONResponse
+
+            return JSONResponse(status_code=404, content={"detail": "Endpoint is not available for this model"})
+        is_inference = False
     # Update last request time for inference only — metadata queries shouldn't keep model awake
     if is_inference:
         _last_request_time = time.time()
@@ -14998,6 +15036,9 @@ def _scheduler_single_active_admission(stats: dict[str, Any]) -> bool:
 def _health_status_value() -> str:
     if _standby_state:
         return f"standby_{_standby_state}"  # "standby_soft" or "standby_deep"
+    if _model_type in ("decision", "embedding", "reranker"):
+        engine = getattr(app.state, "decision_engine" if _model_type == "decision" else "encoder_engine", None)
+        return "healthy" if engine is not None and engine.loaded else "no_model"
     if _model_type == "image":
         return (
             "healthy"
@@ -15378,6 +15419,18 @@ async def health():
                 result["image"] = _image_gen.capabilities()
             except Exception as exc:  # never let a probe break /health
                 result["image"] = {"loaded": True, "error": str(exc)[:200]}
+    elif _model_type in ("decision", "embedding", "reranker"):
+        engine = getattr(app.state, "decision_engine" if _model_type == "decision" else "encoder_engine", None)
+        result = {
+            "status": status,
+            "model_loaded": engine is not None and engine.loaded,
+            "model_name": _resolve_model_name(),
+            "loaded_model_name": _model_name,
+            "served_model_name": _served_model_name,
+            "model_type": _model_type,
+            "engine_type": _model_type,
+            "last_request_time": _last_request_time if _last_request_time > 0 else None,
+        }
     else:
         result = {
             "status": status,
@@ -15706,6 +15759,7 @@ def _sleep_busy_response(depth: str):
     generation_lock = getattr(_engine, "_generation_lock", None)
     if generation_lock is not None and generation_lock.locked():
         num_running = max(1, num_running)
+    num_running += _decision_requests
     if num_running > 0 or num_waiting > 0:
         logger.warning(
             "Refusing %s sleep: scheduler busy (num_running=%d, num_waiting=%d)",
@@ -15824,6 +15878,13 @@ async def admin_deep_sleep():
                 if hasattr(scheduler, "deep_reset"):
                     scheduler.deep_reset()
 
+            decision_engine = getattr(app.state, "decision_engine", None)
+            if decision_engine is not None:
+                await decision_engine.release()
+            encoder_engine = getattr(app.state, "encoder_engine", None)
+            if encoder_engine is not None:
+                await encoder_engine.release()
+
             if _model_type == "image" and _image_gen is not None:
                 await _run_image_gen_call(_image_gen.unload)
             elif _engine is not None:
@@ -15921,6 +15982,21 @@ async def _admin_wake_impl():
             if _set_cache and _pre_sleep_cache_limit is not None:
                 _set_cache(_pre_sleep_cache_limit)
             _pre_sleep_cache_limit = None
+
+            if _model_type in ("embedding", "reranker"):
+                await app.state.encoder_engine.start()
+                _standby_state = None
+                return {"status": "active"}
+
+            decision_engine = getattr(app.state, "decision_engine", None)
+            if _model_type == "decision" or (
+                decision_engine is not None and not (_model_path or _model_name)
+            ):
+                if decision_engine is None:
+                    raise RuntimeError("System One engine is not configured")
+                await decision_engine.start()
+                _standby_state = None
+                return {"status": "active"}
 
             if _model_type == "image" and _image_gen is not None:
                 # Reload image model on the same dedicated worker used for
@@ -18421,7 +18497,10 @@ async def list_models() -> ModelsResponse:
         seen.add(resolved)
         # If served_model_name differs from actual, also list the actual name
         # so clients using either name can find the model
-        if _served_model_name and _model_name and _served_model_name != _model_name:
+        if (
+            _model_type not in ("decision", "embedding", "reranker")
+            and _served_model_name and _model_name and _served_model_name != _model_name
+        ):
             if _model_name not in seen:
                 models.append(ModelInfo(id=_model_name))
                 seen.add(_model_name)
@@ -19442,17 +19521,18 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
         global _embedding_lock
         if _embedding_lock is None:
             _embedding_lock = asyncio.Lock()
-        async with _embedding_lock:
-            # Lazy-load or swap embedding engine
-            load_embedding_model(model_name, lock=False, reuse_existing=True)
-
-            start_time = time.perf_counter()
-
-            # Count tokens for usage reporting
-            prompt_tokens = _embedding_engine.count_tokens(texts)
-
-            # Generate embeddings (batch)
-            embeddings = _embedding_engine.embed(texts)
+        start_time = time.perf_counter()
+        if _model_type == "embedding":
+            if model_name != _resolve_model_name():
+                raise HTTPException(status_code=404, detail="Embedding model not found")
+            async with _specialized_request():
+                prompt_tokens, embeddings = await app.state.encoder_engine.embed(texts)
+        else:
+            async with _embedding_lock:
+                load_embedding_model(model_name, lock=False, reuse_existing=True)
+                assert _embedding_engine is not None
+                prompt_tokens = _embedding_engine.count_tokens(texts)
+                embeddings = _embedding_engine.embed(texts)
 
         elapsed = time.perf_counter() - start_time
         logger.info(
@@ -19485,6 +19565,49 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
     except Exception as e:
         logger.error(f"Embedding generation failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post(
+    "/v1/systemone",
+    dependencies=[
+        Depends(verify_api_key),
+        Depends(check_rate_limit),
+        Depends(check_memory_pressure),
+        Depends(check_metal_working_set_pressure),
+    ],
+)
+async def create_systemone(request: Request):
+    from .systemone import serve_systemone
+
+    return await serve_systemone(request, _answer_systemone)
+
+
+async def _answer_systemone(engine, request):
+    async with _specialized_request():
+        return await engine.answer(request)
+
+
+@asynccontextmanager
+async def _specialized_request():
+    global _wake_lock, _decision_requests, _last_request_time
+    if _wake_lock is None:
+        _wake_lock = asyncio.Lock()
+    async with _wake_lock:
+        if _standby_state is not None:
+            result = await _wake_with_lock_held()
+            if not isinstance(result, dict) or result.get("status") not in (
+                "active", "already_active"
+            ):
+                raise HTTPException(
+                    status_code=503, detail="Model could not wake"
+                )
+        _decision_requests += 1
+        _last_request_time = time.time()
+    try:
+        yield
+    finally:
+        _decision_requests -= 1
+        _last_request_time = time.time()
 
 
 # =============================================================================
@@ -19547,6 +19670,16 @@ async def create_rerank(request: Request):
         else:
             doc_texts.append(str(doc))
 
+    if _model_type == "reranker":
+        if model != _resolve_model_name():
+            raise HTTPException(status_code=404, detail="Reranker model not found")
+        async with _specialized_request():
+            results = await app.state.encoder_engine.rerank(
+                query=query, documents=doc_texts, top_n=top_n,
+                return_documents=return_documents,
+            )
+        return _rerank_response(results, model)
+
     # Serialize model load/swap — prevents two concurrent requests from
     # racing on unload+create when different models are requested
     global _reranker_lock
@@ -19606,6 +19739,10 @@ async def create_rerank(request: Request):
             detail=_msg,
         )
 
+    return _rerank_response(results, model or local_reranker.model_path)
+
+
+def _rerank_response(results, model: str) -> dict:
     return {
         "id": f"rerank-{uuid.uuid4().hex[:8]}",
         "results": [
@@ -19617,7 +19754,7 @@ async def create_rerank(request: Request):
             for r in results
         ],
         "meta": {
-            "model": model or local_reranker.model_path,
+            "model": model,
         },
     }
 

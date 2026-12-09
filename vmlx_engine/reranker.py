@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import Optional
 
+from .encoder_compat import apply_modernbert_attention_compat, encoder_sequence_limit
 from .mlx_memory import clear_mlx_memory_cache
 
 logger = logging.getLogger(__name__)
@@ -146,7 +148,9 @@ class Reranker:
         # 3. Try encoder model (cross-encoder / sequence classification)
         try:
             from mlx_embeddings import load as load_embeddings
-            self._model, self._tokenizer = load_embeddings(self.model_path)
+            model, tokenizer = load_embeddings(self.model_path)
+            apply_modernbert_attention_compat(model)
+            self._model, self._tokenizer = model, tokenizer
             self._backend = "encoder"
             logger.info(f"Loaded encoder reranker: {self.model_path}")
             return
@@ -278,6 +282,9 @@ class Reranker:
             scores = self._score_causal(query, documents)
         else:
             raise RuntimeError(f"Unknown backend: {self._backend}")
+
+        if any(not math.isfinite(score) for score in scores):
+            raise RuntimeError("Reranker returned a non-finite relevance score")
 
         # Build results
         results = []
@@ -432,6 +439,7 @@ class Reranker:
         # Unwrap TokenizerWrapper (mlx_embeddings wraps the HF tokenizer)
         tokenizer = getattr(self._tokenizer, "_tokenizer", self._tokenizer)
 
+        max_length = encoder_sequence_limit(tokenizer, getattr(self._model, "config", None))
         scores = []
         for doc in documents:
             # Cross-encoder: concatenate query and document
@@ -439,7 +447,7 @@ class Reranker:
                 query, doc,
                 padding=True,
                 truncation=True,
-                max_length=512,
+                max_length=max_length,
                 return_tensors="np",
             )
             input_ids = mx.array(inputs["input_ids"])

@@ -1430,6 +1430,11 @@ def serve_command(args):
 
     server._raise_nofile_soft_limit()
 
+    encoder_role = getattr(args, "encoder_task", None)
+    if encoder_role and (_is_image or getattr(args, "embedding_model", None)):
+        logger.error("--encoder-task requires a single encoder model")
+        sys.exit(2)
+
     # --text-only: set the server-global sentinel BEFORE any model-load routing so
     # EVERY is_mllm_model() caller (incl. argless server-side VL routing) forces a
     # detected-VL model to load text-only.
@@ -3265,7 +3270,39 @@ def serve_command(args):
     # INFO log line, not the late `print()` error. Validation is
     # idempotent — the second check is a defensive nop.
 
-    if _is_image:
+    if encoder_role:
+        from pathlib import Path
+
+        from .engine.encoder import EncoderSessionEngine
+
+        model_path = Path(args.model).expanduser().resolve()
+        if not model_path.is_dir():
+            logger.error("--encoder-task requires a local model directory")
+            sys.exit(2)
+        app.state.encoder_engine = EncoderSessionEngine(model_path, encoder_role)
+        server._model_type = encoder_role
+        server._model_path = str(model_path)
+        server._model_name = model_path.name
+        server._served_model_name = args.served_model_name or server._model_name
+    elif getattr(args, "systemone", False):
+        from pathlib import Path
+
+        from .systemone import new_decision_engine
+
+        model_path = Path(args.model).expanduser().resolve()
+        try:
+            app.state.decision_engine = new_decision_engine(
+                model_path, tokenizer_path=args.systemone_tokenizer,
+                model_name=args.served_model_name,
+            )
+        except ValueError as exc:
+            logger.error("Invalid System One configuration: %s", exc)
+            sys.exit(1)
+        server._model_type = "decision"
+        server._model_path = str(model_path)
+        server._model_name = model_path.name
+        server._served_model_name = app.state.decision_engine.model_name
+    elif _is_image:
         _suppress_image_resource_tracker_warning()
         # Image model path — load via mflux, serve /v1/images/generations only
         logger.info(f"Detected image model: {args.model}")
@@ -4080,6 +4117,19 @@ Examples:
         "--served-model-name", type=str, default=None,
         help="Custom model name exposed via /v1/models API. Clients use this name in requests. "
              "Useful for aliasing long model paths. Default: auto-extracted from model path.",
+    )
+    specialized = serve_parser.add_mutually_exclusive_group()
+    specialized.add_argument(
+        "--encoder-task", choices=("embedding", "reranker"),
+        help="Serve a local model as a dedicated embedding or reranking session.",
+    )
+    specialized.add_argument(
+        "--systemone", action="store_true",
+        help="Serve compatible weights as a System One decision session.",
+    )
+    serve_parser.add_argument(
+        "--systemone-tokenizer", default=None,
+        help="Local tokenizer directory for a System One session; defaults to the model directory.",
     )
     serve_parser.add_argument(
         "--image-quantize", type=int, default=None, choices=[3, 4, 5, 6, 8],
