@@ -140,9 +140,28 @@ class Model(Qwen3VLModel):
             elif key.startswith("lm_head."):
                 key = key.replace("lm_head", "language_model.lm_head", 1)
 
-            if key.endswith("ple.conv1d.weight") and value.ndim == 3:
-                value = value.squeeze(1)
-            elif "conv1d.weight" in key and value.ndim == 3 and value.shape[-1] != 1:
+            if key == "ple.conv1d.weight" or key.endswith(".ple.conv1d.weight"):
+                if value.ndim == 3:
+                    if value.shape[1] == 1:
+                        value = value.squeeze(1)
+                    elif value.shape[2] == 1:
+                        value = value.squeeze(2)
+                    else:
+                        raise ValueError(
+                            "qwen4_exp PLE convolution must have a singleton input "
+                            f"channel, got {value.shape}"
+                        )
+                elif value.ndim != 2:
+                    raise ValueError(
+                        "qwen4_exp PLE convolution must resolve to [channels, taps], "
+                        f"got {value.shape}"
+                    )
+            elif (
+                "conv1d.weight" in key
+                and value.ndim == 3
+                and value.shape[1] == 1
+                and value.shape[2] != 1
+            ):
                 value = value.moveaxis(2, 1)
             if value.ndim == 1 and key.endswith(shifted_norm_suffixes):
                 value = value + 1.0
