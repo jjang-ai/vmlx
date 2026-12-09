@@ -8,8 +8,11 @@ Converts HuggingFace models to quantized MLX format with:
 """
 
 import argparse
+import importlib
+import inspect
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -88,6 +91,42 @@ def _zaya_jangtq_profile(profile: str, target_bits: int) -> str:
     return f"JANGTQ{int(target_bits)}"
 
 
+def _callable_accepts_kwarg(
+    fn, name: str, *, allow_var_keyword: bool = False
+) -> bool:
+    """Return True if *fn* accepts keyword argument *name*."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        param = sig.parameters[name]
+        return param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    if allow_var_keyword:
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    return False
+
+
+_ZAYA_TRUST_FLAG_RE = re.compile(
+    r"""add_argument\([^)]*["']--trust-remote-code["']"""
+)
+
+
+def _zaya_converter_supports_trust_remote_code(module: str) -> bool:
+    """Return True if the installed ZAYA converter CLI registers --trust-remote-code."""
+    try:
+        mod = importlib.import_module(module)
+        src = inspect.getsource(mod)
+    except Exception:
+        return False
+    return _ZAYA_TRUST_FLAG_RE.search(src) is not None
+
+
 def _run_zaya_converter_subprocess(
     *,
     source: str | Path,
@@ -106,7 +145,12 @@ def _run_zaya_converter_subprocess(
     subprocess.run(cmd, check=True)
 
 
-def _finish_zaya_conversion(output_dir: Path, *, skip_verify: bool) -> None:
+def _finish_zaya_conversion(
+    output_dir: Path,
+    *,
+    skip_verify: bool,
+    trust_remote_code: bool = False,
+) -> None:
     output_files = list(output_dir.glob("*.safetensors"))
     output_size = sum(f.stat().st_size for f in output_files) / (1024**3)
     print(f"  Disk size: {output_size:.1f} GB ({len(output_files)} files)")
@@ -115,7 +159,12 @@ def _finish_zaya_conversion(output_dir: Path, *, skip_verify: bool) -> None:
     if not skip_verify:
         print()
         print("Running ZAYA verification smoke test...")
-        success, message = _jang_smoke_test(str(output_dir))
+        if trust_remote_code:
+            success, message = _jang_smoke_test(
+                str(output_dir), trust_remote_code=True
+            )
+        else:
+            success, message = _jang_smoke_test(str(output_dir))
         if success:
             print(f"  PASS: {message}")
         else:
@@ -250,6 +299,7 @@ def convert_command(args: argparse.Namespace) -> None:
     print()
 
     start_time = time.time()
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
 
     try:
         if _is_zaya_model_dir(model_path):
@@ -257,16 +307,28 @@ def convert_command(args: argparse.Namespace) -> None:
                 "ZAYA detected — routing through jang_tools.convert_zaya_mxfp4 "
                 "to preserve CCA state metadata and pre-stack split MoE experts."
             )
+            zaya_extra_args = [
+                "--bits",
+                str(args.bits),
+                "--group-size",
+                str(group_size),
+            ]
+            if trust_remote_code:
+                if _zaya_converter_supports_trust_remote_code(
+                    "jang_tools.convert_zaya_mxfp4"
+                ):
+                    zaya_extra_args.append("--trust-remote-code")
+                else:
+                    print(
+                        "  Note: installed jang_tools.convert_zaya_mxfp4 does not accept "
+                        "--trust-remote-code (reads local safetensors directly); "
+                        "--trust-remote-code will be applied during post-conversion verification."
+                    )
             _run_zaya_converter_subprocess(
                 source=model_path,
                 output=output_dir,
                 module="jang_tools.convert_zaya_mxfp4",
-                extra_args=[
-                    "--bits",
-                    str(args.bits),
-                    "--group-size",
-                    str(group_size),
-                ],
+                extra_args=zaya_extra_args,
             )
         else:
             _run_conversion(
@@ -276,7 +338,7 @@ def convert_command(args: argparse.Namespace) -> None:
                 q_group_size=group_size,
                 q_mode=mode if mode != "default" else None,
                 dtype=args.dtype,
-                trust_remote_code=args.trust_remote_code,
+                trust_remote_code=trust_remote_code,
             )
     except Exception as e:
         elapsed = time.time() - start_time
@@ -295,7 +357,12 @@ def convert_command(args: argparse.Namespace) -> None:
     print(f"\nConversion completed in {elapsed:.1f}s")
 
     if _is_zaya_model_dir(model_path):
-        _finish_zaya_conversion(output_dir, skip_verify=args.skip_verify)
+        if trust_remote_code:
+            _finish_zaya_conversion(
+                output_dir, skip_verify=args.skip_verify, trust_remote_code=True
+            )
+        else:
+            _finish_zaya_conversion(output_dir, skip_verify=args.skip_verify)
         return
 
     # Show output size
@@ -308,7 +375,10 @@ def convert_command(args: argparse.Namespace) -> None:
     if not args.skip_verify:
         print()
         print("Running verification smoke test...")
-        success, message = _smoke_test(str(output_dir))
+        if trust_remote_code:
+            success, message = _smoke_test(str(output_dir), trust_remote_code=True)
+        else:
+            success, message = _smoke_test(str(output_dir))
         if success:
             print(f"  PASS: {message}")
             print()
@@ -410,7 +480,9 @@ def _run_conversion(
     convert(**kwargs)
 
 
-def _smoke_test(model_path: str) -> tuple[bool, str]:
+def _smoke_test(
+    model_path: str, trust_remote_code: bool = False
+) -> tuple[bool, str]:
     """
     Load the converted model and generate a few tokens to verify it works.
 
@@ -426,7 +498,15 @@ def _smoke_test(model_path: str) -> tuple[bool, str]:
         from mlx_lm import load
         from mlx_lm.sample_utils import make_sampler
 
-        model, tokenizer = load(model_path)
+        if trust_remote_code:
+            load_kwargs: dict[str, object] = {
+                "tokenizer_config": {"trust_remote_code": True},
+            }
+            if _callable_accepts_kwarg(load, "trust_remote_code"):
+                load_kwargs["trust_remote_code"] = True
+            model, tokenizer = load(model_path, **load_kwargs)
+        else:
+            model, tokenizer = load(model_path)
 
         # Generate a few tokens with a simple prompt
         import mlx.core as mx
@@ -463,11 +543,17 @@ def _smoke_test(model_path: str) -> tuple[bool, str]:
         return False, f"Smoke test failed: {e}"
 
 
-def _jang_smoke_test(model_path: str) -> tuple[bool, str]:
+def _jang_smoke_test(
+    model_path: str, trust_remote_code: bool = False
+) -> tuple[bool, str]:
     """Load a JANG model and generate a few tokens to verify it works."""
     try:
         from ..utils.jang_loader import load_jang_model
-        model, tokenizer = load_jang_model(model_path)
+
+        if trust_remote_code:
+            model, tokenizer = load_jang_model(model_path, trust_remote_code=True)
+        else:
+            model, tokenizer = load_jang_model(model_path)
 
         import mlx.core as mx
         from mlx_lm.sample_utils import make_sampler
@@ -722,6 +808,8 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
     except Exception as _pf_e:
         logger.debug(f"Pre-flight checks raised: {_pf_e}")
 
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+
     if _is_zaya_model_dir(model_path):
         start_time = time.time()
         zaya_profile = _zaya_jangtq_profile(profile, comp)
@@ -731,16 +819,28 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
             "cache_subtype=zaya_cca."
         )
         print(f"  ZAYA profile: {zaya_profile}")
+        zaya_extra_args = [
+            zaya_profile,
+            "--group-size",
+            str(_resolve_group_size(getattr(args, "group_size", None), None)),
+        ]
+        if trust_remote_code:
+            if _zaya_converter_supports_trust_remote_code(
+                "jang_tools.convert_zaya_jangtq"
+            ):
+                zaya_extra_args.append("--trust-remote-code")
+            else:
+                print(
+                    "  Note: installed jang_tools.convert_zaya_jangtq does not accept "
+                    "--trust-remote-code (reads local safetensors directly); "
+                    "--trust-remote-code will be applied during post-conversion verification."
+                )
         try:
             _run_zaya_converter_subprocess(
                 source=model_path,
                 output=output_dir,
                 module="jang_tools.convert_zaya_jangtq",
-                extra_args=[
-                    zaya_profile,
-                    "--group-size",
-                    str(_resolve_group_size(getattr(args, "group_size", None), None)),
-                ],
+                extra_args=zaya_extra_args,
             )
         except subprocess.CalledProcessError as e:
             elapsed = time.time() - start_time
@@ -753,7 +853,12 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
         elapsed = time.time() - start_time
         print(f"\nZAYA JANGTQ conversion completed in {elapsed:.1f}s")
         print(f"  Profile: {zaya_profile}")
-        _finish_zaya_conversion(output_dir, skip_verify=args.skip_verify)
+        if trust_remote_code:
+            _finish_zaya_conversion(
+                output_dir, skip_verify=args.skip_verify, trust_remote_code=True
+            )
+        else:
+            _finish_zaya_conversion(output_dir, skip_verify=args.skip_verify)
         return
 
     # ──────────────────────────────────────────────────────────────────
@@ -772,17 +877,35 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
 
     try:
         from jang_tools.convert import convert_model
-        result = convert_model(
-            model_path=str(model_path),
-            output_path=str(output_dir),
-            target_bits=comp,  # COMPRESS tier bits (fixed profile) or K target average (K-quant profile)
-            profile=profile,
-            quantization_method=args.jang_method,
-            calibration_method=calibration_method,
-            imatrix_path=imatrix_path,
-            use_awq=use_awq,
-            awq_alpha=awq_alpha,
-        )
+
+        convert_kwargs: dict[str, object] = {
+            "model_path": str(model_path),
+            "output_path": str(output_dir),
+            "target_bits": comp,  # COMPRESS tier bits (fixed profile) or K target average (K-quant profile)
+            "profile": profile,
+            "quantization_method": args.jang_method,
+            "calibration_method": calibration_method,
+            "imatrix_path": imatrix_path,
+            "use_awq": use_awq,
+            "awq_alpha": awq_alpha,
+        }
+        if trust_remote_code:
+            if _callable_accepts_kwarg(
+                convert_model, "trust_remote_code", allow_var_keyword=True
+            ):
+                convert_kwargs["trust_remote_code"] = True
+            else:
+                extra_cal_note = (
+                    " (activation calibration via transformers will not receive it)"
+                    if calibration_method == "activations"
+                    else ""
+                )
+                print(
+                    "  Note: installed jang_tools.convert.convert_model does not accept "
+                    f"trust_remote_code{extra_cal_note}; --trust-remote-code will be "
+                    "applied during post-conversion verification."
+                )
+        result = convert_model(**convert_kwargs)
     except SystemExit:
         raise
     except Exception as e:
@@ -835,7 +958,12 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
     if not args.skip_verify:
         print()
         print("Running JANG verification smoke test...")
-        success, message = _jang_smoke_test(str(output_dir))
+        if trust_remote_code:
+            success, message = _jang_smoke_test(
+                str(output_dir), trust_remote_code=True
+            )
+        else:
+            success, message = _jang_smoke_test(str(output_dir))
         if success:
             print(f"  PASS: {message}")
         else:
