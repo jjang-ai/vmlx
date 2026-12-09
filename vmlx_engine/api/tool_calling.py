@@ -35,7 +35,7 @@ _LLGUIDANCE_TOKENIZER_CACHE: Dict[Tuple[int, int], Any] = {}
 #   - Optional leading [<|start|>assistant][<|channel|>]commentary prefix
 _HARMONY_TOOL_HEADER_RE = re.compile(
     r"(?:(?:<\|start\|>assistant)?<\|channel\|>commentary\s+|\bcommentary\s+)?"
-    r"\bto=([A-Za-z_][\w.-]*)"
+    r"\bto=([A-Za-z_][\w.:/-]*)"
     r"(?:"
     r"\s+code\s*"
     r"|"
@@ -45,7 +45,13 @@ _HARMONY_TOOL_HEADER_RE = re.compile(
     r")"
     r"(?=\{)",
 )
-_HARMONY_TOOL_TRAILING_TOKEN_RE = re.compile(r"\s*<\|(?:call|end|return)\|>")
+_HARMONY_PARTIAL_HEADER_TAIL_RE = re.compile(
+    r"\bto=functions\.[A-Za-z_][\w.:/-]*"
+    r"(?:\s+(?:code|json)?)?"
+    r"(?:\s*<\|[^|>]*(?:\|>?)?)?\s*$"
+)
+_HARMONY_TOOL_TRAILING_TOKEN_RE = re.compile(r"(?:\s*<\|(?:call|end|return)\|>)+")
+_HARMONY_BOUNDARY_RE = re.compile(r"<\|(?:call|end|return|channel|start)\|>")
 
 
 def has_harmony_tool_syntax(text: str | None) -> bool:
@@ -53,6 +59,30 @@ def has_harmony_tool_syntax(text: str | None) -> bool:
     if not text or "to=" not in text:
         return False
     return _HARMONY_TOOL_HEADER_RE.search(text) is not None
+
+
+def has_harmony_tool_syntax_in_tail(
+    text: str | None,
+    *,
+    include_partial_prefix: bool = False,
+    window: int = 256,
+) -> bool:
+    """O(1) bounded-tail check for streaming loops.
+
+    Avoids O(N^2) rescans over long generations that happen to contain ``to=``
+    in earlier prose/code, and only latches partial ``to=functions.<name>``
+    headers while they are still at the trailing edge of the stream.
+    """
+    if not text:
+        return False
+    tail = text[-window:] if len(text) > window else text
+    if "to=" not in tail:
+        return False
+    if _HARMONY_TOOL_HEADER_RE.search(tail) is not None:
+        return True
+    if include_partial_prefix and _HARMONY_PARTIAL_HEADER_TAIL_RE.search(tail) is not None:
+        return True
+    return False
 
 
 def find_harmony_tool_marker_start(text: str | None) -> int:
@@ -74,6 +104,46 @@ def normalize_harmony_tool_name(
     return name
 
 
+def _skip_malformed_harmony_call(text: str, json_start: int) -> int:
+    """Advance past a malformed/truncated Harmony JSON payload safely.
+
+    Prevents a broken or truncated tool call whose JSON string contains
+    example ``to=functions.<name> code{...}`` text from spawning phantom
+    nested tool calls, while still allowing subsequent terminated calls
+    in the same response to be extracted.
+    """
+    n = len(text)
+    i = json_start
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "<" and text.startswith("<|", i):
+            m = _HARMONY_BOUNDARY_RE.match(text, i)
+            if m is not None:
+                # For call/end/return, advance past the terminator;
+                # for channel/start, stop right at it so the next header matches.
+                tok = m.group(0)
+                if tok in ("<|call|>", "<|end|>", "<|return|>"):
+                    return m.end()
+                return i
+        i += 1
+    return n
+
+
 def extract_harmony_tool_calls(
     text: str,
     valid_names: set[str] | None = None,
@@ -88,7 +158,8 @@ def extract_harmony_tool_calls(
 
     decoder = json.JSONDecoder()
     calls: List[Dict[str, str]] = []
-    spans: List[Tuple[int, int]] = []
+    valid_spans: List[Tuple[int, int]] = []
+    all_spans: List[Tuple[int, int]] = []
     pos = 0
     while pos < len(text):
         match = _HARMONY_TOOL_HEADER_RE.search(text, pos)
@@ -98,7 +169,7 @@ def extract_harmony_tool_calls(
         try:
             arguments, end = decoder.raw_decode(text, json_start)
         except json.JSONDecodeError:
-            pos = match.end()
+            pos = _skip_malformed_harmony_call(text, json_start)
             continue
         if not isinstance(arguments, dict):
             pos = end
@@ -106,6 +177,7 @@ def extract_harmony_tool_calls(
         trailing = _HARMONY_TOOL_TRAILING_TOKEN_RE.match(text, end)
         if trailing:
             end = trailing.end()
+        all_spans.append((match.start(), end))
         name = normalize_harmony_tool_name(match.group(1), valid_names)
         if valid_names and name not in valid_names:
             pos = end
@@ -116,14 +188,17 @@ def extract_harmony_tool_calls(
                 "arguments": json.dumps(arguments, ensure_ascii=False),
             }
         )
-        spans.append((match.start(), end))
+        valid_spans.append((match.start(), end))
         pos = end
 
-    if not spans:
+    if not valid_spans:
         return text, []
 
+    # When at least one valid tool call was extracted, also strip any
+    # unavailable Harmony calls in the same turn so raw `to=functions...`
+    # markup never leaks into visible assistant content alongside valid calls.
     cleaned = text
-    for start, end in reversed(spans):
+    for start, end in reversed(all_spans):
         cleaned = cleaned[:start] + cleaned[end:]
     return cleaned.strip(), calls
 

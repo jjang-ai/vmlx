@@ -27,11 +27,73 @@ NVFP4 modules: y = (W_nvfp4 x) * weight_scale_2 (modelopt's per-tensor global sc
 from __future__ import annotations
 
 import json
+import os
+from functools import cache
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+
+def _lilicorr_fused_conv_enabled() -> bool:
+    if os.environ.get("VMLX_NEMOTRON_LILICORR_FUSED", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+    try:
+        return bool(mx.metal.is_available())
+    except RuntimeError:
+        return False
+
+
+@cache
+def _draft_grouped_conv_2tap_kernel():
+    """Fused 2-tap BF16 grouped dynamic convolution with stock BF16 rounding."""
+    return mx.fast.metal_kernel(
+        name="bolt_lilicorr_grouped_conv_2",
+        input_names=["X", "Delta", "Base"],
+        output_names=["Y"],
+        ensure_row_contiguous=False,
+        source="""
+            const uint i = thread_position_in_grid.x;
+            const uint width = X_shape[1];
+            const uint row = i / width;
+            if (row >= X_shape[0]) {
+                return;
+            }
+            const uint col = i - row * width;
+            const uint group = col / GroupSize;
+            const uint here = row * X_strides[0] + col * X_strides[1];
+            const uint base_row = col * Base_strides[1];
+            const uint param = row * Delta_strides[0] + group * Delta_strides[2];
+
+            // Preserve stock per-expression BF16 rounding for bit-exact parity.
+            const bfloat c0 = bfloat(float(Base[base_row]) + float(Delta[param]));
+            const bfloat c1 = bfloat(float(Base[base_row + Base_strides[0]])
+                                 + float(Delta[param + Delta_strides[1]]));
+            const bfloat previous = row == 0 ? bfloat(0.0f) : X[here - X_strides[0]];
+            const bfloat y0 = bfloat(float(c0) * float(X[here]));
+            const bfloat y1 = bfloat(float(c1) * float(previous));
+            const bfloat masked = bfloat(float(y1) * float((row % Block) != 0));
+            Y[i] = bfloat(float(y0) + float(masked));
+        """,
+    )
+
+
+def draft_grouped_conv_2tap(x, delta, base, block: int, group_size: int):
+    """Apply the 2-tap LiLiCorr grouped convolution in one Metal launch."""
+    return _draft_grouped_conv_2tap_kernel()(
+        inputs=[x, delta, base],
+        template=[("Block", int(block)), ("GroupSize", int(group_size))],
+        grid=(x.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 class NVFP4Linear(nn.Module):
@@ -75,9 +137,21 @@ class GroupedConv(nn.Module):
         self.base_kernel = w[f"{name}.base_kernel"]                     # (2, taps, D)
         self.kernel_projection = _linear(w, f"{name}.kernel_projection")
         self.block, self.taps, self.gs = int(block_size), int(taps), int(group_size)
+        self.fused_metal = _lilicorr_fused_conv_enabled()
 
     def _convolve(self, x, delta, side):
         # x (N, D) flattened block rows; delta (N, taps, G)
+        if (
+            self.fused_metal
+            and self.taps == 2
+            and self.gs > 0
+            and self.block > 0
+            and x.dtype == delta.dtype == self.base_kernel.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+        ):
+            return draft_grouped_conv_2tap(
+                x, delta, self.base_kernel[side], self.block, self.gs
+            )
         N, D = x.shape
         G = D // self.gs
         blocks = x.reshape(N, G, self.gs)

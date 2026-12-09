@@ -267,3 +267,38 @@ def test_zaya_jang_convert_defaults_group_size_when_omitted(tmp_path, monkeypatc
     )
     convert_mod._jang_convert_command(args)
     assert calls["converter"]["extra_args"] == ["JANGTQ4", "--group-size", "64"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "bits", "group_size"),
+    [
+        ("mxfp4", 8, 32),
+        ("mxfp4", 4, 64),
+        ("nvfp4", 4, 32),
+        ("nvfp4", 8, 16),
+        ("mxfp8", 4, 32),
+        ("mxfp8", 8, 64),
+        ("affine", 4, 16),
+        ("default", 4, 16),
+    ],
+)
+def test_convert_fails_fast_on_incompatible_mode_bits_or_group_size(
+    mode: str, bits: int, group_size: int
+):
+    from vmlx_engine.commands import convert as convert_mod
+
+    args = argparse.Namespace(
+        model="nonexistent-model-should-not-be-loaded",
+        output=None,
+        bits=bits,
+        group_size=group_size,
+        mode=mode,
+        dtype=None,
+        force=False,
+        skip_verify=True,
+        trust_remote_code=False,
+        jang_profile=None,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        convert_mod.convert_command(args)
+    assert exc_info.value.code == 1

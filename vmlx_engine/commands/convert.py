@@ -35,6 +35,31 @@ def _resolve_group_size(group_size: int | None, mode: str | None) -> int:
     return DEFAULT_GROUP_SIZE_BY_MODE.get(mode or "default", 64)
 
 
+_FIXED_MODE_CONTRACTS: dict[str, tuple[int, int]] = {
+    "mxfp4": (4, 32),
+    "nvfp4": (4, 16),
+    "mxfp8": (8, 32),
+}
+_AFFINE_GROUP_SIZES = (32, 64, 128)
+
+
+def _validate_mlx_quantization_contract(mode: str, bits: int, group_size: int) -> None:
+    """Fail fast before loading weights if (mode, bits, group_size) is invalid for MLX."""
+    fixed = _FIXED_MODE_CONTRACTS.get(mode)
+    if fixed is not None:
+        req_bits, req_gs = fixed
+        if bits != req_bits or group_size != req_gs:
+            raise ValueError(
+                f"Quantization mode '{mode}' requires --bits {req_bits} and "
+                f"--group-size {req_gs} (got bits={bits}, group_size={group_size})."
+            )
+    elif mode in ("default", "affine") and group_size not in _AFFINE_GROUP_SIZES:
+        raise ValueError(
+            f"Quantization mode '{mode}' supports --group-size in {_AFFINE_GROUP_SIZES} "
+            f"(got group_size={group_size})."
+        )
+
+
 def _is_zaya_model_dir(model_path: str | Path) -> bool:
     """Return True for Zyphra/ZAYA source or converted bundles.
 
@@ -126,6 +151,14 @@ def convert_command(args: argparse.Namespace) -> None:
         print("Error: Either --bits (MLX uniform) or --jang-profile (JANG adaptive) is required.")
         sys.exit(1)
 
+    mode = getattr(args, "mode", None) or "default"
+    group_size = _resolve_group_size(getattr(args, "group_size", None), mode)
+    try:
+        _validate_mlx_quantization_contract(mode, int(args.bits), int(group_size))
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+
     from ..utils.model_inspector import (
         available_memory_gb,
         estimate_conversion_memory_gb,
@@ -203,8 +236,6 @@ def convert_command(args: argparse.Namespace) -> None:
     print()
 
     # --- 6. Run conversion ---
-    mode = getattr(args, "mode", None) or "default"
-    group_size = _resolve_group_size(args.group_size, mode)
     print("=" * 60)
     print(f"Converting: {info.architecture}")
     print(f"  Source: {model_path}")

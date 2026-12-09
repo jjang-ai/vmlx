@@ -25,6 +25,7 @@ _START_TAG = "<|start|>"
 _END_TAG = "<|end|>"
 _CALL_TAG = "<|call|>"
 _RETURN_TAG = "<|return|>"
+_CONSTRAIN_TAG = "<|constrain|>"
 _ANALYSIS_CHANNEL = "analysis"
 _FINAL_CHANNEL = "final"
 _COMMENTARY_CHANNEL = "commentary"
@@ -35,8 +36,19 @@ _FINAL_MARKER = f"{_CHANNEL_TAG}{_FINAL_CHANNEL}{_MESSAGE_TAG}"
 
 # Harmony turn/call terminator tokens and recipient-before-channel header
 _HARMONY_CALL_END_RE = re.compile(r"<\|(?:call|end|return)\|>")
-_RECIPIENT_HEADER_RE = re.compile(r"\bto=([A-Za-z_][\w.-]*)\s*$")
-_STANDALONE_RECIPIENT_RE = re.compile(r"^\s*to=([A-Za-z_][\w.-]*)\s*$")
+_RECIPIENT_HEADER_RE = re.compile(r"\bto=([A-Za-z_][\w.:/-]*)\s*$")
+_STANDALONE_RECIPIENT_RE = re.compile(r"^\s*to=([A-Za-z_][\w.:/-]*)\s*$")
+
+# Pre-compiled protocol residue patterns (hot streaming path)
+_EXACT_TERMINATOR_RE = re.compile(r"<\|(?:return|call)\|>", re.IGNORECASE)
+_GARBLED_FRAGMENT_RE = re.compile(
+    r"<\|?(?:assistant|analysis|final|end|start|channel|message)[^a-zA-Z]*",
+    re.IGNORECASE,
+)
+_BARE_WORD_FULL_RE = re.compile(r"\s*(?:assistant|analysis|final)\s*", re.IGNORECASE)
+_BARE_WORD_LEAD_RE = re.compile(r"^\s*(?:assistant|analysis|final)\s*", re.IGNORECASE)
+_BARE_WORD_TRAIL_RE = re.compile(r"\s*(?:assistant|analysis|final)\s*$", re.IGNORECASE)
+_RESIDUE_QUICK_WORDS = ("assistant", "analysis", "final")
 
 # Regex to catch bare text Harmony markers in various garbled forms.
 # The model may generate these as text tokens instead of special token IDs,
@@ -257,51 +269,29 @@ class GptOssReasoningParser(ReasoningParser):
                             content_parts.append(safe)
                         text = ""
                 else:
-                    next_marker = self._find_next_channel(after)
-                    segment = after[:next_marker] if next_marker >= 0 else after
-                    stripped = segment.lstrip()
-                    if pre_recipient and not stripped.startswith("to="):
-                        stripped = f"to={pre_recipient} {stripped}".rstrip() if stripped else f"to={pre_recipient}"
-                    if not stripped:
-                        if next_marker >= 0:
-                            text = after[next_marker:]
+                    # Scan targeted commentary call without letting `<|call|>`,
+                    # `<|end|>`, `<|return|>`, `<|channel|>`, or `<|start|>`
+                    # inside JSON string literals truncate the arguments.
+                    call_body, next_pos, terminated = self._scan_commentary_segment(
+                        after, pre_recipient
+                    )
+                    if not call_body:
+                        if next_pos < len(after):
+                            text = after[next_pos:]
                             continue
                         text = ""
                         break
                     if (
                         streaming
-                        and next_marker < 0
-                        and ("to=".startswith(stripped) or _MESSAGE_TAG.startswith(stripped))
+                        and not terminated
+                        and ("to=".startswith(call_body) or _MESSAGE_TAG.startswith(call_body))
                     ):
                         # Partial commentary header while streaming — wait for more tokens.
                         text = ""
                         break
-                    if stripped.startswith("to="):
-                        # Native Harmony commentary tool call: preserve verbatim without
-                        # running _clean_protocol_residue over JSON arguments, and hold
-                        # while streaming until the call terminates so partial `to=...`
-                        # never leaks into visible content deltas.
-                        end_match = _HARMONY_CALL_END_RE.search(stripped)
-                        if end_match is not None:
-                            call_body = stripped[:end_match.start()].strip()
-                            if call_body:
-                                content_parts.append(call_body)
-                        elif next_marker >= 0 or not streaming:
-                            call_body = stripped.strip()
-                            if call_body:
-                                content_parts.append(call_body)
-                        text = after[next_marker:] if next_marker >= 0 else ""
-                    else:
-                        end_match = _HARMONY_CALL_END_RE.search(stripped)
-                        if end_match is not None:
-                            part = stripped[:end_match.start()].strip()
-                            if part:
-                                content_parts.append(part)
-                        elif next_marker >= 0 or not streaming:
-                            part = stripped.strip()
-                            if part:
-                                content_parts.append(part)
-                        text = after[next_marker:] if next_marker >= 0 else ""
+                    if terminated or not streaming:
+                        content_parts.append(call_body)
+                    text = after[next_pos:] if next_pos < len(after) else ""
             else:
                 break
 
@@ -417,38 +407,158 @@ class GptOssReasoningParser(ReasoningParser):
         """
         if not text:
             return text
-        # Strip exact Harmony turn/call terminator tokens first so non-letter
-        # neighbors (digits, punctuation) stay intact.
-        after_terminators = re.sub(
-            r'<\|(?:return|call)\|>', '', text, flags=re.IGNORECASE,
-        )
-        # Strip garbled special token fragments: <|word. or <|word| or <|word
-        after_fragments = re.sub(
-            r'<\|?(?:assistant|analysis|final|end|start|channel|message)[^a-zA-Z]*',
-            '', after_terminators, flags=re.IGNORECASE,
-        )
-        saw_marker_fragment = after_fragments != text
-        text = after_fragments
-        # Strip leading/trailing BARE protocol words — but only as residue, not
-        # as prose. These are ordinary English words: an unconditional strip ate
-        # the last word of any reply ending in them and the first word of one
-        # starting with them. MEASURED before this guard:
-        #   "I am your assistant"          -> "I am your"
-        #   "Give this to your assistant"  -> "Give this to your"
-        #   "Run the analysis"             -> "Run the"
-        #   "This is final"                -> "This is"
-        #   "assistant helped me"          -> "helped me"
-        # Only strip when the text actually carried a marker fragment (so we are
-        # demonstrably cleaning protocol debris) or when the bare word IS the
-        # entire text.
-        if saw_marker_fragment or re.fullmatch(
-            r'\s*(?:assistant|analysis|final)\s*', text, flags=re.IGNORECASE
-        ):
-            text = re.sub(r'^\s*(?:assistant|analysis|final)\s*', '', text, flags=re.IGNORECASE)
-            text = re.sub(r'\s*(?:assistant|analysis|final)\s*$', '', text, flags=re.IGNORECASE)
-        # Strip concatenated protocol residue in the middle
-        text = _PROTOCOL_RESIDUE_RE.sub('', text)
+        has_angle = "<" in text
+        if has_angle:
+            # Strip exact Harmony turn/call terminator tokens first so non-letter
+            # neighbors (digits, punctuation) stay intact.
+            after_terminators = _EXACT_TERMINATOR_RE.sub('', text)
+            # Strip garbled special token fragments: <|word. or <|word| or <|word
+            after_fragments = _GARBLED_FRAGMENT_RE.sub('', after_terminators)
+            saw_marker_fragment = after_fragments != text
+            text = after_fragments
+        else:
+            saw_marker_fragment = False
+        # Only run bare-word and concatenated-residue regexes when at least one
+        # protocol keyword actually appears in the text.
+        lower_text = text.lower()
+        if any(word in lower_text for word in _RESIDUE_QUICK_WORDS):
+            # Strip leading/trailing BARE protocol words — but only as residue, not
+            # as prose. These are ordinary English words: an unconditional strip ate
+            # the last word of any reply ending in them and the first word of one
+            # starting with them.
+            if saw_marker_fragment or _BARE_WORD_FULL_RE.fullmatch(text):
+                text = _BARE_WORD_LEAD_RE.sub('', text)
+                text = _BARE_WORD_TRAIL_RE.sub('', text)
+            # Strip concatenated protocol residue in the middle
+            text = _PROTOCOL_RESIDUE_RE.sub('', text)
         return text.strip()
+
+    @classmethod
+    def _scan_commentary_segment(
+        cls,
+        after: str,
+        pre_recipient: str | None,
+    ) -> tuple[str, int, bool]:
+        """Scan a commentary tool-call segment with JSON-string-aware boundaries.
+
+        Returns ``(body, next_pos_in_after, terminated)`` where ``body`` has
+        any trailing Harmony call terminator stripped and ``terminated`` is True
+        when a real out-of-string terminator (``<|call|>``, ``<|end|>``,
+        ``<|return|>``) or next channel/start marker was reached.
+        """
+        n = len(after)
+        lead_ws = 0
+        while lead_ws < n and after[lead_ws] in (" ", "\t", "\n", "\r"):
+            lead_ws += 1
+
+        # Find the first `{` before any Harmony marker in the header portion.
+        # Anything before `{` is header (`to=... code` / `<|constrain|>...<|message|>`).
+        first_brace = -1
+        header_end_marker = -1
+        i = lead_ws
+        while i < n:
+            ch = after[i]
+            if ch == "{":
+                first_brace = i
+                break
+            if ch == "<" and after.startswith("<|", i):
+                if after.startswith(_CHANNEL_TAG, i) or after.startswith(_START_TAG, i):
+                    header_end_marker = i
+                    break
+                end_m = _HARMONY_CALL_END_RE.match(after, i)
+                if end_m is not None:
+                    header_end_marker = i
+                    break
+            i += 1
+
+        body_end = n
+        next_pos = n
+        terminated = False
+
+        if first_brace >= 0:
+            # Walk balanced JSON object tracking strings & escapes so markers
+            # inside string literals (e.g. write_file writing parser code)
+            # never split or truncate the tool call.
+            depth = 0
+            in_str = False
+            esc = False
+            j = first_brace
+            obj_end = -1
+            while j < n:
+                ch = after[j]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            obj_end = j + 1
+                            break
+                j += 1
+
+            if obj_end >= 0:
+                # Balanced JSON completed; now scan past optional whitespace
+                # for a Harmony terminator or next channel/start marker.
+                k = obj_end
+                while k < n and after[k] in (" ", "\t", "\n", "\r"):
+                    k += 1
+                end_m = _HARMONY_CALL_END_RE.match(after, k)
+                if end_m is not None:
+                    body_end = obj_end
+                    terminated = True
+                    # Consume consecutive terminators (e.g. <|call|><|end|>)
+                    pos_after = end_m.end()
+                    while pos_after < n:
+                        ws = pos_after
+                        while ws < n and after[ws] in (" ", "\t", "\n", "\r"):
+                            ws += 1
+                        m2 = _HARMONY_CALL_END_RE.match(after, ws)
+                        if m2 is None:
+                            break
+                        pos_after = m2.end()
+                    next_ch = cls._find_next_channel(after[pos_after:])
+                    next_pos = pos_after + next_ch if next_ch >= 0 else n
+                else:
+                    next_ch = cls._find_next_channel(after[obj_end:])
+                    if next_ch >= 0:
+                        body_end = obj_end + next_ch
+                        next_pos = obj_end + next_ch
+                        terminated = True
+                    else:
+                        body_end = n
+                        next_pos = n
+                        terminated = False
+            else:
+                # Unclosed JSON object (in-flight during streaming, or truncated
+                # at max_tokens). Keep entire tail so streaming holds cleanly
+                # and non-streaming/finished fails closed without leaking.
+                body_end = n
+                next_pos = n
+                terminated = False
+        elif header_end_marker >= 0:
+            body_end = header_end_marker
+            terminated = True
+            end_m = _HARMONY_CALL_END_RE.match(after, header_end_marker)
+            if end_m is not None:
+                pos_after = end_m.end()
+                next_ch = cls._find_next_channel(after[pos_after:])
+                next_pos = pos_after + next_ch if next_ch >= 0 else n
+            else:
+                next_pos = header_end_marker
+
+        raw_body = after[lead_ws:body_end].strip()
+        if pre_recipient and not raw_body.startswith("to="):
+            raw_body = f"to={pre_recipient} {raw_body}".rstrip() if raw_body else f"to={pre_recipient}"
+        return raw_body, next_pos, terminated
 
     @staticmethod
     def _find_next_channel(text: str) -> int:
@@ -475,6 +585,7 @@ class GptOssReasoningParser(ReasoningParser):
             _END_TAG,
             _CALL_TAG,
             _RETURN_TAG,
+            _CONSTRAIN_TAG,
         ):
             for length in range(len(tag) - 1, 0, -1):
                 if text.endswith(tag[:length]):

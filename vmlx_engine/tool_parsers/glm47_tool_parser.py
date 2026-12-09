@@ -49,6 +49,12 @@ class Glm47ToolParser(ToolParser):
         r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL
     )
 
+    def __init__(self, tokenizer: Any = None):
+        super().__init__(tokenizer)
+        self._stream_xml_emitted: int = 0
+        self._stream_harmony_emitted: int = 0
+        self._stream_last_len: int = 0
+
     def _deserialize(self, value: str, prop_schema: Any = None) -> Any:
         """Convert one <arg_value> body to its Python value.
 
@@ -209,6 +215,14 @@ class Glm47ToolParser(ToolParser):
         """
         Extract tool calls from streaming GLM-4.7 model output.
         """
+        # Reset per-stream emission cursors on a fresh stream
+        cur_len = len(current_text)
+        last_len = getattr(self, "_stream_last_len", 0)
+        if not previous_text or cur_len < last_len:
+            self._stream_xml_emitted = 0
+            self._stream_harmony_emitted = 0
+        self._stream_last_len = cur_len
+
         # Skip thinking content in streaming
         if "<think>" in current_text and "</think>" not in current_text:
             return None
@@ -220,11 +234,14 @@ class Glm47ToolParser(ToolParser):
         if "<tool_call>" in current_text:
             if "</tool_call>" in delta_text:
                 result = self.extract_tool_calls(current_text, request)
-                if result.tools_called:
+                emitted = getattr(self, "_stream_xml_emitted", 0)
+                if result.tools_called and len(result.tool_calls) > emitted:
+                    new_calls = result.tool_calls[emitted:]
+                    self._stream_xml_emitted = len(result.tool_calls)
                     return {
                         "tool_calls": [
                             {
-                                "index": i,
+                                "index": emitted + offset,
                                 "id": tc["id"],
                                 "type": "function",
                                 "function": {
@@ -232,25 +249,40 @@ class Glm47ToolParser(ToolParser):
                                     "arguments": tc["arguments"],
                                 },
                             }
-                            for i, tc in enumerate(result.tool_calls)
+                            for offset, tc in enumerate(new_calls)
                         ]
                     }
             return None
 
         # Buffer native GPT-OSS/Harmony calls (`to=functions.<name> ...{...}`)
+        # using O(1) tail detection for in-progress headers and monotonic
+        # cursor emission so `<|call|>` delimiters and multi-call turns never
+        # emit duplicate tool calls, and ordinary prose mentioning
+        # `to=functions.example` never swallows the remainder of the stream.
         if "to=" in current_text:
-            from ..api.tool_calling import has_harmony_tool_syntax
+            from ..api.tool_calling import (
+                has_harmony_tool_syntax,
+                has_harmony_tool_syntax_in_tail,
+            )
 
-            if has_harmony_tool_syntax(current_text) or re.search(
-                r"\bto=functions\.[A-Za-z_]", current_text
-            ):
+            harmony_active = (
+                getattr(self, "_stream_harmony_emitted", 0) > 0
+                or has_harmony_tool_syntax_in_tail(
+                    current_text, include_partial_prefix=True
+                )
+                or has_harmony_tool_syntax(current_text)
+            )
+            if harmony_active:
                 if "}" in delta_text or "<|call|>" in delta_text:
                     result = self.extract_tool_calls(current_text, request)
-                    if result.tools_called:
+                    emitted = getattr(self, "_stream_harmony_emitted", 0)
+                    if result.tools_called and len(result.tool_calls) > emitted:
+                        new_calls = result.tool_calls[emitted:]
+                        self._stream_harmony_emitted = len(result.tool_calls)
                         return {
                             "tool_calls": [
                                 {
-                                    "index": i,
+                                    "index": emitted + offset,
                                     "id": tc["id"],
                                     "type": "function",
                                     "function": {
@@ -258,7 +290,7 @@ class Glm47ToolParser(ToolParser):
                                         "arguments": tc["arguments"],
                                     },
                                 }
-                                for i, tc in enumerate(result.tool_calls)
+                                for offset, tc in enumerate(new_calls)
                             ]
                         }
                 return None
