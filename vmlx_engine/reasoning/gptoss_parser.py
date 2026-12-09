@@ -22,12 +22,21 @@ from .base import DeltaMessage, ReasoningParser
 _CHANNEL_TAG = "<|channel|>"
 _MESSAGE_TAG = "<|message|>"
 _START_TAG = "<|start|>"
+_END_TAG = "<|end|>"
+_CALL_TAG = "<|call|>"
+_RETURN_TAG = "<|return|>"
 _ANALYSIS_CHANNEL = "analysis"
 _FINAL_CHANNEL = "final"
+_COMMENTARY_CHANNEL = "commentary"
 
 # Full marker strings for detection
 _ANALYSIS_MARKER = f"{_CHANNEL_TAG}{_ANALYSIS_CHANNEL}{_MESSAGE_TAG}"
 _FINAL_MARKER = f"{_CHANNEL_TAG}{_FINAL_CHANNEL}{_MESSAGE_TAG}"
+
+# Harmony turn/call terminator tokens and recipient-before-channel header
+_HARMONY_CALL_END_RE = re.compile(r"<\|(?:call|end|return)\|>")
+_RECIPIENT_HEADER_RE = re.compile(r"\bto=([A-Za-z_][\w.-]*)\s*$")
+_STANDALONE_RECIPIENT_RE = re.compile(r"^\s*to=([A-Za-z_][\w.-]*)\s*$")
 
 # Regex to catch bare text Harmony markers in various garbled forms.
 # The model may generate these as text tokens instead of special token IDs,
@@ -145,8 +154,10 @@ class GptOssReasoningParser(ReasoningParser):
 
         # Strip leading <|start|>assistant if present
         start_assistant = f"{_START_TAG}assistant"
+        stripped_leading_assistant = False
         if text.startswith(start_assistant):
             text = text[len(start_assistant):]
+            stripped_leading_assistant = True
 
         if _CHANNEL_TAG not in text:
             if self._harmony_active:
@@ -160,7 +171,8 @@ class GptOssReasoningParser(ReasoningParser):
                     reasoning_parts.append(safe.strip())
             return reasoning_parts, content_parts
 
-        # Text before the first channel/start marker is implicit reasoning
+        # Text before the first channel/start marker is implicit reasoning,
+        # unless it is a recipient header (`<|start|>assistant to=functions.fn<|channel|>commentary`).
         first_channel_idx = text.find(_CHANNEL_TAG)
         first_start_idx = text.find(_START_TAG)
 
@@ -169,15 +181,26 @@ class GptOssReasoningParser(ReasoningParser):
             first_marker_idx = first_start_idx
 
         if first_marker_idx > 0:
-            pre_text = self._clean_protocol_residue(text[:first_marker_idx].strip())
-            if pre_text:
-                reasoning_parts.append(pre_text)
-            text = text[first_marker_idx:]
+            leading_slice = text[:first_marker_idx]
+            is_leading_recipient = (
+                stripped_leading_assistant
+                and first_marker_idx == first_channel_idx
+                and _STANDALONE_RECIPIENT_RE.match(leading_slice) is not None
+                and text[first_channel_idx + len(_CHANNEL_TAG):].startswith(_COMMENTARY_CHANNEL)
+            )
+            if not is_leading_recipient:
+                pre_text = self._clean_protocol_residue(leading_slice.strip())
+                if pre_text:
+                    reasoning_parts.append(pre_text)
+                text = text[first_marker_idx:]
 
         # Parse channel markers — stop after first final channel
         found_final = False
         while _CHANNEL_TAG in text:
             idx = text.find(_CHANNEL_TAG)
+            header_before = text[:idx]
+            recipient_match = _RECIPIENT_HEADER_RE.search(header_before)
+            pre_recipient = recipient_match.group(1) if recipient_match else None
             text = text[idx + len(_CHANNEL_TAG):]
 
             if text.startswith(_ANALYSIS_CHANNEL + _MESSAGE_TAG):
@@ -212,6 +235,73 @@ class GptOssReasoningParser(ReasoningParser):
                     if safe:
                         content_parts.append(safe)
                     text = ""
+            elif text.startswith(_COMMENTARY_CHANNEL) and (
+                len(text) == len(_COMMENTARY_CHANNEL)
+                or text[len(_COMMENTARY_CHANNEL)] in (" ", "\t", "\n", "\r", "<")
+            ):
+                if found_final:
+                    break  # Second cycle — stop
+                after = text[len(_COMMENTARY_CHANNEL):]
+                if after.startswith(_MESSAGE_TAG) and not pre_recipient:
+                    body = after[len(_MESSAGE_TAG):]
+                    next_marker = self._find_next_channel(body)
+                    if next_marker >= 0:
+                        part = self._clean_protocol_residue(body[:next_marker].strip())
+                        if part:
+                            content_parts.append(part)
+                        text = body[next_marker:]
+                    else:
+                        safe = self._strip_partial_marker(body) if streaming else body
+                        safe = self._clean_protocol_residue(safe.strip())
+                        if safe:
+                            content_parts.append(safe)
+                        text = ""
+                else:
+                    next_marker = self._find_next_channel(after)
+                    segment = after[:next_marker] if next_marker >= 0 else after
+                    stripped = segment.lstrip()
+                    if pre_recipient and not stripped.startswith("to="):
+                        stripped = f"to={pre_recipient} {stripped}".rstrip() if stripped else f"to={pre_recipient}"
+                    if not stripped:
+                        if next_marker >= 0:
+                            text = after[next_marker:]
+                            continue
+                        text = ""
+                        break
+                    if (
+                        streaming
+                        and next_marker < 0
+                        and ("to=".startswith(stripped) or _MESSAGE_TAG.startswith(stripped))
+                    ):
+                        # Partial commentary header while streaming — wait for more tokens.
+                        text = ""
+                        break
+                    if stripped.startswith("to="):
+                        # Native Harmony commentary tool call: preserve verbatim without
+                        # running _clean_protocol_residue over JSON arguments, and hold
+                        # while streaming until the call terminates so partial `to=...`
+                        # never leaks into visible content deltas.
+                        end_match = _HARMONY_CALL_END_RE.search(stripped)
+                        if end_match is not None:
+                            call_body = stripped[:end_match.start()].strip()
+                            if call_body:
+                                content_parts.append(call_body)
+                        elif next_marker >= 0 or not streaming:
+                            call_body = stripped.strip()
+                            if call_body:
+                                content_parts.append(call_body)
+                        text = after[next_marker:] if next_marker >= 0 else ""
+                    else:
+                        end_match = _HARMONY_CALL_END_RE.search(stripped)
+                        if end_match is not None:
+                            part = stripped[:end_match.start()].strip()
+                            if part:
+                                content_parts.append(part)
+                        elif next_marker >= 0 or not streaming:
+                            part = stripped.strip()
+                            if part:
+                                content_parts.append(part)
+                        text = after[next_marker:] if next_marker >= 0 else ""
             else:
                 break
 
@@ -327,10 +417,15 @@ class GptOssReasoningParser(ReasoningParser):
         """
         if not text:
             return text
+        # Strip exact Harmony turn/call terminator tokens first so non-letter
+        # neighbors (digits, punctuation) stay intact.
+        after_terminators = re.sub(
+            r'<\|(?:return|call)\|>', '', text, flags=re.IGNORECASE,
+        )
         # Strip garbled special token fragments: <|word. or <|word| or <|word
         after_fragments = re.sub(
             r'<\|?(?:assistant|analysis|final|end|start|channel|message)[^a-zA-Z]*',
-            '', text, flags=re.IGNORECASE,
+            '', after_terminators, flags=re.IGNORECASE,
         )
         saw_marker_fragment = after_fragments != text
         text = after_fragments
@@ -373,7 +468,14 @@ class GptOssReasoningParser(ReasoningParser):
         so completed replies ending in ``"assistant"`` / ``"assist"`` stay
         intact while in-flight ``<|start|>assistant`` fragments are held.
         """
-        for tag in (_START_TAG, _CHANNEL_TAG, _MESSAGE_TAG):
+        for tag in (
+            _START_TAG,
+            _CHANNEL_TAG,
+            _MESSAGE_TAG,
+            _END_TAG,
+            _CALL_TAG,
+            _RETURN_TAG,
+        ):
             for length in range(len(tag) - 1, 0, -1):
                 if text.endswith(tag[:length]):
                     return text[:-length]
