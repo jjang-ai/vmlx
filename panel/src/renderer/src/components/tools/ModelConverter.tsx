@@ -14,6 +14,15 @@ const MLX_PRESETS: Record<string, { bits: number; groupSize: number; labelKey: s
   compact: { bits: 3, groupSize: 64, labelKey: 'tools.converter.presetCompactLabel', descKey: 'tools.converter.presetCompactDesc' },
 }
 
+const MLX_MODES = ['affine', 'mxfp4', 'nvfp4', 'mxfp8'] as const
+const MLX_MODE_DEFAULTS: Record<string, { bits?: number; groupSize: number }> = {
+  default: { groupSize: 64 },
+  affine: { groupSize: 64 },
+  mxfp4: { bits: 4, groupSize: 32 },
+  nvfp4: { bits: 4, groupSize: 16 },
+  mxfp8: { bits: 8, groupSize: 32 },
+}
+
 const JANG_PRESETS: Record<string, { profile: string; method: string; label: string; desc: string; avgBits: string }> = {
   // 2-bit tier — ultra compact (attention MUST be protected at 2-bit)
   jang_2s: { profile: 'JANG_2S', method: 'mse', label: '2S — Tight', desc: '6-bit attn, 4-bit embed, 2-bit MLP', avgBits: '~2.3' },
@@ -125,14 +134,16 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
     }
 
     setQuantMode('mlx')
-    const restoredBits = Number(option('--bits') || 4)
-    const restoredGroupSize = Number(option('--group-size') || 64)
+    const restoredMode = option('--mode') || 'default'
+    const modeDefaults = MLX_MODE_DEFAULTS[restoredMode]
+    const restoredBits = Number(option('--bits') || modeDefaults?.bits || 4)
+    const restoredGroupSize = Number(option('--group-size') || modeDefaults?.groupSize || 64)
     setBits(restoredBits)
     setGroupSize(restoredGroupSize)
-    setMode(option('--mode') || 'default')
+    setMode(restoredMode)
     setDtype(option('--dtype') || '')
     const matchingPreset = Object.entries(MLX_PRESETS).find(([, value]) => (
-      value.bits === restoredBits && value.groupSize === restoredGroupSize
+      restoredMode === 'default' && value.bits === restoredBits && value.groupSize === restoredGroupSize
     ))
     setPreset(matchingPreset?.[0] || 'custom')
   }, [operation])
@@ -186,6 +197,7 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
       const p = MLX_PRESETS[preset]
       setBits(p.bits)
       setGroupSize(p.groupSize)
+      setMode('default')
     } else if (preset in JANG_PRESETS) {
       setJangMethod(JANG_PRESETS[preset].method)
     }
@@ -485,7 +497,7 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
                   disabled={running}
                   className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
                 >
-                  {[32, 64, 128].map(g => (
+                  {[16, 32, 64, 128].map(g => (
                     <option key={g} value={g}>{g}</option>
                   ))}
                 </select>
@@ -495,12 +507,22 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
                 <label className="text-xs font-medium">{t('tools.converter.mode')}</label>
                 <select
                   value={mode}
-                  onChange={e => setMode(e.target.value)}
+                  onChange={e => {
+                    const nextMode = e.target.value
+                    setMode(nextMode)
+                    const defaults = MLX_MODE_DEFAULTS[nextMode]
+                    if (defaults) {
+                      setGroupSize(defaults.groupSize)
+                      if (defaults.bits !== undefined) setBits(defaults.bits)
+                    }
+                  }}
                   disabled={running}
                   className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
                 >
                   <option value="default">{t('tools.converter.modeDefault')}</option>
-                  <option value="NF4">NF4</option>
+                  {MLX_MODES.map(m => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
                 </select>
               </div>
 
