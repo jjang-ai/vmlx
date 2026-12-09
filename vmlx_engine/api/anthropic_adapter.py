@@ -1087,7 +1087,8 @@ class AnthropicStreamAdapter:
                         "delta": {"type": "input_json_delta", "partial_json": _args},
                     }))
                 self._close_open_blocks(events)
-                stop_reason = "tool_use"
+                if stop_reason != "max_tokens":
+                    stop_reason = "tool_use"
             self._pending_tool_calls.clear()
 
         # message_delta with final usage (include input_tokens since message_start

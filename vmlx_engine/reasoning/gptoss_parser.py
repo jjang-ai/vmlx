@@ -120,6 +120,7 @@ class GptOssReasoningParser(ReasoningParser):
         self._saw_marker: bool = False
         self._fallback_emitted: int = 0
         self._harmony_active: bool = False
+        self._think_in_prompt: bool = False
         self._got_final: bool = False  # True once first final channel seen
 
     def reset_state(self, **kwargs):
@@ -129,6 +130,7 @@ class GptOssReasoningParser(ReasoningParser):
         self._saw_marker = False
         self._fallback_emitted = 0
         self._harmony_active = kwargs.get("harmony_active", False)
+        self._think_in_prompt = bool(kwargs.get("think_in_prompt", False))
         self._got_final = False
 
     def extract_reasoning(
@@ -173,6 +175,16 @@ class GptOssReasoningParser(ReasoningParser):
 
         if _CHANNEL_TAG not in text:
             if self._harmony_active:
+                # Hold in-flight recipient-before-channel headers (`<|start|>assistant to=functions.fn`)
+                # so `to=functions.fn` never leaks onto the reasoning rail before `<|channel|>` arrives.
+                if streaming and stripped_leading_assistant:
+                    head_no_partial = self._strip_partial_marker(text).lstrip()
+                    if (
+                        not head_no_partial
+                        or "to=".startswith(head_no_partial)
+                        or _STANDALONE_RECIPIENT_RE.match(head_no_partial) is not None
+                    ):
+                        return reasoning_parts, content_parts
                 # Strip trailing partial channel transition
                 start_idx = text.rfind(_START_TAG)
                 if start_idx >= 0:
@@ -194,11 +206,15 @@ class GptOssReasoningParser(ReasoningParser):
 
         if first_marker_idx > 0:
             leading_slice = text[:first_marker_idx]
+            after_first_ch = text[first_channel_idx + len(_CHANNEL_TAG):]
             is_leading_recipient = (
                 stripped_leading_assistant
                 and first_marker_idx == first_channel_idx
                 and _STANDALONE_RECIPIENT_RE.match(leading_slice) is not None
-                and text[first_channel_idx + len(_CHANNEL_TAG):].startswith(_COMMENTARY_CHANNEL)
+                and (
+                    after_first_ch.startswith(_COMMENTARY_CHANNEL)
+                    or (streaming and _COMMENTARY_CHANNEL.startswith(after_first_ch))
+                )
             )
             if not is_leading_recipient:
                 pre_text = self._clean_protocol_residue(leading_slice.strip())
@@ -254,8 +270,9 @@ class GptOssReasoningParser(ReasoningParser):
                 if found_final:
                     break  # Second cycle — stop
                 after = text[len(_COMMENTARY_CHANNEL):]
-                if after.startswith(_MESSAGE_TAG) and not pre_recipient:
-                    body = after[len(_MESSAGE_TAG):]
+                after_stripped = after.lstrip()
+                if after_stripped.startswith(_MESSAGE_TAG) and not pre_recipient:
+                    body = after_stripped[len(_MESSAGE_TAG):]
                     next_marker = self._find_next_channel(body)
                     if next_marker >= 0:
                         part = self._clean_protocol_residue(body[:next_marker].strip())
@@ -528,8 +545,16 @@ class GptOssReasoningParser(ReasoningParser):
                     next_ch = cls._find_next_channel(after[pos_after:])
                     next_pos = pos_after + next_ch if next_ch >= 0 else n
                 else:
-                    next_ch = cls._find_next_channel(after[obj_end:])
-                    if next_ch >= 0:
+                    tail_after_obj = after[obj_end:]
+                    end_any = _HARMONY_CALL_END_RE.search(tail_after_obj)
+                    next_ch = cls._find_next_channel(tail_after_obj)
+                    if end_any is not None and (next_ch < 0 or end_any.start() < next_ch):
+                        body_end = obj_end + end_any.start()
+                        terminated = True
+                        pos_after = obj_end + end_any.end()
+                        next_after = cls._find_next_channel(after[pos_after:])
+                        next_pos = pos_after + next_after if next_after >= 0 else n
+                    elif next_ch >= 0:
                         body_end = obj_end + next_ch
                         next_pos = obj_end + next_ch
                         terminated = True
@@ -614,7 +639,15 @@ class GptOssReasoningParser(ReasoningParser):
                 s_ids = list(encode(marker, add_special_tokens=False))
                 if s_ids and s_ids not in starts:
                     starts.append(s_ids)
-            for marker in (_FINAL_MARKER, f"{_START_TAG}assistant{_FINAL_MARKER}"):
+            for marker in (
+                _FINAL_MARKER,
+                f"{_START_TAG}assistant{_FINAL_MARKER}",
+                _END_TAG,
+                _CALL_TAG,
+                _RETURN_TAG,
+                f"{_CHANNEL_TAG}{_COMMENTARY_CHANNEL}",
+                f"{_START_TAG}assistant{_CHANNEL_TAG}{_COMMENTARY_CHANNEL}",
+            ):
                 e_ids = list(encode(marker, add_special_tokens=False))
                 if e_ids and e_ids not in ends:
                     ends.append(e_ids)

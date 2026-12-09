@@ -127,6 +127,7 @@ from .api.models import (
 from .api.tool_calling import (
     build_json_system_prompt,
     convert_tools_for_template,
+    find_harmony_partial_header_start,
     find_harmony_tool_marker_start,
     has_harmony_tool_syntax,
     has_harmony_tool_syntax_in_tail,
@@ -2159,7 +2160,11 @@ def _select_responses_visible_text(
         return clean_output_text(cleaned_text, preserve_whitespace=preserve_whitespace)
     if suppress_tools or tool_calls:
         return ""
-    if raw_text and _has_tool_marker_or_partial_suffix(raw_text):
+    if raw_text and (
+        _has_tool_marker_or_partial_suffix(raw_text)
+        or has_harmony_tool_syntax(raw_text)
+        or find_harmony_partial_header_start(raw_text) >= 0
+    ):
         # A parser-sanitized empty string means native control markup was
         # rejected.  Never revive those rejected bytes as visible Responses
         # output; valid calls arrive through ``tool_calls`` above.
@@ -6465,6 +6470,10 @@ def _visible_prefix_before_unparsed_tool_markup(
     harmony_pos = find_harmony_tool_marker_start(text)
     if harmony_pos >= 0:
         marker_positions.append(harmony_pos)
+    else:
+        harmony_partial_pos = find_harmony_partial_header_start(text)
+        if harmony_partial_pos >= 0:
+            marker_positions.append(harmony_partial_pos)
     if marker_positions:
         prefix = text[: min(marker_positions)]
         return prefix if preserve_whitespace else prefix.rstrip()
@@ -6647,7 +6656,7 @@ def _new_request_reasoning_parser(
         getattr(model_config, "family_name", None) == "naive_n05_flash"
     )
     parser.reset_state(
-        think_in_prompt=effective_think_in_template,
+        think_in_prompt=effective_think_in_template or harmony_active,
         harmony_active=harmony_active or _reasoning_parser_is_harmony(parser),
         adaptive_mode=adaptive_mode,
     )
@@ -6828,7 +6837,12 @@ def _content_forms_raw_json_tool_call(text: str) -> bool:
     never lost."""
     if not text:
         return False
-    compact = re.sub(r"\s+", "", text.lstrip())
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return False
+    # Bounded O(1) prefix check: the anchor is only 9 chars long, so compacting
+    # the first 64 chars avoids O(N^2) full-string re.sub on long generations.
+    compact = re.sub(r"\s+", "", stripped[:64])
     if not compact:
         return False
     anchor = _RAW_JSON_TOOL_ANCHOR
@@ -7287,15 +7301,17 @@ async def lifespan(app: FastAPI):
         _refresh_loaded_max_prompt_tokens("lifespan_post_acceleration")
 
     # Initialize MCP from explicit env/CLI config or the standard mcp.json/yaml
-    # discovery paths. Failure should not crash model serving.
-    try:
-        mcp_config = _discover_mcp_config_for_startup()
-        if mcp_config:
-            await init_mcp(mcp_config)
-    except Exception as e:
-        logger.error(
-            f"Failed to initialize MCP — continuing without tool support: {e}"
-        )
+    # discovery paths for chat/completion servers only. Dedicated image,
+    # encoder, and decision sessions never invoke MCP tools.
+    if _model_type not in ("image", "decision", "embedding", "reranker"):
+        try:
+            mcp_config = _discover_mcp_config_for_startup()
+            if mcp_config:
+                await init_mcp(mcp_config)
+        except Exception as e:
+            logger.error(
+                f"Failed to initialize MCP — continuing without tool support: {e}"
+            )
 
     # The readiness barrier: uvicorn starts serving only after this yield, so
     # ready=true is reported exactly when requests can actually be answered.
@@ -9046,7 +9062,11 @@ def _parse_tool_calls_with_parser(
                 getattr(parser_cls, "SUPPRESS_INVALID_NATIVE_MARKUP", False)
             ):
                 return result.content or "", None
-            if _has_tool_marker_or_partial_suffix(output_text):
+            if (
+                _has_tool_marker_or_partial_suffix(output_text)
+                or has_harmony_tool_syntax(output_text)
+                or find_harmony_partial_header_start(output_text) >= 0
+            ):
                 return _visible_prefix_before_unparsed_tool_markup(output_text), None
             return output_text, None
         else:
@@ -9537,6 +9557,10 @@ def _clean_suppressed_tool_markup_for_display(
     harmony_pos = find_harmony_tool_marker_start(output_text)
     if harmony_pos >= 0:
         marker_positions.append(harmony_pos)
+    else:
+        harmony_partial_pos = find_harmony_partial_header_start(output_text)
+        if harmony_partial_pos >= 0:
+            marker_positions.append(harmony_partial_pos)
     if not marker_positions:
         return output_text
 
@@ -9570,7 +9594,7 @@ def _clean_suppressed_tool_markup_for_display(
 
 
 _ALL_SUPPRESSED_DISPLAY_MARKERS = tuple(_TOOL_CALL_MARKERS) + tuple(_VISUAL_GROUNDING_MARKERS)
-_SUPPRESSED_QUICK_TRIGGER_RE = re.compile(r"[<\[\]`{]|call:")
+_SUPPRESSED_QUICK_TRIGGER_RE = re.compile(r"[<\[\]`{]|call:|to=")
 _SUPPRESSED_ANY_MARKER_RE = re.compile(
     "|".join(re.escape(m) for m in _ALL_SUPPRESSED_DISPLAY_MARKERS)
 )
@@ -9616,6 +9640,8 @@ def _suppressed_tool_display_delta(
     if (
         not _SUPPRESSED_ANY_MARKER_RE.search(accumulated_text)
         and not _SUPPRESSED_JSON_TOOL_HINT_RE.search(accumulated_text)
+        and not has_harmony_tool_syntax(accumulated_text)
+        and find_harmony_partial_header_start(accumulated_text) < 0
     ):
         partial_len = 0
         if accumulated_text[-1] in _SUPPRESSED_PARTIAL_LAST_CHARS:
@@ -15993,7 +16019,10 @@ async def _admin_wake_impl():
             _pre_sleep_cache_limit = None
 
             if _model_type in ("embedding", "reranker"):
-                await app.state.encoder_engine.start()
+                encoder_engine = getattr(app.state, "encoder_engine", None)
+                if encoder_engine is None:
+                    raise RuntimeError("Encoder engine is not configured")
+                await encoder_engine.start()
                 _standby_state = None
                 return {"status": "active"}
 
@@ -18532,6 +18561,25 @@ async def model_capabilities(model_id: str) -> dict:
     the panel needs structured mode data so it can show Instruct / Reasoning /
     Max Thinking only when the loaded family actually supports those modes.
     """
+    if _model_type in ("decision", "embedding", "reranker"):
+        endpoint = (_SPECIALIZED_PATHS.get(_model_type) or (None,))[0]
+        return {
+            "model": _resolve_model_name(),
+            "model_type": _model_type,
+            "family": _model_type,
+            "endpoint": endpoint,
+            "modalities": ["text"],
+            "supports_tools": False,
+            "supports_thinking": False,
+            "supports_instruct_mode": False,
+            "supported_modes": [],
+            "capabilities": {
+                "tools": False,
+                "reasoning": False,
+                "vision": False,
+                _model_type: True,
+            },
+        }
     model_key = _model_path or _model_name or model_id
     try:
         from .model_config_registry import get_model_config_registry
@@ -19295,6 +19343,8 @@ async def create_anthropic_message(
                 status_code = (
                     413
                     if err.get("code") == "prompt_too_long"
+                    else 422
+                    if err.get("code") == "tool_calls_rejected"
                     else 400
                     if err.get("code") == "tool_calls_required"
                     or err.get("type") == "invalid_request_error"
@@ -19787,6 +19837,8 @@ def _rerank_response(results, model: str) -> dict:
 async def ollama_tags():
     """Ollama-compatible model list — advertises chat model + loaded
     embedding model so Ollama clients can discover both."""
+    if _model_type in ("reranker", "decision"):
+        return {"models": []}
     from .api.ollama_adapter import build_tags_response
 
     name = _resolve_model_name()
@@ -19800,6 +19852,8 @@ async def ollama_tags():
 async def ollama_ps():
     """Ollama-compatible running model list. Advertises chat + embedding
     models (both are 'running' in the sense that they're loaded in RAM)."""
+    if _model_type in ("reranker", "decision"):
+        return {"models": []}
     name = _resolve_model_name()
     entries = [
         {"name": name, "model": _model_name or name, "size": 0, "digest": ""}
@@ -19854,6 +19908,17 @@ async def ollama_show(fastapi_request: Request):
     stripped-down or broken Ollama backend in those UIs.
     """
     name = _resolve_model_name()
+    if _model_type in ("reranker", "decision"):
+        raise HTTPException(status_code=404, detail="Model is not available on Ollama endpoints")
+    if _model_type == "embedding":
+        return {
+            "modelfile": "",
+            "parameters": "",
+            "template": "",
+            "details": {"parent_model": "", "format": "mlx", "family": "embedding", "families": ["embedding"]},
+            "model_info": {"name": name},
+            "capabilities": ["embedding"],
+        }
     capabilities = ["completion"]
     # Advertise "tools" only when a tool parser actually resolves for the loaded
     # bundle. This used to be an unconditional append justified as a "permissive
@@ -20784,7 +20849,7 @@ async def ollama_embed(fastapi_request: Request):
     from .api.models import EmbeddingRequest
 
     openai_req = EmbeddingRequest(
-        model=body.get("model", _resolve_model_name()),
+        model=(body.get("model") or _resolve_model_name()),
         input=body.get("input") or body.get("prompt", ""),
     )
     result = await create_embeddings(openai_req)
@@ -28868,6 +28933,9 @@ async def stream_chat_completion(
                         ):
                             _draining_tool_parser_stop = True
                             continue
+                        _record_reasoning_token_usage(
+                            output, request_parser, engine.tokenizer
+                        )
                         if hasattr(engine, "abort_request"):
                             await engine.abort_request(response_id)
                         break
@@ -28965,6 +29033,7 @@ async def stream_chat_completion(
                                 and has_harmony_tool_syntax_in_tail(
                                     accumulated_content,
                                     include_partial_prefix=_harmony_routes_reasoning,
+                                    window=max(256, len(delta_msg.content) + 256),
                                 )
                             )
                             or (
@@ -28973,6 +29042,7 @@ async def stream_chat_completion(
                                 and has_harmony_tool_syntax_in_tail(
                                     accumulated_reasoning,
                                     include_partial_prefix=True,
+                                    window=max(256, len(delta_msg.reasoning) + 256),
                                 )
                             )
                         ):
@@ -29260,6 +29330,7 @@ async def stream_chat_completion(
                         or has_harmony_tool_syntax_in_tail(
                             accumulated_text,
                             include_partial_prefix=_harmony_prefix_active,
+                            window=max(256, len(content) + 256),
                         )
                     )
 
@@ -30556,6 +30627,18 @@ async def stream_chat_completion(
         logger.warning(
             f"Stream {response_id}: tool_choice='required' but no tool calls produced"
         )
+        _req_err_usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
+        _req_err_comp_details = _reasoning_completion_details(last_output)
+        if _req_err_comp_details is not None:
+            _req_err_usage.completion_tokens_details = _req_err_comp_details
+        if cached_tokens > 0 or cache_detail:
+            _req_err_usage.prompt_tokens_details = PromptTokensDetails(
+                cached_tokens=cached_tokens, cache_detail=cache_detail
+            )
         error_data = {
             "id": response_id,
             "object": "chat.completion.chunk",
@@ -30568,6 +30651,7 @@ async def stream_chat_completion(
                 "type": "invalid_request_error",
                 "code": "tool_calls_required",
             },
+            "usage": _req_err_usage.model_dump(exclude_none=True),
         }
         yield f"data: {json.dumps(error_data)}\n\n"
 
@@ -31437,6 +31521,9 @@ async def stream_responses_api(
                             ):
                                 _draining_tool_parser_stop = True
                                 continue
+                            _record_reasoning_token_usage(
+                                output, request_parser, engine.tokenizer
+                            )
                             if hasattr(engine, "abort_request"):
                                 await engine.abort_request(response_id)
                             break
@@ -31528,6 +31615,7 @@ async def stream_responses_api(
                                         and has_harmony_tool_syntax_in_tail(
                                             accumulated_content,
                                             include_partial_prefix=_harmony_routes_reasoning,
+                                            window=max(256, len(delta_msg.content) + 256),
                                         )
                                     )
                                     or (
@@ -31536,6 +31624,7 @@ async def stream_responses_api(
                                         and has_harmony_tool_syntax_in_tail(
                                             accumulated_reasoning,
                                             include_partial_prefix=True,
+                                            window=max(256, len(delta_msg.reasoning) + 256),
                                         )
                                     )
                                 ):
@@ -31766,6 +31855,7 @@ async def stream_responses_api(
                             or has_harmony_tool_syntax_in_tail(
                                 full_text,
                                 include_partial_prefix=_harmony_prefix_active,
+                                window=max(256, len(content) + 256),
                             )
                         )
 

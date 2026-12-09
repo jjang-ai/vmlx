@@ -302,6 +302,12 @@ def make_minimax_m3_sampler(
         key = keys[0]
         return mx.random.categorical(logits, key=keys[1])
 
+    def _uniform() -> float:
+        nonlocal key
+        keys = mx.random.split(key)
+        key = keys[0]
+        return float(mx.random.uniform(key=keys[1]).item())
+
     def _sample(logits: mx.array) -> mx.array:
         logits = logits.astype(mx.float32)
         if temp_f == 0.0:
@@ -346,9 +352,17 @@ def make_minimax_m3_sampler(
             sampled = mx.take_along_axis(top_indices, sampled[..., None], axis=-1).squeeze(-1)
         return sampled
 
-    wrapper = _SamplerWrapper(_sample, accepts_logits=True)
+    wrapper = _SamplerWrapper(_sample, accepts_logits=True, is_greedy=(temp_f == 0.0))
     wrapper._vmlx_sampler_kind = "minimax_m3_runtime"
-    return wrapper
+    if key is not None:
+        wrapper._vmlx_random_uniform = _uniform
+    return _stamp_sampling_contract(
+        wrapper,
+        temp=temp_f,
+        top_p=top_p_f,
+        min_p=min_p_f,
+        top_k=top_k_i,
+    )
 
 
 def _make_seeded_logprob_sampler(

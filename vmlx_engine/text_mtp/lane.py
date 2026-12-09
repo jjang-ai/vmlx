@@ -124,10 +124,24 @@ def batch_sampler(batch: Any):
 
 def batch_is_greedy(batch: Any) -> bool:
     # A seeded request carries its own sampler even at temperature 0, so the
-    # explicit argmax marker decides, not the sampler's presence.
+    # explicit argmax marker or temp==0.0 contract decides, not the sampler's presence.
     if batch.samplers and batch.samplers[0] is not None:
-        return bool(getattr(batch.samplers[0], "_vmlx_is_greedy", False))
-    return bool(getattr(batch.fallback_sampler, "_vmlx_is_greedy", True))
+        s = batch.samplers[0]
+        return bool(
+            getattr(s, "_vmlx_is_greedy", False)
+            or getattr(s, "_vmlx_greedy", False)
+            or getattr(s, "temp", None) == 0.0
+        )
+    fb = batch.fallback_sampler
+    if fb is None:
+        return True
+    if hasattr(fb, "_vmlx_is_greedy"):
+        return bool(getattr(fb, "_vmlx_is_greedy", False))
+    if hasattr(fb, "_vmlx_greedy"):
+        return bool(getattr(fb, "_vmlx_greedy", False))
+    if hasattr(fb, "temp"):
+        return getattr(fb, "temp", None) == 0.0
+    return True
 
 
 def batch_processors(batch: Any) -> Optional[List[Any]]:

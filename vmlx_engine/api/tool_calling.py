@@ -46,8 +46,13 @@ _HARMONY_TOOL_HEADER_RE = re.compile(
     r"(?=\{)",
 )
 _HARMONY_PARTIAL_HEADER_TAIL_RE = re.compile(
-    r"\bto=functions\.[A-Za-z_][\w.:/-]*"
-    r"(?:\s+(?:code|json)?)?"
+    r"(?:(?:<\|start\|>assistant)?<\|channel\|>commentary\s+|\bcommentary\s+)?"
+    r"\bto=(?:"
+    r"functions\.[A-Za-z_][\w.:/-]*(?:\s+(?:code|json)?)?"
+    r"|[A-Za-z_][\w.:/-]*\s+(?:code|json)"
+    r")"
+    r"(?:\s*<\|constrain\|>[^\s<{]*)?"
+    r"(?:\s*<\|message\|>)?"
     r"(?:\s*<\|[^|>]*(?:\|>?)?)?\s*$"
 )
 _HARMONY_TOOL_TRAILING_TOKEN_RE = re.compile(r"(?:\s*<\|(?:call|end|return)\|>)+")
@@ -61,6 +66,17 @@ def has_harmony_tool_syntax(text: str | None) -> bool:
     return _HARMONY_TOOL_HEADER_RE.search(text) is not None
 
 
+def find_harmony_partial_header_start(text: str | None) -> int:
+    """Return the start offset of a trailing truncated Harmony tool header, or -1."""
+    if not text or "to=" not in text:
+        return -1
+    # Bound scan to the tail where a truncated header without `{` can live.
+    window = 512
+    offset = max(0, len(text) - window)
+    match = _HARMONY_PARTIAL_HEADER_TAIL_RE.search(text, offset)
+    return match.start() if match else -1
+
+
 def has_harmony_tool_syntax_in_tail(
     text: str | None,
     *,
@@ -69,9 +85,9 @@ def has_harmony_tool_syntax_in_tail(
 ) -> bool:
     """O(1) bounded-tail check for streaming loops.
 
-    Avoids O(N^2) rescans over long generations that happen to contain ``to=``
-    in earlier prose/code, and only latches partial ``to=functions.<name>``
-    headers while they are still at the trailing edge of the stream.
+    Callers flushing multi-token deltas should pass
+    ``window=max(256, len(delta) + 256)`` so a large single-delta flush
+    (e.g. a held commentary tool call) never outruns the window.
     """
     if not text:
         return False
@@ -170,6 +186,7 @@ def extract_harmony_tool_calls(
             arguments, end = decoder.raw_decode(text, json_start)
         except json.JSONDecodeError:
             pos = _skip_malformed_harmony_call(text, json_start)
+            all_spans.append((match.start(), pos))
             continue
         if not isinstance(arguments, dict):
             pos = end

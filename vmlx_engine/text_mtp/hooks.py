@@ -214,7 +214,19 @@ def install_generation_hooks() -> bool:
         stock["init"](self, *args, **kwargs)
         if tap_final_prompt:
             self.model = model
+
+        def _drop_unused_prompt_priming() -> None:
+            if not tap_final_prompt:
+                return
+            try:
+                from ..native_mtp_prompt_priming import drop_context
+
+                drop_context(self.model)
+            except Exception:
+                pass
+
         if HEAD_RESIDENT_AR:
+            _drop_unused_prompt_priming()
             return
         if not lane.lane_eligible(self):
             uids = getattr(self, "uids", None)
@@ -223,12 +235,14 @@ def install_generation_hooks() -> bool:
             if reason:
                 logger.debug("MTP path not active: %s", reason)
                 lane_stats.record_skip({"uid": str(uids[0]), "reason": reason})
+            _drop_unused_prompt_priming()
             return
         activate, depth, why = lane_policy.activation_decision(self)
         uid = getattr(self, "uids", ["?"])[0]
         if not activate:
             lane_stats.record_skip({"uid": str(uid), "reason": why, "configured_depth": depth})
             logger.info("MTP path stays AR for uid=%s seed=%s configured_depth=%d", uid, why, depth)
+            _drop_unused_prompt_priming()
             return
         try:
             lane.seed_lane(self)
@@ -237,6 +251,7 @@ def install_generation_hooks() -> bool:
                 logger.info("GLM vectorized KDA verify active for uid=%s layers=%d", uid, vectorized)
             logger.info("MTP path activated for uid=%s (model has mtp_forward, batch=1)", uid)
         except lane.LaneAbort as exc:
+            _drop_unused_prompt_priming()
             logger.warning("MTP post-init fallback: %s", exc)
 
     def batch_next(self, *args, **kwargs):
@@ -426,6 +441,14 @@ def install_generation_hooks() -> bool:
                 snapshots.pop(uid, None)
             if not snapshots:
                 live.__dict__.pop(_SNAPSHOTS, None)
+        model = getattr(self, "model", None)
+        if model is not None:
+            try:
+                from ..native_mtp_prompt_priming import drop_context
+
+                drop_context(model)
+            except Exception:
+                pass
         return result
 
     GenerationBatch.__init__ = batch_init

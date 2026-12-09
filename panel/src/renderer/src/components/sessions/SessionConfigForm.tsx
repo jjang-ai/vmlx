@@ -274,7 +274,7 @@ export const MODEL_FAMILY_OVERRIDE_NAMES: string[] = [
   'kimi', 'kimi_k25', 'ling', 'ling3_vl', 'zaya', 'zaya1_vl', 'mimo_v2',
   'hy_v3', 'hy_v4_flash', 'lyber_hy4', 'ergo',
   'step', 'step_vl', 'step3p7', 'hermes', 'mamba', 'jamba',
-  'openpangu_v2', 'ernie5_5', 'inkling2_loop', 'muse_glimmer', 'laguna',
+  'openpangu_v2', 'ernie4_5', 'ernie5_5', 'inkling2_loop', 'muse_glimmer', 'laguna',
   'naive_n05_flash', 'dots3_note', 'ricursive',
 ]
 

@@ -53,6 +53,7 @@ class Glm47ToolParser(ToolParser):
         super().__init__(tokenizer)
         self._stream_xml_emitted: int = 0
         self._stream_harmony_emitted: int = 0
+        self._stream_harmony_latched: bool = False
         self._stream_last_len: int = 0
 
     def _deserialize(self, value: str, prop_schema: Any = None) -> Any:
@@ -221,6 +222,7 @@ class Glm47ToolParser(ToolParser):
         if not previous_text or cur_len < last_len:
             self._stream_xml_emitted = 0
             self._stream_harmony_emitted = 0
+            self._stream_harmony_latched = False
         self._stream_last_len = cur_len
 
         # Skip thinking content in streaming
@@ -232,7 +234,8 @@ class Glm47ToolParser(ToolParser):
         # the non-streaming path sets content=None (reasoning before the
         # tag should not leak as regular content).
         if "<tool_call>" in current_text:
-            if "</tool_call>" in delta_text:
+            tail_check = current_text[max(0, len(previous_text) - len("</tool_call>")):]
+            if "</tool_call>" in tail_check:
                 result = self.extract_tool_calls(current_text, request)
                 emitted = getattr(self, "_stream_xml_emitted", 0)
                 if result.tools_called and len(result.tool_calls) > emitted:
@@ -260,20 +263,25 @@ class Glm47ToolParser(ToolParser):
         # emit duplicate tool calls, and ordinary prose mentioning
         # `to=functions.example` never swallows the remainder of the stream.
         if "to=" in current_text:
-            from ..api.tool_calling import (
-                has_harmony_tool_syntax,
-                has_harmony_tool_syntax_in_tail,
-            )
+            from ..api.tool_calling import has_harmony_tool_syntax_in_tail
 
-            harmony_active = (
+            tail_window = max(256, len(delta_text) + 256)
+            harmony_active = getattr(self, "_stream_harmony_latched", False) or (
                 getattr(self, "_stream_harmony_emitted", 0) > 0
-                or has_harmony_tool_syntax_in_tail(
-                    current_text, include_partial_prefix=True
-                )
-                or has_harmony_tool_syntax(current_text)
             )
+            if not harmony_active:
+                if has_harmony_tool_syntax_in_tail(
+                    current_text, include_partial_prefix=False, window=tail_window
+                ):
+                    self._stream_harmony_latched = True
+                    harmony_active = True
+                elif has_harmony_tool_syntax_in_tail(
+                    current_text, include_partial_prefix=True, window=tail_window
+                ):
+                    harmony_active = True
             if harmony_active:
-                if "}" in delta_text or "<|call|>" in delta_text:
+                tail_check = current_text[max(0, len(previous_text) - len("<|call|>")):]
+                if "}" in delta_text or "<|call|>" in tail_check:
                     result = self.extract_tool_calls(current_text, request)
                     emitted = getattr(self, "_stream_harmony_emitted", 0)
                     if result.tools_called and len(result.tool_calls) > emitted:

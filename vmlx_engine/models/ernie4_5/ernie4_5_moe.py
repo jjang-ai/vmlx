@@ -260,7 +260,7 @@ class Ernie4_5_MoeMLP(nn.Module):
 
 
 class Ernie4_5_DecoderLayer(nn.Module):
-    def __init__(self, args: ModelArgs, layer_idx: int):
+    def __init__(self, args: ModelArgs, layer_idx: int, *, force_dense: bool = False):
         super().__init__()
         self.self_attn = Attention(args)
 
@@ -280,7 +280,8 @@ class Ernie4_5_DecoderLayer(nn.Module):
             )
 
         if (
-            ((layer_idx + 1) % args.moe_layer_interval == 0)
+            not force_dense
+            and ((layer_idx + 1) % args.moe_layer_interval == 0)
             and layer_idx >= moe_layer_start_index
             and layer_idx <= moe_layer_end_index
         ):
@@ -317,7 +318,10 @@ class Ernie4_5_MTP(nn.Module):
         self.emb_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.hidden_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.linear_proj = nn.Linear(2 * args.hidden_size, args.hidden_size, bias=False)
-        self.layers = [Ernie4_5_DecoderLayer(args, layer_idx=0) for _ in range(args.num_nextn_predict_layers)]
+        self.layers = [
+            Ernie4_5_DecoderLayer(args, layer_idx=0, force_dense=True)
+            for _ in range(args.num_nextn_predict_layers)
+        ]
 
     def __call__(self, pre_norm_hidden, next_token_ids, embed_tokens, final_norm, cache=None):
         e = self.emb_norm(embed_tokens(next_token_ids))

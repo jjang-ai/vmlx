@@ -699,6 +699,16 @@ def patch_mlx_lm_for_mamba():
                     k_scale=getattr(c, "fixed_k_scale", None),
                     v_scale=getattr(c, "fixed_v_scale", None),
                 )
+            if type(c).__name__ == "RotatingFp8KVCache":
+                from ..cache.fp8_kv_cache import BatchRotatingFp8KVCache
+
+                return BatchRotatingFp8KVCache(
+                    left_padding,
+                    max_size=int(getattr(c, "max_size", 4096)),
+                    keep=int(getattr(c, "keep", 0)),
+                    k_scale=getattr(c, "fixed_k_scale", None),
+                    v_scale=getattr(c, "fixed_v_scale", None),
+                )
             if _is_kv_like(c):
                 return BatchKVCache(left_padding)
             elif _QuantizedKVCache is not None and isinstance(c, _QuantizedKVCache):
@@ -783,6 +793,10 @@ def patch_mlx_lm_for_mamba():
                 from ..cache.fp8_kv_cache import BatchFp8KVCache
 
                 cache = BatchFp8KVCache.merge([c[i] for c in caches])
+            elif type(layer_cache).__name__ == "RotatingFp8KVCache":
+                from ..cache.fp8_kv_cache import BatchRotatingFp8KVCache
+
+                cache = BatchRotatingFp8KVCache.merge([c[i] for c in caches])
             elif _QuantizedKVCache is not None and isinstance(layer_cache, _QuantizedKVCache):
                 # Dequantize all layers before merging as regular KVCache
                 dequantized = [_dequantize_layer(c[i]) for c in caches]
@@ -908,7 +922,13 @@ def patch_mlx_lm_for_mamba():
     # ------------------------------------------------------------------
     _original_extend_cache = gen_module._extend_cache
 
-    _BATCH_NATIVE = ("BatchKVCache", "BatchRotatingKVCache", "BatchMambaCache", "BatchFp8KVCache")
+    _BATCH_NATIVE = (
+        "BatchKVCache",
+        "BatchRotatingKVCache",
+        "BatchMambaCache",
+        "BatchFp8KVCache",
+        "BatchRotatingFp8KVCache",
+    )
 
     def _tq_decode_to_batch_kv(layer):
         """Decode a TurboQuant layer to a float BatchKVCache.
@@ -945,6 +965,10 @@ def patch_mlx_lm_for_mamba():
             from ..cache.fp8_kv_cache import BatchFp8KVCache
 
             return BatchFp8KVCache.merge([layer])
+        if name == "RotatingFp8KVCache":
+            from ..cache.fp8_kv_cache import BatchRotatingFp8KVCache
+
+            return BatchRotatingFp8KVCache.merge([layer])
         if name == _TQ_CLASS_NAME:
             return _tq_decode_to_batch_kv(layer)
         if _QuantizedKVCache is not None and isinstance(layer, _QuantizedKVCache):

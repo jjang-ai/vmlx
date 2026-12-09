@@ -67,15 +67,15 @@ def _draft_grouped_conv_2tap_kernel():
             }
             const uint col = i - row * width;
             const uint group = col / GroupSize;
-            const uint here = row * X_strides[0] + col * X_strides[1];
-            const uint base_row = col * Base_strides[1];
-            const uint param = row * Delta_strides[0] + group * Delta_strides[2];
+            const long here = long(row) * long(X_strides[0]) + long(col) * long(X_strides[1]);
+            const long base_row = long(col) * long(Base_strides[1]);
+            const long param = long(row) * long(Delta_strides[0]) + long(group) * long(Delta_strides[2]);
 
             // Preserve stock per-expression BF16 rounding for bit-exact parity.
             const bfloat c0 = bfloat(float(Base[base_row]) + float(Delta[param]));
-            const bfloat c1 = bfloat(float(Base[base_row + Base_strides[0]])
-                                 + float(Delta[param + Delta_strides[1]]));
-            const bfloat previous = row == 0 ? bfloat(0.0f) : X[here - X_strides[0]];
+            const bfloat c1 = bfloat(float(Base[base_row + long(Base_strides[0])])
+                                 + float(Delta[param + long(Delta_strides[1])]));
+            const bfloat previous = row == 0 ? bfloat(0.0f) : X[here - long(X_strides[0])];
             const bfloat y0 = bfloat(float(c0) * float(X[here]));
             const bfloat y1 = bfloat(float(c1) * float(previous));
             const bfloat masked = bfloat(float(y1) * float((row % Block) != 0));
@@ -86,9 +86,31 @@ def _draft_grouped_conv_2tap_kernel():
 
 def draft_grouped_conv_2tap(x, delta, base, block: int, group_size: int):
     """Apply the 2-tap LiLiCorr grouped convolution in one Metal launch."""
+    block_i = int(block)
+    gs_i = int(group_size)
+    if block_i <= 0 or gs_i <= 0:
+        raise ValueError(f"block ({block_i}) and group_size ({gs_i}) must be > 0")
+    if x.ndim != 2 or delta.ndim != 3 or base.ndim != 2:
+        raise ValueError(
+            f"Expected x.ndim==2, delta.ndim==3, base.ndim==2; got {x.ndim}, {delta.ndim}, {base.ndim}"
+        )
+    N, D = int(x.shape[0]), int(x.shape[1])
+    if D % gs_i != 0:
+        raise ValueError(f"x width D={D} must be divisible by group_size={gs_i}")
+    G = D // gs_i
+    if tuple(delta.shape) != (N, 2, G) or tuple(base.shape) != (2, D):
+        raise ValueError(
+            f"Shape mismatch: x={x.shape}, delta={delta.shape}, base={base.shape} (expected delta={(N, 2, G)}, base={(2, D)})"
+        )
+    if x.dtype != mx.bfloat16 or delta.dtype != mx.bfloat16 or base.dtype != mx.bfloat16:
+        raise ValueError(
+            f"draft_grouped_conv_2tap requires bfloat16 inputs, got {x.dtype}, {delta.dtype}, {base.dtype}"
+        )
+    if x.size == 0:
+        return mx.zeros_like(x)
     return _draft_grouped_conv_2tap_kernel()(
         inputs=[x, delta, base],
-        template=[("Block", int(block)), ("GroupSize", int(group_size))],
+        template=[("Block", block_i), ("GroupSize", gs_i)],
         grid=(x.size, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[x.shape],
@@ -146,6 +168,11 @@ class GroupedConv(nn.Module):
             and self.taps == 2
             and self.gs > 0
             and self.block > 0
+            and x.ndim == 2
+            and delta.ndim == 3
+            and int(x.shape[1]) % self.gs == 0
+            and tuple(delta.shape) == (int(x.shape[0]), 2, int(x.shape[1]) // self.gs)
+            and tuple(self.base_kernel[side].shape) == (2, int(x.shape[1]))
             and x.dtype == delta.dtype == self.base_kernel.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
         ):
@@ -328,8 +355,10 @@ def greedy_walk(start, pair, cand_ids):
     """Left-to-right lattice walk (greedy) on GPU with a single scalar-list sync."""
     # Precompute per-row argmax on GPU (shape: (S-1, K)) + slot-0 argmax so we transfer
     # tiny int32 indices in one eval instead of converting 3 full score arrays to NumPy.
-    p0 = mx.argmax(start, axis=-1).astype(mx.int32)
-    next_idx = mx.argmax(pair, axis=-1).astype(mx.int32)  # (S-1, K)
+    start_mx = start if isinstance(start, mx.array) else mx.array(start)
+    pair_mx = pair if isinstance(pair, mx.array) else mx.array(pair)
+    p0 = mx.argmax(start_mx, axis=-1).astype(mx.int32)
+    next_idx = mx.argmax(pair_mx, axis=-1).astype(mx.int32)  # (S-1, K)
     cands = cand_ids.astype(mx.int32) if isinstance(cand_ids, mx.array) else mx.array(cand_ids, dtype=mx.int32)
     # Walk on GPU for short chains (typically S<=8) to materialize only the final S token IDs!
     prev = p0

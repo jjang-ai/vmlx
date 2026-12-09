@@ -15,12 +15,17 @@ const MLX_PRESETS: Record<string, { bits: number; groupSize: number; labelKey: s
 }
 
 const MLX_MODES = ['affine', 'mxfp4', 'nvfp4', 'mxfp8'] as const
-const MLX_MODE_DEFAULTS: Record<string, { bits?: number; groupSize: number }> = {
-  default: { groupSize: 64 },
-  affine: { groupSize: 64 },
-  mxfp4: { bits: 4, groupSize: 32 },
-  nvfp4: { bits: 4, groupSize: 16 },
-  mxfp8: { bits: 8, groupSize: 32 },
+const MLX_MODE_DEFAULTS: Record<string, { bits?: number; groupSize: number; allowedBits: number[]; allowedGroupSizes: number[] }> = {
+  default: { groupSize: 64, allowedBits: [2, 3, 4, 6, 8], allowedGroupSizes: [32, 64, 128] },
+  affine: { groupSize: 64, allowedBits: [2, 3, 4, 6, 8], allowedGroupSizes: [32, 64, 128] },
+  mxfp4: { bits: 4, groupSize: 32, allowedBits: [4], allowedGroupSizes: [32] },
+  nvfp4: { bits: 4, groupSize: 16, allowedBits: [4], allowedGroupSizes: [16] },
+  mxfp8: { bits: 8, groupSize: 32, allowedBits: [8], allowedGroupSizes: [32] },
+}
+
+function normalizeMlxMode(raw?: string): string {
+  const lowered = (raw || 'default').trim().toLowerCase()
+  return (MLX_MODES as readonly string[]).includes(lowered) ? lowered : 'default'
 }
 
 const JANG_PRESETS: Record<string, { profile: string; method: string; label: string; desc: string; avgBits: string }> = {
@@ -134,10 +139,16 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
     }
 
     setQuantMode('mlx')
-    const restoredMode = option('--mode') || 'default'
-    const modeDefaults = MLX_MODE_DEFAULTS[restoredMode]
-    const restoredBits = Number(option('--bits') || modeDefaults?.bits || 4)
-    const restoredGroupSize = Number(option('--group-size') || modeDefaults?.groupSize || 64)
+    const restoredMode = normalizeMlxMode(option('--mode'))
+    const modeDefaults = MLX_MODE_DEFAULTS[restoredMode] || MLX_MODE_DEFAULTS.default
+    const rawBits = Number(option('--bits') || modeDefaults.bits || 4)
+    const rawGroupSize = Number(option('--group-size') || modeDefaults.groupSize || 64)
+    const restoredBits = modeDefaults.allowedBits.includes(rawBits)
+      ? rawBits
+      : (modeDefaults.bits ?? modeDefaults.allowedBits[0])
+    const restoredGroupSize = modeDefaults.allowedGroupSizes.includes(rawGroupSize)
+      ? rawGroupSize
+      : modeDefaults.groupSize
     setBits(restoredBits)
     setGroupSize(restoredGroupSize)
     setMode(restoredMode)
@@ -475,33 +486,42 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
             <h3 className="text-sm font-medium">{t('tools.converter.advancedSettings')}</h3>
 
             <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <label className="text-xs font-medium">{t('tools.converter.bits')}</label>
-                <select
-                  value={bits}
-                  onChange={e => setBits(Number(e.target.value))}
-                  disabled={running}
-                  className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
-                >
-                  {[2, 3, 4, 6, 8].map(b => (
-                    <option key={b} value={b}>{b}-bit</option>
-                  ))}
-                </select>
-              </div>
+              {(() => {
+                const modeSpec = MLX_MODE_DEFAULTS[mode] || MLX_MODE_DEFAULTS.default
+                const bitsLocked = modeSpec.allowedBits.length === 1
+                const groupLocked = modeSpec.allowedGroupSizes.length === 1
+                return (
+                  <>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium">{t('tools.converter.bits')}</label>
+                      <select
+                        value={bits}
+                        onChange={e => setBits(Number(e.target.value))}
+                        disabled={running || bitsLocked}
+                        className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
+                      >
+                        {[2, 3, 4, 6, 8].filter(b => modeSpec.allowedBits.includes(b)).map(b => (
+                          <option key={b} value={b}>{b}-bit</option>
+                        ))}
+                      </select>
+                    </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-medium">{t('tools.converter.groupSize')}</label>
-                <select
-                  value={groupSize}
-                  onChange={e => setGroupSize(Number(e.target.value))}
-                  disabled={running}
-                  className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
-                >
-                  {[16, 32, 64, 128].map(g => (
-                    <option key={g} value={g}>{g}</option>
-                  ))}
-                </select>
-              </div>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium">{t('tools.converter.groupSize')}</label>
+                      <select
+                        value={groupSize}
+                        onChange={e => setGroupSize(Number(e.target.value))}
+                        disabled={running || groupLocked}
+                        className="w-full px-3 py-2 bg-background border border-input rounded text-sm"
+                      >
+                        {[16, 32, 64, 128].filter(g => modeSpec.allowedGroupSizes.includes(g)).map(g => (
+                          <option key={g} value={g}>{g}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )
+              })()}
 
               <div className="space-y-1">
                 <label className="text-xs font-medium">{t('tools.converter.mode')}</label>

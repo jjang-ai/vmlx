@@ -382,39 +382,59 @@ class AutoToolParser(ToolParser):
         """
         Extract tool calls from streaming model output.
 
-        Uses simple heuristics to detect when a tool call might be complete.
+        Uses bounded O(1) Harmony tail detection and monotonic emission cursors
+        so multi-call streams and trailing delimiters never duplicate calls or
+        trigger O(N^2) scans on long outputs.
         """
+        cur_len = len(current_text)
+        last_len = getattr(self, "_stream_last_len", 0)
+        if not previous_text or cur_len < last_len:
+            self._stream_emitted_count = 0
+            self._stream_harmony_latched = False
+        self._stream_last_len = cur_len
+
         # Check for any tool call markers
-        markers = [
+        markers = (
             self.MISTRAL_TOKEN,
             "[Calling tool:",
             "<tool_call>",
             "<minimax:tool_call>",
             "<function=",
-        ]
+        )
 
         has_marker = any(m in current_text for m in markers)
-        has_harmony = False
-        if not has_marker and "to=" in current_text:
-            from ..api.tool_calling import has_harmony_tool_syntax
+        has_harmony = getattr(self, "_stream_harmony_latched", False)
+        tail_window = max(256, len(delta_text) + 256)
+        if not has_marker and not has_harmony and "to=" in current_text:
+            from ..api.tool_calling import has_harmony_tool_syntax_in_tail
 
-            has_harmony = has_harmony_tool_syntax(current_text) or (
-                re.search(r"\bto=functions\.[A-Za-z_]", current_text) is not None
-            )
+            if has_harmony_tool_syntax_in_tail(
+                current_text, include_partial_prefix=False, window=tail_window
+            ):
+                self._stream_harmony_latched = True
+                has_harmony = True
+            elif has_harmony_tool_syntax_in_tail(
+                current_text, include_partial_prefix=True, window=tail_window
+            ):
+                has_harmony = True
 
         if not has_marker and not has_harmony:
             return {"content": delta_text}
 
-        # Check for completion markers
-        end_markers = ["</tool_call>", "</minimax:tool_call>", "</function>", ")]"]
-        harmony_done = has_harmony and ("}" in delta_text or "<|call|>" in delta_text)
-        if any(m in delta_text for m in end_markers) or harmony_done:
+        # Check for completion markers across chunk boundaries (handles split `</tool_` + `call>`)
+        end_markers = ("</tool_call>", "</minimax:tool_call>", "</function>", ")]")
+        tail_check = current_text[max(0, len(previous_text) - 24):]
+        harmony_done = has_harmony and ("}" in delta_text or "<|call|>" in tail_check)
+        if any(m in tail_check for m in end_markers) or harmony_done:
             result = self.extract_tool_calls(current_text, request=request)
-            if result.tools_called:
+            emitted = getattr(self, "_stream_emitted_count", 0)
+            if result.tools_called and len(result.tool_calls) > emitted:
+                new_calls = result.tool_calls[emitted:]
+                self._stream_emitted_count = len(result.tool_calls)
                 return {
                     "tool_calls": [
                         {
-                            "index": i,
+                            "index": emitted + offset,
                             "id": tc["id"],
                             "type": "function",
                             "function": {
@@ -422,7 +442,7 @@ class AutoToolParser(ToolParser):
                                 "arguments": tc["arguments"],
                             },
                         }
-                        for i, tc in enumerate(result.tool_calls)
+                        for offset, tc in enumerate(new_calls)
                     ]
                 }
 

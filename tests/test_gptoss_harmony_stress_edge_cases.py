@@ -300,3 +300,173 @@ def test_harmony_tail_check_is_o1_not_quadratic():
         )
         is True
     )
+
+
+def test_harmony_over_256_chars_single_delta_never_outruns_tail_window():
+    """A >256-char Harmony tool call flushed in one delta must still trigger buffering
+    in both Glm47ToolParser and AutoToolParser (and server.py delta-aware window)."""
+    from vmlx_engine.tool_parsers.auto_tool_parser import AutoToolParser
+
+    big_args = {"path": "long_module.py", "content": "x = 1\n" * 120}
+    raw_call = "to=functions.write_file code" + json.dumps(big_args) + "<|call|>"
+    assert len(raw_call) > 600
+    req = {"tools": [{"type": "function", "function": {"name": "write_file"}}]}
+
+    for parser_cls in (Glm47ToolParser, AutoToolParser):
+        p = parser_cls()
+        res = p.extract_tool_calls_streaming("", raw_call, raw_call, request=req)
+        assert res is not None and "tool_calls" in res
+        assert "content" not in res
+        assert len(res["tool_calls"]) == 1
+        assert res["tool_calls"][0]["function"]["name"] == "write_file"
+        assert json.loads(res["tool_calls"][0]["function"]["arguments"]) == big_args
+
+
+def test_truncated_harmony_header_and_mixed_truncated_sibling_fail_closed():
+    """Truncated Harmony headers before `{` and truncated sibling calls never leak."""
+    from vmlx_engine.api.tool_calling import find_harmony_partial_header_start
+    import vmlx_engine.server as server
+
+    for header in (
+        "to=functions.write_file",
+        "to=functions.write_file code",
+        "to=functions.write_file <|constrain|>json<|message|>",
+        "Prefix text. to=functions.run_shell <|constrain|>json<|message|>",
+    ):
+        pos = find_harmony_partial_header_start(header)
+        assert pos >= 0, f"Missed truncated header: {header!r}"
+        assert has_harmony_tool_syntax_in_tail(header, include_partial_prefix=True) is True
+
+    # Non-streaming Responses visible text must never revive rejected/truncated Harmony calls.
+    assert (
+        server._select_responses_visible_text(
+            cleaned_text="",
+            raw_text='to=functions.write_file code{"path":"a.py","content":"hel',
+            tool_calls=None,
+            suppress_tools=False,
+        )
+        == ""
+    )
+    assert (
+        server._select_responses_visible_text(
+            cleaned_text="",
+            raw_text="to=functions.write_file <|constrain|>json<|message|>",
+            tool_calls=None,
+            suppress_tools=False,
+        )
+        == ""
+    )
+
+    # Streaming tool_choice=none suppression must never leak Harmony commentary calls.
+    delta = server._suppressed_tool_display_delta(
+        'to=functions.get_weather code{"city":"NYC"}', ""
+    )
+    assert not delta
+
+    # Valid call + truncated sibling: valid call extracted, truncated sibling stripped.
+    cleaned, calls = extract_harmony_tool_calls(
+        'to=functions.a code{"x":1}<|call|>\nto=functions.b code{"y":"trunc'
+    )
+    assert calls == [{"name": "a", "arguments": '{"x": 1}'}]
+    assert cleaned == ""
+
+
+def test_gptoss_recipient_before_channel_never_leaks_to_reasoning_and_prose_commentary_clean():
+    """Streaming `<|start|>assistant to=functions.foo<|channel|>commentary` holds header
+    off the reasoning rail; whitespace commentary prose strips `<|message|>` and `<|end|>`."""
+    parser = GptOssReasoningParser()
+    raw = '<|start|>assistant to=functions.foo<|channel|>commentary<|message|>{"a":1}<|call|>'
+    r_s, c_s, _ = _stream_chars(parser, raw, chunk_size=3, harmony_active=True)
+    assert r_s == ""
+    assert c_s == 'to=functions.foo <|message|>{"a":1}'
+
+    prose_raw = (
+        "<|channel|>analysis<|message|>plan<|end|>"
+        "<|start|>assistant<|channel|>commentary <|message|>Checking {x} now.<|end|>"
+        "<|start|>assistant<|channel|>final<|message|>Done."
+    )
+    r_p, c_p = parser.extract_reasoning(prose_raw)
+    assert r_p == "plan"
+    assert "<|message|>" not in (c_p or "")
+    assert "<|end|>" not in (c_p or "")
+    assert "Checking {x} now." in (c_p or "")
+    assert "Done." in (c_p or "")
+
+
+def test_gptoss_reasoning_tokens_usage_accurate_with_commentary_tool_calls():
+    """count_reasoning_tokens must count analysis tokens when prompt opened analysis
+    and MUST stop counting at <|end|> / <|channel|>commentary (never billing tool tokens)."""
+    from vmlx_engine.reasoning.usage import count_reasoning_tokens
+
+    vocab = {
+        "<|channel|>": 1,
+        "analysis": 2,
+        "<|message|>": 3,
+        "<|end|>": 4,
+        "<|start|>": 5,
+        "assistant": 6,
+        "commentary": 7,
+        "final": 8,
+        "<|call|>": 9,
+        "<|return|>": 10,
+    }
+
+    class _FakeTok:
+        def encode(self, text: str, add_special_tokens: bool = False):
+            out = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for k, v in vocab.items():
+                    if text.startswith(k, i):
+                        out.append(v)
+                        i += len(k)
+                        matched = True
+                        break
+                if not matched:
+                    i += 1
+            return out
+
+    parser = GptOssReasoningParser()
+    parser.reset_state(harmony_active=True, think_in_prompt=True)
+    # 5 reasoning tokens [101..105], then <|end|>(4), then 10 tool tokens [201..210], <|call|>(9)
+    gen_ids = [101, 102, 103, 104, 105, 4, 5, 6, 1, 7, 201, 202, 203, 204, 205, 9]
+    counted = count_reasoning_tokens(gen_ids, parser, _FakeTok())
+    assert counted == 5
+
+
+def test_split_closing_tag_in_glm47_and_auto_tool_parsers():
+    """Closing `</tool_call>` split across streaming deltas still emits the tool call."""
+    from vmlx_engine.tool_parsers.auto_tool_parser import AutoToolParser
+
+    chunks = [
+        '<tool_call>{"name":"ping","arguments":{"v":1}}',
+        "</tool_",
+        "call>",
+    ]
+    for parser_cls in (Glm47ToolParser, AutoToolParser):
+        p = parser_cls()
+        emitted = []
+        cur = ""
+        for ch in chunks:
+            prev = cur
+            cur += ch
+            res = p.extract_tool_calls_streaming(prev, cur, ch)
+            if res and "tool_calls" in res:
+                emitted.extend(res["tool_calls"])
+        assert len(emitted) == 1
+        assert emitted[0]["function"]["name"] == "ping"
+
+
+def test_anthropic_stream_adapter_preserves_max_tokens_stop_reason_on_pending_flush():
+    """AnthropicStreamAdapter.finalize must not clobber stop_reason='max_tokens'."""
+    from vmlx_engine.api.anthropic_adapter import AnthropicStreamAdapter
+
+    adapter = AnthropicStreamAdapter(model="gpt-oss-20b")
+    adapter._started = True
+    adapter._finish_reason = "length"
+    adapter._pending_tool_calls[0] = {"name": "write_file", "arguments": '{"a": 1}'}
+    events = adapter.finalize()
+    joined = "".join(events)
+    assert '"stop_reason": "max_tokens"' in joined
+

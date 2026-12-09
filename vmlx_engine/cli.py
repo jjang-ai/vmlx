@@ -1441,6 +1441,13 @@ def serve_command(args):
     if getattr(args, "systemone_tokenizer", None) and not is_systemone:
         logger.error("--systemone-tokenizer requires --systemone")
         sys.exit(2)
+    if encoder_role:
+        from pathlib import Path
+
+        _enc_model_path = Path(args.model).expanduser().resolve()
+        if not _enc_model_path.is_dir():
+            logger.error("--encoder-task requires a local model directory")
+            sys.exit(2)
     if is_systemone:
         from pathlib import Path
 
@@ -3206,62 +3213,63 @@ def serve_command(args):
         if ignored:
             print(f"  NOTE: These settings require --continuous-batching and will be ignored: {', '.join(ignored)}")
 
-    export_dspark_choice(args)
-    if _is_lyber_dfly:
-        if args.dfly2_verify:
-            os.environ["VMLX_DSPARK_VERIFY"] = args.dfly2_verify
-        from .models.lyber_hy4.runtime import configure_cache
+    if not _is_image and not _is_specialized_session:
+        export_dspark_choice(args)
+        if _is_lyber_dfly:
+            if args.dfly2_verify:
+                os.environ["VMLX_DSPARK_VERIFY"] = args.dfly2_verify
+            from .models.lyber_hy4.runtime import configure_cache
 
-        configure_cache(args, ssd_enabled=_block_disk_explicit is not False,
-                        disk_bytes=int(resolve_block_disk_cache_max_gb(args) * 1024**3))
-    # DSpark (a drafter shipped inside the bundle, loaded with the model): its multi-turn session tier lives in the
-    # same managed SSD pool and budget as the block cache; off with --disable-block-disk-cache (dspark/session.py).
-    try:
-        from .dspark import session as _dspark_session
+            configure_cache(args, ssd_enabled=_block_disk_explicit is not False,
+                            disk_bytes=int(resolve_block_disk_cache_max_gb(args) * 1024**3))
+        # DSpark (a drafter shipped inside the bundle, loaded with the model): its multi-turn session tier lives in the
+        # same managed SSD pool and budget as the block cache; off with --disable-block-disk-cache (dspark/session.py).
+        try:
+            from .dspark import session as _dspark_session
 
-        _dspark_session.configure_defaults(
-            root=getattr(args, "block_disk_cache_dir", None) or os.path.expanduser("~/.cache/vmlx-engine/block-cache"),
-            max_size_bytes=int(float(resolve_block_disk_cache_max_gb(args)) * 1024**3),
-            enabled=_block_disk_explicit is not False,
-        )
-    except Exception:  # noqa: BLE001 - never blocks the server; the RAM tier still works
-        import logging as _logging
+            _dspark_session.configure_defaults(
+                root=getattr(args, "block_disk_cache_dir", None) or os.path.expanduser("~/.cache/vmlx-engine/block-cache"),
+                max_size_bytes=int(float(resolve_block_disk_cache_max_gb(args)) * 1024**3),
+                enabled=_block_disk_explicit is not False,
+            )
+        except Exception:  # noqa: BLE001 - never blocks the server; the RAM tier still works
+            import logging as _logging
 
-        _logging.getLogger(__name__).warning("DSpark session SSD defaults not configured", exc_info=True)
+            _logging.getLogger(__name__).warning("DSpark session SSD defaults not configured", exc_info=True)
 
-    # Load speculative decoding draft model if configured
-    spec_model = getattr(args, 'speculative_model', None)
-    if spec_model:
-        from .speculative import SpeculativeConfig, load_draft_model
-        spec_config = SpeculativeConfig(
-            model=spec_model,
-            num_tokens=getattr(args, 'num_draft_tokens', 3),
-        )
-        load_draft_model(spec_config)
-        print(f"Draft model loaded: {spec_model}")
-        from .speculative import _is_dflash2_model as _is_df2
+        # Load speculative decoding draft model if configured
+        spec_model = getattr(args, 'speculative_model', None)
+        if spec_model:
+            from .speculative import SpeculativeConfig, load_draft_model
+            spec_config = SpeculativeConfig(
+                model=spec_model,
+                num_tokens=getattr(args, 'num_draft_tokens', 3),
+            )
+            load_draft_model(spec_config)
+            print(f"Draft model loaded: {spec_model}")
+            from .speculative import _is_dflash2_model as _is_df2
 
-        if _is_df2(spec_model):
-            _configure_dflash2_session_ssd(args, spec_model, _block_disk_explicit)
+            if _is_df2(spec_model):
+                _configure_dflash2_session_ssd(args, spec_model, _block_disk_explicit)
 
-        # Warn about incompatible combinations
-        if getattr(args, 'continuous_batching', False):
-            print(
-                "  ⚠️  WARNING: Speculative decoding is incompatible with --continuous-batching.")
-            print(
-                "     The draft model will only be used in SimpleEngine (non-batched) mode.")
-            print(
-                "     BatchedEngine requests will use standard (non-speculative) generation.")
+            # Warn about incompatible combinations
+            if getattr(args, 'continuous_batching', False):
+                print(
+                    "  ⚠️  WARNING: Speculative decoding is incompatible with --continuous-batching.")
+                print(
+                    "     The draft model will only be used in SimpleEngine (non-batched) mode.")
+                print(
+                    "     BatchedEngine requests will use standard (non-speculative) generation.")
 
-        # Check if target model is MLLM
-        from .api.utils import is_mllm_model
-        is_mllm = is_mllm_model(args.model, force_mllm=getattr(args, 'is_mllm', False), force_text_only=getattr(args, 'force_text_only', False))
-        from .speculative import _is_dflash2_model
-        if is_mllm and not _is_dflash2_model(spec_model):
-            print(
-                "  ⚠️  WARNING: Speculative decoding is incompatible with multimodal (VLM) models.")
-            print(
-                "     The draft model will be ignored for VLM requests (mlx-vlm has no spec decoding).")
+            # Check if target model is MLLM
+            from .api.utils import is_mllm_model
+            is_mllm = is_mllm_model(args.model, force_mllm=getattr(args, 'is_mllm', False), force_text_only=getattr(args, 'force_text_only', False))
+            from .speculative import _is_dflash2_model
+            if is_mllm and not _is_dflash2_model(spec_model):
+                print(
+                    "  ⚠️  WARNING: Speculative decoding is incompatible with multimodal (VLM) models.")
+                print(
+                    "     The draft model will be ignored for VLM requests (mlx-vlm has no spec decoding).")
 
     # Configure log level
     log_level = getattr(args, 'log_level', 'INFO').upper()

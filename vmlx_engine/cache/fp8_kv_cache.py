@@ -147,12 +147,56 @@ class Fp8KVCache:
         cloned.step = self.step
         cloned._dtype = self._dtype
         cloned.offset = self.offset
+        if hasattr(self, "_vmlx_reserved_rows"):
+            cloned._vmlx_reserved_rows = self._vmlx_reserved_rows
         if self.k_u8 is not None and self.offset > 0:
             cloned.k_u8 = mx.contiguous(self.k_u8[..., : self.offset, :])
             cloned.k_scales = mx.contiguous(self.k_scales[..., : self.offset])
             cloned.v_u8 = mx.contiguous(self.v_u8[..., : self.offset, :])
             cloned.v_scales = mx.contiguous(self.v_scales[..., : self.offset])
         return cloned
+
+    def __deepcopy__(self, memo):
+        out = Fp8KVCache(
+            k_scale=mx.array(self.fixed_k_scale) if self.fixed_k_scale is not None else None,
+            v_scale=mx.array(self.fixed_v_scale) if self.fixed_v_scale is not None else None,
+        )
+        memo[id(self)] = out
+        out.step = self.step
+        out._dtype = self._dtype
+        out.offset = int(self.offset)
+        if hasattr(self, "_vmlx_reserved_rows"):
+            out._vmlx_reserved_rows = self._vmlx_reserved_rows
+        if self.k_u8 is not None:
+            out.k_u8 = mx.contiguous(self.k_u8)
+            out.k_scales = mx.contiguous(self.k_scales)
+            out.v_u8 = mx.contiguous(self.v_u8)
+            out.v_scales = mx.contiguous(self.v_scales)
+        return out
+
+    @classmethod
+    def merge(cls, caches: list[Any]) -> "BatchFp8KVCache":
+        return BatchFp8KVCache.merge(caches)
+
+    def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
+        return None
+
+    def finalize(self):
+        return None
+
+    def filter(self, batch_indices):
+        if len(batch_indices) == 0:
+            self.k_u8 = self.k_scales = self.v_u8 = self.v_scales = None
+            self.offset = 0
+            if hasattr(self, "stored_len"):
+                self.stored_len = 0
+                self._ring_pos = 0
+                self._wrapped = False
+
+    def extract(self, idx: int) -> "Fp8KVCache":
+        import copy as _copy
+
+        return _copy.deepcopy(self)
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         """Quantize incoming ``[B, H_kv, L, D]`` K/V into E4M3FN and return ``(_Fp8KVView, _Fp8KVView)``."""
@@ -351,6 +395,33 @@ class RotatingFp8KVCache(Fp8KVCache):
         self.stored_len = 0
         self._ring_pos = 0
         self._wrapped = False
+
+    def __deepcopy__(self, memo):
+        out = RotatingFp8KVCache(
+            max_size=self.max_size,
+            keep=self.keep,
+            k_scale=mx.array(self.fixed_k_scale) if self.fixed_k_scale is not None else None,
+            v_scale=mx.array(self.fixed_v_scale) if self.fixed_v_scale is not None else None,
+        )
+        memo[id(self)] = out
+        out.step = self.step
+        out._dtype = self._dtype
+        out.offset = int(self.offset)
+        out.stored_len = int(self.stored_len)
+        out._ring_pos = int(self._ring_pos)
+        out._wrapped = bool(self._wrapped)
+        if hasattr(self, "_vmlx_reserved_rows"):
+            out._vmlx_reserved_rows = self._vmlx_reserved_rows
+        if self.k_u8 is not None:
+            out.k_u8 = mx.contiguous(self.k_u8)
+            out.k_scales = mx.contiguous(self.k_scales)
+            out.v_u8 = mx.contiguous(self.v_u8)
+            out.v_scales = mx.contiguous(self.v_scales)
+        return out
+
+    @classmethod
+    def merge(cls, caches: list[Any]) -> "BatchRotatingFp8KVCache":
+        return BatchRotatingFp8KVCache.merge(caches)
 
     def _ensure_temporal_order(self) -> None:
         """Materialize temporal order if the O(1) decode ring buffer wrapped."""
@@ -675,6 +746,28 @@ class BatchFp8KVCache:
         self.fixed_v_scale: Optional[mx.array] = v_scale.astype(mx.float32) if v_scale is not None else None
         self._dtype: mx.Dtype = mx.bfloat16
 
+    def __deepcopy__(self, memo):
+        out = BatchFp8KVCache(
+            left_padding=[int(x) for x in self.left_padding.tolist()],
+            k_scale=mx.array(self.fixed_k_scale) if self.fixed_k_scale is not None else None,
+            v_scale=mx.array(self.fixed_v_scale) if self.fixed_v_scale is not None else None,
+        )
+        memo[id(self)] = out
+        out.step = self.step
+        out._dtype = self._dtype
+        out._idx = int(self._idx)
+        out.offset = mx.array(self.offset)
+        out.left_padding = mx.array(self.left_padding)
+        out._right_padding = mx.array(self._right_padding) if self._right_padding is not None else None
+        if hasattr(self, "_vmlx_reserved_rows"):
+            out._vmlx_reserved_rows = self._vmlx_reserved_rows
+        if self.k_u8 is not None:
+            out.k_u8 = mx.contiguous(self.k_u8)
+            out.k_scales = mx.contiguous(self.k_scales)
+            out.v_u8 = mx.contiguous(self.v_u8)
+            out.v_scales = mx.contiguous(self.v_scales)
+        return out
+
     @property
     def keys(self) -> Optional[_Fp8KVView]:
         if self.k_u8 is None:
@@ -878,7 +971,8 @@ class BatchFp8KVCache:
 
     @classmethod
     def merge(cls, caches: list[Any]) -> "BatchFp8KVCache":
-        lengths = [int(c.size()) for c in caches]
+        lengths = [int(getattr(c, "stored_len", c.size())) for c in caches]
+        actual_offsets = [int(getattr(c, "offset", l)) for c, l in zip(caches, lengths)]
         max_length = max(lengths) if lengths else 0
         ref = next((c for c in caches if isinstance(c, Fp8KVCache)), None)
         fk = ref.fixed_k_scale if ref is not None else None
@@ -888,7 +982,7 @@ class BatchFp8KVCache:
 
         padding = [max_length - l for l in lengths]
         B = len(caches)
-        non_empty = [c for c in caches if int(c.size()) > 0]
+        non_empty = [c for c, l in zip(caches, lengths) if l > 0]
         first = non_empty[0]
         if isinstance(first, Fp8KVCache):
             H = int(first.k_u8.shape[1])
@@ -906,26 +1000,24 @@ class BatchFp8KVCache:
         vu = mx.zeros((B, H, max_length, Dv), dtype=mx.uint8)
         vs = mx.ones((B, H, max_length), dtype=mx.float32)
 
-        for i, (p, c) in enumerate(zip(padding, caches)):
-            sz = int(c.size())
-            if sz <= 0:
+        for i, (p, c, use_len) in enumerate(zip(padding, caches, lengths)):
+            if use_len <= 0:
                 continue
             if isinstance(c, Fp8KVCache):
                 if hasattr(c, "_ensure_temporal_order"):
                     c._ensure_temporal_order()
-                use_len = int(getattr(c, "stored_len", sz))
                 ku[i : i + 1, :, p : p + use_len, :] = c.k_u8[..., :use_len, :]
                 ks[i : i + 1, :, p : p + use_len] = c.k_scales[..., :use_len]
                 vu[i : i + 1, :, p : p + use_len, :] = c.v_u8[..., :use_len, :]
                 vs[i : i + 1, :, p : p + use_len] = c.v_scales[..., :use_len]
             else:
                 # Promote plain KVCache into FP8 on merge if mixed
-                kq, ksc = fp8_kv_quantize(c.keys[..., :sz, :], fixed_scale=fk)
-                vq, vsc = fp8_kv_quantize(c.values[..., :sz, :], fixed_scale=fv)
-                ku[i : i + 1, :, p : p + sz, :] = kq
-                ks[i : i + 1, :, p : p + sz] = ksc
-                vu[i : i + 1, :, p : p + sz, :] = vq
-                vs[i : i + 1, :, p : p + sz] = vsc
+                kq, ksc = fp8_kv_quantize(c.keys[..., :use_len, :], fixed_scale=fk)
+                vq, vsc = fp8_kv_quantize(c.values[..., :use_len, :], fixed_scale=fv)
+                ku[i : i + 1, :, p : p + use_len, :] = kq
+                ks[i : i + 1, :, p : p + use_len] = ksc
+                vu[i : i + 1, :, p : p + use_len, :] = vq
+                vs[i : i + 1, :, p : p + use_len] = vsc
 
         batch_cache = cls(padding, k_scale=fk, v_scale=fv)
         batch_cache._dtype = dt
@@ -933,7 +1025,7 @@ class BatchFp8KVCache:
         batch_cache.k_scales = ks
         batch_cache.v_u8 = vu
         batch_cache.v_scales = vs
-        batch_cache.offset = batch_cache.offset + max_length
+        batch_cache.offset = mx.array(actual_offsets, dtype=mx.int32)
         batch_cache._idx = max_length
         return batch_cache
 
@@ -967,6 +1059,44 @@ class BatchRotatingFp8KVCache(BatchFp8KVCache):
         super().__init__(left_padding, k_scale=k_scale, v_scale=v_scale)
         self.max_size = int(max_size)
         self.keep = int(keep)
+
+    def __deepcopy__(self, memo):
+        out = BatchRotatingFp8KVCache(
+            left_padding=[int(x) for x in self.left_padding.tolist()],
+            max_size=self.max_size,
+            keep=self.keep,
+            k_scale=mx.array(self.fixed_k_scale) if self.fixed_k_scale is not None else None,
+            v_scale=mx.array(self.fixed_v_scale) if self.fixed_v_scale is not None else None,
+        )
+        memo[id(self)] = out
+        out.step = self.step
+        out._dtype = self._dtype
+        out._idx = int(self._idx)
+        out.offset = mx.array(self.offset)
+        out.left_padding = mx.array(self.left_padding)
+        out._right_padding = mx.array(self._right_padding) if self._right_padding is not None else None
+        if hasattr(self, "_vmlx_reserved_rows"):
+            out._vmlx_reserved_rows = self._vmlx_reserved_rows
+        if self.k_u8 is not None:
+            out.k_u8 = mx.contiguous(self.k_u8)
+            out.k_scales = mx.contiguous(self.k_scales)
+            out.v_u8 = mx.contiguous(self.v_u8)
+            out.v_scales = mx.contiguous(self.v_scales)
+        return out
+
+    def make_mask(self, N: int, return_array: bool = False, window_size: Optional[int] = None, **kwargs):
+        eff_win = int(window_size) if window_size is not None else self.max_size
+        if not return_array and self._right_padding is None and (N == 1 or self._idx + N <= eff_win):
+            return None if N == 1 else "causal"
+        from mlx_lm.models.base import create_causal_mask
+
+        return create_causal_mask(
+            N,
+            offset=self._idx,
+            window_size=eff_win,
+            left_padding=self.left_padding,
+            **kwargs,
+        )
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         super().update_and_fetch(keys, values)

@@ -1619,17 +1619,24 @@ class SingleBatchGenerator:
                 }
                 req.prefill_started = None
             logits = logits[:, -1, :]
+            req.context_tokens.extend(final_chunk)
+            if req.logits_processors and len(final_chunk) > 1:
+                req.token_context.update_and_fetch(
+                    mx.array(final_chunk[:-1], dtype=mx.int32)
+                )
             input_tokens = mx.array([final_chunk[-1]], dtype=mx.int32)
             req.next_token, req.next_logprobs = self._sample_from_logits(
                 logits,
                 req,
                 input_tokens,
             )
+            if req.logits_processors and all(
+                getattr(p, "_vmlx_accepts_token_view", False)
+                for p in req.logits_processors
+            ):
+                req.token_context.update_and_fetch(input_tokens)
             req.next_token_materialized = True
             req.next_logprobs_materialized = req.next_logprobs is not None
-            req.context_tokens.extend(final_chunk)
-            if req.logits_processors:
-                req.token_context.update_and_fetch(mx.array(final_chunk, dtype=mx.int32))
         self._sync()
         if not _prefill_keep_alloc and not _clear_each and hasattr(mx, "clear_cache"):
             mx.clear_cache()
@@ -1753,13 +1760,20 @@ class SingleBatchGenerator:
                     }
                     req.prefill_started = None
                 logits = logits[:, -1, :]
+                req.context_tokens.extend(chunk)
+                if req.logits_processors and len(chunk) > 1:
+                    req.token_context.update_and_fetch(
+                        mx.array(chunk[:-1], dtype=mx.int32)
+                    )
                 input_tokens = mx.array([chunk[-1]], dtype=mx.int32)
                 req.next_token, req.next_logprobs = self._sample_from_logits(logits, req, input_tokens)
+                if req.logits_processors and all(
+                    getattr(p, "_vmlx_accepts_token_view", False)
+                    for p in req.logits_processors
+                ):
+                    req.token_context.update_and_fetch(input_tokens)
                 req.next_token_materialized = True
                 req.next_logprobs_materialized = req.next_logprobs is not None
-                req.context_tokens.extend(chunk)
-                if req.logits_processors:
-                    req.token_context.update_and_fetch(mx.array(chunk, dtype=mx.int32))
         self._sync()
         if not _prefill_keep_alloc and not _clear_each and hasattr(mx, "clear_cache"):
             mx.clear_cache()

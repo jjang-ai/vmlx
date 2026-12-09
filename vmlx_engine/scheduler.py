@@ -15,6 +15,7 @@ The scheduler follows vLLM's design with:
 """
 
 from .persistence_outcome import LEDGER as _PERSIST
+import inspect
 import json
 import logging
 import os
@@ -13948,16 +13949,51 @@ class Scheduler:
         verify_sampler = self._request_sampler(request)
         prompt_tokens = list(request.prompt_token_ids)
 
-        def _pld_reinsert_processor_kwargs(context_tokens: List[int]) -> Dict[str, Any]:
+        def _pld_insert_supported_params() -> Optional[set[str]]:
+            try:
+                sig = inspect.signature(self.batch_generator.insert)
+            except (TypeError, ValueError):
+                return None
+            for param in sig.parameters.values():
+                if param.kind == inspect.Parameter.VAR_KEYWORD:
+                    return None
+            return set(sig.parameters.keys())
+
+        _insert_params = _pld_insert_supported_params()
+
+        def _pld_reinsert_kwargs(context_tokens: List[int]) -> Dict[str, Any]:
+            kw: Dict[str, Any] = {}
+            if _insert_params is None or "samplers" in _insert_params:
+                kw["samplers"] = [verify_sampler]
             reinsert_processors = self._request_logits_processors(
                 request, prompt_tokens
             )
-            if reinsert_processors is None:
-                return {}
-            return {
-                "all_tokens": [context_tokens],
-                "logits_processors": [reinsert_processors],
-            }
+            if reinsert_processors is not None:
+                if _insert_params is None or "all_tokens" in _insert_params:
+                    kw["all_tokens"] = [context_tokens]
+                if _insert_params is None or "logits_processors" in _insert_params:
+                    kw["logits_processors"] = [reinsert_processors]
+            return kw
+
+        def _sample_excluding_token(
+            logprobs_1d: mx.array, excluded_token: Optional[int]
+        ) -> int:
+            if excluded_token is None:
+                return int(verify_sampler(logprobs_1d[None, :]).item())
+            masked = mx.where(
+                mx.arange(logprobs_1d.shape[-1]) == excluded_token,
+                mx.full(
+                    logprobs_1d.shape,
+                    float("-inf"),
+                    dtype=logprobs_1d.dtype,
+                ),
+                logprobs_1d,
+            )
+            lse = mx.logsumexp(masked, axis=-1, keepdims=True)
+            if not bool(mx.isfinite(lse).item()):
+                return int(mx.argmax(logprobs_1d).item())
+            renorm = masked - lse
+            return int(verify_sampler(renorm[None, :]).item())
 
         try:
             # 1. Peek at forward logprobs BEFORE removing from BatchGenerator.
@@ -14129,33 +14165,18 @@ class Scheduler:
                 # and MiniMax-M3 sampling contracts match normal decode.
                 if num_accept == 0:
                     # d0 rejected: correction from forward_logprobs, excluding d0
-                    bonus_logprobs = mx.where(
-                        mx.arange(forward_logprobs.shape[-1]) == drafts[0],
-                        mx.full(
-                            forward_logprobs.shape,
-                            float("-inf"),
-                            dtype=forward_logprobs.dtype,
-                        ),
-                        forward_logprobs,
-                    )
+                    # (renormalized so top_p/min_p samplers receive valid logprobs).
+                    bonus_token = _sample_excluding_token(forward_logprobs, drafts[0])
                 else:
                     # bonus/correction: prediction after d_{num_accept-1}
                     bonus_raw = logits[0, num_accept - 1]
                     bonus_logprobs = bonus_raw - mx.logsumexp(
                         bonus_raw, axis=-1, keepdims=True
                     )
-                    if num_accept < num_drafts:
-                        rejected_tok = drafts[num_accept]
-                        bonus_logprobs = mx.where(
-                            mx.arange(bonus_logprobs.shape[-1]) == rejected_tok,
-                            mx.full(
-                                bonus_logprobs.shape,
-                                float("-inf"),
-                                dtype=bonus_logprobs.dtype,
-                            ),
-                            bonus_logprobs,
-                        )
-                bonus_token = int(verify_sampler(bonus_logprobs[None, :]).item())
+                    rejected_tok = (
+                        drafts[num_accept] if num_accept < num_drafts else None
+                    )
+                    bonus_token = _sample_excluding_token(bonus_logprobs, rejected_tok)
 
             # 4. Roll back cache to the accepted prefix.
             #
@@ -14201,18 +14222,10 @@ class Scheduler:
                 if temp <= 1.67e-6:
                     correction_token = d0_predicted
                 else:
-                    cb_logprobs = forward_logprobs
-                    if num_accept == 0:
-                        cb_logprobs = mx.where(
-                            mx.arange(forward_logprobs.shape[-1]) == drafts[0],
-                            mx.full(
-                                forward_logprobs.shape,
-                                float("-inf"),
-                                dtype=forward_logprobs.dtype,
-                            ),
-                            forward_logprobs,
-                        )
-                    correction_token = int(verify_sampler(cb_logprobs[None, :]).item())
+                    correction_token = _sample_excluding_token(
+                        forward_logprobs,
+                        drafts[0] if num_accept == 0 else None,
+                    )
 
                 for i, c in enumerate(kv_cache):
                     if i in saved_array_caches:
@@ -14249,8 +14262,7 @@ class Scheduler:
                     [[correction_token]],
                     max_tokens=[max(1, remaining - 1)],
                     caches=[kv_cache],
-                    samplers=[verify_sampler],
-                    **_pld_reinsert_processor_kwargs(full_tokens),
+                    **_pld_reinsert_kwargs(full_tokens),
                 )
                 removed = False
                 new_uid = new_uids[0]
@@ -14306,8 +14318,7 @@ class Scheduler:
                 [[bonus_token]],
                 max_tokens=[new_remaining],
                 caches=[kv_cache],
-                samplers=[verify_sampler],
-                **_pld_reinsert_processor_kwargs(
+                **_pld_reinsert_kwargs(
                     full_tokens + list(drafts[:num_accept])
                 ),
             )
@@ -14358,8 +14369,7 @@ class Scheduler:
                         [[last_token]],
                         max_tokens=[max(1, remaining - 1)],
                         caches=cache_arg,
-                        samplers=[verify_sampler],
-                        **_pld_reinsert_processor_kwargs(
+                        **_pld_reinsert_kwargs(
                             full_tokens[:-1] if full_tokens else []
                         ),
                     )

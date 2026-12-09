@@ -654,6 +654,7 @@ const MODEL_TYPE_TO_FAMILY: Record<string, string> = {
   'zaya': 'zaya',
   'zaya1_vl': 'zaya1-vl',
   'qwen3_5': 'qwen3.5',
+  'qwen3_5_text': 'qwen3.5',
   'qwen3_5_moe': 'qwen3.5-moe',
   'qwen3_5_moe_text': 'qwen3.5-moe', // Qwen3.6-35B-A3B inner text_config model_type
   'qwen4_moe': 'qwen4-moe',
@@ -1518,6 +1519,7 @@ function detectNativeMtpCapability(
     'bailing_moe_v3_vl',
     'ling3_vl',
     'ernie4_5_moe',
+    'ernie4_5',
   ])
   const modelTypes = [
     parsedConfig.model_type,
@@ -1532,7 +1534,7 @@ function detectNativeMtpCapability(
   const hy3 = modelTypes.includes('hy_v3')
   const glm5Next = modelTypes.includes('glm5_next') || modelTypes.includes('glm5_next_text')
   const bailingMoeV3Vl = modelTypes.includes('bailing_moe_v3_vl') || modelTypes.includes('ling3_vl')
-  const ernie45 = modelTypes.includes('ernie4_5_moe')
+  const ernie45 = modelTypes.includes('ernie4_5_moe') || modelTypes.includes('ernie4_5')
   const tuningDepth = readNativeMtpTuningDepth(modelPath)
   const identityFamily = hy3 ? 'HY3 affine' : ernie45 ? 'ERNIE-4.5 MoE' : undefined
   const identityBlocked = identityFamily && nativeMtpOutputEquivalent(modelPath) !== true
@@ -1628,12 +1630,12 @@ function detectNativeMtpCapability(
       depth:
         tuningDepth?.depth
         ?? declaredDrafts?.depth
-        ?? (nemotronImageOnly ? 3 : coerceNativeMtpDepth(configuredMtp.layers))
+        ?? (nemotronImageOnly ? 3 : ernie45 ? 1 : coerceNativeMtpDepth(configuredMtp.layers))
         ?? 1,
       depthSource:
         tuningDepth?.source
         ?? declaredDrafts?.source
-        ?? (nemotronImageOnly ? 'runtime-default' : configuredMtp.source),
+        ?? (nemotronImageOnly ? 'runtime-default' : ernie45 ? 'family-default' : configuredMtp.source),
       runtimeScope:
         (configDeclaresMedia(parsedConfig) || nemotronImageOnly) && hasVisionWeights
           ? 'text+vl'

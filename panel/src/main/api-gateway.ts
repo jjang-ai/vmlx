@@ -1209,6 +1209,27 @@ export class ApiGateway extends EventEmitter {
     res: ServerResponse,
     session: ResolvedSession,
   ): void {
+    if (session.specializedEndpoint) {
+      const role =
+        session.specializedEndpoint === "/v1/embeddings"
+          ? "embedding"
+          : session.specializedEndpoint === "/v1/rerank"
+            ? "reranker"
+            : "decision";
+      this.sendJson(res, 200, {
+        model: session.servedModelName || session.modelName,
+        status: session.status,
+        model_type: role,
+        endpoint: session.specializedEndpoint,
+        capabilities: {
+          tools: false,
+          reasoning: false,
+          vision: false,
+          [role]: true,
+        },
+      });
+      return;
+    }
     let cfg: any = {};
     try {
       cfg = session.config ? JSON.parse(session.config) : {};
@@ -1410,6 +1431,7 @@ export class ApiGateway extends EventEmitter {
       config: s.config,
       servedModelName: config.servedModelName || undefined,
       embeddingModel: config.embeddingModel || undefined,
+      specializedEndpoint: specializedEndpointFromConfig(config),
     };
   }
 
@@ -2064,7 +2086,11 @@ export class ApiGateway extends EventEmitter {
   // ── /api/tags ──
 
   private handleOllamaTags(res: ServerResponse): void {
-    const sessions = db.getSessions().filter((s) => s.type !== "remote");
+    const sessions = db.getSessions().filter((s) => {
+      if (s.type === "remote") return false;
+      const spec = specializedEndpoint(s.config);
+      return !spec || spec === "/v1/embeddings";
+    });
     const models = sessions.map((s) => {
       let config: any = {};
       try {
@@ -2090,9 +2116,11 @@ export class ApiGateway extends EventEmitter {
   // ── /api/ps ──
 
   private handleOllamaPs(res: ServerResponse): void {
-    const sessions = db
-      .getSessions()
-      .filter((s) => s.type !== "remote" && s.status === "running");
+    const sessions = db.getSessions().filter((s) => {
+      if (s.type === "remote" || s.status !== "running") return false;
+      const spec = specializedEndpoint(s.config);
+      return !spec || spec === "/v1/embeddings";
+    });
     const models = sessions.map((s) => {
       let config: any = {};
       try {
@@ -3157,6 +3185,21 @@ export class ApiGateway extends EventEmitter {
     if (!session) return this.sendJson(res, 404, { error: "model not found" });
     if (!this.requireSessionAuth(req, res, session)) return;
 
+    if (session.specializedEndpoint && session.specializedEndpoint !== "/v1/embeddings") {
+      return this.sendJson(res, 404, { error: "model not found" });
+    }
+    if (session.specializedEndpoint === "/v1/embeddings") {
+      const modelName = session.servedModelName || session.modelName;
+      return this.sendJson(res, 200, {
+        modelfile: "",
+        parameters: "",
+        template: "",
+        details: { parent_model: "", format: "mlx", family: "embedding", families: ["embedding"] },
+        model_info: { name: modelName },
+        capabilities: ["embedding"],
+      });
+    }
+
     // mlxstudio#72 — Copilot (Ollama spec v0.20.x) gates on `capabilities`.
     // Compute from the saved session config; fall back to permissive defaults.
     let cfg: any = {};
@@ -3271,9 +3314,14 @@ export class ApiGateway extends EventEmitter {
       sessionManager.touchSession(routedSession.id);
     }
 
-    // Translate Ollama embeddings → OpenAI
+    // Translate Ollama embeddings → OpenAI. For dedicated embedding sessions,
+    // send the canonical servedModelName so Ollama `:latest` tags never 404.
     const embedModel =
-      parsed.model || routedSession.servedModelName || routedSession.modelName;
+      routedSession.specializedEndpoint === "/v1/embeddings"
+        ? routedSession.servedModelName ||
+          routedSession.modelName ||
+          routedSession.modelPath.split("/").filter(Boolean).pop()
+        : parsed.model || routedSession.servedModelName || routedSession.modelName;
     const openaiBody = JSON.stringify({
       model: embedModel,
       input: parsed.input || parsed.prompt || "",

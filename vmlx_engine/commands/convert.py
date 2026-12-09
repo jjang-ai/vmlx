@@ -147,11 +147,14 @@ def convert_command(args: argparse.Namespace) -> None:
     if args.jang_profile:
         return _jang_convert_command(args)
 
+    mode = getattr(args, "mode", None) or "default"
+    if not args.bits and mode in _FIXED_MODE_CONTRACTS:
+        args.bits = _FIXED_MODE_CONTRACTS[mode][0]
+
     if not args.bits:
         print("Error: Either --bits (MLX uniform) or --jang-profile (JANG adaptive) is required.")
         sys.exit(1)
 
-    mode = getattr(args, "mode", None) or "default"
     group_size = _resolve_group_size(getattr(args, "group_size", None), mode)
     try:
         _validate_mlx_quantization_contract(mode, int(args.bits), int(group_size))
