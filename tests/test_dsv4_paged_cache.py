@@ -2003,8 +2003,8 @@ def test_minimax_ling_do_not_use_long_repetition_context():
     assert '"minimax_m2"' not in assignment
     assert '"bailing_hybrid"' not in assignment
     assert '"bailing_moe_v2_5"' not in assignment
-    source = inspect.getsource(Scheduler._create_batch_generator)
-    assert "_rep_context_size = 512 if self._long_repetition_context else 20" in source
+    source = inspect.getsource(Scheduler._request_logits_processors)
+    assert "rep_context_size = 512 if self._long_repetition_context else 20" in source
 
 
 def test_dsv4_repetition_penalty_uses_generated_only_prompt_context():

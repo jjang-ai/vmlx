@@ -4456,26 +4456,13 @@ class Scheduler:
         """Create a BatchGenerator with the given sampling parameters."""
         sampler = self._build_sampler(sampling_params)
 
-        # Build logits processors (e.g., repetition penalty).
-        #
+        # Global generator logits_processors are intentionally left as None:
         # mlx_lm.BatchGenerator applies global processors to the entire prompt
         # context, while mlx_lm.generate_step applies repetition penalty from
-        # the final prompt token onward. Install per-request wrappers in
-        # _schedule_waiting() so continuous batching and DSV4 custom generation
-        # match generate_step without suppressing useful prompt vocabulary on
-        # long non-English/code prompts.
-        logits_processors = None
-        if (
-            sampling_params.repetition_penalty
-            and sampling_params.repetition_penalty != 1.0
-        ):
-            from mlx_lm.sample_utils import make_logits_processors
-
-            _rep_context_size = 512 if self._long_repetition_context else 20
-            logits_processors = make_logits_processors(
-                repetition_penalty=sampling_params.repetition_penalty,
-                repetition_context_size=_rep_context_size,
-            )
+        # the final prompt token onward. Per-request processors are built via
+        # _request_logits_processors() and passed on insert() so continuous
+        # batching and DSV4 custom generation match generate_step without
+        # suppressing useful prompt vocabulary on long non-English/code prompts.
 
         stop_tokens = self._get_stop_tokens()
         # Add custom stop token IDs
@@ -4764,6 +4751,17 @@ class Scheduler:
         request._seeded_sampler = sampler
         return sampler
 
+    def _request_sampler(self, request: Request):
+        """Return a stable request-local sampler for seeded and unseeded requests."""
+        if getattr(request.sampling_params, "seed", None) is not None:
+            return self._request_seeded_sampler(request)
+        cached = getattr(request, "_request_sampler", None)
+        if cached is not None:
+            return cached
+        sampler = self._build_sampler(request.sampling_params)
+        request._request_sampler = sampler
+        return sampler
+
     def _ensure_batch_generator(self, sampling_params: SamplingParams) -> bool:
         """Ensure BatchGenerator exists with compatible settings."""
         sampler_params = (
@@ -4780,28 +4778,17 @@ class Scheduler:
             self.batch_generator is None
             or self._current_sampler_params != sampler_params
         ):
-            # If we have an existing generator with in-flight requests, we
-            # can't swap it out mid-batch — the new request would run under
-            # the old sampler. Previously this silently returned, which
-            # meant the new request's repetition_penalty / temperature /
-            # top_p was dropped and it inherited whatever the currently
-            # running batch had configured. That produced extremely
-            # confusing "2nd request ignores my repetition_penalty" behavior
-            # and masked actual bugs during testing.
-            #
-            # Fix: still log the warning, but ALSO log the specific param
-            # delta and explicitly note that the new request is going to
-            # use the old params until the batch drains. The alternative
-            # (forcing new requests to wait for a drain) trades correctness
-            # for latency — out of scope for this fix.
+            # If we have an existing generator with in-flight requests, keep
+            # the generator intact while active requests drain; each inserted
+            # request carries its own per-request sampler and logits processors.
             if self.batch_generator is not None and self.running:
                 _old = self._current_sampler_params
-                logger.warning(
-                    "Sampling parameters changed with active requests. "
-                    "New request will TEMPORARILY run with old params "
-                    "(temp=%s top_p=%s min_p=%s top_k=%s rep_pen=%s) "
-                    "until the current batch drains. New target was "
-                    "(temp=%s top_p=%s min_p=%s top_k=%s rep_pen=%s).",
+                logger.debug(
+                    "Sampling parameters differ from generator fallback while "
+                    "requests are active (fallback temp=%s top_p=%s min_p=%s "
+                    "top_k=%s rep_pen=%s; new temp=%s top_p=%s min_p=%s "
+                    "top_k=%s rep_pen=%s); per-request samplers and logits "
+                    "processors will be applied on insert.",
                     _old[0] if _old else None,
                     _old[1] if _old else None,
                     _old[2] if _old else None,
@@ -10182,7 +10169,7 @@ class Scheduler:
             try:
                 try:
                     insert_kwargs = {}
-                    request_sampler = self._request_seeded_sampler(request)
+                    request_sampler = self._request_sampler(request)
                     if request_sampler is not None:
                         insert_kwargs["samplers"] = [request_sampler]
                     if _m3vl_active:
@@ -10398,7 +10385,7 @@ class Scheduler:
                         tokens_to_process = request.prompt_token_ids
                         _cache_fallback_reason = "cache_insert_failed"
                         insert_kwargs = {}
-                        request_sampler = self._request_seeded_sampler(request)
+                        request_sampler = self._request_sampler(request)
                         if request_sampler is not None:
                             insert_kwargs["samplers"] = [request_sampler]
                         if _m3vl_active:
@@ -13958,6 +13945,19 @@ class Scheduler:
         old_uid = uid
         kv_cache = None
         removed = False
+        verify_sampler = self._request_sampler(request)
+        prompt_tokens = list(request.prompt_token_ids)
+
+        def _pld_reinsert_processor_kwargs(context_tokens: List[int]) -> Dict[str, Any]:
+            reinsert_processors = self._request_logits_processors(
+                request, prompt_tokens
+            )
+            if reinsert_processors is None:
+                return {}
+            return {
+                "all_tokens": [context_tokens],
+                "logits_processors": [reinsert_processors],
+            }
 
         try:
             # 1. Peek at forward logprobs BEFORE removing from BatchGenerator.
@@ -14037,9 +14037,21 @@ class Scheduler:
             #   logits[K-1]    → bonus token (free prediction after d_{K-1})
             num_drafts = len(drafts)
             verify_input = mx.array([drafts])  # (1, K)
+            pld_logits_processors = self._request_logits_processors(
+                request, prompt_tokens
+            )
 
             with mx.stream(generation_stream):
                 logits = self.model(verify_input, cache=kv_cache)
+                if pld_logits_processors:
+                    processed_rows = []
+                    for pos in range(num_drafts):
+                        ctx_tokens = full_tokens + list(drafts[: pos + 1])
+                        row_logits = logits[0, pos : pos + 1]
+                        for processor in pld_logits_processors:
+                            row_logits = processor(ctx_tokens, row_logits)
+                        processed_rows.append(row_logits)
+                    logits = mx.concatenate(processed_rows, axis=0)[None, :, :]
                 if temp <= 1.67e-6:
                     # Greedy: argmax forces the full forward pass
                     predicted = mx.argmax(logits[0], axis=-1)  # (K,)
@@ -14080,18 +14092,31 @@ class Scheduler:
                 # materializing the full 150K probability vector.
                 import math
 
+                _uniform_draw = getattr(verify_sampler, "_vmlx_random_uniform", None)
+                if (
+                    _uniform_draw is None
+                    and getattr(request.sampling_params, "seed", None) is not None
+                ):
+                    _pld_rng = getattr(request, "_pld_rng", None)
+                    if _pld_rng is None:
+                        _pld_rng = random.Random(int(request.sampling_params.seed))
+                        request._pld_rng = _pld_rng
+                    _uniform_draw = _pld_rng.random
+                if _uniform_draw is None:
+                    _uniform_draw = random.random
+
                 _lp_scaled = forward_logprobs / temp
                 _log_p_d0 = _lp_scaled[drafts[0]] - mx.logsumexp(_lp_scaled)
                 mx.eval(_log_p_d0)
 
                 num_accept = 0
-                if random.random() < math.exp(_log_p_d0.item()):
+                if _uniform_draw() < math.exp(_log_p_d0.item()):
                     num_accept = 1
                     # d1..d_{K-1}: accept from logits[0, i-1], lazy per-position
                     for i in range(1, num_drafts):
                         _lp_i = logits[0, i - 1] / temp
                         _log_p_di = _lp_i[drafts[i]] - mx.logsumexp(_lp_i)
-                        if random.random() < math.exp(_log_p_di.item()):
+                        if _uniform_draw() < math.exp(_log_p_di.item()):
                             num_accept += 1
                         else:
                             break
@@ -14100,14 +14125,8 @@ class Scheduler:
                 # On rejection exclude the rejected token so it cannot be
                 # re-drawn (preserves the conditional distribution).
                 #
-                # make_sampler expects log-probabilities (not raw logits) —
-                # apply_top_p calls mx.exp() internally.
-                sampler = make_sampler(
-                    temp=temp,
-                    top_p=request.sampling_params.top_p,
-                    min_p=request.sampling_params.min_p,
-                    top_k=request.sampling_params.top_k,
-                )
+                # Reuse the request-local sampler so seed, top_p, min_p, top_k,
+                # and MiniMax-M3 sampling contracts match normal decode.
                 if num_accept == 0:
                     # d0 rejected: correction from forward_logprobs, excluding d0
                     bonus_logprobs = mx.where(
@@ -14136,7 +14155,7 @@ class Scheduler:
                             ),
                             bonus_logprobs,
                         )
-                bonus_token = sampler(bonus_logprobs).item()
+                bonus_token = int(verify_sampler(bonus_logprobs[None, :]).item())
 
             # 4. Roll back cache to the accepted prefix.
             #
@@ -14193,13 +14212,7 @@ class Scheduler:
                             ),
                             forward_logprobs,
                         )
-                    cb_sampler = make_sampler(
-                        temp=temp,
-                        top_p=request.sampling_params.top_p,
-                        min_p=request.sampling_params.min_p,
-                        top_k=request.sampling_params.top_k,
-                    )
-                    correction_token = cb_sampler(cb_logprobs).item()
+                    correction_token = int(verify_sampler(cb_logprobs[None, :]).item())
 
                 for i, c in enumerate(kv_cache):
                     if i in saved_array_caches:
@@ -14236,7 +14249,8 @@ class Scheduler:
                     [[correction_token]],
                     max_tokens=[max(1, remaining - 1)],
                     caches=[kv_cache],
-                    samplers=[self._request_seeded_sampler(request)],
+                    samplers=[verify_sampler],
+                    **_pld_reinsert_processor_kwargs(full_tokens),
                 )
                 removed = False
                 new_uid = new_uids[0]
@@ -14292,7 +14306,10 @@ class Scheduler:
                 [[bonus_token]],
                 max_tokens=[new_remaining],
                 caches=[kv_cache],
-                samplers=[self._request_seeded_sampler(request)],
+                samplers=[verify_sampler],
+                **_pld_reinsert_processor_kwargs(
+                    full_tokens + list(drafts[:num_accept])
+                ),
             )
             removed = False  # re-inserted successfully
 
@@ -14341,7 +14358,10 @@ class Scheduler:
                         [[last_token]],
                         max_tokens=[max(1, remaining - 1)],
                         caches=cache_arg,
-                        samplers=[self._request_seeded_sampler(request)],
+                        samplers=[verify_sampler],
+                        **_pld_reinsert_processor_kwargs(
+                            full_tokens[:-1] if full_tokens else []
+                        ),
                     )
                     em_uid = em_uids[0]
                     self.uid_to_request_id.pop(old_uid, None)
