@@ -127,6 +127,8 @@ from .api.models import (
 from .api.tool_calling import (
     build_json_system_prompt,
     convert_tools_for_template,
+    find_harmony_tool_marker_start,
+    has_harmony_tool_syntax,
     parse_json_output,
     repair_json_output,
     repair_xml_output,
@@ -1928,7 +1930,7 @@ def _private_reasoning_has_tool_syntax(text: str | None) -> bool:
     return (
         any(marker in text for marker in _TOOL_CALL_MARKERS)
         or _content_forms_raw_json_tool_call(text)
-        or re.search(r"\bto=\w[\w.]*\s+code\{", text) is not None
+        or has_harmony_tool_syntax(text)
     )
 
 
@@ -6453,9 +6455,9 @@ def _visible_prefix_before_unparsed_tool_markup(
     raw_json_pos = text.find(_RAW_JSON_TOOL_ANCHOR)
     if raw_json_pos >= 0 and not _is_complete_plain_named_json(text, raw_json_pos):
         marker_positions.append(raw_json_pos)
-    harmony_match = re.search(r"\bto=\w[\w.]*\s+code\{", text)
-    if harmony_match:
-        marker_positions.append(harmony_match.start())
+    harmony_pos = find_harmony_tool_marker_start(text)
+    if harmony_pos >= 0:
+        marker_positions.append(harmony_pos)
     if marker_positions:
         prefix = text[: min(marker_positions)]
         return prefix if preserve_whitespace else prefix.rstrip()
@@ -8852,7 +8854,7 @@ def _parse_tool_calls_with_parser(
                 return cleaned, calls
             if _dropped_only_validated_calls():
                 return cleaned, None
-            if _has_tool_marker_or_partial_suffix(text):
+            if _has_tool_marker_or_partial_suffix(text) or has_harmony_tool_syntax(text):
                 # An unavailable function name is still rejected tool control,
                 # not a reason to revive its envelope as nonstream prose.
                 return _visible_prefix_before_unparsed_tool_markup(text), None
@@ -9490,6 +9492,9 @@ def _clean_suppressed_tool_markup_for_display(
         for marker in _TOOL_CALL_MARKERS
         if (pos := _first_unquoted_marker_pos(output_text, marker)) >= 0
     ]
+    harmony_pos = find_harmony_tool_marker_start(output_text)
+    if harmony_pos >= 0:
+        marker_positions.append(harmony_pos)
     if not marker_positions:
         return output_text
 
@@ -28788,13 +28793,13 @@ async def stream_chat_completion(
                                 len(accumulated_reasoning) - len(delta_msg.reasoning),
                             )
                         )
-                    # GPT-OSS/Harmony native tool format: to=<name> code{...}
-                    # Uses regex for specificity (plain "to=" is too broad for markers list)
+                    # GPT-OSS/Harmony native tool format: to=<name> code{...} or
+                    # to=functions.<name> <|constrain|>json<|message|>{...}
                     if not tool_call_buffering:
                         _tc_check = (
                             accumulated_content
                             or (
-                                accumulated_reasoning[-30:]
+                                accumulated_reasoning[-120:]
                                 if (
                                     accumulated_reasoning
                                     and _parser_routes_tools_via_reasoning_channel(
@@ -28805,7 +28810,9 @@ async def stream_chat_completion(
                             )
                             or ""
                         )
-                        if re.search(r"\bto=\w[\w.]*\s+code\{", _tc_check):
+                        if has_harmony_tool_syntax(_tc_check) or re.search(
+                            r"\bto=functions\.[A-Za-z_]", _tc_check
+                        ):
                             tool_call_buffering = True
 
                 if tool_call_buffering:
@@ -29085,8 +29092,11 @@ async def stream_chat_completion(
 
                 # Check for tool call markers — start buffering when detected
                 if tool_call_active and not tool_call_buffering and content:
-                    tool_call_buffering = _has_tool_marker_or_partial_suffix(
-                        accumulated_text
+                    tool_call_buffering = (
+                        _has_tool_marker_or_partial_suffix(accumulated_text)
+                        or has_harmony_tool_syntax(accumulated_text)
+                        or re.search(r"\bto=functions\.[A-Za-z_]", accumulated_text)
+                        is not None
                     )
 
                 if tool_call_buffering:
@@ -29408,7 +29418,13 @@ async def stream_chat_completion(
         and not _suppress_tools
         and (
             tool_call_buffering
-            or (tool_call_active and _has_tool_marker_or_partial_suffix(accumulated_text))
+            or (
+                tool_call_active
+                and (
+                    _has_tool_marker_or_partial_suffix(accumulated_text)
+                    or has_harmony_tool_syntax(accumulated_text)
+                )
+            )
         )
     ):
         # A reasoning parser can hold an unrecognized native channel header
@@ -31332,12 +31348,13 @@ async def stream_responses_api(
                                 )
                                 if tool_call_buffering:
                                     _buffer_trigger = "reasoning-marker"
-                            # GPT-OSS/Harmony native tool format: to=<name> code{...}
+                            # GPT-OSS/Harmony native tool format: to=<name> code{...} or
+                            # to=functions.<name> <|constrain|>json<|message|>{...}
                             if not tool_call_buffering:
                                 _tc_check = (
                                     accumulated_content
                                     or (
-                                        accumulated_reasoning[-30:]
+                                        accumulated_reasoning[-120:]
                                         if (
                                             accumulated_reasoning
                                             and _parser_routes_tools_via_reasoning_channel(
@@ -31348,7 +31365,9 @@ async def stream_responses_api(
                                     )
                                     or ""
                                 )
-                                if re.search(r"\bto=\w[\w.]*\s+code\{", _tc_check):
+                                if has_harmony_tool_syntax(_tc_check) or re.search(
+                                    r"\bto=functions\.[A-Za-z_]", _tc_check
+                                ):
                                     tool_call_buffering = True
                                     _buffer_trigger = "harmony"
 
@@ -31571,8 +31590,11 @@ async def stream_responses_api(
 
                     # Check for tool call markers
                     if tool_call_active and not tool_call_buffering:
-                        tool_call_buffering = _has_tool_marker_or_partial_suffix(
-                            full_text
+                        tool_call_buffering = (
+                            _has_tool_marker_or_partial_suffix(full_text)
+                            or has_harmony_tool_syntax(full_text)
+                            or re.search(r"\bto=functions\.[A-Za-z_]", full_text)
+                            is not None
                         )
 
                     if tool_call_buffering:

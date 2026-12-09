@@ -28,6 +28,106 @@ logger = logging.getLogger(__name__)
 _LLGUIDANCE_TOKENIZER_CACHE: Dict[Tuple[int, int], Any] = {}
 
 
+# GPT-OSS / Harmony native tool call header patterns:
+#   - to=functions.<name> code{...} / to=<name> code{...}
+#   - to=functions.<name> <|constrain|>json<|message|>{...}<|call|>
+#   - to=functions.<name><|message|>{...}<|call|>
+#   - Optional leading [<|start|>assistant][<|channel|>]commentary prefix
+_HARMONY_TOOL_HEADER_RE = re.compile(
+    r"(?:(?:<\|start\|>assistant)?<\|channel\|>commentary\s+|\bcommentary\s+)?"
+    r"\bto=([A-Za-z_][\w.-]*)"
+    r"(?:"
+    r"\s+code\s*"
+    r"|"
+    r"(?:\s*<\|constrain\|>[^\s<{]*|\s+json)?\s*<\|message\|>\s*"
+    r"|"
+    r"\s*<\|constrain\|>[^\s<{]*\s*"
+    r")"
+    r"(?=\{)",
+)
+_HARMONY_TOOL_TRAILING_TOKEN_RE = re.compile(r"\s*<\|(?:call|end|return)\|>")
+
+
+def has_harmony_tool_syntax(text: str | None) -> bool:
+    """Return True when ``text`` contains a GPT-OSS/Harmony native tool call."""
+    if not text or "to=" not in text:
+        return False
+    return _HARMONY_TOOL_HEADER_RE.search(text) is not None
+
+
+def find_harmony_tool_marker_start(text: str | None) -> int:
+    """Return the start offset of the first Harmony native tool header, or -1."""
+    if not text or "to=" not in text:
+        return -1
+    match = _HARMONY_TOOL_HEADER_RE.search(text)
+    return match.start() if match else -1
+
+
+def normalize_harmony_tool_name(
+    raw_name: str, valid_names: set[str] | None = None
+) -> str:
+    """Strip Harmony's ``functions.`` namespace prefix unless declared verbatim."""
+    name = raw_name.strip()
+    if name.startswith("functions."):
+        if not valid_names or name not in valid_names:
+            return name[len("functions.") :]
+    return name
+
+
+def extract_harmony_tool_calls(
+    text: str,
+    valid_names: set[str] | None = None,
+) -> Tuple[str, List[Dict[str, str]]]:
+    """Extract GPT-OSS/Harmony native tool calls using balanced JSON decoding.
+
+    Returns ``(cleaned_text, calls)`` where each call dict has ``name`` and
+    JSON-serialized ``arguments`` string.
+    """
+    if not text or "to=" not in text:
+        return text, []
+
+    decoder = json.JSONDecoder()
+    calls: List[Dict[str, str]] = []
+    spans: List[Tuple[int, int]] = []
+    pos = 0
+    while pos < len(text):
+        match = _HARMONY_TOOL_HEADER_RE.search(text, pos)
+        if match is None:
+            break
+        json_start = match.end()
+        try:
+            arguments, end = decoder.raw_decode(text, json_start)
+        except json.JSONDecodeError:
+            pos = match.end()
+            continue
+        if not isinstance(arguments, dict):
+            pos = end
+            continue
+        trailing = _HARMONY_TOOL_TRAILING_TOKEN_RE.match(text, end)
+        if trailing:
+            end = trailing.end()
+        name = normalize_harmony_tool_name(match.group(1), valid_names)
+        if valid_names and name not in valid_names:
+            pos = end
+            continue
+        calls.append(
+            {
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+            }
+        )
+        spans.append((match.start(), end))
+        pos = end
+
+    if not spans:
+        return text, []
+
+    cleaned = text
+    for start, end in reversed(spans):
+        cleaned = cleaned[:start] + cleaned[end:]
+    return cleaned.strip(), calls
+
+
 def _normalize_lfm2_tool_result_messages(
     messages: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], bool]:
@@ -2927,35 +3027,26 @@ def parse_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]:
     # Note: We keep <think>...</think> tags for reasoning models
     # The user may want to see the model's reasoning process
 
-    # Pattern for GPT-OSS/Harmony native: to=<name> code{json}
-    # The model sometimes uses its native format instead of the template's <tool_call> format.
-    harmony_pattern = r"to=(\w[\w.]*)\s+code(\{.*?\})(?:\s|$)"
-    harmony_matches = re.findall(harmony_pattern, cleaned_text, re.DOTALL)
-
-    for name, args_str in harmony_matches:
-        try:
-            arguments = json.loads(args_str)
+    # Pattern for GPT-OSS/Harmony native tool calls:
+    #   to=functions.<name> code{...}
+    #   to=functions.<name> <|constrain|>json<|message|>{...}<|call|>
+    # Uses balanced JSON decoding so nested argument objects and embedded
+    # strings containing tool syntax parse cleanly, and strips Harmony's
+    # `functions.` namespace prefix.
+    cleaned_after_harmony, harmony_calls = extract_harmony_tool_calls(cleaned_text)
+    if harmony_calls:
+        for call in harmony_calls:
             tool_calls.append(
                 ToolCall(
                     id=f"call_{uuid.uuid4().hex[:8]}",
                     type="function",
                     function=FunctionCall(
-                        name=name.strip(),
-                        arguments=(
-                            json.dumps(arguments)
-                            if isinstance(arguments, dict)
-                            else str(arguments)
-                        ),
+                        name=call["name"],
+                        arguments=call["arguments"],
                     ),
                 )
             )
-        except json.JSONDecodeError:
-            continue
-
-    if harmony_matches:
-        cleaned_text = re.sub(
-            r"to=\w[\w.]*\s+code\{.*?\}(?:\s|$)", "", cleaned_text, flags=re.DOTALL
-        ).strip()
+        cleaned_text = cleaned_after_harmony
 
     # DSV4 JANGTQ fallback observed in live Responses auto-tool-choice:
     #

@@ -165,6 +165,24 @@ class Glm47ToolParser(ToolParser):
                 except json.JSONDecodeError:
                     continue
 
+        # Try GPT-OSS/Harmony native commentary format if <tool_call> found nothing:
+        #   to=functions.<name> code{...}
+        #   to=functions.<name> <|constrain|>json<|message|>{...}<|call|>
+        if not tool_calls and "to=" in cleaned_text:
+            from ..api.tool_calling import extract_harmony_tool_calls
+
+            _, harmony_calls = extract_harmony_tool_calls(
+                cleaned_text, valid_names=valid_names or None
+            )
+            for call in harmony_calls:
+                tool_calls.append(
+                    {
+                        "id": generate_tool_id(),
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    }
+                )
+
         # When tool calls are found, don't return reasoning text as content
         # GLM often outputs thinking/reasoning before tool calls without <think> tags
         if tool_calls:
@@ -218,6 +236,32 @@ class Glm47ToolParser(ToolParser):
                         ]
                     }
             return None
+
+        # Buffer native GPT-OSS/Harmony calls (`to=functions.<name> ...{...}`)
+        if "to=" in current_text:
+            from ..api.tool_calling import has_harmony_tool_syntax
+
+            if has_harmony_tool_syntax(current_text) or re.search(
+                r"\bto=functions\.[A-Za-z_]", current_text
+            ):
+                if "}" in delta_text or "<|call|>" in delta_text:
+                    result = self.extract_tool_calls(current_text, request)
+                    if result.tools_called:
+                        return {
+                            "tool_calls": [
+                                {
+                                    "index": i,
+                                    "id": tc["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc["name"],
+                                        "arguments": tc["arguments"],
+                                    },
+                                }
+                                for i, tc in enumerate(result.tool_calls)
+                            ]
+                        }
+                return None
 
         # No tool call detected yet; strip think tags and emit content
         clean_delta = self.strip_think_tags(delta_text)
