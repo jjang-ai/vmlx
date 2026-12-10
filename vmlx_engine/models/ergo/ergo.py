@@ -422,6 +422,7 @@ class ErgoAttention(nn.Module):
         x: mx.array,
         mask: Optional[Any] = None,
         cache: Optional[Any] = None,
+        rope_tables: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
         B, L, _ = x.shape
         offset = cache.offset if cache is not None else 0
@@ -432,26 +433,44 @@ class ErgoAttention(nn.Module):
             ergo_fast_decode.fast_decode_enabled()
             and self.head_dim == 128
             and self.qk_scale is None
-            and (self.is_full or offset + L <= 32768)
+            and (self.is_full or offset + L <= 32768 or rope_tables is not None)
             and qkv_raw.dtype in (mx.bfloat16, mx.float16, mx.float32)
             and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
         ):
-            q, k, v = ergo_fast_decode.fused_qkv_norm_rope(
-                qkv_raw,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                n_heads=self.n_heads,
-                n_kv_heads=self.n_kv_heads,
-                head_dim=self.head_dim,
-                eps=self.q_norm.eps,
-                do_rope=(not self.is_full),
-                rope_theta=self.rope_theta,
-                offset=offset,
-                out_dtype=x.dtype,
-            )
+            if not self.is_full and offset + L > 32768 and rope_tables is not None:
+                q, k, v = ergo_fast_decode.fused_qkv_norm_rope_tables(
+                    qkv_raw,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rope_tables[0],
+                    rope_tables[1],
+                    n_heads=self.n_heads,
+                    n_kv_heads=self.n_kv_heads,
+                    head_dim=self.head_dim,
+                    eps=self.q_norm.eps,
+                    out_dtype=x.dtype,
+                )
+            else:
+                q, k, v = ergo_fast_decode.fused_qkv_norm_rope(
+                    qkv_raw,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    n_heads=self.n_heads,
+                    n_kv_heads=self.n_kv_heads,
+                    head_dim=self.head_dim,
+                    eps=self.q_norm.eps,
+                    do_rope=(not self.is_full),
+                    rope_theta=self.rope_theta,
+                    offset=offset,
+                    out_dtype=x.dtype,
+                )
             if cache is not None:
                 k, v = cache.update_and_fetch(k, v)
-            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+            out = None
+            if self.is_full:
+                out = ergo_fast_decode.gqa_splitk_sdpa(q, cache, scale=self.scale, mask=mask)
+            if out is None:
+                out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
             y = ergo_fast_decode.q6_linear_fast(self.o_proj, out)
             return y if y is not None else self.o_proj(out)
@@ -507,9 +526,14 @@ class ErgoAttention(nn.Module):
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
 
-        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+        out = None
+        if self.is_full:
+            out = ergo_fast_decode.gqa_splitk_sdpa(q, cache, scale=self.scale, mask=mask)
+        if out is None:
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(out)
+        y = ergo_fast_decode.q6_linear_fast(self.o_proj, out)
+        return y if y is not None else self.o_proj(out)
 
 
 class ErgoMLP(nn.Module):
@@ -980,6 +1004,7 @@ class ErgoDecoderLayer(nn.Module):
         hidden_states: mx.array,
         mask: Optional[Any] = None,
         cache: Optional[Any] = None,
+        rope_tables: Optional[tuple[mx.array, mx.array]] = None,
     ) -> mx.array:
         branch_dtype = self.self_attn.o_proj.weight.dtype
         if branch_dtype not in (mx.bfloat16, mx.float16, mx.float32):
@@ -987,7 +1012,7 @@ class ErgoDecoderLayer(nn.Module):
 
         residual = hidden_states
         h = self.input_layernorm(residual).astype(branch_dtype)
-        h = self.self_attn(h, mask=mask, cache=cache)
+        h = self.self_attn(h, mask=mask, cache=cache, rope_tables=rope_tables)
         if (
             ergo_fast_decode.fast_decode_enabled()
             and h.dtype in (mx.float32, mx.bfloat16, mx.float16)
@@ -1036,6 +1061,9 @@ class ErgoModel(nn.Module):
         self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
         self.layers = [ErgoDecoderLayer(args, i) for i in range(args.num_hidden_layers)]
         self.norm = ErgoRMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self._rope_inv_freq_f64 = (
+            1.0 / (float(args.rope_theta) ** (np.arange(0, args.head_dim, 2, dtype=np.float32) / args.head_dim))
+        ).astype(np.float64)
 
     def __call__(
         self,
@@ -1064,6 +1092,21 @@ class ErgoModel(nn.Module):
             else None
         )
 
+        # Precompute float64 RoPE (cos, sin) tables ONCE per forward pass for all local SWA layers
+        # when offset + L > 32768 so every SWA layer stays on the fused Metal path instead of running
+        # 47x Python/NumPy trig + 12 unfused ops per token.
+        swa_rope_tables = None
+        if swa_idx is not None and ergo_fast_decode.fast_decode_enabled() and self.args.head_dim == 128:
+            swa_off = int(cache[swa_idx].offset) if cache[swa_idx] is not None else 0
+            L_seq = int(h.shape[1])
+            if swa_off + L_seq > 32768:
+                pos = np.arange(swa_off, swa_off + L_seq, dtype=np.float64)[:, None]
+                freqs = pos * self._rope_inv_freq_f64[None, :]
+                swa_rope_tables = (
+                    mx.array(np.cos(freqs).astype(np.float32)),
+                    mx.array(np.sin(freqs).astype(np.float32)),
+                )
+
         tap_ids = [int(t) for t in capture_taps] if capture_taps else None
         tap_set = set(tap_ids) if tap_ids else None
         taps_by_id: dict[int, mx.array] = {}
@@ -1073,7 +1116,8 @@ class ErgoModel(nn.Module):
         _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             m = full_mask if layer.self_attn.is_full else swa_mask
-            h = layer(h, mask=m, cache=c)
+            rt = None if layer.self_attn.is_full else swa_rope_tables
+            h = layer(h, mask=m, cache=c, rope_tables=rt)
             if tap_set is not None:
                 key = (idx + 1) if tap_one_based else idx
                 if key in tap_set:

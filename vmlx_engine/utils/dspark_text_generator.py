@@ -183,6 +183,15 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 on_snapshot = _on_ernie_snapshot
             elif target_cut == cached and cached > 0:
                 ernie_n_minus_1_snapshot = self._clone_admissible_prompt_cache_snapshot(req.cache)
+        elif getattr(self, "mixed_swa_boundary_capture", False):
+            target_cut = len(prompt_ids) - 1
+            if target_cut > cached:
+                snapshot_cuts = (target_cut,)
+
+                def _on_mixed_swa_snapshot(_cut, _live_cache, _draft_caches):
+                    req.mixed_swa_boundary = self._capture_mixed_swa_boundary(req)
+
+                on_snapshot = _on_mixed_swa_snapshot
         if is_dfly2:
             from ..models.hy_v4_flash.dfly2 import DFly2Stats, iter_hy4_dfly2
 
@@ -287,7 +296,8 @@ class DSparkTextGenerator(SingleBatchGenerator):
                         current_state=req.current_state, match_sequence=req.match_sequence,
                         prompt_cache=req.cache, all_tokens=list(req.context_tokens),
                         prompt_cache_snapshot=req.prompt_cache_snapshot, prefill_usage=req.prefill_usage,
-                        mixed_swa_boundary=None, stable_root_snapshot=None, boundary_checkpoints=None)
+                        mixed_swa_boundary=getattr(req, "mixed_swa_boundary", None),
+                        stable_root_snapshot=None, boundary_checkpoints=None)
         if req.finish_reason is not None:
             self._finish_dspark(req)
             self._request = None

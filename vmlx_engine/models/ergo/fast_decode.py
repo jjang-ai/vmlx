@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
+import struct
 from typing import Optional
 
 import mlx.core as mx
@@ -22,6 +24,10 @@ def fast_decode_enabled() -> bool:
 
 def grouped_verify_enabled() -> bool:
     return os.environ.get("ERGO_GROUPED_VERIFY", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def gqa_splitk_sdpa_enabled() -> bool:
+    return os.environ.get("ERGO_GQA_SPLITK_SDPA", "1").strip().lower() not in {"0", "false", "off", "no"}
 
 
 def _get_kslots_pair_arr(kslots: int, n_disp: int) -> mx.array:
@@ -588,6 +594,319 @@ def fused_qkv_norm_rope(
         ],
         output_dtypes=[out_dtype, out_dtype, out_dtype],
     )
+
+
+@functools.lru_cache(maxsize=None)
+def _qkv_norm_rope_tables_kernel(
+    n_q: int,
+    n_kv: int,
+    hd: int,
+    qkv_dt: str,
+    out_dt: str,
+    eps: float,
+):
+    tot_h = n_q + 2 * n_kv
+    rope_body = """
+      for (uint p = 0u; p < 2u; p++) {
+        uint pair_idx = lane * 2u + p;
+        uint tbl_idx = l * 64u + pair_idx;
+        float c = cos_tbl[tbl_idx], s = sin_tbl[tbl_idx];
+        float a = vals[p * 2u], b = vals[p * 2u + 1u];
+        vals[p * 2u] = a * c - b * s;
+        vals[p * 2u + 1u] = a * s + b * c;
+      }"""
+    src = f"""
+    uint lane = thread_index_in_simdgroup;
+    uint h = threadgroup_position_in_grid.x;
+    uint l = threadgroup_position_in_grid.y;
+    uint b = threadgroup_position_in_grid.z;
+    uint L = dims[0];
+    size_t in_base = (((size_t)b * L + l) * {tot_h}u + h) * 128u + lane * 4u;
+    if (h < {n_q}u) {{
+      float vals[4];
+      float ss = 0.0f;
+      for (uint i = 0u; i < 4u; i++) {{
+        float v = float(qkv[in_base + i]);
+        vals[i] = v;
+        ss += v * v;
+      }}
+      float inv_r = metal::rsqrt(simd_sum(ss) * {_lit(1.0 / 128.0)} + {_lit(eps)});
+      for (uint i = 0u; i < 4u; i++) vals[i] = vals[i] * inv_r * qw[lane * 4u + i];
+      {rope_body}
+      size_t out_base = (((size_t)b * {n_q}u + h) * L + l) * 128u + lane * 4u;
+      for (uint i = 0u; i < 4u; i++) q_out[out_base + i] = {out_dt}(vals[i]);
+    }} else if (h < {n_q + n_kv}u) {{
+      uint kh = h - {n_q}u;
+      float vals[4];
+      float ss = 0.0f;
+      for (uint i = 0u; i < 4u; i++) {{
+        float v = float(qkv[in_base + i]);
+        vals[i] = v;
+        ss += v * v;
+      }}
+      float inv_r = metal::rsqrt(simd_sum(ss) * {_lit(1.0 / 128.0)} + {_lit(eps)});
+      for (uint i = 0u; i < 4u; i++) vals[i] = vals[i] * inv_r * kw[lane * 4u + i];
+      {rope_body}
+      size_t out_base = (((size_t)b * {n_kv}u + kh) * L + l) * 128u + lane * 4u;
+      for (uint i = 0u; i < 4u; i++) k_out[out_base + i] = {out_dt}(vals[i]);
+    }} else {{
+      uint vh = h - {n_q + n_kv}u;
+      size_t out_base = (((size_t)b * {n_kv}u + vh) * L + l) * 128u + lane * 4u;
+      for (uint i = 0u; i < 4u; i++) v_out[out_base + i] = {out_dt}(qkv[in_base + i]);
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"ergo_qkv_nrt_q{n_q}_kv{n_kv}_{qkv_dt}_{out_dt}",
+        input_names=["qkv", "qw", "kw", "cos_tbl", "sin_tbl", "dims"],
+        output_names=["q_out", "k_out", "v_out"],
+        source=src,
+    )
+
+
+def fused_qkv_norm_rope_tables(
+    qkv: mx.array,
+    qw: mx.array,
+    kw: mx.array,
+    cos_tbl: mx.array,
+    sin_tbl: mx.array,
+    *,
+    n_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    out_dtype=mx.bfloat16,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Single-launch split + q_norm + k_norm + float64-table RoPE + transpose -> (q, k, v)."""
+    B, L = int(qkv.shape[0]), int(qkv.shape[1])
+    tot_h = n_heads + 2 * n_kv_heads
+    qkv_flat = qkv.reshape(B * L * tot_h * head_dim)
+    dims_arr = mx.array([L], dtype=mx.uint32)
+    kern = _qkv_norm_rope_tables_kernel(
+        n_heads, n_kv_heads, head_dim, _ODT[qkv.dtype], _ODT[out_dtype], float(eps)
+    )
+    return kern(
+        inputs=[
+            qkv_flat,
+            qw.astype(mx.float32),
+            kw.astype(mx.float32),
+            cos_tbl.reshape(-1),
+            sin_tbl.reshape(-1),
+            dims_arr,
+        ],
+        grid=(tot_h * 32, L, B),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (B, n_heads, L, head_dim),
+            (B, n_kv_heads, L, head_dim),
+            (B, n_kv_heads, L, head_dim),
+        ],
+        output_dtypes=[out_dtype, out_dtype, out_dtype],
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _gqa_splitk_s1_kernel(L_const: int, v4t: str):
+    src = f"""
+    constexpr uint L = {L_const}u;
+    constexpr uint BT = 8u;
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint split_id = threadgroup_position_in_grid.y;
+    uint h_kv = threadgroup_position_in_grid.z;
+    uint S = dims[0];
+    uint S_alloc = dims[1];
+    uint NS = dims[2];
+    uint S_base = dims[3];
+    float scale_log2e = as_type<float>(dims[4]);
+
+    uint chunk = (S + NS - 1u) / NS;
+    uint k_start = split_id * chunk;
+    uint k_end = min(k_start + chunk, S);
+    uint h_q = h_kv * 8u + sg;
+    if (k_start >= k_end) {{
+        for (uint r = 0u; r < L; r++) {{
+            uint out_idx = (h_q * L + r) * NS + split_id;
+            if (lane == 0u) {{ M_part[out_idx] = -1e30f; L_part[out_idx] = 0.0f; }}
+        }}
+        return;
+    }}
+
+    const device {v4t}* Q4 = (const device {v4t}*)Q;
+    const device {v4t}* K4 = (const device {v4t}*)K;
+    const device {v4t}* V4 = (const device {v4t}*)V;
+
+    threadgroup {v4t} Ks[BT][32];
+    threadgroup {v4t} Vs[BT][32];
+
+    float4 qv[L];
+    float4 ov[L];
+    float mv[L];
+    float lv[L];
+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < L; r++) {{
+        qv[r] = float4(Q4[(h_q * L + r) * 32u + lane]) * scale_log2e;
+        ov[r] = float4(0.0f);
+        mv[r] = -1e30f;
+        lv[r] = 0.0f;
+    }}
+
+    size_t kv_head_off = (size_t)h_kv * (size_t)S_alloc * 32ul + (size_t)lane;
+    uint k_main_end = min(k_end, S_base);
+
+    uint t = k_start;
+    for (; t + BT <= k_main_end; t += BT) {{
+        size_t off = kv_head_off + (size_t)(t + sg) * 32ul;
+        Ks[sg][lane] = K4[off];
+        Vs[sg][lane] = V4[off];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        _Pragma("clang loop unroll(full)") for (uint r = 0u; r < L; r++) {{
+            float sc[BT];
+            float bmax = mv[r];
+            _Pragma("clang loop unroll(full)") for (uint j = 0u; j < BT; j++) {{
+                sc[j] = simd_sum(dot(qv[r], float4(Ks[j][lane])));
+                bmax = max(bmax, sc[j]);
+            }}
+            float alpha = fast::exp2(mv[r] - bmax);
+            ov[r] *= alpha;
+            float l_acc = lv[r] * alpha;
+            _Pragma("clang loop unroll(full)") for (uint j = 0u; j < BT; j++) {{
+                float p = fast::exp2(sc[j] - bmax);
+                l_acc += p;
+                ov[r] += p * float4(Vs[j][lane]);
+            }}
+            mv[r] = bmax;
+            lv[r] = l_acc;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    for (; t < k_end; t++) {{
+        size_t off = kv_head_off + (size_t)t * 32ul;
+        float4 kv = float4(K4[off]);
+        float4 vv = float4(V4[off]);
+        _Pragma("clang loop unroll(full)") for (uint r = 0u; r < L; r++) {{
+            if (t <= S_base + r) {{
+                float s = simd_sum(dot(qv[r], kv));
+                float m_new = max(mv[r], s);
+                float alpha = fast::exp2(mv[r] - m_new);
+                float beta = fast::exp2(s - m_new);
+                lv[r] = lv[r] * alpha + beta;
+                ov[r] = ov[r] * alpha + beta * vv;
+                mv[r] = m_new;
+            }}
+        }}
+    }}
+
+    device float4* O4 = (device float4*)O_part;
+    _Pragma("clang loop unroll(full)") for (uint r = 0u; r < L; r++) {{
+        uint out_idx = (h_q * L + r) * NS + split_id;
+        float inv_l = (lv[r] > 0.0f) ? (1.0f / lv[r]) : 0.0f;
+        O4[out_idx * 32u + lane] = ov[r] * inv_l;
+        if (lane == 0u) {{
+            M_part[out_idx] = mv[r];
+            L_part[out_idx] = lv[r];
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"ergo_gqa_splitk_s1_L{L_const}_{v4t}",
+        input_names=["Q", "K", "V", "dims"],
+        output_names=["O_part", "M_part", "L_part"],
+        source=src,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _gqa_splitk_s2_kernel(v4t: str):
+    src = f"""
+    uint lane = thread_position_in_threadgroup.x;
+    uint hr = threadgroup_position_in_grid.y;
+    uint NS = dims[2];
+    const device float4* O4 = (const device float4*)O_part;
+    device {v4t}* Out4 = (device {v4t}*)Out;
+    float m_max = -1e30f;
+    for (uint s = 0u; s < NS; s++) {{
+        if (L_part[hr * NS + s] > 0.0f) m_max = max(m_max, M_part[hr * NS + s]);
+    }}
+    float4 acc = float4(0.0f);
+    float l_sum = 0.0f;
+    for (uint s = 0u; s < NS; s++) {{
+        float ls = L_part[hr * NS + s];
+        if (ls <= 0.0f) continue;
+        float w = ls * fast::exp2(M_part[hr * NS + s] - m_max);
+        l_sum += w;
+        acc += w * O4[(hr * NS + s) * 32u + lane];
+    }}
+    Out4[hr * 32u + lane] = {v4t}(acc * ((l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f));
+    """
+    return mx.fast.metal_kernel(
+        name=f"ergo_gqa_splitk_s2_{v4t}",
+        input_names=["O_part", "M_part", "L_part", "dims"],
+        output_names=["Out"],
+        source=src,
+    )
+
+
+def gqa_splitk_sdpa(
+    q: mx.array,
+    cache,
+    *,
+    scale: float,
+    mask=None,
+) -> Optional[mx.array]:
+    """Cooperative threadgroup GQA Split-K Flash-Decoding for Ergo global layers (H=64, KV=8, D=128, L=1..8).
+
+    Reads directly from ``cache.keys`` / ``cache.values`` using ``S_alloc`` stride (zero copy) so all 8 GQA
+    query heads x L verify rows share a single DRAM pass over the KV cache. Returns None if unsupported.
+    """
+    if not (fast_decode_enabled() and gqa_splitk_sdpa_enabled()):
+        return None
+    if cache is None or type(cache).__name__ != "KVCache":
+        return None
+    if mask is not None and mask != "causal":
+        return None
+    if q.ndim != 4:
+        return None
+    B, H, L, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
+    if B != 1 or H != 64 or D != 128 or L < 1 or L > 8:
+        return None
+    if q.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    k_buf = getattr(cache, "keys", None)
+    v_buf = getattr(cache, "values", None)
+    if k_buf is None or v_buf is None:
+        return None
+    if k_buf.ndim != 4 or v_buf.ndim != 4 or int(k_buf.shape[1]) != 8 or int(k_buf.shape[3]) != 128:
+        return None
+    if k_buf.dtype != q.dtype or v_buf.dtype != q.dtype:
+        return None
+    S = int(getattr(cache, "offset", 0) or 0)
+    S_alloc = int(k_buf.shape[2])
+    if S < 1024 or S > S_alloc or int(v_buf.shape[2]) != S_alloc:
+        return None
+
+    NS = 16 if S < 4096 else (32 if S < 16384 else 64)
+    v4t = "bfloat4" if q.dtype == mx.bfloat16 else "half4"
+    scale_log2e_u32 = struct.unpack("<I", struct.pack("<f", float(scale) * math.log2(math.e)))[0]
+    dims = mx.array([S, S_alloc, NS, S - L, scale_log2e_u32], dtype=mx.uint32)
+
+    k1 = _gqa_splitk_s1_kernel(L, v4t)
+    k2 = _gqa_splitk_s2_kernel(v4t)
+    op, mp, lp = k1(
+        inputs=[q.reshape(-1), k_buf.reshape(-1), v_buf.reshape(-1), dims],
+        grid=(32, 8 * NS, 8),
+        threadgroup=(32, 8, 1),
+        output_shapes=[(H * L * NS * D,), (H * L * NS,), (H * L * NS,)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    out = k2(
+        inputs=[op, mp, lp, dims],
+        grid=(32, H * L, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(H * L * D,)],
+        output_dtypes=[q.dtype],
+    )[0]
+    return out.reshape(B, H, L, D)
 
 
 def gather_single_jt_packed(

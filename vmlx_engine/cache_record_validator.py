@@ -38,6 +38,13 @@ MAX_TENSOR_BYTES = 4 * 1024 ** 3
 # leaves headroom for future model families with more layers/heads.
 MAX_TOTAL_RECORD_BYTES = 16 * 1024 ** 3
 
+# Whole-cache live cap: 64 GB. validate_live_cache sums ALL layers across the
+# entire reconstructed prefix (e.g. 64-layer Ergo at 512K-1M context is 32-64 GB).
+MAX_LIVE_CACHE_BYTES = 64 * 1024 ** 3
+
+# Live sequence-axis cap for plain dense KVCache layers (e.g. 1M-context Ergo).
+MAX_LIVE_SEQ_DIM = 1_048_576
+
 # Per-dimension sanity cap. A single tensor dim of 64K is plausible (max paged
 # token count). A dim of 1M is corruption.
 MAX_TENSOR_DIM = 65536 * 4  # 256K — defensive 4x
@@ -1161,6 +1168,7 @@ def _validate_tensor_tree(
     *,
     label: str,
     layer_idx: int,
+    max_dim: int = MAX_TENSOR_DIM,
 ) -> Tuple[bool, int, str]:
     """Validate tensors nested in tuple/list/dict state without evaluating MLX.
 
@@ -1174,7 +1182,7 @@ def _validate_tensor_tree(
         total = 0
         for key, value in obj.items():
             ok, nb, reason = _validate_tensor_tree(
-                value, label=f"{label}.{key}", layer_idx=layer_idx
+                value, label=f"{label}.{key}", layer_idx=layer_idx, max_dim=max_dim
             )
             if not ok:
                 return False, total, reason
@@ -1184,13 +1192,13 @@ def _validate_tensor_tree(
         total = 0
         for j, value in enumerate(obj):
             ok, nb, reason = _validate_tensor_tree(
-                value, label=f"{label}[{j}]", layer_idx=layer_idx
+                value, label=f"{label}[{j}]", layer_idx=layer_idx, max_dim=max_dim
             )
             if not ok:
                 return False, total, reason
             total += nb
         return True, total, ""
-    return _validate_tensor(obj, label=label, layer_idx=layer_idx)
+    return _validate_tensor(obj, label=label, layer_idx=layer_idx, max_dim=max_dim)
 
 
 def _validate_encoded_shape(obj: Any, *, label: str) -> Tuple[bool, str, int]:
@@ -1512,9 +1520,21 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
                 return True, "", total
             return False, f"layer {layer_idx}: keys/values are None", total
 
+        # Plain dense live KVCache (not quantized tuple or rotating window) can
+        # legitimately span up to 1M context tokens (e.g. Ergo).
+        live_kv_max_dim = (
+            MAX_LIVE_SEQ_DIM
+            if (
+                not isinstance(keys, (tuple, list))
+                and not isinstance(values, (tuple, list))
+                and getattr(layer_cache, "bits", None) is None
+                and getattr(layer_cache, "max_size", None) is None
+            )
+            else MAX_TENSOR_DIM
+        )
         for label, value in (("keys", keys), ("values", values)):
             ok, nb, reason = _validate_tensor_tree(
-                value, label=label, layer_idx=layer_idx
+                value, label=label, layer_idx=layer_idx, max_dim=live_kv_max_dim
             )
             if not ok:
                 return False, reason, total
@@ -1601,9 +1621,9 @@ def validate_live_cache(
         if not ok:
             return False, reason, total
         total += nb
-        if total > MAX_TOTAL_RECORD_BYTES:
+        if total > MAX_LIVE_CACHE_BYTES:
             return False, (
-                f"live total_bytes {total} > {MAX_TOTAL_RECORD_BYTES} "
+                f"live total_bytes {total} > {MAX_LIVE_CACHE_BYTES} "
                 f"(source={source})"
             ), total
     return True, "", total

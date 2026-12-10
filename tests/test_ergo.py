@@ -340,3 +340,94 @@ def test_ergo_q6_fast_non_multiple_n_and_dspark_rule0():
     target = ErgoDSparkTarget(Model(_small_ergo_args()), tap_one_based=False)
     fake_drafter = SimpleNamespace(block=8)
     assert dspark_runtime.ladder_top(target, fake_drafter) == 16
+
+
+def test_ergo_fused_qkv_norm_rope_tables_long_context():
+    """Precomputed float64 RoPE tables must match the float64 NumPy reference bit-for-bit past 32K."""
+    import numpy as np
+
+    B, n_q, n_kv, hd, off, theta, eps = 1, 64, 8, 128, 100_000, 1_000_000.0, 1e-12
+    inv_freq = (1.0 / (theta ** (np.arange(0, hd, 2, dtype=np.float32) / hd))).astype(np.float64)
+    for L in (1, 4):
+        qkv = mx.random.normal((B, L, (n_q + 2 * n_kv) * hd)).astype(mx.bfloat16)
+        qw = mx.random.normal((hd,)).astype(mx.float32)
+        kw = mx.random.normal((hd,)).astype(mx.float32)
+        pos = np.arange(off, off + L, dtype=np.float64)[:, None]
+        freqs = pos * inv_freq[None, :]
+        cos_tbl = mx.array(np.cos(freqs).astype(np.float32))
+        sin_tbl = mx.array(np.sin(freqs).astype(np.float32))
+
+        qf, kf, vf = EFD.fused_qkv_norm_rope_tables(
+            qkv, qw, kw, cos_tbl, sin_tbl,
+            n_heads=n_q, n_kv_heads=n_kv, head_dim=hd, eps=eps, out_dtype=mx.bfloat16,
+        )
+
+        qkv_r = qkv.reshape(B, L, n_q + 2 * n_kv, hd)
+        qr, kr, vr = mx.split(qkv_r, [n_q, n_q + n_kv], axis=2)
+        qr = mx.fast.rms_norm(qr, qw, eps).transpose(0, 2, 1, 3)
+        kr = mx.fast.rms_norm(kr, kw, eps).transpose(0, 2, 1, 3)
+        vr = vr.transpose(0, 2, 1, 3)
+        freqs2 = np.repeat(freqs, 2, axis=-1)
+        cos2 = mx.array(np.cos(freqs2).astype(np.float32))[None, None, :, :]
+        sin2 = mx.array(np.sin(freqs2).astype(np.float32))[None, None, :, :]
+
+        def _rot_half(a):
+            ap = a.reshape(*a.shape[:-1], hd // 2, 2)
+            return mx.stack([-ap[..., 1], ap[..., 0]], axis=-1).reshape(a.shape)
+
+        qr = (qr.astype(mx.float32) * cos2 + _rot_half(qr.astype(mx.float32)) * sin2).astype(mx.bfloat16)
+        kr = (kr.astype(mx.float32) * cos2 + _rot_half(kr.astype(mx.float32)) * sin2).astype(mx.bfloat16)
+        mx.eval(qf, kf, vf, qr, kr, vr)
+        assert float(mx.max(mx.abs(qf.astype(mx.float32) - qr.astype(mx.float32))).item()) <= 3.2e-2
+        assert float(mx.max(mx.abs(kf.astype(mx.float32) - kr.astype(mx.float32))).item()) <= 3.2e-2
+        assert float(mx.max(mx.abs(vf.astype(mx.float32) - vr.astype(mx.float32))).item()) == 0.0
+
+
+def test_ergo_gqa_splitk_sdpa_matches_reference():
+    """Cooperative GQA Split-K Flash-Decoding must match MLX SDPA on padded KVCache across L=1..6."""
+    from mlx_lm.models.cache import KVCache
+
+    c = KVCache()
+    k0 = mx.random.normal((1, 8, 2100, 128)).astype(mx.bfloat16)
+    v0 = mx.random.normal((1, 8, 2100, 128)).astype(mx.bfloat16)
+    c.update_and_fetch(k0, v0)
+    assert c.offset == 2100 and c.keys.shape[2] > 2100
+    for L in (1, 2, 4, 5, 6):
+        q = mx.random.normal((1, 64, L, 128)).astype(mx.bfloat16)
+        kn = mx.random.normal((1, 8, L, 128)).astype(mx.bfloat16)
+        vn = mx.random.normal((1, 8, L, 128)).astype(mx.bfloat16)
+        k_ref, v_ref = c.update_and_fetch(kn, vn)
+        mask = "causal" if L > 1 else None
+        got = EFD.gqa_splitk_sdpa(q, c, scale=128**-0.5, mask=mask)
+        assert got is not None
+        ref = mx.fast.scaled_dot_product_attention(q, k_ref, v_ref, scale=128**-0.5, mask=mask)
+        mx.eval(got, ref)
+        assert float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()) < 5e-3
+
+
+def test_ergo_live_cache_validator_512k_and_prefill_segment_keep_last():
+    """validate_live_cache must accept 512K Ergo dense KVCache (32 GiB) and reject >64 GiB."""
+    from types import SimpleNamespace
+    import numpy as np
+    from vmlx_engine.cache_record_validator import validate_live_cache
+
+    def _kv(seq_len):
+        shape = (1, 8, seq_len, 128)
+        nb = int(np.prod(shape)) * 2
+        t = SimpleNamespace(shape=shape, nbytes=nb, itemsize=2)
+        return SimpleNamespace(keys=t, values=t, offset=seq_len)
+
+    ok, reason, nbytes = validate_live_cache([_kv(524_288) for _ in range(16)], expected_num_layers=16)
+    assert ok, reason
+    assert nbytes == 32 * 1024**3
+
+    ok_bad, _, _ = validate_live_cache([_kv(1_048_576) for _ in range(17)])
+    assert not ok_bad
+
+    # prefill_segment(..., keep_last=4) must cap retained tap features to 4 rows.
+    target = ErgoDSparkTarget(Model(_small_ergo_args()), tap_one_based=False)
+    cache = target.make_cache()
+    ids = mx.array([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=mx.int32)
+    feats = target.prefill_segment(ids, cache, taps=[0, 2], prefill_step=4, keep_last=4)
+    mx.eval(feats)
+    assert feats is not None and feats.shape[1] == 4

@@ -165,6 +165,7 @@ class ErgoDSparkTarget:
         cache: list[Any],
         taps: Sequence[int],
         prefill_step: Optional[int] = None,
+        keep_last: Optional[int] = None,
     ) -> Optional[mx.array]:
         _, feats = self._run_chunked(
             ids,
@@ -172,6 +173,7 @@ class ErgoDSparkTarget:
             taps,
             prefill_step,
             compute_last_logits=False,
+            keep_last=keep_last,
         )
         return feats
 

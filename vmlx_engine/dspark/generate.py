@@ -682,18 +682,23 @@ def iter_dspark(
         session.update(forwarded=forwarded, target_cache=cache, drafter=drafter)
     t0 = time.perf_counter()
     start = cached
+    # A sliding-window drafter never reads context rows more than ``sliding_window`` positions back: a target that
+    # can (``keep_last``) returns only those prompt rows, and the drafter context starts at the first one.
+    window = int(getattr(drafter, "sliding_window", 0) or 0)
+    _seg_params = inspect.signature(target.prefill_segment).parameters
+    seg_extra = {"keep_last": window} if window and "keep_last" in _seg_params else {}
     for cut in sorted({int(c) for c in snapshot_cuts if cached < int(c) < len(ids)}):
-        feats = target.prefill_segment(mx.array([ids[start:cut]]), cache, taps, prefill_step)
+        feats = target.prefill_segment(mx.array([ids[start:cut]]), cache, taps, prefill_step, **seg_extra)
         if feats is not None:
+            skipped = (cut - start) - int(feats.shape[1])
+            if skipped > 0:
+                drafter.reset(base=start + skipped)
             drafter.add_context(feats)
         mx.eval(*drafter.context_arrays())
         forwarded.extend(ids[start:cut])
         start = cut
         if on_snapshot is not None:
             on_snapshot(cut, cache, drafter.context_caches())
-    # A sliding-window drafter never reads context rows more than ``sliding_window`` positions back: a target that
-    # can (``keep_last``) returns only those prompt rows, and the drafter context starts at the first one.
-    window = int(getattr(drafter, "sliding_window", 0) or 0)
     _prefill_params = inspect.signature(target.prefill).parameters
     extra = {"keep_last": window} if window and "keep_last" in _prefill_params else {}
     if prefill_plan is not None and "plan" in _prefill_params:

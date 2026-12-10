@@ -2408,8 +2408,15 @@ def serve_command(args):
                 getattr(args, "paged_cache_block_size", 64) or 64
             )
             if _generic_block_size > 0:
+                _explicit_max_prompt = int(
+                    getattr(args, "max_prompt_tokens", 0) or 0
+                )
+                _index_target_tokens = max(
+                    GENERIC_INDEX_TARGET_TOKENS,
+                    min(_explicit_max_prompt, 1_048_576),
+                )
                 _sized = (
-                    -(-GENERIC_INDEX_TARGET_TOKENS // _generic_block_size) + 1
+                    -(-_index_target_tokens // _generic_block_size) + 1
                 )
                 _old_blocks = int(getattr(args, "max_cache_blocks", 0) or 0)
                 if _sized > _old_blocks:
@@ -2420,7 +2427,7 @@ def serve_command(args):
                         "--max-cache-blocks to override).",
                         _old_blocks,
                         _sized,
-                        GENERIC_INDEX_TARGET_TOKENS,
+                        _index_target_tokens,
                         _generic_block_size,
                     )
 
