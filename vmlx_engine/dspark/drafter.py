@@ -316,22 +316,19 @@ class DSparkDrafter(nn.Module):
         return self.norm(h)
 
     def draft(self, block_hidden: mx.array, anchor: mx.array, lm_head, count: int, sampler=None,
-              candidates: Optional[int] = None):
+              candidates: Optional[int] = None, return_probs: bool = False, draft_temp: float = 1.0):
         """Sequential Markov chain over block positions 0..count-1.
 
-        Returns (tokens (count,), confidences (count,) float32). With
-        ``sampler`` (log-prob -> token) the chain samples instead of argmax.
-
-        ``candidates`` K (default ``VMLX_DSPARK_MARKOV_CANDIDATES``, 32; 0 = full vocabulary): the Markov rescoring
-        runs on the top-K base-logit candidates of each position only (Naive N0.5 prototype ``draft_cand``, 2026-10-09).
-        The full-vocab bias is one (rank x vocab) matvec per drafted position, sequentially -- on MiniCPM-V-4.7 a
-        256 x 248,144 bf16 matrix, 127 MB per position, ~0.9 GB per 7-token draft -- and becomes two K-row gathers.
-        It differs from the full chain only when the bias would promote a token outside the base top-K. Drafts are
-        always verified by the target, so this changes acceptance, never the output.
+        Returns (tokens (count,), confidences (count,) float32), or when ``return_probs=True``
+        returns (tokens, confidences, cand_ids (count, K), cand_probs (count, K), drafted_q (count,)).
+        With ``sampler`` (log-prob -> token) the chain samples instead of argmax.
         """
         k = _markov_candidates() if candidates is None else int(candidates)
         if 0 < k < int(self.markov_head.markov_w2.weight.shape[0]):
-            return self._draft_candidates(block_hidden, anchor, lm_head, count, sampler, k)
+            return self._draft_candidates(
+                block_hidden, anchor, lm_head, count, sampler, k,
+                return_probs=return_probs, draft_temp=draft_temp,
+            )
         from ..metal.dflash2_fast_draft import module_weight_dtype
         from ..spec_prewarm_guard import get_or_create_q4_proposal_head
 
@@ -387,10 +384,13 @@ class DSparkDrafter(nn.Module):
                 tok = sampler(lp[None]).reshape(1)
             tokens.append(tok)
             prev = tok
+        if return_probs:
+            return mx.concatenate(tokens), mx.stack(confs), None, None, None
         return mx.concatenate(tokens), mx.stack(confs)
 
 
-    def _draft_candidates(self, block_hidden, anchor, lm_head, count: int, sampler, k: int):
+    def _draft_candidates(self, block_hidden, anchor, lm_head, count: int, sampler, k: int,
+                          return_probs: bool = False, draft_temp: float = 1.0):
         from ..metal.dflash2_fast_draft import module_weight_dtype
         from ..spec_prewarm_guard import get_or_create_q4_proposal_head
 
@@ -443,7 +443,8 @@ class DSparkDrafter(nn.Module):
             if fused is not None:
                 return fused
         prev = anchor.reshape(())
-        tokens, confs = [], []
+        tokens, confs, q_rows, q_toks = [], [], [], []
+        inv_t = 1.0 / max(float(draft_temp), 1e-6)
         for i in range(count):
             lat = _rows(w1, prev).astype(mx.float32)                                  # (r,)
             row = base[i] + _rows(w2, cand[i]).astype(mx.float32) @ lat               # (K,)
@@ -451,6 +452,13 @@ class DSparkDrafter(nn.Module):
             confs.append(mx.sigmoid(feat @ conf_w[0] + conf_b[0]))
             if sampler is None:
                 pick = mx.argmax(row)
+            elif return_probs:
+                scaled = row * inv_t
+                lp = scaled - mx.logsumexp(scaled)
+                q_row = mx.exp(lp)
+                pick = mx.random.categorical(lp[None]).reshape(())
+                q_rows.append(q_row)
+                q_toks.append(q_row[pick])
             elif getattr(sampler, "_vmlx_accepts_logits", False):
                 pick = sampler(row[None]).reshape(())
             else:
@@ -458,6 +466,8 @@ class DSparkDrafter(nn.Module):
             tok = cand[i][pick]
             tokens.append(tok.reshape(1))
             prev = tok
+        if return_probs:
+            return mx.concatenate(tokens), mx.stack(confs), cand, mx.stack(q_rows), mx.stack(q_toks)
         return mx.concatenate(tokens), mx.stack(confs)
 
 

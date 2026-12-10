@@ -65,6 +65,60 @@ class DSparkStats:
         }
 
 
+def _target_filtered_probs(logits_2d: mx.array, sampler) -> mx.array:
+    """Reconstruct the exact target probability distribution (rows, V) for speculative rejection sampling."""
+    logits_f = logits_2d.astype(mx.float32)
+    logprobs = logits_f - mx.logsumexp(logits_f, axis=-1, keepdims=True)
+    hook = getattr(sampler, "_vmlx_acceptance_logprobs", None)
+    if callable(hook):
+        return mx.exp(hook(logprobs))
+    temp = max(float(getattr(sampler, "temp", 1.0) or 1.0), 1e-6)
+    top_k = int(getattr(sampler, "top_k", 0) or 0)
+    min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
+    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
+    V = int(logprobs.shape[-1])
+    if 0 < top_k < V:
+        top_idx = mx.argpartition(-logprobs, kth=top_k - 1, axis=-1)[..., :top_k]
+        top_val = mx.take_along_axis(logprobs, top_idx, axis=-1)
+        masked = mx.full(logprobs.shape, -float("inf"), dtype=mx.float32)
+        logprobs = mx.put_along_axis(masked, top_idx, top_val, axis=-1)
+    if 0.0 < min_p < 1.0:
+        floor = mx.max(logprobs, axis=-1, keepdims=True) + math.log(min_p)
+        logprobs = mx.where(logprobs >= floor, logprobs, -float("inf"))
+    if 0.0 < top_p < 1.0:
+        # Exact nucleus mask on sorted probabilities (always keep rank 0).
+        order = mx.argsort(-logprobs, axis=-1)
+        sorted_lp = mx.take_along_axis(logprobs, order, axis=-1)
+        sorted_p = mx.exp(sorted_lp)
+        cum = mx.cumsum(sorted_p, axis=-1)
+        keep = (cum - sorted_p) < top_p
+        sorted_lp = mx.where(keep, sorted_lp, -float("inf"))
+        inv = mx.argsort(order, axis=-1)
+        logprobs = mx.take_along_axis(sorted_lp, inv, axis=-1)
+    scaled = logprobs * (1.0 / temp)
+    return mx.softmax(scaled, axis=-1)
+
+
+def _sample_from_probs_1d(probs_1d: mx.array) -> int:
+    s = mx.sum(probs_1d)
+    p = probs_1d / mx.maximum(s, 1e-30)
+    tok = mx.random.categorical(mx.log(mx.maximum(p, 1e-30))[None]).reshape(())
+    mx.eval(tok)
+    return int(tok.item())
+
+
+def _sample_residual_token(p_row: mx.array, cand_row: mx.array, q_row: mx.array) -> int:
+    """Sample from norm(max(0, p_target - q_draft)) on rejection (Leviathan et al. 2023)."""
+    q_full = mx.zeros(p_row.shape, dtype=mx.float32)
+    q_full = mx.put_along_axis(q_full, cand_row.astype(mx.int32), q_row.astype(mx.float32), axis=0)
+    residual = mx.maximum(p_row - q_full, 0.0)
+    res_sum = mx.sum(residual)
+    mx.eval(res_sum)
+    if float(res_sum.item()) > 1e-12:
+        return _sample_from_probs_1d(residual)
+    return _sample_from_probs_1d(p_row)
+
+
 def choose_width(conf: Sequence[float], max_draft: int, cost_per_row: float = 0.12) -> int:
     """Draft count k maximizing E[tokens | k] / cost(k + 1 rows).
 
@@ -736,6 +790,17 @@ def iter_dspark(
     # 35B neutral to positive (best config x1.044 greedy). Exact either way.
     pipelined = (ar_fallback is not None and hasattr(ar_fallback, "planned_width")
                  and os.environ.get("VMLX_DSPARK_PIPELINE", "1").strip().lower() not in {"0", "false", "off", "no"})
+    _sampler_temp = float(getattr(sampler, "temp", 0.0) or 0.0) if sampler is not None else 0.0
+    _draft_supports_probs = (
+        draft_from_anchor is None
+        and "return_probs" in inspect.signature(drafter.draft).parameters
+    )
+    use_rejection = (
+        sampler is not None
+        and _sampler_temp > 0.0
+        and _draft_supports_probs
+        and os.environ.get("VMLX_DSPARK_REJECTION_SAMPLING", "1").strip().lower() not in {"0", "false", "off", "no"}
+    )
     t1 = time.perf_counter()
     produced = 1
     # Carry: an AR step launched at the end of a burst for the burst that most likely follows (a target that can roll
@@ -831,6 +896,7 @@ def iter_dspark(
                     k = width_probe[0]
                 k = max(1, min(int(k), n))
             draft_probs_pack = None
+            draft_cand = draft_q_rows = draft_q_toks = None
             if draft_from_anchor is not None:
                 if n >= 1:
                     if not pipelined:
@@ -864,12 +930,27 @@ def iter_dspark(
                 if n >= 1 and pipelined:
                     # One sync per round: the width comes from the acceptance history, the drafter is queued (async_eval) and
                     # the verify graph is built on the CPU while the GPU drafts. Same values; only the schedule differs.
-                    proposal, conf = drafter.draft(hidden, anchor, target.lm_head, k, sampler=sampler)
-                    mx.async_eval(proposal)
+                    if use_rejection:
+                        proposal, conf, draft_cand, draft_q_rows, draft_q_toks = drafter.draft(
+                            hidden, anchor, target.lm_head, k, sampler=sampler,
+                            return_probs=True, draft_temp=_sampler_temp,
+                        )
+                        mx.async_eval(proposal, draft_q_toks)
+                    else:
+                        proposal, conf = drafter.draft(hidden, anchor, target.lm_head, k, sampler=sampler)
+                        mx.async_eval(proposal)
                 elif n >= 1:
-                    drafts, conf = drafter.draft(hidden, anchor, target.lm_head, max_draft,
-                                                 sampler=sampler)
-                    mx.eval(drafts, conf)
+                    if use_rejection:
+                        drafts, conf, d_cand, d_q_rows, d_q_toks = drafter.draft(
+                            hidden, anchor, target.lm_head, max_draft, sampler=sampler,
+                            return_probs=True, draft_temp=_sampler_temp,
+                        )
+                        mx.eval(drafts, conf)
+                    else:
+                        drafts, conf = drafter.draft(hidden, anchor, target.lm_head, max_draft,
+                                                     sampler=sampler)
+                        mx.eval(drafts, conf)
+                        d_cand = d_q_rows = d_q_toks = None
                     if fixed_width is not None:
                         k = fixed_width
                     elif ar_fallback is not None and hasattr(ar_fallback, "choose_width"):
@@ -880,6 +961,8 @@ def iter_dspark(
                         k = width_probe[0]
                     k = max(1, min(int(k), n))
                     proposal = drafts[:k]
+                    if d_cand is not None:
+                        draft_cand, draft_q_rows, draft_q_toks = d_cand[:k], d_q_rows[:k], d_q_toks[:k]
                 else:
                     k, proposal = 0, mx.array([], dtype=anchor.dtype)
             rows = mx.concatenate([anchor, proposal]).reshape(1, k + 1)
@@ -890,6 +973,25 @@ def iter_dspark(
                     logits, feats, proposal, cand_ids, cand_probs, chosen_q,
                     sampler, choose, rejection_spec,
                 )
+                new = drafted[:accepted] + [bonus]
+            elif use_rejection and k > 0 and draft_cand is not None and draft_q_toks is not None:
+                p_all = _target_filtered_probs(logits, sampler)
+                p_drafted = mx.take_along_axis(
+                    p_all[:k], proposal.astype(mx.int32)[:, None], axis=-1
+                ).squeeze(-1)
+                u = mx.random.uniform(shape=(k,), dtype=mx.float32)
+                mx.eval(p_drafted, draft_q_toks, u, proposal, feats)
+                drafted = proposal.tolist()
+                p_list = p_drafted.tolist()
+                q_list = draft_q_toks.tolist()
+                u_list = u.tolist()
+                accepted = 0
+                while accepted < k and u_list[accepted] * q_list[accepted] <= p_list[accepted]:
+                    accepted += 1
+                if accepted < k:
+                    bonus = _sample_residual_token(p_all[accepted], draft_cand[accepted], draft_q_rows[accepted])
+                else:
+                    bonus = _sample_from_probs_1d(p_all[k])
                 new = drafted[:accepted] + [bonus]
             else:
                 picks = choose(logits)

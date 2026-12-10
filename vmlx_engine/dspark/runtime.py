@@ -209,6 +209,13 @@ def load_dspark_runtime(model: Any, model_path: str | Path, *, model_types=None)
         inner = model.model if hasattr(model, "model") and hasattr(model.model, "model") else model
         drafter_bits = _env_int("VMLX_DSPARK_DRAFTER_BITS") or 4
         drafter = load_ergo_drafter(drafter_dir, bits=drafter_bits)
+        # Cap draft-side sliding window (default 4096 vs 32768) so long-context draft rounds
+        # read 8x less drafter KV while the target still attends to full context (zero quality loss).
+        drafter_win = _env_int("VMLX_DSPARK_DRAFTER_WINDOW")
+        if drafter_win is None:
+            drafter_win = 4096
+        if drafter_win > 0 and getattr(drafter, "sliding_window", 0) > drafter_win:
+            drafter.sliding_window = drafter_win
         target = ErgoDSparkTarget(inner, tap_one_based=False)
         pinned_max = _env_int("VMLX_DSPARK_MAX_DRAFT")
         max_draft = ladder_top(target, drafter)
