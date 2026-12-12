@@ -1586,7 +1586,9 @@ def _build_bailing_moe_v3_vl_processor(path: Path, eos_token_id=None, model=None
     return processor
 
 
-def _load_jang_vlm_processor(path: Path, model):
+def _load_jang_vlm_processor(
+    path: Path, model, trust_remote_code: bool = False
+):
     """Load a VLM processor while preserving local model-family overrides."""
     from mlx_vlm.utils import load_image_processor, load_processor
 
@@ -1619,19 +1621,40 @@ def _load_jang_vlm_processor(path: Path, model):
             processor_path, eos_token_id=eos_token_id, model=model
         )
 
-    image_processor = load_image_processor(processor_path)
+    if trust_remote_code:
+        image_processor = load_image_processor(processor_path, trust_remote_code=True)
+    else:
+        image_processor = load_image_processor(processor_path)
 
     if model_type == "zaya1_vl":
-        processor = _build_vlm_processor(processor_path, eos_token_id)
+        if trust_remote_code:
+            processor = _build_vlm_processor(
+                processor_path, eos_token_id, trust_remote_code=True
+            )
+        else:
+            processor = _build_vlm_processor(processor_path, eos_token_id)
     else:
         try:
-            processor = load_processor(
-                processor_path,
-                True,
-                eos_token_ids=eos_token_id,
-            )
+            if trust_remote_code:
+                processor = load_processor(
+                    processor_path,
+                    True,
+                    eos_token_ids=eos_token_id,
+                    trust_remote_code=True,
+                )
+            else:
+                processor = load_processor(
+                    processor_path,
+                    True,
+                    eos_token_ids=eos_token_id,
+                )
         except (ImportError, ValueError):
-            processor = _build_vlm_processor(processor_path, eos_token_id)
+            if trust_remote_code:
+                processor = _build_vlm_processor(
+                    processor_path, eos_token_id, trust_remote_code=True
+                )
+            else:
+                processor = _build_vlm_processor(processor_path, eos_token_id)
 
     if image_processor is not None:
         processor.image_processor = image_processor
@@ -2795,6 +2818,7 @@ def _load_codebook_vq_model(
     path: Path,
     jang_cfg: dict,
     config_manager: Optional[Any] = None,
+    trust_remote_code: bool = False,
 ):
     """
     Load a codebook VQ model - JANG v2 with codebook-compressed expert weights.
@@ -2847,7 +2871,12 @@ def _load_codebook_vq_model(
 
     # Load base model (non-expert weights) via standard JANG v2 loader
     # This loads embeddings, norms, attention layers, shared expert
-    base_model, tokenizer = _load_jang_v2(path, jang_cfg)
+    if trust_remote_code:
+        base_model, tokenizer = _load_jang_v2(
+            path, jang_cfg, trust_remote_code=True
+        )
+    else:
+        base_model, tokenizer = _load_jang_v2(path, jang_cfg)
 
     # Wrap with codebook VQ wrapper
     model = CodebookVQLanguageModel(
@@ -3082,6 +3111,7 @@ def _load_jang_v2(
     skip_eval: bool = False,
     filter_expert_keys: bool = False,
     layer_range: tuple = None,
+    trust_remote_code: bool = False,
 ):
     """
     Load a JANG v2 model — instant via mx.load() mmap.
@@ -4250,18 +4280,21 @@ def _load_jang_v2(
         f"JANG v2 loaded in {elapsed:.1f}s: {source_model} ({actual_bits:.1f}-bit avg)"
     )
 
-    tokenizer_options = {"eos_token_ids": config.get("eos_token_id")}
+    tokenizer_options: dict[str, Any] = {"eos_token_ids": config.get("eos_token_id")}
     if _jang_effective_model_type(config) == "minicpm":
-        from transformers import PreTrainedConfig
-
         _fix_minicpm_tied_output(model)
-        # The tokenizer carries its own local Llama class and template.
-        # Transformers cannot instantiate MiniCPM's LongRoPE model config
-        # here without remote code. The language model already used MLX-LM.
-        tokenizer_options["tokenizer_config_extra"] = {
-            "config": PreTrainedConfig(),
-            "trust_remote_code": False,
-        }
+        if not trust_remote_code:
+            from transformers import PreTrainedConfig
+
+            # The tokenizer carries its own local Llama class and template.
+            # Transformers cannot instantiate MiniCPM's LongRoPE model config
+            # here without remote code. The language model already used MLX-LM.
+            tokenizer_options["tokenizer_config_extra"] = {
+                "config": PreTrainedConfig(),
+                "trust_remote_code": False,
+            }
+    if trust_remote_code:
+        tokenizer_options["tokenizer_config_extra"] = {"trust_remote_code": True}
     model.eval()
     tokenizer = load_tokenizer(path, **tokenizer_options)
     return model, tokenizer
@@ -4301,6 +4334,7 @@ def _load_jang_v2_vlm(
     jang_cfg: dict,
     skip_eval: bool = False,
     filter_expert_keys: bool = False,
+    trust_remote_code: bool = False,
 ):
     """Load a JANG v2 Vision-Language model via mmap — instant."""
     globals()["_LAST_LOAD_VLM_FALLBACK"] = False
@@ -4515,11 +4549,16 @@ def _load_jang_v2_vlm(
             else "vendored qwen3_5_family VLM runtime is unavailable",
         )
         globals()["_LAST_LOAD_VLM_FALLBACK"] = True
+        v2_kwargs = {
+            "skip_eval": skip_eval,
+            "filter_expert_keys": filter_expert_keys,
+        }
+        if trust_remote_code:
+            v2_kwargs["trust_remote_code"] = True
         return _load_jang_v2(
             path,
             jang_cfg,
-            skip_eval=skip_eval,
-            filter_expert_keys=filter_expert_keys,
+            **v2_kwargs,
         )
     if _is_qwen_hybrid and _has_media and not _is_mxtq and _native_mtp_vl_ready:
         logger.info(
@@ -4586,11 +4625,16 @@ def _load_jang_v2_vlm(
             "the runtime is implemented."
         )
         globals()["_LAST_LOAD_VLM_FALLBACK"] = True
+        v2_kwargs = {
+            "skip_eval": skip_eval,
+            "filter_expert_keys": filter_expert_keys,
+        }
+        if trust_remote_code:
+            v2_kwargs["trust_remote_code"] = True
         return _load_jang_v2(
             path,
             jang_cfg,
-            skip_eval=skip_eval,
-            filter_expert_keys=filter_expert_keys,
+            **v2_kwargs,
         )
 
     # Mistral Small 4 VLM uses outer config.model_type=mistral3 for the VLM
@@ -5518,6 +5562,8 @@ def _load_jang_v2_vlm(
 
     if hasattr(model, "eval") and callable(model.eval):
         model.eval()
+    if trust_remote_code:
+        return model, _load_jang_vlm_processor(path, model, trust_remote_code=True)
     return model, _load_jang_vlm_processor(path, model)
 
 
@@ -5758,7 +5804,10 @@ def _ensure_gemma4_jang_audio_multimodal_flag(path: Path) -> None:
 
 
 def load_jang_vlm_model(
-    model_path: str | Path, skip_eval: bool = False, filter_expert_keys: bool = False
+    model_path: str | Path,
+    skip_eval: bool = False,
+    filter_expert_keys: bool = False,
+    trust_remote_code: bool = False,
 ):
     """
     Load a JANG Vision-Language model into mlx-vlm for multimodal inference.
@@ -5845,9 +5894,13 @@ def load_jang_vlm_model(
     # v2: instant load
     if (embedded_config and fmt == "jang-v2") or _is_v2_model(path):
         logger.info("JANG v2 VLM detected — loading via mmap (instant)")
-        return _load_jang_v2_vlm(
-            path, jang_cfg, skip_eval=skip_eval, filter_expert_keys=filter_expert_keys
-        )
+        v2_vlm_kwargs = {
+            "skip_eval": skip_eval,
+            "filter_expert_keys": filter_expert_keys,
+        }
+        if trust_remote_code:
+            v2_vlm_kwargs["trust_remote_code"] = True
+        return _load_jang_v2_vlm(path, jang_cfg, **v2_vlm_kwargs)
 
     # v1: repack path (legacy)
     if embedded_config:
@@ -5855,6 +5908,8 @@ def load_jang_vlm_model(
             f"Embedded JANG metadata from {config_source} must declare JANG v2"
         )
     logger.info("JANG v1 VLM detected — repacking (this takes a few minutes)")
+    if trust_remote_code:
+        return _load_jang_v1_vlm(path, jang_cfg, config_path, trust_remote_code=True)
     return _load_jang_v1_vlm(path, jang_cfg, config_path)
 
 
@@ -5864,6 +5919,7 @@ def load_jang_model(
     skip_eval: bool = False,
     filter_expert_keys: bool = False,
     layer_range: tuple = None,
+    trust_remote_code: bool = False,
 ):
     """
     Load a JANG model for inference.
@@ -5920,7 +5976,12 @@ def load_jang_model(
         from ..models.hy_v4_flash import load_hy_v4_flash
 
         model = load_hy_v4_flash(path)
-        tokenizer = _mlx_load_tok(Path(path))
+        if trust_remote_code:
+            tokenizer = _mlx_load_tok(
+                Path(path), tokenizer_config_extra={"trust_remote_code": True}
+            )
+        else:
+            tokenizer = _mlx_load_tok(Path(path))
         attach_text_lane(model, path)
         return model, tokenizer
 
@@ -5993,24 +6054,32 @@ def load_jang_model(
             from vmlx_engine.config.manager import ConfigManager
 
             config_manager = ConfigManager(model_name=path.name)
+        cb_kwargs: dict[str, Any] = {"config_manager": config_manager}
+        if trust_remote_code:
+            cb_kwargs["trust_remote_code"] = True
         return _finalize_loaded_jang(
             _load_codebook_vq_model(
                 path,
                 jang_cfg,
-                config_manager=config_manager,
+                **cb_kwargs,
             )
         )
 
     # v2: instant load via mmap
     if _is_v2_model(path):
         logger.info(f"JANG v2 detected — loading via mmap (instant)")
+        v2_kwargs: dict[str, Any] = {
+            "skip_eval": skip_eval,
+            "filter_expert_keys": filter_expert_keys,
+            "layer_range": layer_range,
+        }
+        if trust_remote_code:
+            v2_kwargs["trust_remote_code"] = True
         return _finalize_loaded_jang(
             _load_jang_v2(
                 path,
                 jang_cfg,
-                skip_eval=skip_eval,
-                filter_expert_keys=filter_expert_keys,
-                layer_range=layer_range,
+                **v2_kwargs,
             )
         )
 
@@ -6018,13 +6087,22 @@ def load_jang_model(
     logger.info(
         f"JANG v1 detected — repacking to MLX format (this may take a few minutes)"
     )
+    if trust_remote_code:
+        return _finalize_loaded_jang(
+            _load_jang_v1(path, jang_cfg, config_path, trust_remote_code=True)
+        )
     return _finalize_loaded_jang(_load_jang_v1(path, jang_cfg, config_path))
 
 
 # ─── v1 loader (legacy, repack) ─────────────────────────────────────
 
 
-def _load_jang_v1(path: Path, jang_cfg: dict, config_path: Path):
+def _load_jang_v1(
+    path: Path,
+    jang_cfg: dict,
+    config_path: Path,
+    trust_remote_code: bool = False,
+):
     """Load a JANG v1 model by repacking weights from uint8 to uint32."""
     from mlx_lm.utils import (
         load_config,
@@ -6157,7 +6235,14 @@ def _load_jang_v1(path: Path, jang_cfg: dict, config_path: Path):
     )
 
     model.eval()
-    tokenizer = load_tokenizer(path, eos_token_ids=config.get("eos_token_id", None))
+    if trust_remote_code:
+        tokenizer = load_tokenizer(
+            path,
+            tokenizer_config_extra={"trust_remote_code": True},
+            eos_token_ids=config.get("eos_token_id", None),
+        )
+    else:
+        tokenizer = load_tokenizer(path, eos_token_ids=config.get("eos_token_id", None))
     return model, tokenizer
 
 
@@ -6165,6 +6250,7 @@ def _load_jang_v1_vlm(
     path: Path,
     jang_cfg: dict,
     config_path: Path,
+    trust_remote_code: bool = False,
 ):
     """Load a JANG v1 VLM model by repacking (legacy)."""
     import mlx.nn as nn
@@ -6293,6 +6379,8 @@ def _load_jang_v1_vlm(
 
     if hasattr(model, "eval") and callable(model.eval):
         model.eval()
+    if trust_remote_code:
+        return model, _load_jang_vlm_processor(path, model, trust_remote_code=True)
     return model, _load_jang_vlm_processor(path, model)
 
 
@@ -7674,14 +7762,22 @@ def _normalize_ornith_subcomponent_types(config: dict) -> None:
             tc["model_type"] = "qwen3_5_moe"
 
 
-def _build_vlm_processor(model_path: Path, eos_token_id=None):
+def _build_vlm_processor(
+    model_path: Path, eos_token_id=None, trust_remote_code: bool = False
+):
     from transformers import AutoTokenizer, AutoImageProcessor
     from transformers.processing_utils import ProcessorMixin
     from mlx_vlm.tokenizer_utils import load_tokenizer as vlm_load_tokenizer
     from mlx_vlm.utils import StoppingCriteria
 
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    image_processor = AutoImageProcessor.from_pretrained(model_path)
+    if trust_remote_code:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        image_processor = AutoImageProcessor.from_pretrained(
+            model_path, trust_remote_code=True
+        )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        image_processor = AutoImageProcessor.from_pretrained(model_path)
 
     config = json.loads((model_path / "config.json").read_text())
     model_type = config.get("model_type", "")
