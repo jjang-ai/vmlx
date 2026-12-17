@@ -283,4 +283,4 @@ constraint-dependencies = [
 # Pin the reviewed JANG runtime: DeepSeek-V4.1 prefill trimming, exact DSpark
 # prefix snapshots, runtime naming cleanup, and rotating-cache API compatibility.
 [tool.uv.sources]
-jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "2d0fadee79efd7e5954fb8b58dc71f301407efa1", subdirectory = "jang-tools" }
+jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "d24abfb95e579b4179beb136f54fcddebc2bcb0c", subdirectory = "jang-tools" }
