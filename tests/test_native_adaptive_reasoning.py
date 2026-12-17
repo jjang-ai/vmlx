@@ -163,3 +163,38 @@ def test_request_boolean_overrides_inherited_native_mode(monkeypatch, value):
 def test_incomplete_anthropic_thinking_does_not_implicitly_force_on(thinking):
     with pytest.raises(ValueError, match="type"):
         AnthropicRequest(model="native-model", messages=MESSAGES, thinking=thinking)
+
+
+@pytest.mark.parametrize("path,expected_status", [("/v1/messages", 200), ("/v1/chat/completions", 400)])
+def test_anthropic_adaptive_falls_back_to_auto_without_native_mode(monkeypatch, path, expected_status):
+    """Claude Code sends adaptive by default; models without it must not 400 on /v1/messages."""
+    from fastapi.testclient import TestClient
+    from tests.test_ollama_reasoning_parity import _run_streaming_ollama_chat
+    _run_streaming_ollama_chat(monkeypatch, family_name="qwen3_5", model_type="qwen3_5",
+                              body={"model": "plain-model", "messages": MESSAGES, "stream": True})
+    server = setup_registry(monkeypatch, supported=False)
+    monkeypatch.setattr(server, "_default_enable_thinking", None)
+    captured = {}
+    async def capture(engine, messages, request, fastapi_request=None, **kwargs):
+        captured["request"] = request
+        captured["kwargs"] = kwargs
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        yield 'data: [DONE]\n\n'
+    monkeypatch.setattr(server, "stream_chat_completion", capture)
+    body = {"model": "plain-model", "stream": True, "messages": MESSAGES}
+    if path == "/v1/messages":
+        body.update(thinking={"type": "adaptive"}, max_tokens=128)
+    else:
+        body["chat_template_kwargs"] = {"thinking_mode": "adaptive"}
+    with TestClient(server.app) as client:
+        response = client.post(path, json=body)
+        assert response.status_code == expected_status, response.text
+        if expected_status != 200:
+            return
+        adaptive = captured.copy()
+        body.pop("thinking")
+        assert client.post(path, json=body).status_code == 200
+    assert adaptive["request"].thinking_mode is None
+    assert "thinking_mode" not in (adaptive["kwargs"].get("chat_template_kwargs") or {})
+    # Same outcome as omitting thinking: the model's Auto default decides.
+    assert adaptive["kwargs"].get("enable_thinking") == captured["kwargs"].get("enable_thinking")

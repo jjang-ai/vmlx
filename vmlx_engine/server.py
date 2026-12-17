@@ -10132,6 +10132,30 @@ def _registry_model_key(requested_model: str | None = None) -> str:
     return _model_path or _model_name or requested_model or ""
 
 
+def _fallback_anthropic_adaptive_to_auto(chat_req, model_key: str) -> None:
+    """Treat Anthropic ``thinking: {type: "adaptive"}`` as Auto on models without it.
+
+    Claude Code sends adaptive by default. Only families that declare
+    ``native_thinking_modes`` containing ``adaptive`` have a template for it, so
+    every other model answered /v1/messages with a 400. Anthropic's adaptive
+    means "the model decides", which is what Auto already does.
+    """
+    ct = chat_req.chat_template_kwargs or {}
+    if ct.get("thinking_mode") != "adaptive":
+        return
+    try:
+        from .model_config_registry import get_model_config_registry
+        mc = get_model_config_registry().lookup(_registry_model_key(model_key))
+    except Exception:
+        mc = None
+    hints = getattr(mc, "architecture_hints", None) or {}
+    if "adaptive" in hints.get("native_thinking_modes", []):
+        return
+    ct.pop("thinking_mode", None)
+    if getattr(chat_req, "thinking_mode", None) == "adaptive":
+        chat_req.thinking_mode = None
+
+
 def _normalize_minimax_m3_thinking_mode(ct_kwargs: dict, request, model_key: str) -> None:
     """Map the public thinking toggle onto MiniMax-M3's template vocabulary.
 
@@ -18898,6 +18922,7 @@ async def create_anthropic_message(
     # Resolve model name
     resolved_name = _resolve_model_name()
     chat_req.model = resolved_name
+    _fallback_anthropic_adaptive_to_auto(chat_req, _model_path or _model_name or chat_req.model)
     _apply_cache_intent_header(chat_req, fastapi_request)
     _log_multimodal_request_shape(
         "/v1/messages",
