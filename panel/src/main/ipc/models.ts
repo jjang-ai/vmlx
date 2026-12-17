@@ -44,7 +44,7 @@ import {
   generationDefaultsFromRemoteCapabilities,
 } from "../../shared/remoteModelCapabilities";
 import { attachChildProcessStreamErrorGuard } from '../childProcessStreamGuards'
-import { isMfluxImageCandidate, mfluxImageSearchParams, verifyMfluxComponentExport } from '../../shared/mfluxImageDiscovery'
+import { isMediaGenerationCandidate, mfluxImageSearchParams, mlxMediaSearchParams, verifyMfluxComponentExport } from '../../shared/mfluxImageDiscovery'
 
 /**
  * ms#75: resolve the HuggingFace-compatible base URL for API calls
@@ -1622,27 +1622,34 @@ export function registerModelHandlers(): void {
       'repo_subfolder = sys.argv[4].strip("/") or None',
       'token = os.environ.get("HF_TOKEN") or None',
       "",
-      "# Shared state for per-byte progress tracking",
-      'pstate = {"done_bytes": 0, "total_bytes": 0, "file": "", "fnum": 0, "ftotal": 0}',
+      "# Shared state for per-byte progress tracking with smooth rolling EWMA speed",
+      'pstate = {"done_bytes": 0, "total_bytes": 0, "file": "", "fnum": 0, "ftotal": 0, "ewma_speed": 0.0}',
       "",
-      "# Custom tqdm class that emits JSON byte-level progress during file download",
+      "# Custom tqdm class that emits smooth JSON byte-level progress during file download",
       "class ProgressTqdm:",
       "    def __init__(self, *args, **kwargs):",
       '        self.total = kwargs.get("total", 0) or 0',
       '        self.n = kwargs.get("initial", 0) or 0',
-      "        self._last = 0",
+      "        self._last = 0.0",
+      "        self._last_n = self.n",
       "        self._t0 = time.time()",
       "    def update(self, n=1):",
       "        self.n += n",
       "        now = time.time()",
-      "        if now - self._last >= 0.5 or self.n >= self.total:",
-      "            elapsed = now - self._t0",
-      "            speed = self.n / elapsed if elapsed > 0 else 0",
+      "        dt = now - self._last if self._last > 0 else now - self._t0",
+      "        if self._last == 0.0 or dt >= 0.25 or (self.total > 0 and self.n >= self.total):",
+      "            dn = max(0, self.n - self._last_n)",
+      "            if dt >= 0.05 and dn > 0:",
+      "                inst = dn / dt",
+      '                prev = pstate["ewma_speed"]',
+      '                pstate["ewma_speed"] = inst if prev <= 0 else (0.3 * inst + 0.7 * prev)',
+      '            speed = pstate["ewma_speed"]',
       '            overall = pstate["done_bytes"] + self.n',
       '            tb = pstate["total_bytes"]',
-      "            pct = int(overall * 100 / tb) if tb > 0 else 0",
+      "            pct = min(100, int(overall * 100 / tb)) if tb > 0 else 0",
       '            print(json.dumps({"type":"file_progress","file":pstate["file"],"file_num":pstate["fnum"],"total_files":pstate["ftotal"],"file_bytes":self.n,"file_total":self.total,"downloaded_bytes":overall,"total_bytes":tb,"speed":speed,"percent":pct}), flush=True)',
       "            self._last = now",
+      "            self._last_n = self.n",
       "    def refresh(self, *args, **kwargs):",
       "        self.update(0)",
       "        return True",
@@ -1690,12 +1697,26 @@ export function registerModelHandlers(): void {
       '        pstate["done_bytes"] = downloaded_bytes',
       '        print(json.dumps({"type":"file_start","file":f.rfilename,"file_num":i+1,"total_files":total_files,"downloaded_bytes":downloaded_bytes,"total_bytes":total_bytes}), flush=True)',
       "        t0 = time.time()",
-      "        dl_path = hf_hub_download(repo_id, f.rfilename, local_dir=local_dir, token=active_token, endpoint=active_endpoint, local_dir_use_symlinks=False, tqdm_class=ProgressTqdm)",
-      "        actual_size = os.path.getsize(dl_path) if os.path.exists(dl_path) else est_size",
+      "        dl_path = None",
+      "        for _retry in range(3):",
+      "            try:",
+      "                dl_path = hf_hub_download(repo_id, f.rfilename, local_dir=local_dir, token=active_token, endpoint=active_endpoint, local_dir_use_symlinks=False, tqdm_class=ProgressTqdm)",
+      "                break",
+      "            except (TimeoutError, ConnectionError) as _net_err:",
+      "                if _retry == 2:",
+      "                    raise",
+      "                time.sleep(1.0 + _retry * 2.0)",
+      "            except Exception as _err:",
+      "                _etxt = str(_err).lower()",
+      "                _transient = any(k in _etxt for k in ('timed out', 'connection reset', 'connection aborted', 'incomplete read', 'temporarily unavailable', 'chunkedencodingerror', 'remotedisconnected'))",
+      "                if not _transient or _retry == 2:",
+      "                    raise",
+      "                time.sleep(1.0 + _retry * 2.0)",
+      "        actual_size = os.path.getsize(dl_path) if dl_path and os.path.exists(dl_path) else est_size",
       "        downloaded_bytes += actual_size",
       "        elapsed = time.time() - t0",
-      "        speed = actual_size / elapsed if elapsed > 0 else 0",
-      "        pct = int(downloaded_bytes * 100 / total_bytes) if total_bytes > 0 else int((i+1) * 100 / total_files)",
+      '        speed = pstate["ewma_speed"] if pstate["ewma_speed"] > 0 else (actual_size / elapsed if elapsed >= 0.05 else 0)',
+      "        pct = min(100, int(downloaded_bytes * 100 / total_bytes)) if total_bytes > 0 else int((i+1) * 100 / total_files)",
       '        print(json.dumps({"type":"file_done","file":f.rfilename,"file_num":i+1,"total_files":total_files,"downloaded_bytes":downloaded_bytes,"total_bytes":total_bytes,"speed":speed,"percent":pct}), flush=True)',
       '    print(json.dumps({"status":"complete","path":local_dir}), flush=True)',
       "",
@@ -2325,17 +2346,34 @@ export function registerModelHandlers(): void {
       let models: any[];
       if (modelType === "image") {
         const imageParams = mfluxImageSearchParams(params);
+        const mlxMediaParams = mlxMediaSearchParams(params);
         console.log(
-          `[MODELS] Searching HuggingFace image models: ${query} (sort=${sortBy || "downloads"} dir=${sortDir || "desc"})`,
+          `[MODELS] Searching HuggingFace image/video models: ${query} (sort=${sortBy || "downloads"} dir=${sortDir || "desc"})`,
         );
-        const { response } = await fetchHfPath(`/api/models?${imageParams}`, { headers: searchHeaders });
-        if (!response.ok) throw new Error(`HuggingFace API error: ${response.status}`);
-        const candidates = await response.json();
-        if (!Array.isArray(candidates)) throw new Error('Invalid HuggingFace image search response');
-        models = candidates.filter(isMfluxImageCandidate);
-        // Some real mflux exports have component indexes but no model card/tag.
-        // On an empty typed search, inspect a bounded unfiltered result set;
-        // immutable exporter metadata must qualify it before it can be shown.
+        const [mfluxRes, mlxMediaRes] = await Promise.all([
+          fetchHfPath(`/api/models?${imageParams}`, { headers: searchHeaders }),
+          fetchHfPath(`/api/models?${mlxMediaParams}`, { headers: searchHeaders }).catch(() => null),
+        ]);
+        if (!mfluxRes.response.ok) throw new Error(`HuggingFace API error: ${mfluxRes.response.status}`);
+        const mfluxCandidates = await mfluxRes.response.json();
+        if (!Array.isArray(mfluxCandidates)) throw new Error('Invalid HuggingFace image search response');
+        const mlxCandidates =
+          mlxMediaRes && mlxMediaRes.response.ok
+            ? await mlxMediaRes.response.json().catch(() => [])
+            : [];
+        const seenIds = new Set<string>();
+        const merged: any[] = [];
+        for (const item of [...mfluxCandidates, ...(Array.isArray(mlxCandidates) ? mlxCandidates : [])]) {
+          const itemId = item?.modelId || item?.id;
+          if (!itemId || seenIds.has(itemId)) continue;
+          if (isMediaGenerationCandidate(item)) {
+            seenIds.add(itemId);
+            merged.push(item);
+          }
+        }
+        models = merged;
+        // Some real mflux exports or curated media repos lack mflux/mlx tags.
+        // On an empty typed search, inspect a bounded unfiltered result set.
         if (models.length === 0 && query.trim()) {
           const fallbackParams = mfluxImageSearchParams(params);
           fallbackParams.delete('filter');
@@ -2348,6 +2386,10 @@ export function registerModelHandlers(): void {
           const metadataSignal = AbortSignal.timeout(10000);
           for (const candidate of untagged.slice(0, 8)) {
             if (metadataSignal.aborted) break;
+            if (isMediaGenerationCandidate(candidate)) {
+              models.push(candidate);
+              continue;
+            }
             if (await verifyMfluxComponentExport(candidate, async path => {
               const result = await fetchHfPath(path, { headers: searchHeaders, signal: metadataSignal });
               if (!result.response.ok) throw new Error(`Metadata unavailable: ${result.response.status}`);

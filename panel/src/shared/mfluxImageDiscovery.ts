@@ -1,4 +1,17 @@
-import { resolveImageModelFromDirectoryName } from './imageModels'
+import { IMAGE_MODELS, resolveImageModelFromDirectoryName } from './imageModels'
+import { VIDEO_MODELS } from './videoModels'
+
+const CURATED_MEDIA_REPOS = new Set<string>([
+  ...IMAGE_MODELS.flatMap(m => Object.values(m.repoMap || {})),
+  ...VIDEO_MODELS.flatMap(m => Object.values(m.repoMap || {})),
+].map(r => r.toLowerCase()))
+
+const MEDIA_PIPELINE_TAGS = new Set([
+  'text-to-image',
+  'image-to-image',
+  'text-to-video',
+  'image-to-video',
+])
 
 /** Discovery eligibility, NOT a promise that every tensor loads or output is good.
  * Reuse the supported family registry; require mflux metadata and model weights.
@@ -75,4 +88,58 @@ export async function verifyMfluxComponentExport(
     // Metadata unavailable is not permission to guess compatibility.
     return false
   }
+}
+
+
+/** Broadened Image + Video discovery eligibility for HuggingFace search.
+ * Accepts:
+ *  1) Any strict mflux image candidate (isMfluxImageCandidate)
+ *  2) Any exact curated repo registered in IMAGE_MODELS or VIDEO_MODELS
+ *  3) Any MLX/mflux image or video model repo (text-to-image, image-to-image,
+ *     text-to-video, image-to-video) carrying safetensors weights while
+ *     rejecting GGUF/EXL3/NVFP4/LoRA/ControlNet adapters.
+ */
+export function isMediaGenerationCandidate(value: unknown): boolean {
+  if (isMfluxImageCandidate(value)) return true
+  if (!value || typeof value !== 'object') return false
+  const m = value as Record<string, any>
+  const id = m.modelId || m.id
+  if (typeof id !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(id)) return false
+  if (CURATED_MEDIA_REPOS.has(id.toLowerCase())) return true
+
+  const tags: string[] = Array.isArray(m.tags) ? m.tags.filter((t: unknown) => typeof t === 'string') : []
+  const lower = tags.map(t => t.toLowerCase())
+  if (lower.some(t => ['gguf', 'exl3', 'nvfp4', 'lora', 'adapter', 'controlnet'].includes(t))) return false
+  if (/(?:^|[-_/])(gguf|exl3|nvfp4|lora|controlnet)(?:[-_/.]|$)/i.test(id)) return false
+
+  const isMlxOrMflux =
+    m.library_name === 'mflux' ||
+    m.library_name === 'mlx' ||
+    lower.includes('mflux') ||
+    lower.includes('mlx')
+  if (!isMlxOrMflux) return false
+
+  const pipelineTag = typeof m.pipeline_tag === 'string' ? m.pipeline_tag.toLowerCase() : ''
+  const hasMediaTag =
+    MEDIA_PIPELINE_TAGS.has(pipelineTag) ||
+    lower.some(t => MEDIA_PIPELINE_TAGS.has(t))
+  if (!hasMediaTag) return false
+
+  const files: string[] = Array.isArray(m.siblings)
+    ? m.siblings.map((s: any) => s?.rfilename).filter((s: unknown) => typeof s === 'string')
+    : []
+  const hasWeights =
+    files.some(f => f.endsWith('.safetensors')) ||
+    Boolean(m.safetensors) ||
+    lower.includes('safetensors')
+  return hasWeights
+}
+
+export function mlxMediaSearchParams(params: URLSearchParams): URLSearchParams {
+  const media = new URLSearchParams(params)
+  media.set('filter', 'mlx')
+  for (const field of ['tags', 'library_name', 'pipeline_tag', 'siblings', 'cardData', 'downloads', 'likes', 'lastModified', 'createdAt']) {
+    media.append('expand[]', field)
+  }
+  return media
 }

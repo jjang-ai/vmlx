@@ -13,7 +13,7 @@ import { resolve } from 'node:path'
  * a button that is not there.
  */
 describe('reasoning effort help copy', () => {
-  const locales = ['en', 'es', 'ja', 'ko', 'zh'] as const
+  const locales = ['en', 'es', 'ja', 'ko', 'zh', 'ru'] as const
 
   it('never advertises an Auto effort level', () => {
     for (const locale of locales) {
@@ -40,7 +40,7 @@ describe('reasoning effort help copy', () => {
         ),
       ).chat.settings.effortHelpGeneric as string
     const en = read('en')
-    for (const locale of ['es', 'ja', 'ko', 'zh']) {
+    for (const locale of ['es', 'ja', 'ko', 'zh', 'ru']) {
       expect(read(locale)).not.toBe(en)
     }
   })

@@ -439,6 +439,17 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
           >
             {hfTokenSaving ? t('common.saving') : t('common.save')}
           </button>
+          {hasSavedHfToken && (
+            <button
+              onClick={() => handleSaveHfToken('')}
+              disabled={hfTokenSaving}
+              aria-label={t('common.delete')}
+              title={t('common.delete')}
+              className="px-2 py-1 text-xs border border-destructive/30 text-destructive rounded hover:bg-destructive/10 whitespace-nowrap disabled:opacity-40"
+            >
+              {t('common.delete')}
+            </button>
+          )}
         </div>
         <p className="text-[10px] text-muted-foreground ml-14">
           {t('sessions.download.gatedModelsNote')}{' '}

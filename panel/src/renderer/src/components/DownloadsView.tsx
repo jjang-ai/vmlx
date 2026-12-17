@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Download, Loader2, X, CheckCircle, AlertCircle, Pause, Play } from 'lucide-react'
+import { Download, Loader2, X, CheckCircle, AlertCircle, Pause, Play, RotateCw } from 'lucide-react'
 import { useTranslation } from '../i18n'
 
 interface DownloadProgress {
@@ -297,6 +297,17 @@ export function DownloadsView() {
                 )}
                 <span className="text-sm truncate">{shortName(item.repoId)}</span>
                 <span className="text-xs text-muted-foreground ml-auto">{item.status === 'complete' ? t('downloads.view.done') : item.status === 'error' ? t('sessions.download.toast.failedTitle') : t('downloads.view.cancelled')}</span>
+                {(item.status === 'error' || item.status === 'cancelled') && (
+                  <button
+                    onClick={() => {
+                      window.api.models.startDownload(item.repoId)
+                      setCompleted(prev => prev.filter(c => c.jobId !== item.jobId))
+                    }}
+                    className="text-xs text-primary hover:text-primary/80 px-2 py-0.5 border border-primary/30 rounded flex items-center gap-1"
+                  >
+                    <RotateCw className="h-3 w-3" /> {t('common.retry')}
+                  </button>
+                )}
                 {item.status === 'error' && item.error && <p className="w-full text-xs text-destructive break-words">{item.error}</p>}
               </div>
             ))}

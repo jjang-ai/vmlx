@@ -4,7 +4,7 @@ import { join } from 'path'
 
 const PANEL_ROOT = join(__dirname, '..')
 const REPO_ROOT = join(PANEL_ROOT, '..')
-const LOCALES = ['en', 'es', 'ja', 'ko', 'zh'] as const
+const LOCALES = ['en', 'es', 'ja', 'ko', 'zh', 'ru'] as const
 
 describe('co-owner & core contributor attribution (Jinho Jang & hornsan1)', () => {
   it('credits hornsan1 in repository CODEOWNERS, pyproject.toml, README, and panel/package.json', () => {

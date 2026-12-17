@@ -4,7 +4,19 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
-## [Unreleased]
+## [1.6.98] - 2026-12-17
+
+- **Full 6-Language Localization (`en`, `es`, `zh`, `ru`, `ko`, `ja`) Across MLX Studio, `mlx.studio` & `vmlx.net` (`panel/src/renderer/src/i18n/`, `panel/src/main/i18n.ts`)**:
+  - Add complete Russian (`ru` / `Русский`) localization across all 2,256 renderer keys, Electron main/tray bridge, language switcher, and i18n consistency tests, bringing MLX Studio to full 6-language parity (`en`, `zh`, `ko`, `ja`, `es`, `ru`).
+  - Deploy synced 6-language Studio Graphite landing pages with header language switcher, `hreflang`, and updated sitemaps across both `https://mlx.studio/` and `https://vmlx.net/`.
+- **Image & Video Generation Expansion + Unified MLX/mflux Media Downloader (`panel/src/shared/mfluxImageDiscovery.ts`, `panel/src/main/ipc/models.ts`, `panel/src/renderer/src/components/DownloadsView.tsx`, `DownloadTab.tsx`)**:
+  - Ship 29+ image & video generation/editing adapters (`Wan 2.2 TI2V 5B / T2V A14B / I2V A14B`, `LTX-2.5 / LTX-2.3`, `MiniMax H3 Video+Audio & Turbo`, `Seedance 2.0`, `MiniMax H3 Image`, `FLUX 3 Klein T2I & Edit`, `Z-Image`, `Qwen Image 2.1 / Turbo`, `Ideogram 4 / Turbo`, `FIBO`, `SeedVR2`).
+  - Broaden HuggingFace Image/Video discovery (`isMediaGenerationCandidate`) so searching in Image/Video mode matches both `mflux` exports AND curated/pure-MLX image & video repos (`text-to-image`, `image-to-image`, `text-to-video`, `image-to-video`) while filtering out LoRAs, GGUF, EXL3, ControlNet, and weightless cards.
+  - Smooth HuggingFace download progress with rolling EWMA speed/ETA at `0.25s` cadence, automatic per-file transient network retry with backoff, 1-click **Retry** on failed/cancelled downloads, and explicit **Delete** control for saved HuggingFace API tokens (`HF_TOKEN`).
+- **DeepSeek-V4.1-Flash-1214 DSpark Drafter Speedup (`vmlx_engine/dspark/`, `vmlx_engine/jangh/`)**:
+  - Compiled + sliced `DSpark.draft` (`w=1: 4.04 -> 2.94 ms`; `2,181 pp/s` & `102.8 tok/s` at 25K ctx), `_fast_ds_moe` `S=1` router fallback, and JANGH `K % 128 == 0` dedup tail.
+- **Release Automation & Contributor Credits (`PR #431` by `@Pybsama`, fixes `mlxstudio#136`, `mlxstudio#139`)**:
+  - Automate contributor credits in release publication and fix `DiffView` non-string crash (`mlxstudio#136`).
 
 - **Cross-Parser Hardening Sweep (`PR #431` + 18 Tool Parsers, `vmlx_engine/tool_parsers/`, `tests/test_tool_parser_hardening_sweep.py`)**:
   - Merge `@Pybsama`'s PR `#431` hardening `MiniMaxM3ToolParser` against malformed envelopes, non-finite JSON, and streaming leaks.

@@ -19,7 +19,7 @@ import { describe, it, expect } from 'vitest'
 import { existsSync, readFileSync } from 'fs'
 import { resolve } from 'path'
 
-const LOCALES = ['en', 'zh', 'ko', 'ja', 'es'] as const
+const LOCALES = ['en', 'zh', 'ko', 'ja', 'es', 'ru'] as const
 type LocaleKey = (typeof LOCALES)[number]
 const EXPECTED_MAX_THINKING_TOKENS_HELP: Record<LocaleKey, string> = {
   en: "Leave blank to preserve the model/runtime native default and the request's full output budget. Only an explicit value in this UI or API max_thinking_tokens sets a separate reasoning cap. Models without thinking-budget support may ignore it.",
@@ -27,6 +27,7 @@ const EXPECTED_MAX_THINKING_TOKENS_HELP: Record<LocaleKey, string> = {
   ko: '비워 두면 모델/런타임의 기본 동작과 요청의 전체 출력 예산이 유지됩니다. 이 UI에 명시적 값을 입력하거나 API에서 max_thinking_tokens를 설정한 경우에만 별도의 추론 한도가 적용됩니다. 사고 예산을 지원하지 않는 모델은 이를 무시할 수 있습니다.',
   ja: '空欄のままにすると、モデル/ランタイムのネイティブ既定値とリクエストの全出力予算が維持されます。この UI で明示的な値を入力するか、API で max_thinking_tokens を指定した場合にのみ、別個の推論上限が設定されます。思考予算に対応していないモデルでは無視される場合があります。',
   es: 'Déjelo vacío para conservar el valor nativo predeterminado del modelo/runtime y el presupuesto de salida completo de la solicitud. Solo un valor explícito en esta interfaz o max_thinking_tokens en la API establece un límite de razonamiento independiente. Los modelos que no admiten un presupuesto de pensamiento pueden ignorarlo.',
+  ru: "Оставьте пустым, чтобы сохранить встроенное значение модели/среды и полный бюджет вывода запроса. Только явное значение в этом поле или max_thinking_tokens в API задаёт отдельный предел размышления. Модели без поддержки бюджета размышления могут игнорировать этот параметр.",
 }
 const EXPECTED_TOP_P_HELP: Record<LocaleKey, string> = {
   en: 'Nucleus sampling. Keeps the smallest set of highest-probability tokens whose cumulative probability reaches this threshold.',
@@ -34,6 +35,7 @@ const EXPECTED_TOP_P_HELP: Record<LocaleKey, string> = {
   ko: '핵 샘플링. 누적 확률이 이 임계값에 도달할 때까지 확률이 높은 토큰의 최소 집합을 사용합니다.',
   ja: '核サンプリング。累積確率がこの閾値に達するまで、確率の高い順に最小限のトークン集合を使用します。',
   es: 'Muestreo por núcleo. Conserva el conjunto más pequeño de tokens de mayor probabilidad cuya probabilidad acumulada alcanza este umbral.',
+  ru: "Ядерное сэмплирование (nucleus sampling). Сохраняет наименьший набор наиболее вероятных токенов, суммарная вероятность которых достигает этого порога.",
 }
 const LOCALE_DIR = resolve(
   __dirname,

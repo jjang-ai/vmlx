@@ -27,13 +27,14 @@ import zh from '../renderer/src/i18n/locales/zh.json'
 import ko from '../renderer/src/i18n/locales/ko.json'
 import ja from '../renderer/src/i18n/locales/ja.json'
 import es from '../renderer/src/i18n/locales/es.json'
+import ru from '../renderer/src/i18n/locales/ru.json'
 
-export type Locale = 'en' | 'zh' | 'ko' | 'ja' | 'es'
-export const SUPPORTED_LOCALES: Locale[] = ['en', 'zh', 'ko', 'ja', 'es']
+export type Locale = 'en' | 'zh' | 'ko' | 'ja' | 'es' | 'ru'
+export const SUPPORTED_LOCALES: Locale[] = ['en', 'zh', 'ko', 'ja', 'es', 'ru']
 
 type LocaleTree = Record<string, any>
 
-const locales: Record<Locale, LocaleTree> = { en, zh, ko, ja, es }
+const locales: Record<Locale, LocaleTree> = { en, zh, ko, ja, es, ru }
 let currentLocale: Locale = 'en'
 
 function flattenTranslationKeys(tree: LocaleTree, prefix = ''): string[] {

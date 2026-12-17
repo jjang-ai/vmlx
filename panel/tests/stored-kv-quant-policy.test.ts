@@ -8,7 +8,7 @@ import {
 } from "../src/shared/storedKvQuantPolicy"
 
 const FORM = "src/renderer/src/components/sessions/SessionConfigForm.tsx"
-const LOCALES = ["en", "ko", "ja", "zh", "es"]
+const LOCALES = ["en", "ko", "ja", "zh", "es", "ru"]
 
 describe("mixed-SWA detection", () => {
   it("matches on cache subtype", () => {
