@@ -1,91 +1,94 @@
 /* ============================================================================
-   vMLX — Console Amber
-   Drop-in design tokens. Single source of truth for the websites and the app.
-   Spec: retheme/THEME.md
+   vMLX / MLX Studio — Studio Graphite
+   Minimalist dark-grey design system. Single source of truth for app + web.
    ----------------------------------------------------------------------------
-   Two forms of every colour are provided:
+   Two forms of every colour:
      --x        hex, for plain CSS
-     --x-rgb    space-separated triplet, for Tailwind's `/ <alpha-value>` syntax
-   Use the -rgb form anywhere you need opacity: rgb(var(--acc-rgb) / .4)
+     --x-rgb    space-separated triplet, for Tailwind `/ <alpha-value>`
    ============================================================================ */
 
 :root {
-  /* ---- surfaces (warm-neutral charcoal; never pure black) ---------------- */
-  --well:            #151718;  --well-rgb:            21 23 24;
-  --bg:              #1A1C1D;  --bg-rgb:              26 28 29;
-  --bg-2:            #212426;  --bg-2-rgb:            33 36 38;
-  --bg-3:            #282B2E;  --bg-3-rgb:            40 43 46;
-  --bg-4:            #31353A;  --bg-4-rgb:            49 53 58;
+  /* ---- surfaces (pure neutral dark graphite; never flat black) ---------- */
+  --well:            #0E0F11;  --well-rgb:            14 15 17;
+  --bg:              #131417;  --bg-rgb:              19 20 23;
+  --bg-2:            #191B1F;  --bg-2-rgb:            25 27 31;
+  --bg-3:            #202328;  --bg-3-rgb:            32 35 40;
+  --bg-4:            #282C32;  --bg-4-rgb:            40 44 50;
 
-  /* ---- lines ------------------------------------------------------------ */
-  --line-subtle:     #26292C;  --line-subtle-rgb:     38 41 44;
-  --line:            #31353A;  --line-rgb:            49 53 58;
-  --line-2:          #3F444A;  --line-2-rgb:          63 68 74;
+  /* ---- lines (crisp neutral hairlines) ---------------------------------- */
+  --line-subtle:     #22252A;  --line-subtle-rgb:     34 37 42;
+  --line:            #2C3037;  --line-rgb:            44 48 55;
+  --line-2:          #3B4049;  --line-2-rgb:          59 64 73;
 
-  /* ---- text ------------------------------------------------------------- */
-  --text:            #EDEEEF;  --text-rgb:            237 238 239;
-  --text-dim:        #8B9197;  --text-dim-rgb:        139 145 151;
-  --text-faint:      #666C72;  --text-faint-rgb:      102 108 114;
-  --text-on-accent:  #17191A;  --text-on-accent-rgb:  23 25 26;
-  --text-on-light:   #17191A;  --text-on-light-rgb:   23 25 26;
+  /* ---- text (high contrast neutral silver-white) ------------------------ */
+  --text:            #F1F2F4;  --text-rgb:            241 242 244;
+  --text-dim:        #949AA4;  --text-dim-rgb:        148 154 164;
+  --text-faint:      #636973;  --text-faint-rgb:      99 105 115;
+  --text-on-accent:  #111214;  --text-on-accent-rgb:  17 18 20;
+  --text-on-light:   #111214;  --text-on-light-rgb:   17 18 20;
 
-  /* ---- the accent: amber. scarce by design. ----------------------------- */
-  --acc:             #F2A93B;  --acc-rgb:             242 169 59;
-  --acc-hi:          #FFC061;  --acc-hi-rgb:          255 192 97;
-  --acc-dim:         #7A6435;  --acc-dim-rgb:         122 100 53;
-  --acc-wash:        #2A2317;  --acc-wash-rgb:        42 35 23;
-  --acc-line:        #4D3F1E;  --acc-line-rgb:        77 63 30;
+  /* ---- primary accent: machined platinum monochrome --------------------- */
+  --acc:             #E4E7EC;  --acc-rgb:             228 231 236;
+  --acc-hi:          #FFFFFF;  --acc-hi-rgb:          255 255 255;
+  --acc-dim:         #7E848E;  --acc-dim-rgb:         126 132 142;
+  --acc-wash:        #202329;  --acc-wash-rgb:        32 35 41;
+  --acc-line:        #3C414B;  --acc-line-rgb:        60 65 75;
 
-  /* ---- semantic state (never interchangeable with the accent) ----------- */
-  --ok:              #5FBF7C;  --ok-rgb:              95 191 124;
-  --ok-wash:         #17251B;  --ok-line:             #2C4A34;
-  --warn:            #F0762A;  --warn-rgb:            240 118 42;
-  --warn-wash:       #2C1C13;  --warn-line:           #5A3620;
-  --err:             #E04A4F;  --err-rgb:             224 74 79;
-  --err-wash:        #2A1618;  --err-line:            #57262A;
-  --info:            #6FA8CC;  --info-rgb:            111 168 204;
-  --info-wash:       #161F26;  --info-line:           #2C4152;
-  --idle:            #666C72;  --idle-rgb:            102 108 114;
+  /* ---- semantic state (restrained & clear) ------------------------------ */
+  --ok:              #4ADE80;  --ok-rgb:              74 222 128;
+  --ok-wash:         #132219;  --ok-line:             #244632;
+  --warn:            #FBBF24;  --warn-rgb:            251 191 36;
+  --warn-wash:       #251F12;  --warn-line:           #4B3D1D;
+  --err:             #F87171;  --err-rgb:             248 113 113;
+  --err-wash:        #271618;  --err-line:            #4F2529;
+  --info:            #7DD3FC;  --info-rgb:            125 211 252;
+  --info-wash:       #152028;  --info-line:           #284052;
+  --idle:            #636973;  --idle-rgb:            99 105 115;
 
-  /* ---- type ------------------------------------------------------------- */
-  --font-mono:  "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
-                Consolas, monospace;
-  --font-prose: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
-                "Segoe UI", sans-serif;
+  /* ---- typography (native macOS sans UI + crisp Plex Mono for code) ----- */
+  --font-sans:  -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+                "Hiragino Sans", "PingFang SC", "Apple SD Gothic Neo",
+                system-ui, "Segoe UI", sans-serif;
+  --font-prose: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+                "Hiragino Sans", "PingFang SC", "Apple SD Gothic Neo",
+                system-ui, "Segoe UI", sans-serif;
+  --font-mono:  "IBM Plex Mono", "SF Mono", ui-monospace, SFMono-Regular,
+                Menlo, Consolas, monospace;
 
   --fs-display:  clamp(2rem, 4.6vw, 3.15rem);
   --fs-h2:       clamp(1.4rem, 3vw, 1.95rem);
-  --fs-h3:       1.15rem;
-  --fs-stat:     1.75rem;
+  --fs-h3:       1.125rem;
+  --fs-stat:     1.65rem;
   --fs-body:     0.875rem;    /* 14px */
   --fs-body-sm:  0.8125rem;   /* 13px */
   --fs-code:     0.78rem;     /* 12.5px */
-  --fs-label:    0.656rem;    /* 10.5px */
+  --fs-label:    0.6875rem;   /* 11px */
   --fs-caption:  0.719rem;    /* 11.5px */
 
-  --lh-tight:    1.08;
-  --lh-heading:  1.15;
-  --lh-body:     1.7;
-  --lh-relaxed:  1.8;
-  --lh-code:     1.85;
+  --lh-tight:    1.12;
+  --lh-heading:  1.2;
+  --lh-body:     1.6;
+  --lh-relaxed:  1.72;
+  --lh-code:     1.7;
 
-  --tr-display: -0.035em;
-  --tr-h2:      -0.03em;
-  --tr-label:    0.14em;   /* uppercase labels — the signature texture */
+  --tr-display: -0.03em;
+  --tr-h2:      -0.025em;
+  --tr-label:    0.06em;
 
-  /* ---- shape ------------------------------------------------------------ */
-  --radius:      0;      /* panels, sections, tables, wells */
-  --radius-ctl:  2px;    /* buttons, inputs, chips */
-  --radius-dot:  50%;    /* status dots only */
+  /* ---- shape (modern sleek Apple-grade geometry) ------------------------ */
+  --radius:      10px;
+  --radius-ctl:  7px;
+  --radius-pill: 9999px;
+  --radius-dot:  50%;
 
   /* ---- depth ------------------------------------------------------------ */
-  --elev-plate: inset 0 1px 0 #3E4247;             /* milled faceplate */
-  --elev-float: 0 16px 40px rgba(0, 0, 0, .45);    /* popovers, dialogs only */
-  --glow-acc:   0 0 8px rgba(242, 169, 59, .4);    /* meter fill, live LED */
+  --elev-plate: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --elev-float: 0 16px 40px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --glow-acc:   0 0 12px rgba(228, 231, 236, 0.22);
 
   /* ---- motion ----------------------------------------------------------- */
-  --dur:  140ms;
-  --ease: cubic-bezier(.2, .6, .35, 1);
+  --dur:  150ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 
   /* ---- layout ----------------------------------------------------------- */
   --maxw:      1120px;
@@ -97,57 +100,95 @@
   --sp-12: 48px; --sp-16: 64px; --sp-18: 72px;
 
   /* ---- app chrome ------------------------------------------------------- */
-  --titlebar-h:  38px;
-  --sidebar-w:   244px;
-  --sidebar-min: 56px;
-  --row-h:       32px;
-  --control-h:   32px;
+  --titlebar-h:  40px;
+  --sidebar-w:   248px;
+  --sidebar-min: 58px;
+  --row-h:       34px;
+  --control-h:   34px;
 
   /* ---- z ---------------------------------------------------------------- */
   --z-base: 0; --z-sticky: 60; --z-dropdown: 100; --z-modal: 200; --z-toast: 300;
 }
 
-/* ---------------------------------------------------------------------------
-   Committed dark. The system has no light mode — it is a terminal.
-   Declared explicitly so the page never borrows a host theme's ground.
-   --------------------------------------------------------------------------- */
 html { color-scheme: dark; }
 
 body {
   background: var(--bg);
   color: var(--text);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: var(--fs-body);
   line-height: var(--lh-body);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
-/* Every digit column lines up. */
+/* Every digit column aligns cleanly. */
 .tabular, table td, table th, .stat, .metric { font-variant-numeric: tabular-nums; }
 
-/* The signature label texture. */
 .label {
   font-size: var(--fs-label);
   letter-spacing: var(--tr-label);
   text-transform: uppercase;
+  font-weight: 500;
   color: var(--text-dim);
 }
 
-/* Focus is never removed. */
-:focus-visible { outline: 2px solid var(--acc); outline-offset: 3px; }
+:focus-visible { outline: 2px solid rgb(var(--acc-rgb) / 0.55); outline-offset: 2px; }
 
-::selection { background: rgb(var(--acc-rgb) / .28); color: var(--text); }
+::selection { background: rgb(var(--acc-rgb) / 0.22); color: var(--text); }
 
-* { scrollbar-width: thin; scrollbar-color: var(--line) var(--bg); }
-*::-webkit-scrollbar { width: 10px; height: 10px; }
-*::-webkit-scrollbar-track { background: var(--bg); }
-*::-webkit-scrollbar-thumb { background: var(--line); border: 2px solid var(--bg); }
+* { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+*::-webkit-scrollbar { width: 7px; height: 7px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: rgb(var(--line-rgb) / 0.75); border-radius: 9999px; }
 *::-webkit-scrollbar-thumb:hover { background: var(--line-2); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-/* The only two ambient animations in the system. */
-@keyframes vmlx-blink { 0%, 50% { opacity: 1 } 50.01%, 100% { opacity: 0 } }
-@keyframes vmlx-pulse { 0%, 100% { opacity: 1 } 50% { opacity: .45 } }
+@keyframes vmlx-blink {
+  0%, 45% { opacity: 1; }
+  55%, 100% { opacity: 0.15; }
+}
+@keyframes vmlx-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.92); }
+}
+@keyframes vmlx-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+@keyframes vmlx-fade-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.vmlx-shimmer-text {
+  background: linear-gradient(90deg, var(--text-dim) 0%, var(--text) 50%, var(--text-dim) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: vmlx-shimmer 2.1s ease-in-out infinite;
+}
+
+.vmlx-stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  border-radius: 1px;
+  background: var(--acc);
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  animation: vmlx-blink 1.05s ease-in-out infinite;
+}
+
+.vmlx-live-dot {
+  animation: vmlx-pulse 2.2s ease-in-out infinite;
+}
+
+.vmlx-fade-in {
+  animation: vmlx-fade-up 180ms var(--ease) both;
+}

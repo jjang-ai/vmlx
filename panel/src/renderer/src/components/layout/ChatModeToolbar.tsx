@@ -274,12 +274,12 @@ export function ChatModeToolbar({ activeChatId, activeSessionId, onSessionChange
   return (
     <>
       {/* Compact toolbar */}
-      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-card/50 flex-shrink-0">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border/70 bg-card/45 flex-shrink-0">
         {/* Model selector */}
         <div className="relative flex-1 min-w-0" ref={pickerRef}>
           <button
             onClick={() => setShowModelPicker(!showModelPicker)}
-            className="flex w-full items-center gap-1.5 text-xs px-2 py-1 rounded border border-border hover:bg-accent transition-colors min-w-0 max-w-[280px]"
+            className="flex w-full items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg bg-secondary/50 border border-border/80 hover:bg-accent/80 hover:border-foreground/15 transition-all min-w-0 max-w-[280px]"
           >
             <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
               isRunning ? 'bg-success' : isStandby ? 'bg-blue-400' : isLoading ? 'bg-warning animate-pulse' : 'bg-muted-foreground'
@@ -293,7 +293,7 @@ export function ChatModeToolbar({ activeChatId, activeSessionId, onSessionChange
 
           {/* Model picker dropdown */}
           {showModelPicker && (
-            <div className="absolute left-0 top-full mt-1 w-80 bg-popover border border-border rounded-md shadow-lg z-30 py-1 max-h-96 overflow-y-auto">
+            <div className="absolute left-0 top-full mt-1.5 w-80 bg-popover/95 backdrop-blur-md border border-border/80 rounded-xl shadow-2xl z-30 py-1.5 max-h-96 overflow-y-auto">
               {sessions.map(s => {
                 const name = s.modelName || s.modelPath.split('/').pop() || s.modelPath
                 const isActive = s.id === activeSessionId

@@ -65,9 +65,9 @@ export function InlineToolCall({ group, isStreaming }: InlineToolCallProps) {
       data-vmlx-proof-tool-phase={lastPhase.phase}
       data-vmlx-proof-tool-elapsed-s={!isDone && elapsed != null ? elapsed : undefined}
       data-vmlx-proof-tool-duration-ms={durationMs != null ? durationMs : undefined}
-      className={`my-1.5 rounded-lg border overflow-hidden transition-all duration-150 ${
-      !isDone && isStreaming ? 'border-warning/40 border-l-warning border-l-2' : 'border-border/60'
-    } bg-popover/80`}>
+      className={`my-2 rounded-xl border overflow-hidden transition-all duration-150 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] ${
+      !isDone && isStreaming ? 'border-warning/40 border-l-warning border-l-2' : 'border-border/70'
+    } bg-card/90`}>
       <button
         onClick={() => { setUserToggled(true); setExpanded(!expanded) }}
         className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-xs hover:bg-accent/30 transition-colors"

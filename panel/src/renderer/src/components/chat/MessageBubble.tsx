@@ -535,7 +535,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
 
     return (
       <div
-        className="flex justify-end gap-2.5 ml-[5%] md:ml-[10%] lg:ml-[15%] group"
+        className="flex justify-end gap-2.5 ml-[5%] md:ml-[10%] lg:ml-[15%] group vmlx-fade-in"
         data-vmlx-proof-message-id={message.id}
         data-vmlx-proof-message-role="user"
       >
@@ -560,14 +560,14 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
           </div>
         )}
         <div className="flex flex-col items-end max-w-full">
-          <div className="prose-on-accent bg-primary text-primary-foreground rounded-2xl rounded-br-md px-4 py-2.5 text-sm">
+          <div className="prose-on-accent bg-primary text-primary-foreground rounded-2xl rounded-br-md px-4 py-2.5 text-sm shadow-sm">
             {renderUserContent()}
           </div>
           <span className="text-[10px] text-muted-foreground/50 mt-1 mr-1">
             {timeLabel}
           </span>
         </div>
-        <div className="w-7 h-7 rounded-full bg-primary/15 flex items-center justify-center flex-shrink-0 mt-0.5">
+        <div className="w-7 h-7 rounded-lg bg-secondary/90 ring-1 ring-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5">
           <User className="h-3.5 w-3.5 text-primary" />
         </div>
 
@@ -600,11 +600,11 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   // ─── Assistant message: left-aligned with avatar ───────────────
   return (
     <div
-      className="flex gap-2.5 group mr-[5%] md:mr-[10%] lg:mr-[15%]"
+      className="flex gap-2.5 group mr-[5%] md:mr-[10%] lg:mr-[15%] vmlx-fade-in"
       data-vmlx-proof-message-id={message.id}
       data-vmlx-proof-message-role="assistant"
     >
-      <div className="w-7 h-7 rounded-full bg-primary/10 flex items-center justify-center flex-shrink-0 mt-0.5">
+      <div className="w-7 h-7 rounded-lg bg-secondary/80 ring-1 ring-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5">
         <Sparkles className="h-3.5 w-3.5 text-primary" />
       </div>
       <div className="flex-1 min-w-0">

@@ -4,8 +4,10 @@ import {
   PanelLeftClose,
   PanelLeft,
   Info,
+  Loader2,
 } from "lucide-react";
 import { useAppState } from "../../contexts/AppStateContext";
+import { useSessionsContext } from "../../contexts/SessionsContext";
 import {
   useTranslation,
   LOCALES,
@@ -15,43 +17,105 @@ import {
 } from "../../i18n";
 
 export function TitleBar() {
-  const { state, dispatch } = useAppState();
+  const { state, dispatch, setMode } = useAppState();
+  const { sessions, loadProgress } = useSessionsContext();
   const { t, locale, setLocale } = useTranslation();
+
+  // Live process pill: surface the highest-priority active local/remote server
+  // right in the macOS titlebar (running > loading > standby) without clutter.
+  const activeProc =
+    sessions.find((s) => s.id === state.activeSessionId && s.status !== "stopped") ??
+    sessions.find((s) => s.status === "running") ??
+    sessions.find((s) => s.status === "loading") ??
+    sessions.find((s) => s.status === "standby") ??
+    null;
+
+  const activeName = activeProc
+    ? (activeProc.modelName || activeProc.modelPath.split("/").pop() || "Model")
+    : null;
+  const activeProgress = activeProc ? loadProgress.get(activeProc.id) : undefined;
+  const loadPct =
+    activeProc?.status === "loading" &&
+    activeProgress &&
+    !activeProgress.indeterminate &&
+    Number.isFinite(activeProgress.progress)
+      ? Math.min(100, Math.max(0, Math.round(activeProgress.progress)))
+      : null;
 
   return (
     <div
-      className="flex items-center h-[38px] min-w-0 overflow-hidden bg-background border-b border-border flex-shrink-0"
+      data-vmlx-section="titlebar"
+      className="flex items-center h-[40px] min-w-0 overflow-hidden bg-background/95 border-b border-border/70 flex-shrink-0 select-none"
       style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
     >
       {/* macOS traffic light spacer + sidebar toggle */}
       <div
-        className="flex w-[102px] shrink-0 items-center gap-1 pl-[72px] pr-2"
+        className="flex w-[108px] shrink-0 items-center gap-1 pl-[74px] pr-2"
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
       >
-        {(
+        <button
+          onClick={() => dispatch({ type: "TOGGLE_SIDEBAR" })}
+          className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors active:scale-[0.97] focus:outline-none focus-visible:outline-none"
+          title={
+            state.sidebarCollapsed
+              ? t("app.sidebar.show")
+              : t("app.sidebar.hide")
+          }
+        >
+          {state.sidebarCollapsed ? (
+            <PanelLeft className="h-3.5 w-3.5" />
+          ) : (
+            <PanelLeftClose className="h-3.5 w-3.5" />
+          )}
+        </button>
+      </div>
+
+      {/* Center: Studio identity + interactive live process telemetry pill */}
+      <div className="flex-1 min-w-0 flex items-center justify-center gap-2.5 px-2">
+        {activeProc && activeName ? (
           <button
-            onClick={() => dispatch({ type: "TOGGLE_SIDEBAR" })}
-            className="p-1 translate-y-[3px] text-muted-foreground hover:text-foreground rounded hover:bg-accent transition-colors focus:outline-none focus-visible:outline-none"
-            title={
-              state.sidebarCollapsed
-                ? t("app.sidebar.show")
-                : t("app.sidebar.hide")
-            }
+            type="button"
+            data-vmlx-control="titlebar-live-process"
+            onClick={() => {
+              setMode("server");
+              dispatch({ type: "SET_SERVER_PANEL", panel: "session", sessionId: activeProc.id });
+            }}
+            style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+            className="inline-flex items-center gap-2 max-w-[380px] px-2.5 py-1 rounded-full bg-card/90 hover:bg-accent border border-border/70 text-[11px] text-foreground/90 transition-colors shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+            title={`${activeName} — ${activeProc.status}${activeProc.port ? ` (:${activeProc.port})` : ""}`}
           >
-            {state.sidebarCollapsed ? (
-              <PanelLeft className="h-3.5 w-3.5" />
+            {activeProc.status === "loading" ? (
+              <Loader2 className="h-3 w-3 text-warning animate-spin shrink-0" />
             ) : (
-              <PanelLeftClose className="h-3.5 w-3.5" />
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  activeProc.status === "running"
+                    ? "bg-success vmlx-live-dot"
+                    : activeProc.status === "standby"
+                      ? "bg-warning"
+                      : "bg-destructive"
+                }`}
+              />
             )}
+            <span className="truncate font-medium">{activeName}</span>
+            {loadPct !== null ? (
+              <span className="font-mono text-[10px] text-warning tabular-nums shrink-0">
+                {loadPct}%
+              </span>
+            ) : activeProc.port ? (
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0">
+                :{activeProc.port}
+              </span>
+            ) : null}
           </button>
+        ) : (
+          <span className="text-[11px] font-medium tracking-[0.04em] text-muted-foreground/80 truncate">
+            MLX Studio
+          </span>
         )}
       </div>
 
-      <div className="flex-1 min-w-0 text-center text-[11px] tracking-[0.14em] text-muted-foreground truncate">
-        vmlx / Console
-      </div>
-
-      {/* Right: language picker + preferences. Console is the only theme. */}
+      {/* Right: language picker + preferences */}
       <div
         className="flex items-center gap-1 px-3"
         style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
@@ -62,7 +126,7 @@ export function TitleBar() {
             dispatch({ type: "SET_MODE", mode: "server" });
             dispatch({ type: "SET_SERVER_PANEL", panel: "about" });
           }}
-          className="p-1 text-muted-foreground hover:text-foreground rounded hover:bg-accent transition-colors"
+          className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors active:scale-[0.97]"
           title={t("app.about.settings")}
         >
           <Info className="h-3.5 w-3.5" />
@@ -86,16 +150,11 @@ function LanguagePicker({
     null,
   );
 
-  // The titlebar bar is h-10 with overflow-hidden, and the main content is a
-  // later sibling with its own stacking context — an in-flow absolute dropdown
-  // is BOTH clipped by the bar and painted over by main content (a covered,
-  // unclickable menu, not a dev-build artifact). Render it in a body portal
-  // positioned under the button so it escapes both.
   useEffect(() => {
     if (!open) return undefined;
     const place = () => {
       const r = ref.current?.getBoundingClientRect();
-      if (r) setMenuPos({ top: r.bottom + 4, right: window.innerWidth - r.right });
+      if (r) setMenuPos({ top: r.bottom + 6, right: window.innerWidth - r.right });
     };
     place();
     function handleClickOutside(e: MouseEvent) {
@@ -125,7 +184,7 @@ function LanguagePicker({
         data-vmlx-locale-picker="true"
         data-vmlx-supported-locales={LOCALES.join(",")}
         onClick={() => setOpen(!open)}
-        className="p-1 text-muted-foreground hover:text-foreground rounded hover:bg-accent transition-colors text-sm leading-none"
+        className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors text-sm leading-none active:scale-[0.97]"
         title={t("titlebar.languageTitle")}
       >
         {LOCALE_FLAGS[locale]}
@@ -135,7 +194,7 @@ function LanguagePicker({
         createPortal(
           <div
             ref={menuRef}
-            className="fixed bg-popover border border-border rounded-lg shadow-lg py-1 min-w-[140px]"
+            className="fixed bg-popover/95 backdrop-blur-md border border-border rounded-xl shadow-2xl py-1.5 min-w-[148px]"
             style={{
               top: menuPos.top,
               right: menuPos.right,
@@ -151,8 +210,8 @@ function LanguagePicker({
                   setLocale(l);
                   setOpen(false);
                 }}
-                className={`w-full text-left px-3 py-1.5 text-sm flex items-center gap-2 hover:bg-accent transition-colors ${
-                  locale === l ? "bg-primary/10 font-medium" : ""
+                className={`w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2.5 hover:bg-accent/80 transition-colors ${
+                  locale === l ? "bg-accent text-foreground font-medium" : "text-muted-foreground"
                 }`}
               >
                 <span>{LOCALE_FLAGS[l]}</span>

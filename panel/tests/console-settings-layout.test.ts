@@ -60,7 +60,7 @@ describe('Console settings and responsive layout contract', () => {
   it('uses only Console, even for legacy light/system preferences', () => {
     const provider = read('renderer/src/providers/ThemeProvider.tsx')
     expect(provider).toContain("root.classList.remove('light')")
-    expect(provider).toContain("localStorage.setItem('vmlx-theme', 'console-amber')")
+    expect(provider).toContain("localStorage.setItem('vmlx-theme', 'studio-graphite')")
     expect(provider).not.toContain('matchMedia')
     expect(read('renderer/src/components/layout/TitleBar.tsx')).not.toContain('ThemeToggle')
     expect(existsSync(resolve(__dirname, '../src/renderer/src/components/ui/theme-toggle.tsx'))).toBe(false)

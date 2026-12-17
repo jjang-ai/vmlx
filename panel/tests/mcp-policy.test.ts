@@ -76,12 +76,14 @@ describe('MCP policy shared helpers', () => {
 
   it('wires MCP policy flags through session launch and command preview', () => {
     const sessionsSource = readFileSync('src/main/sessions.ts', 'utf8')
+    const launchFlagsSource = readFileSync('src/shared/launchArgValues.ts', 'utf8')
     const settingsSource = readFileSync('src/renderer/src/components/sessions/SessionSettings.tsx', 'utf8')
     const formSource = readFileSync('src/renderer/src/components/sessions/SessionConfigForm.tsx', 'utf8')
 
+    expect(sessionsSource).toContain("from '../shared/launchArgValues'")
     for (const flag of ['--mcp-enabled-servers', '--mcp-disabled-servers', '--mcp-enabled-tools', '--mcp-disabled-tools']) {
-      expect(sessionsSource).toContain(flag)
-      expect(settingsSource).toContain(flag)
+      expect(sessionsSource + launchFlagsSource).toContain(flag)
+      expect(settingsSource + launchFlagsSource).toContain(flag)
     }
 
     for (const key of ['mcpEnabledServers', 'mcpDisabledServers', 'mcpEnabledTools', 'mcpDisabledTools']) {

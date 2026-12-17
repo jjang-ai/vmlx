@@ -225,7 +225,7 @@ function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
-    backgroundColor: '#1A1C1D',
+    backgroundColor: '#131417',
     transparent: false,
     show: false,
     autoHideMenuBar: true,
@@ -236,7 +236,7 @@ function createWindow(): void {
       nodeIntegration: false
     },
     titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 15, y: 15 }
+    trafficLightPosition: { x: 14, y: 13 }
   })
 
   // Register IPC handlers only once — pass getter to avoid stale window references on macOS recreation
@@ -267,7 +267,7 @@ function createWindow(): void {
         width: 500,
         height: 400,
         title: tMain('main.window.downloads'),
-        backgroundColor: '#1A1C1D',
+        backgroundColor: '#131417',
         transparent: false,
         parent: mainWindow || undefined,
         minimizable: true,

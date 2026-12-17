@@ -39,10 +39,10 @@ interface SessionCardProps {
 }
 
 const statusColors: Record<string, string> = {
-  running: "bg-green-500",
+  running: "bg-success vmlx-live-dot",
   stopped: "bg-muted-foreground",
   error: "bg-destructive",
-  loading: "bg-yellow-500 animate-pulse",
+  loading: "bg-warning animate-pulse",
   standby: "bg-blue-400",
 };
 
@@ -146,7 +146,7 @@ export function SessionCard({
   }, [session.modelPath, isRemote]);
 
   return (
-    <div data-vmlx-section="session-card" className="min-w-0 bg-card border border-border rounded-lg p-4 hover:border-primary/50 transition-colors">
+    <div data-vmlx-section="session-card" className="min-w-0 bg-card/90 border border-border/80 rounded-xl p-4 hover:border-foreground/20 hover:bg-card transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
       {/* Header */}
       <div className="flex min-w-0 items-start justify-between gap-2 mb-3">
         <div className="flex-1 min-w-0 overflow-hidden">
@@ -230,7 +230,7 @@ export function SessionCard({
         <div className="mb-3">
           <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
             <div
-              className={`h-full bg-yellow-500 rounded-full transition-all duration-500 ease-out ${progress?.indeterminate !== false ? 'animate-pulse' : ''}`}
+              className={`h-full bg-primary rounded-full transition-all duration-500 ease-out ${progress?.indeterminate !== false ? 'animate-pulse' : ''}`}
               style={{ width: progress?.indeterminate === false ? `${progress.progress}%` : '100%' }}
             />
           </div>

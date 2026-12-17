@@ -917,9 +917,15 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
 
                     orig_mlp_cls = type(mlp)
 
+                    from vmlx_engine.metal.gemma4_moe_decode import gemma4_dense_gate_up_geglu as _dense_gu_dec
+
                     def _mlp_call(self_m, x: mx.array, _orig=orig_mlp_cls) -> mx.array:
                         grp_m = getattr(self_m, "_vmlx_gate_up_group", None)
                         if grp_m is not None:
+                            if x.ndim >= 2 and (x.size // x.shape[-1]) <= 4:
+                                h_dec = _dense_gu_dec(grp_m, x, max_rows=4)
+                                if h_dec is not None:
+                                    return self_m.down_proj(h_dec)
                             g_out, u_out = grp_m(x)
                             return self_m.down_proj(_geglu(g_out, u_out))
                         return _orig.__call__(self_m, x)
@@ -1166,7 +1172,12 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
                             axis=-1,
                         ) * rtr.per_expert_scale[top_k_indices]
                     h1 = self_l.mlp(h1_in)
-                    h2 = self_l.experts(h2_in, top_k_indices, top_k_weights)
+                    h2 = None
+                    if h2_in.ndim >= 2 and (h2_in.size // h2_in.shape[-1]) <= 4:
+                        from vmlx_engine.metal.gemma4_moe_decode import gemma4_moe_decode as _moe_dec
+                        h2 = _moe_dec(self_l.experts, h2_in, top_k_indices, top_k_weights, max_rows=4)
+                    if h2 is None:
+                        h2 = self_l.experts(h2_in, top_k_indices, top_k_weights)
                     h_out = gemma4_moe_epilogue(
                         h1,
                         h2,
@@ -1270,4 +1281,27 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
     if to_eval:
         mx.eval(*to_eval)
         mx.clear_cache()
+    # Warm NAX SWA D=256 attention PSO at load time (eliminates ~2.5s cold-JIT cliff on Request #1).
+    if counts.get("attn_swa_nax", 0) > 0:
+        try:
+            from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+            sample_layer = next(
+                (l for l in layers if getattr(getattr(l, "self_attn", None), "is_sliding", False) and getattr(l.self_attn, "head_dim", 0) == 256),
+                None,
+            )
+            if sample_layer is not None:
+                sa = sample_layer.self_attn
+                n_q = int(getattr(sa, "n_heads", 8))
+                n_kv = int(getattr(sa, "n_kv_heads", 4))
+                win = int(getattr(getattr(sa, "config", None), "sliding_window", 1024) or 1024)
+                wq = mx.zeros((1, n_q, 256, 256), dtype=mx.bfloat16)
+                wk = mx.zeros((1, n_kv, 256, 256), dtype=mx.bfloat16)
+                wv = mx.zeros((1, n_kv, 256, 256), dtype=mx.bfloat16)
+                wout = nax_attention_bdv(wq, wk, wv, scale=float(getattr(sa, "scale", 1.0)), causal=True, window_size=win)
+                if wout is not None:
+                    mx.eval(wout)
+                del wq, wk, wv, wout
+                mx.clear_cache()
+        except Exception:
+            pass
     return counts

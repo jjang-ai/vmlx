@@ -93,11 +93,11 @@ export function ReasoningBox({ content, isStreaming, isDone }: ReasoningBoxProps
     <div
       data-vmlx-proof-reasoning-rail="true"
       data-vmlx-proof-reasoning-state={isStreaming && !isDone ? 'streaming' : 'complete'}
-      className={`mb-3 rounded border overflow-hidden transition-all duration-200 ${
+      className={`mb-3 rounded-xl border overflow-hidden transition-all duration-200 ${
       isStreaming && !isDone
-        ? 'border-primary/40 border-l-primary border-l-2'
-        : 'border-border'
-    } bg-popover`}
+        ? 'border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
+        : 'border-border/70'
+    } bg-card/85`}
     >
       <div className="w-full px-3 py-2 flex items-center gap-2 text-xs text-muted-foreground">
         <button
@@ -105,7 +105,7 @@ export function ReasoningBox({ content, isStreaming, isDone }: ReasoningBoxProps
           className="flex items-center gap-2 hover:text-foreground transition-colors"
         >
           <ChevronRight className={`h-3.5 w-3.5 transition-transform duration-150 ${isCollapsed ? '' : 'rotate-90'}`} />
-          <span className="font-medium">
+          <span className={`font-medium ${isStreaming && !isDone ? 'vmlx-shimmer-text' : ''}`}>
             {label}
             {isStreaming && !isDone && (
               <span className="inline-flex ml-1">
@@ -144,7 +144,7 @@ export function ReasoningBox({ content, isStreaming, isDone }: ReasoningBoxProps
             />
           )}
           {isStreaming && !isDone && (
-            <span className="inline-block w-1.5 h-3.5 bg-primary/60 animate-pulse ml-0.5 align-text-bottom" />
+            <span className="vmlx-stream-caret" />
           )}
         </div>
       )}

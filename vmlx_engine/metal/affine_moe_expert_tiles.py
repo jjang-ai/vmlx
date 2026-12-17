@@ -2627,30 +2627,29 @@ def affine_switchmlp_prefill(
             False, tname, 0,
         )
 
-    meta_1 = mx.array([M, inter, hidden, num_experts], dtype=mx.int32)
-    meta_2 = mx.array([M, hidden, inter, num_experts], dtype=mx.int32)
+    meta_1 = mx.array([M, inter, hidden, num_experts, top_k], dtype=mx.int32)
+    meta_2 = mx.array([M, hidden, inter, num_experts, top_k], dtype=mx.int32)
     lim_arr = _lim_const(0.0)
-
+    k1_inputs = (
+        [xs, order, fc1.weight, fc1.scales, fc1.biases, fc1.weight, fc1.scales, fc1.biases, starts, tiles, meta_1, lim_arr]
+        if use_nax else
+        [xs, fc1.weight, fc1.scales, fc1.biases, fc1.weight, fc1.scales, fc1.biases, starts, tiles, meta_1, lim_arr]
+    )
     activated = k1(
-        inputs=[
-            xs,
-            fc1.weight, fc1.scales, fc1.biases,
-            fc1.weight, fc1.scales, fc1.biases,
-            starts, tiles, meta_1, lim_arr,
-        ],
+        inputs=k1_inputs,
         grid=(n_row_tiles * tg_1, (inter + bn_fc1 - 1) // bn_fc1, 1),
         threadgroup=(tg_1, 1, 1),
         output_shapes=[(M, inter)],
         output_dtypes=[x.dtype],
     )[0]
 
+    k2_inputs = (
+        [activated, order, fc2.weight, fc2.scales, fc2.biases, fc2.weight, fc2.scales, fc2.biases, starts, tiles, meta_2, lim_arr]
+        if use_nax else
+        [activated, fc2.weight, fc2.scales, fc2.biases, fc2.weight, fc2.scales, fc2.biases, starts, tiles, meta_2, lim_arr]
+    )
     down_out = k2(
-        inputs=[
-            activated,
-            fc2.weight, fc2.scales, fc2.biases,
-            fc2.weight, fc2.scales, fc2.biases,
-            starts, tiles, meta_2, lim_arr,
-        ],
+        inputs=k2_inputs,
         grid=(n_row_tiles * tg_2, (hidden + bn_fc2 - 1) // bn_fc2, 1),
         threadgroup=(tg_2, 1, 1),
         output_shapes=[(M, hidden)],

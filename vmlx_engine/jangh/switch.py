@@ -144,22 +144,38 @@ class TQSwitchGLU(nn.Module):
                             g.num_experts, g.bits, d.bits,
                             (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0, int(x.shape[0]))
             plan = K.expert_tile_plan(idx_s, g.num_experts)
-            # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
-            # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
-            rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
-            h = K.gather_qmm_expert_sorted(
-                xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
-                packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
-                rotate_output=rotate_output)
-            down_bn128 = (
-                d.bits >= 4
-                and d.output_dims % 128 == 0
-                and d.output_dims >= 128
-                and os.environ.get("VMLX_JANGH_DOWN_BN128", "1").strip().lower() not in {"0", "false", "no", "off"}
-            )
-            down_kw = {"bm": 64, "bn": 128, "wm": 4, "wn": 1} if down_bn128 else {}
-            y = K.gather_qmm_expert_sorted(
-                h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **down_kw)
+            y = None
+            if (
+                int(xs.shape[0]) >= 4096
+                and g.bits == u.bits
+                and g.bits in (2, 3, 4)
+                and d.bits in (2, 3, 4)
+            ):
+                from . import prefill_int8 as _PI8
+                y = _PI8.project_mlp_int8(
+                    xs,
+                    g.tq2_packed, g.tq2_scales,
+                    u.tq2_packed, u.tq2_scales, g.bits,
+                    d.tq2_packed, d.tq2_scales, d.bits,
+                    idx_s, plan, limit=self.limit, rotate_down=bool(d.rotated), out_dtype=x.dtype,
+                )
+            if y is None:
+                # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
+                # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
+                rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
+                h = K.gather_qmm_expert_sorted(
+                    xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
+                    packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
+                    rotate_output=rotate_output)
+                down_bn128 = (
+                    d.bits >= 4
+                    and d.output_dims % 128 == 0
+                    and d.output_dims >= 128
+                    and os.environ.get("VMLX_JANGH_DOWN_BN128", "1").strip().lower() not in {"0", "false", "no", "off"}
+                )
+                down_kw = {"bm": 64, "bn": 128, "wm": 4, "wn": 1} if down_bn128 else {}
+                y = K.gather_qmm_expert_sorted(
+                    h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **down_kw)
         else:
             if not _PREFILL_PATH_WITNESSED.get("sorted"):
                 _PREFILL_PATH_WITNESSED["sorted"] = True

@@ -68,11 +68,12 @@ describe('block-disk budget percent reaches the engine argv', () => {
   })
 
   it('both arg allow-lists know the percent flag', () => {
-    // Two lists gate which flags survive engine adoption / arg comparison. A
-    // flag missing from either is silently dropped when an existing engine is
-    // reused, so the setting appears to work and then does not.
-    const occurrences = sessions.split("'--block-disk-cache-max-percent',").length - 1
-    expect(occurrences).toBeGreaterThanOrEqual(2)
+    // Both engine adoption / arg comparison sites share VALUE_TAKING_LAUNCH_FLAGS
+    // from src/shared/launchArgValues.ts (single source of truth).
+    const launchFlags = readFileSync('src/shared/launchArgValues.ts', 'utf-8')
+    expect(launchFlags).toContain("'--block-disk-cache-max-percent',")
+    expect(launchFlags).toContain('export const ADDITIONAL_ARG_VALUE_FLAGS')
+    expect(sessions).toContain("from '../shared/launchArgValues'")
   })
 
   it('the default percent has exactly one definition', () => {

@@ -141,6 +141,17 @@ class TQLinear(nn.Module):
             # Note: on NAX with E=1 expert plan, rotate_output=True fuses H32 into gate+up epilogue!
             if K.nax_available() and down.rotation == "hadamard32" and gate.output_dims % 64 == 0:
                 plan = K.expert_tile_plan(idx, 1)
+                if T >= 256 and gate.bits in (2, 3, 4) and down.bits in (2, 3, 4):
+                    from . import prefill_int8 as _PI8
+                    y_i8 = _PI8.project_mlp_int8(
+                        xr,
+                        gate.tq2_packed, gate.tq2_scales,
+                        up.tq2_packed, up.tq2_scales, gate.bits,
+                        down.tq2_packed, down.tq2_scales, down.bits,
+                        idx, plan, limit=limit, rotate_down=True, out_dtype=x.dtype,
+                    )
+                    if y_i8 is not None:
+                        return y_i8.reshape(*lead, down.output_dims)
                 h = K.gather_qmm_expert_sorted(
                     xr, gate.tq2_packed, gate.tq2_scales, idx, gate.bits, plan,
                     packed_u=up.tq2_packed, scales_u=up.tq2_scales, limit=limit, rotate_output=True,

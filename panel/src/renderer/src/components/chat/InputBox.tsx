@@ -365,14 +365,14 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
           onPaste={handlePaste}
           placeholder={loading ? t('chat.input.placeholderWaiting') : t('chat.input.placeholderDefault')}
           disabled={disabled && !loading}
-          className="flex-1 resize-none px-4 py-2.5 bg-background border border-input rounded-xl focus:outline-none focus:ring-2 focus:ring-ring/50 min-h-[42px] max-h-[200px] text-sm leading-relaxed"
+          className="flex-1 resize-none px-4 py-2.5 bg-card/95 border border-border/80 rounded-xl shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] focus:outline-none focus:border-primary/40 focus:ring-2 focus:ring-ring/25 min-h-[44px] max-h-[200px] text-[14px] leading-relaxed transition-all"
           rows={1}
         />
         {loading ? (
           <button
             onClick={onAbort}
             data-vmlx-control="chat-stop"
-            className="p-2.5 bg-destructive text-destructive-foreground rounded-xl hover:bg-destructive/90 transition-colors flex-shrink-0"
+            className="p-2.5 bg-destructive text-destructive-foreground rounded-xl hover:bg-destructive/90 transition-all active:scale-[0.96] shadow-sm flex-shrink-0"
             title={t('chat.input.stopTitle')}
           >
             <Square className="h-4 w-4" />
@@ -382,7 +382,7 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
             onClick={handleSend}
             data-vmlx-control="chat-send"
             disabled={disabled || (!message.trim() && attachments.length === 0)}
-            className="p-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 disabled:opacity-30 transition-colors flex-shrink-0"
+            className="p-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-white disabled:opacity-25 transition-all active:scale-[0.96] shadow-sm flex-shrink-0"
             title={t('chat.input.sendTitle')}
           >
             <Send className="h-4 w-4" />
