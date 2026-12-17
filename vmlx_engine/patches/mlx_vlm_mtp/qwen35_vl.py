@@ -630,6 +630,8 @@ def _patch_attention_text_rope(qlang: Any) -> None:
             if (
                 os.environ.get("VMLX_QWEN35_FUSED_PREFILL", "1").strip().lower()
                 not in _DISABLE_ENV_VALUES
+                and isinstance(keys, mx.array)
+                and isinstance(values, mx.array)
                 and isinstance(mask, str)
                 and mask == "causal"
                 and int(queries.shape[-2]) > 8

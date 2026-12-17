@@ -114,7 +114,32 @@ export function ImageSettings({ settings, onChange, model, mode, capabilities }:
             {SIZE_PRESETS.map((p) => (
               <option key={p.label} value={p.label}>{p.label}</option>
             ))}
+            <option value="custom">{`${settings.width}x${settings.height} (Custom)`}</option>
           </select>
+          <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+            <input
+              type="number"
+              aria-label="Width"
+              data-vmlx-control="image-width-input"
+              value={settings.width}
+              onChange={(e) => update('width', Math.max(256, Math.min(2048, parseInt(e.target.value) || 512)))}
+              min={256}
+              max={2048}
+              step={64}
+              className="w-full px-1.5 py-0.5 bg-background border border-input rounded text-[11px] focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+            <input
+              type="number"
+              aria-label="Height"
+              data-vmlx-control="image-height-input"
+              value={settings.height}
+              onChange={(e) => update('height', Math.max(256, Math.min(2048, parseInt(e.target.value) || 512)))}
+              min={256}
+              max={2048}
+              step={64}
+              className="w-full px-1.5 py-0.5 bg-background border border-input rounded text-[11px] focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+          </div>
         </div>
 
         {/* Guidance */}

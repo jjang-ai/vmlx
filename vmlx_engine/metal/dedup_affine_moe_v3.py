@@ -68,6 +68,22 @@ inline float dot16_affine_1(
     const float4 w3 = float4(float((g1 >> 12u) & 7u), float((g1 >> 15u) & 7u),
                              float((g1 >> 18u) & 7u), float((g1 >> 21u) & 7u));
     return (dot(w0, a0) + dot(w1, a1)) + (dot(w2, a2) + dot(w3, a3));
+  } else if constexpr (BITS == 6) {
+    const device uint* p32 = reinterpret_cast<const device uint*>(row_bytes) + w_idx * 3;
+    const uint a = p32[0], b = p32[1], c = p32[2];
+    const float4 w0 = float4(float((a >>  0u) & 63u), float((a >>  6u) & 63u),
+                             float((a >> 12u) & 63u), float((a >> 18u) & 63u));
+    const float4 w1 = float4(float((a >> 24u) & 63u), float(((a >> 30u) | (b << 2u)) & 63u),
+                             float((b >>  4u) & 63u), float((b >> 10u) & 63u));
+    const float4 w2 = float4(float((b >> 16u) & 63u), float((b >> 22u) & 63u),
+                             float(((b >> 28u) | (c << 4u)) & 63u), float((c >>  2u) & 63u));
+    const float4 w3 = float4(float((c >>  8u) & 63u), float((c >> 14u) & 63u),
+                             float((c >> 20u) & 63u), float((c >> 26u) & 63u));
+    return (dot(w0, a0) + dot(w1, a1)) + (dot(w2, a2) + dot(w3, a3));
+  } else if constexpr (BITS == 8) {
+    const device uchar4* p8 = reinterpret_cast<const device uchar4*>(row_bytes) + w_idx * 4;
+    return (dot(float4(p8[0]), a0) + dot(float4(p8[1]), a1)) +
+           (dot(float4(p8[2]), a2) + dot(float4(p8[3]), a3));
   } else {
     const uint ww = reinterpret_cast<const device uint*>(row_bytes)[w_idx];
     const float4 w0 = float4(float((ww >>  0u) & 3u), float((ww >>  2u) & 3u),
@@ -112,6 +128,20 @@ inline void dot16_affine_2(
                 float((g1 >>  6u) & 7u), float((g1 >>  9u) & 7u));
     w3 = float4(float((g1 >> 12u) & 7u), float((g1 >> 15u) & 7u),
                 float((g1 >> 18u) & 7u), float((g1 >> 21u) & 7u));
+  } else if constexpr (BITS == 6) {
+    const device uint* p32 = reinterpret_cast<const device uint*>(row_bytes) + w_idx * 3;
+    const uint a = p32[0], b = p32[1], c = p32[2];
+    w0 = float4(float((a >>  0u) & 63u), float((a >>  6u) & 63u),
+                float((a >> 12u) & 63u), float((a >> 18u) & 63u));
+    w1 = float4(float((a >> 24u) & 63u), float(((a >> 30u) | (b << 2u)) & 63u),
+                float((b >>  4u) & 63u), float((b >> 10u) & 63u));
+    w2 = float4(float((b >> 16u) & 63u), float((b >> 22u) & 63u),
+                float(((b >> 28u) | (c << 4u)) & 63u), float((c >>  2u) & 63u));
+    w3 = float4(float((c >>  8u) & 63u), float((c >> 14u) & 63u),
+                float((c >> 20u) & 63u), float((c >> 26u) & 63u));
+  } else if constexpr (BITS == 8) {
+    const device uchar4* p8 = reinterpret_cast<const device uchar4*>(row_bytes) + w_idx * 4;
+    w0 = float4(p8[0]); w1 = float4(p8[1]); w2 = float4(p8[2]); w3 = float4(p8[3]);
   } else {
     const uint ww = reinterpret_cast<const device uint*>(row_bytes)[w_idx];
     w0 = float4(float((ww >>  0u) & 3u), float((ww >>  2u) & 3u),
@@ -1521,7 +1551,7 @@ inline float l2sw_load_x16_prescaled(const device T* x, thread float* xt) {
     const float4 c0 = float4(1.0f, 0.125f, 0.015625f, 0.5f);
     const float4 c1 = float4(0.0625f, 0.0078125f, 0.25f, 0.03125f);
     v0 *= c0; v1 *= c1; v2 *= c0; v3 *= c1;
-  } else {
+  } else if constexpr (BITS == 4) {
     const float4 c = float4(1.0f, 0.0625f, 0.00390625f, 0.000244140625f);
     v0 *= c; v1 *= c; v2 *= c; v3 *= c;
   }
@@ -1561,6 +1591,25 @@ inline float l2sw_qdot16(const device uint8_t* w, const thread float* xt) {
       a = fma(float(wp[2] & 0x1cu), xp[6], a);
       a = fma(float(wp[2] & 0xe0u), xp[7], a);
     }
+  } else if constexpr (BITS == 6) {
+    const device uint* p32 = reinterpret_cast<const device uint*>(w);
+    const uint w0 = p32[0], w1 = p32[1], w2 = p32[2];
+    const float4 q0 = float4(float((w0 >>  0u) & 63u), float((w0 >>  6u) & 63u),
+                             float((w0 >> 12u) & 63u), float((w0 >> 18u) & 63u));
+    const float4 q1 = float4(float((w0 >> 24u) & 63u), float(((w0 >> 30u) | (w1 << 2u)) & 63u),
+                             float((w1 >>  4u) & 63u), float((w1 >> 10u) & 63u));
+    const float4 q2 = float4(float((w1 >> 16u) & 63u), float((w1 >> 22u) & 63u),
+                             float(((w1 >> 28u) | (w2 << 4u)) & 63u), float((w2 >>  2u) & 63u));
+    const float4 q3 = float4(float((w2 >>  8u) & 63u), float((w2 >> 14u) & 63u),
+                             float((w2 >> 20u) & 63u), float((w2 >> 26u) & 63u));
+    a = (dot(q0, float4(xt[0], xt[1], xt[2], xt[3])) + dot(q1, float4(xt[4], xt[5], xt[6], xt[7]))) +
+        (dot(q2, float4(xt[8], xt[9], xt[10], xt[11])) + dot(q3, float4(xt[12], xt[13], xt[14], xt[15])));
+  } else if constexpr (BITS == 8) {
+    const device uchar4* p8 = reinterpret_cast<const device uchar4*>(w);
+    a = (dot(float4(p8[0]), float4(xt[0], xt[1], xt[2], xt[3])) +
+         dot(float4(p8[1]), float4(xt[4], xt[5], xt[6], xt[7]))) +
+        (dot(float4(p8[2]), float4(xt[8], xt[9], xt[10], xt[11])) +
+         dot(float4(p8[3]), float4(xt[12], xt[13], xt[14], xt[15])));
   } else {
     const ushort4 ws = reinterpret_cast<const device ushort4*>(w)[0];
     a = fma(xt[0],  float(ws.x & 0x000fu), a); a = fma(xt[1],  float(ws.x & 0x00f0u), a);
@@ -1793,13 +1842,13 @@ def _dedup_down_mb_kernel():
 
 
 def _mb_proj_info(p: Any) -> tuple[int, int, int, int, int] | None:
-    """Return ``(bits, group_size, in_dim, out_dim, num_experts)`` for 2/3/4-bit affine switch proj."""
+    """Return ``(bits, group_size, in_dim, out_dim, num_experts)`` for 2/3/4/6/8-bit affine switch proj."""
     if p is None or p.__class__.__name__ not in ("QuantizedSwitchLinear", "SwitchProj"):
         return None
     if getattr(p, "mode", "affine") != "affine" or "bias" in p:
         return None
     bits = int(getattr(p, "bits", -1))
-    if bits not in (2, 3, 4):
+    if bits not in (2, 3, 4, 6, 8):
         return None
     gs = int(getattr(p, "group_size", 64))
     if gs not in (64, 128):

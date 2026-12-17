@@ -4,6 +4,23 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
+## [1.6.99] - 2026-12-17
+
+- **Default Live INT8 (Q8) KV Cache + Fused 1-Launch `q8_kv_append` + Shared-KV Multi-Row `QuantizedFlashDecodeAttention` (`vmlx_engine/metal/q8_kv_append.py`, `vmlx_engine/metal/quantized_flash_decode.py`, `vmlx_engine/cache/q8_kv_cache.py`, `vmlx_engine/cache/kv_growth_patch.py`)**:
+  - Ship a pure Metal 2.4/3 fused 1-launch `q8_kv_quantize_pair` kernel that quantizes both K and V in a single dispatch (M1–M5 universal, zero threadgroup barriers) and upgrade `QuantizedFlashDecodeAttention` with Shared-KV Multi-Row (`R_ROWS <= 4` for `D<=128`, `<= 2` for `D==256`), `as_type<uchar4>` Q8 unpack, `ONE_PASS` direct output for short contexts, and a Tier-A native Steel/NAX MMA fast path for multi-row speculative verification (`5.85×` faster at `N=32K, L=8`: `2.090 -> 0.357 ms/layer`; `5.91×` at `N=65K, L=8`: `4.174 -> 0.706 ms/layer`).
+  - Enable live INT8 (Q8) KV cache by default on qualifying dense and hybrid-SSM GQA models via `_QuantizedKVView` + universal `mx.fast`/`mlx_lm`/`mlx_vlm` SDPA hooks (including attention `sinks` support), cutting RAM and SSD L2 prefix footprints by `1.88×` (`268.4 -> 142.6 MB` at `32L × 4K`; `536.9 -> 285.2 MB` at `32L × 8K`) with `~3.5×` lower error than FP8 and zero cold-vs-warm quantization drift. DeepSeek-V4/V4.1 MLA (~900 MB at 1M context), MiniMax-M3, openPangu, mixed-SWA, and explicit `--kv-cache-quantization none|fp8|q4` remain untouched.
+- **K-Amortized INT8 × INT8 → INT32 M5 NAX & Wave 20–21 M1–M5 Kernel Fusions (`vmlx_engine/metal/affine_prefill_int8_nax.py`, `vmlx_engine/metal/gated_rmsnorm_decode.py`, `vmlx_engine/metal/qwen4_gdn_tiled_prefill.py`, `vmlx_engine/metal/dedup_affine_moe_v3.py`, `vmlx_engine/jangh/dense.py`, `vmlx_engine/utils/jang_hadamard.py`)**:
+  - Add full-K-amortized register-fed `INT8 × INT8 → INT32` M5 NAX prefill (`affine_prefill_int8_nax`) with zero-host-sync 4-outlier KL-gating for Affine 2/3/4/6/8-bit projections + 2-pass zero-DRAM fused `FWHT(512|1024)+INT8` up to `K=32768` (Bonsai-2.5-27B `down_proj K=17408`), hooked into both LLM `QuantizedLinear` / `HadamardQuantizedLinear` and `ImageGenEngine` / `VideoGenEngine` diffusion loaders.
+  - Extend `JANGH` dense `TQLinear` (`__call__` and `fused_mlp`) to route `T >= 64` through INT8 NAX prefill (`vmlx_engine/jangh/prefill_int8.py`).
+  - Vectorize `RMSNormGated` with `vec<T,4>` loads/stores for both Sigmoid (Qwen4, GLM-5.3) and SiLU (Bonsai-2.5-27B 48 layers, Qwen3.5/3.8), enable `TB=32` TG-SRAM tiled GDN prefill automatically on M1–M4 Metal 3 (`NO_NAX=1`), wire `qwen4_gated_delta_prefill` into `qwen3_5_family`, and add 6-bit & 8-bit support to M1–M5 `dedup_affine_moe_v3` (`Qwen4-35B-A3B-JANG_6M`: `4,478 pp/s` 4K prefill & `100.6 tok/s` AR on M5 Max; `Qwen4-35B-A3B-JANG_4M` under `NO_NAX=1` Metal 3: `4,378 pp/s` on M5 Ultra & `3,345 pp/s` / `105.7 tok/s` on M5 Max).
+- **SQLite `TRUNCATE` + `mmap_size=0` Crash Prevention (`vmlx_engine/block_disk_store.py`, `vmlx_engine/disk_cache.py`, `panel/src/main/database.ts`)**:
+  - Switch all engine block-disk / disk-cache SQLite indexes and the Electron panel database from WAL (`-shm` mmap) to `PRAGMA busy_timeout=5000`, `PRAGMA mmap_size=0`, `PRAGMA journal_mode=TRUNCATE`, and best-effort orphan `-shm` cleanup, preventing macOS WAL `-shm` SIGBUS crashes on external or full SSDs.
+- **Omnimodal Input & Image Parameter Parity (`panel/src/renderer/src/components/chat/InputBox.tsx`, `panel/src/renderer/src/components/image/ImageSettings.tsx`)**:
+  - Add dedicated omnimodal quick-attach selectors (`Image` / `Audio` / `Video`) driven by the running session's advertised modalities, expand modality alias matching (`audio_input`, `video_input`, `omni`), and add macOS file-extension fallbacks for audio/video/image drag-and-drop when MIME types are empty.
+  - Add custom `Width` / `Height` inputs (`256..2048`) alongside resolution presets in `ImageSettings`.
+- **Anthropic Messages API Tool-Call Streaming & Non-Streaming Fixes (`PR #432` by `@Pybsama` + Post-Merge Hardening, `vmlx_engine/api/anthropic_adapter.py`)**:
+  - Merge `@Pybsama`'s PR `#432` fixing Anthropic streaming tool-call merging and non-streaming tool ID/name coalescing, plus post-merge hardening guarding `None`/bool tool indices, `dict` streaming arguments, and non-finite `NaN`/`Infinity` JSON tool inputs.
+
 ## [1.6.98] - 2026-12-17
 
 - **Full 6-Language Localization (`en`, `es`, `zh`, `ru`, `ko`, `ja`) Across MLX Studio, `mlx.studio` & `vmlx.net` (`panel/src/renderer/src/i18n/`, `panel/src/main/i18n.ts`)**:

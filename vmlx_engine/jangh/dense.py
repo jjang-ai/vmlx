@@ -89,6 +89,28 @@ class TQLinear(nn.Module):
             y = K.gather_qmv(x2, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits, x_per_dispatch=True, rotate=rot)
         else:
             xr = K.h32_rows_cached(x, x2.dtype) if rot else x2
+            if (
+                T >= 64
+                and self.rotation == "hadamard32"
+                and self.bits in (2, 3, 4)
+                and Kd % 64 == 0
+                and x.dtype in (mx.bfloat16, mx.float16)
+                and K.nax_available()
+            ):
+                from . import prefill_int8 as _PI8
+
+                if _PI8.enabled():
+                    y_i8 = _PI8.project_down_int8(
+                        xr,
+                        self.tq2_packed,
+                        self.tq2_scales,
+                        self.bits,
+                        idx,
+                        K.expert_tile_plan(idx, 1),
+                        out_dtype=x.dtype,
+                    )
+                    if y_i8 is not None:
+                        return y_i8.reshape(*lead, self.output_dims)
             y = K.gather_qmm_dense(xr, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits)
         return y.astype(x.dtype).reshape(*lead, self.output_dims)
 
@@ -141,7 +163,7 @@ class TQLinear(nn.Module):
             # Note: on NAX with E=1 expert plan, rotate_output=True fuses H32 into gate+up epilogue!
             if K.nax_available() and down.rotation == "hadamard32" and gate.output_dims % 64 == 0:
                 plan = K.expert_tile_plan(idx, 1)
-                if T >= 256 and gate.bits in (2, 3, 4) and down.bits in (2, 3, 4):
+                if T >= 64 and gate.bits in (2, 3, 4) and down.bits in (2, 3, 4):
                     from . import prefill_int8 as _PI8
                     y_i8 = _PI8.project_mlp_int8(
                         xr,

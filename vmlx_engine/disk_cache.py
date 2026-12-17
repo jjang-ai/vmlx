@@ -309,11 +309,30 @@ def _load_materialized(path: Path):
     return fast_load_safetensors(path)
 
 
+def _configure_sqlite_connection(
+    conn: sqlite3.Connection,
+    db_path: Optional[str] = None,
+    *,
+    cleanup_shm: bool = False,
+) -> None:
+    """Configure SQLite in TRUNCATE mode with mmap_size=0 (avoids macOS WAL -shm SIGBUS)."""
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA mmap_size=0")
+    row = conn.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
+    if cleanup_shm and db_path and (not row or str(row[0]).lower() != "wal"):
+        shm_path = f"{db_path}-shm"
+        try:
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+        except OSError:
+            pass
+
+
 class _ConnectionPool:
     """Simple SQLite connection pool (thread-safe).
 
     Reuses connections instead of opening a new one per operation.
-    SQLite in WAL mode supports concurrent readers with a single writer.
+    SQLite runs in TRUNCATE mode with mmap_size=0 to avoid macOS WAL -shm SIGBUS.
     """
 
     def __init__(self, db_path: str, max_size: int = 4):
@@ -327,7 +346,7 @@ class _ConnectionPool:
             return self._pool.get_nowait()
         except queue.Empty:
             conn = sqlite3.connect(self._db_path, timeout=5.0, check_same_thread=False)
-            conn.execute("PRAGMA journal_mode=WAL")
+            _configure_sqlite_connection(conn)
             return conn
 
     def put(self, conn: sqlite3.Connection) -> None:
@@ -514,8 +533,8 @@ class DiskCacheManager:
 
     def _init_db(self) -> None:
         """Create the SQLite index if it doesn't exist."""
-        conn = sqlite3.connect(self._db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(self._db_path, timeout=5.0)
+        _configure_sqlite_connection(conn, self._db_path, cleanup_shm=True)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS cache_entries (
                 token_hash TEXT PRIMARY KEY,

@@ -229,11 +229,28 @@ class DatabaseManager {
     }
   }
 
-  private initialize(): void {
-    // Enable WAL mode for better concurrent read performance
-    this.db.pragma("journal_mode = WAL");
-    // Enable foreign keys
+  private configureSafePragmas(cleanupShm = false): void {
+    // Prevent macOS WAL -shm mmap SIGBUS on external/full SSDs while preserving concurrency via busy_timeout.
+    this.db.pragma("busy_timeout = 5000");
+    this.db.pragma("mmap_size = 0");
+    const mode = String(
+      this.db.pragma("journal_mode = TRUNCATE", { simple: true }) ?? "",
+    ).toLowerCase();
     this.db.pragma("foreign_keys = ON");
+    if (cleanupShm && mode !== "wal") {
+      try {
+        const shmPath = `${this.dbPath}-shm`;
+        if (existsSync(shmPath)) {
+          unlinkSync(shmPath);
+        }
+      } catch {
+        // Best-effort orphan -shm cleanup
+      }
+    }
+  }
+
+  private initialize(): void {
+    this.configureSafePragmas(true);
 
     // Create tables
     this.db.exec(`
@@ -2667,8 +2684,7 @@ class DatabaseManager {
       );
       try {
         this.db = new Database(this.dbPath);
-        this.db.pragma("journal_mode = WAL");
-        this.db.pragma("foreign_keys = ON");
+        this.configureSafePragmas(false);
         this.closed = false;
       } catch (err) {
         console.error("[DB] Failed to reopen database:", err);

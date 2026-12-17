@@ -1224,11 +1224,30 @@ class BlockDiskStore:
             self.global_budget.close()
             raise
 
+    @staticmethod
+    def _configure_sqlite_conn(
+        conn: sqlite3.Connection,
+        db_path: Optional[Path] = None,
+        *,
+        cleanup_shm: bool = False,
+    ) -> None:
+        """Configure SQLite in TRUNCATE mode with mmap_size=0 (prevents macOS WAL -shm SIGBUS)."""
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA mmap_size=0")
+        row = conn.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
+        if cleanup_shm and db_path is not None and (not row or str(row[0]).lower() != "wal"):
+            shm_path = Path(f"{db_path}-shm")
+            try:
+                if shm_path.exists():
+                    shm_path.unlink()
+            except OSError:
+                pass
+
     def _init_db(self) -> None:
-        """Create SQLite index with WAL mode."""
-        conn = sqlite3.connect(str(self._db_path))
+        """Create SQLite index in TRUNCATE mode with mmap_size=0."""
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            self._configure_sqlite_conn(conn, self._db_path, cleanup_shm=True)
             # Serialize schema discovery + ALTER across concurrent processes
             # opening the same model namespace for the first time.
             conn.execute("BEGIN IMMEDIATE")
@@ -1292,8 +1311,8 @@ class BlockDiskStore:
         """Get or create a read connection for the current thread."""
         conn = getattr(self._thread_local, 'read_conn', None)
         if conn is None:
-            conn = sqlite3.connect(str(self._db_path), timeout=1.0)
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            self._configure_sqlite_conn(conn)
             self._thread_local.read_conn = conn
         return conn
 
@@ -3700,7 +3719,7 @@ class BlockDiskStore:
                 if write_conn is None:
                     try:
                         write_conn = sqlite3.connect(str(self._db_path), timeout=5.0)
-                        write_conn.execute("PRAGMA journal_mode=WAL")
+                        self._configure_sqlite_conn(write_conn)
                     except Exception:
                         if write_conn is not None:
                             write_conn.close()
@@ -5444,7 +5463,7 @@ class BlockDiskStore:
             try:
                 if remaining:
                     flush_conn = sqlite3.connect(str(self._db_path), timeout=5.0)
-                    flush_conn.execute("PRAGMA journal_mode=WAL")
+                    self._configure_sqlite_conn(flush_conn)
                     try:
                         self._process_write_batch(flush_conn, remaining)
                     finally:

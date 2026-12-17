@@ -1622,6 +1622,24 @@ class Scheduler:
                 logger.info("KV cache quantization enabled: live native E4M3FN FP8 + Metal FP8 SDPA")
             else:
                 self.config.kv_cache_quantization = "none"
+        elif self.config.kv_cache_quantization == "q8":
+            from .cache.q8_kv_cache import install_q8_kv_cache_on_model
+
+            if install_q8_kv_cache_on_model(
+                self.model, group_size=self.config.kv_cache_group_size, force=True
+            ):
+                self._q8_kv_active = True
+                self._kv_cache_mode = "q8"
+                self._kv_cache_bits = 8
+                logger.info(
+                    "KV cache quantization enabled: live INT8 (Q8) + fused 1-launch append & FlashDecode"
+                )
+            elif self.config.enable_prefix_cache:
+                self._wrap_make_cache_quantized(8, self.config.kv_cache_group_size)
+                logger.info(
+                    f"KV cache quantization enabled: q8 "
+                    f"(bits=8, group_size={self.config.kv_cache_group_size})"
+                )
         elif self.config.kv_cache_quantization != "none":
             if self.config.enable_prefix_cache:
                 bits = 4 if self.config.kv_cache_quantization == "q4" else 8
@@ -1635,6 +1653,27 @@ class Scheduler:
                     f"KV cache quantization '{self.config.kv_cache_quantization}' requested "
                     "but prefix cache is disabled — quantization has no effect without prefix cache"
                 )
+        elif (
+            not getattr(self.config, "kv_cache_quantization_explicit", False)
+            and not _is_mla
+            and not _is_dsv4_composite
+            and not self._uses_openpangu_cache
+            and not self._uses_glm5_next_cache
+            and not self._uses_ernie55_cache
+            and not self._uses_hy4_cache
+        ):
+            # Default live INT8 (Q8) KV cache for qualifying non-MLA / non-composite models:
+            # 1.88x smaller RAM and SSD L2, ~3.5x lower relL2 than FP8, zero cold-vs-warm drift
+            # because live and SSD both hold the exact same packed Q8 representation.
+            # DeepSeek-V4/V4.1 MLA (~900 MB at 1M ctx), MiniMax-M3, openPangu, mixed-SWA, and
+            # explicit --kv-cache-quantization none are automatically exempted.
+            from .cache.q8_kv_cache import install_q8_kv_cache_on_model
+
+            if install_q8_kv_cache_on_model(
+                self.model, group_size=self.config.kv_cache_group_size, force=False
+            ):
+                self._q8_kv_active = True
+                self._kv_cache_mode = "q8"
 
         # DSV4.1 exempt: it stores plain DeepseekV41Cache states on the terminal block, never V4.0 delta records.
         if self._uses_dsv4_cache and not getattr(self, "_uses_dsv41_cache", False) and self.config.use_paged_cache:

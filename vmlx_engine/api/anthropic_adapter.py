@@ -91,7 +91,11 @@ def _decode_tool_input(raw_args: Any, tool_name: str) -> dict[str, Any]:
 def _encode_tool_input(raw_input: Any) -> str:
     """Encode Anthropic tool_use.input into a strict RFC 8259 JSON object string."""
     payload = raw_input if isinstance(raw_input, dict) else {}
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    try:
+        return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        logger.warning(f"Malformed Anthropic tool_use input: {exc}")
+        return "{}"
 
 
 # ─── Anthropic Request Models ──────────────────────────────────────────
@@ -1072,11 +1076,22 @@ class AnthropicStreamAdapter:
         for tc in tool_calls:
             if not isinstance(tc, dict):
                 continue
-            tc_index = tc.get("index", 0)
+            raw_idx = tc.get("index")
+            tc_index = (
+                raw_idx
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                else 0
+            )
             function = tc.get("function")
             if not isinstance(function, dict):
                 function = {}
-            args_delta = function.get("arguments", "") or ""
+            raw_args_delta = function.get("arguments")
+            if isinstance(raw_args_delta, dict):
+                args_delta = _encode_tool_input(raw_args_delta)
+            elif isinstance(raw_args_delta, str):
+                args_delta = raw_args_delta
+            else:
+                args_delta = ""
 
             # Once a block is open, later argument fragments for that same
             # call can be forwarded immediately.

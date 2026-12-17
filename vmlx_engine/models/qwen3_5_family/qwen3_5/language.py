@@ -4,10 +4,15 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.activations import swiglu
-# Packed Dk=128 recurrence (mlx-lm 0.32.0 kernel, bit-identical to the pinned 0.31.3 kernel on this device:
-# tests/test_gdn_packed.py). Same signature; ineligible shapes and VMLX_GDN_PACKED=0 take the stock kernel. The
-# native-MTP patch's _process_chunk resolves qlang.gated_delta_update, i.e. this binding.
-from vmlx_engine.metal.gdn_packed import gated_delta_update
+# NAX chunked WY / Metal 3 TB=32 tiled GDN prefill + register-packed decode recurrence
+# (falls back cleanly to bitwise-exact gdn_packed on small T / row_exact verify).
+from vmlx_engine.metal.qwen4_gdn_tiled_prefill import (
+    qwen4_gated_delta_prefill as gated_delta_update,
+)
+from vmlx_engine.metal.gated_rmsnorm_decode import (
+    fused_gated_rmsnorm_requested,
+    silu_gated_rmsnorm,
+)
 
 from vmlx_engine.metal.quantized_projection_group import (
     QuantizedProjectionGroup,
@@ -75,6 +80,8 @@ def _qwen35_force_fused_prefill(
     if enabled.strip().lower() in _FALSE_ENV_VALUES:
         return False
 
+    if not (isinstance(keys, mx.array) and isinstance(values, mx.array)):
+        return False
     raw_cache = _unwrap_attention_cache(cache)
     cache_name = type(raw_cache).__name__.lower()
     if hasattr(raw_cache, "bits") or "quant" in cache_name:
@@ -718,7 +725,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if cache is not None:
             cache[1] = state
 
-        out = self.norm(out, z)
+        fused_norm = None
+        if not self.training and fused_gated_rmsnorm_requested():
+            fused_norm = silu_gated_rmsnorm(
+                out, z, self.norm.weight, self.norm.eps, output_dtype=out.dtype, enabled=True
+            )
+        out = fused_norm if fused_norm is not None else self.norm(out, z)
         return self.out_proj(out.reshape(B, S, -1))
 
 

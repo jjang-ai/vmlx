@@ -412,6 +412,12 @@ class VideoGenEngine:
         self._text_encoder_path = text_encoder_path
         self._quantize = quantize
         self._loaded = True
+        try:
+            from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+            install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
         logger.info(
             "VideoGenEngine configured: model=%s family=%s path=%s quantize=%s",
             self._model_name, self._family, self._model_path, self._quantize,

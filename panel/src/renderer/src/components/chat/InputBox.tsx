@@ -42,6 +42,9 @@ const ACCEPTED_IMAGE_TYPES = 'image/png,image/jpeg,image/gif,image/webp'
 const ACCEPTED_VIDEO_TYPES = 'video/mp4,video/webm,video/quicktime,video/x-m4v'
 const ACCEPTED_AUDIO_TYPES = 'audio/wav,audio/wave,audio/x-wav,audio/mpeg,audio/mp3,audio/flac,audio/ogg,audio/mp4,audio/x-m4a'
 const ACCEPTED_TEXT_TYPES = 'text/plain,text/markdown,text/csv,application/json,application/xml,application/x-yaml'
+const IMAGE_FILE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif'])
+const VIDEO_FILE_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv', 'avi'])
+const AUDIO_FILE_EXTENSIONS = new Set(['wav', 'mp3', 'flac', 'ogg', 'm4a', 'aac', 'opus'])
 const TEXT_FILE_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'jsonl', 'csv', 'tsv', 'yaml', 'yml',
   'xml', 'html', 'css', 'js', 'jsx', 'ts', 'tsx', 'py', 'rb', 'go', 'rs',
@@ -49,13 +52,16 @@ const TEXT_FILE_EXTENSIONS = new Set([
   'toml', 'ini', 'cfg', 'conf', 'log', 'sql',
 ])
 
-function kindForFile(f: File): AttachmentKind | null {
+export function kindForFile(f: Pick<File, 'type' | 'name'>): AttachmentKind | null {
   if (f.type.startsWith('image/')) return 'image'
   if (f.type.startsWith('video/')) return 'video'
   if (f.type.startsWith('audio/')) return 'audio'
   if (f.type.startsWith('text/')) return 'text'
   if (f.type === 'application/json' || f.type === 'application/xml' || f.type === 'application/x-yaml') return 'text'
   const ext = f.name.split('.').pop()?.toLowerCase()
+  if (ext && IMAGE_FILE_EXTENSIONS.has(ext)) return 'image'
+  if (ext && VIDEO_FILE_EXTENSIONS.has(ext)) return 'video'
+  if (ext && AUDIO_FILE_EXTENSIONS.has(ext)) return 'audio'
   if (ext && TEXT_FILE_EXTENSIONS.has(ext)) return 'text'
   return null
 }
@@ -84,9 +90,12 @@ export function insertPastedText(value: string, selStart: number, selEnd: number
 export function attachmentAllowed(kind: AttachmentKind, modalities: string[] | null): boolean {
   if (kind === 'text' || !modalities || modalities.length === 0) return true
   const names = modalities.map(m => m.toLowerCase())
+  if (names.includes('omni') || names.includes('omnimodal')) return true
   // The engine advertises images as "vision" (server _loaded_mllm_modalities: ["text", "vision", "video", ...]);
   // "image" is accepted too. Comparing the attachment kind literally refused every image on every VLM.
-  if (kind === 'image') return names.includes('vision') || names.includes('image')
+  if (kind === 'image') return names.includes('vision') || names.includes('image') || names.includes('image_input')
+  if (kind === 'audio') return names.includes('audio') || names.includes('audio_input') || names.includes('audio_in')
+  if (kind === 'video') return names.includes('video') || names.includes('video_input') || names.includes('video_in')
   return names.includes(kind)
 }
 
@@ -127,7 +136,15 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
   }, [attachNotice])
   const [isDragOver, setIsDragOver] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
+  const videoInputRef = useRef<HTMLInputElement>(null)
+  const audioInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  const canAttachImage = runtimeModalities !== null && attachmentAllowed('image', runtimeModalities)
+  const canAttachVideo = runtimeModalities !== null && attachmentAllowed('video', runtimeModalities)
+  const canAttachAudio = runtimeModalities !== null && attachmentAllowed('audio', runtimeModalities)
+  const showOmniBar = canAttachImage || canAttachVideo || canAttachAudio
 
   // Auto-resize textarea based on content
   useEffect(() => {
@@ -327,6 +344,75 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Omnimodal quick-attach selector bar when the active session advertises image/audio/video */}
+      {showOmniBar && (
+        <div
+          className="mb-2 flex items-center gap-1.5 flex-wrap"
+          data-vmlx-control="chat-omnimodal-bar"
+        >
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept={ACCEPTED_IMAGE_TYPES}
+            multiple
+            className="hidden"
+            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+          />
+          <input
+            ref={audioInputRef}
+            type="file"
+            accept={ACCEPTED_AUDIO_TYPES}
+            multiple
+            className="hidden"
+            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+          />
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept={ACCEPTED_VIDEO_TYPES}
+            multiple
+            className="hidden"
+            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+          />
+          {canAttachImage && (
+            <button
+              type="button"
+              onClick={() => imageInputRef.current?.click()}
+              disabled={disabled && !loading}
+              data-vmlx-control="chat-attach-image"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+            >
+              <ImagePlus className="h-3 w-3" />
+              <span>{t('endpoints.images', { defaultValue: 'Image' })}</span>
+            </button>
+          )}
+          {canAttachAudio && (
+            <button
+              type="button"
+              onClick={() => audioInputRef.current?.click()}
+              disabled={disabled && !loading}
+              data-vmlx-control="chat-attach-audio"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+            >
+              <Music className="h-3 w-3" />
+              <span>{t('endpoints.audio', { defaultValue: 'Audio' })}</span>
+            </button>
+          )}
+          {canAttachVideo && (
+            <button
+              type="button"
+              onClick={() => videoInputRef.current?.click()}
+              disabled={disabled && !loading}
+              data-vmlx-control="chat-attach-video"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+            >
+              <Film className="h-3 w-3" />
+              <span>{t('endpoints.video', { defaultValue: 'Video' })}</span>
+            </button>
+          )}
         </div>
       )}
 

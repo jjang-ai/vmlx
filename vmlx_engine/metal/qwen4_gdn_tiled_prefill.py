@@ -253,7 +253,16 @@ def qwen4_gated_delta_prefill(
         and a.shape == b.shape == v.shape[:3]
         and A_log.shape == dt_bias.shape == (v.shape[2],)
     ):
-        if tiled_prefill_requested() and q.shape[1] >= MIN_TOKENS:
+        # On non-NAX GPUs (M1-M4 Metal 3 / VMLX_EMULATE_NO_NAX=1), automatically engage
+        # TB=32 TG-SRAM tiled GDN prefill (3x fewer barriers & 8x fewer q/k DRAM reads vs
+        # scalar gdn_packed) unless explicitly disabled via VMLX_QWEN4_GDN_BLOCKED_PREFILL=0.
+        _auto_tiled_m3 = False
+        if not tiled_prefill_requested() and os.environ.get(_LEVER) is None and q.shape[1] >= MIN_TOKENS:
+            from ..chip_caps import get_chip_caps
+            from .row_exact_qmv import row_exact_scope_active
+
+            _auto_tiled_m3 = (not get_chip_caps().has_nax) and (not row_exact_scope_active())
+        if (tiled_prefill_requested() or _auto_tiled_m3) and q.shape[1] >= MIN_TOKENS:
             g = compute_g(A_log, a, dt_bias)
             state_shape = (q.shape[0], v.shape[2], v.shape[3], q.shape[3])
             if (

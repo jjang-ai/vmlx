@@ -451,6 +451,32 @@ class HadamardQuantizedLinear(nn.QuantizedLinear):
             if out.dtype != out_dtype:
                 out = out.astype(out_dtype)
             return out.reshape(*lead, meta["N"])
+        if (
+            not row_exact_scope_active()
+            and rows >= 64
+            and self.hadamard_block in (512, 1024)
+            and self.mode == "affine"
+            and getattr(self, "biases", None) is not None
+            and "bias" not in self
+            and self.bits in (2, 3)
+            and self.group_size in (32, 64, 128)
+        ):
+            from vmlx_engine.metal.affine_prefill_int8_nax import matmul_bonsai_fwht
+
+            out = matmul_bonsai_fwht(
+                x,
+                self.signs.astype(mx.float32),
+                self.weight,
+                self.scales,
+                self.biases,
+                block_size=int(self.hadamard_block),
+                group_size=int(self.group_size),
+                bits=int(self.bits),
+                min_rows_override=64,
+            )
+            if out is not None:
+                out_dtype = activation_dtype if activation_dtype is not None else x.dtype
+                return out.astype(out_dtype) if out.dtype != out_dtype else out
         x = hadamard_activation(x, self.hadamard_block, self.signs, compute_dtype=self.hadamard_compute_dtype)
         if row_exact_scope_active():
             exact = row_exact_qmv(

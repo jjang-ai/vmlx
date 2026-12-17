@@ -40,6 +40,33 @@ def kv_geometric_growth_enabled() -> bool:
     }
 
 
+class _QuantizedKVView(tuple):
+    """3-tuple ``(w, s, b)`` exposing ``.shape``, ``.ndim``, ``.dtype``, ``.nbytes`` for VLM/MTP callers."""
+
+    def __new__(cls, triple: tuple, logical_dim: int):
+        obj = super().__new__(cls, triple)
+        w, s = triple[0], triple[1]
+        obj._logical_shape = tuple(w.shape[:-1]) + (int(logical_dim),)
+        obj._dtype = s.dtype
+        return obj
+
+    @property
+    def shape(self):
+        return self._logical_shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self._logical_shape)
+
+    @property
+    def dtype(self):
+        return self._dtype
+
+    @property
+    def nbytes(self) -> int:
+        return int(sum(int(a.nbytes) for a in self))
+
+
 def _next_capacity(prev: int, need: int, step: int, reserved: int = 0) -> int:
     """Compute next allocated sequence capacity >= max(need, reserved)."""
     target = max(int(need), int(reserved))
@@ -162,13 +189,27 @@ def install_kv_growth_patch() -> bool:
                     self.values = init_quant(v_head_dim, init_cap)
 
             self.offset = need
-            keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
-            values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
+            from ..metal.q8_kv_append import (
+                q8_kv_quantize_pair,
+                supports_q8_kv_quantize_pair,
+            )
+
+            if supports_q8_kv_quantize_pair(keys, values, self.group_size, self.bits):
+                keys, values = q8_kv_quantize_pair(
+                    keys, values, group_size=self.group_size
+                )
+            else:
+                keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
+                values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
             for i in range(len(self.keys)):
                 self.keys[i][..., prev : self.offset, :] = keys[i]
                 self.values[i][..., prev : self.offset, :] = values[i]
 
-            return tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
+            k_out, v_out = tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
+            return (
+                _QuantizedKVView(k_out, k_head_dim),
+                _QuantizedKVView(v_out, v_head_dim),
+            )
 
         def _qkv_compact_tree_path(self, path: list[int], tree_size: int) -> None:
             keep = len(path)
@@ -666,7 +707,14 @@ def install_kv_runtime_speedups() -> bool:
         ok_lfm = install_lfm_short_conv_patch()
     except Exception as exc:
         logger.debug("lfm_short_conv_fused hook skipped: %s", exc)
-    return ok_growth or ok_qflash or ok_tqflash or ok_lfm
+    ok_aff_nax = False
+    try:
+        from ..metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+        ok_aff_nax = install_affine_prefill_int8_nax_hook()
+    except Exception as exc:
+        logger.debug("affine_prefill_int8_nax hook skipped: %s", exc)
+    return ok_growth or ok_qflash or ok_tqflash or ok_lfm or ok_aff_nax
 
 
 __all__ = [

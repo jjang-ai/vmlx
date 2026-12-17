@@ -912,6 +912,13 @@ class ImageGenEngine:
             fixed = _fix_quantized_layers(self._model)
             if fixed:
                 logger.info(f"Fixed {fixed} non-quantized embedding layers")
+        # Enable M5+ NAX INT8 prefill hook for qualifying quantized diffusion linears
+        try:
+            from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+            install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
 
         elapsed = time.perf_counter() - start
         self._model_name = resolved_name

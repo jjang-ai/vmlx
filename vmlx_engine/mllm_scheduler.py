@@ -1321,6 +1321,23 @@ class MLLMScheduler:
                 logger.info("VLM KV cache quantization enabled: live native E4M3FN FP8 + Metal FP8 SDPA")
             else:
                 self.config.kv_cache_quantization = "none"
+        elif self.config.kv_cache_quantization == "q8":
+            from .cache.q8_kv_cache import install_q8_kv_cache_on_model
+
+            if install_q8_kv_cache_on_model(
+                self.model, group_size=self.config.kv_cache_group_size, force=True
+            ):
+                self._q8_kv_active = True
+                self._kv_cache_bits = 8
+                logger.info(
+                    "VLM KV cache quantization enabled: live INT8 (Q8) + fused 1-launch append & FlashDecode"
+                )
+            elif self.config.enable_prefix_cache:
+                self._wrap_make_cache_quantized(8, self.config.kv_cache_group_size)
+                logger.info(
+                    f"VLM KV cache quantization enabled: q8 "
+                    f"(bits=8, group_size={self.config.kv_cache_group_size})"
+                )
         elif self.config.kv_cache_quantization != "none":
             if self.config.enable_prefix_cache:
                 bits = 4 if self.config.kv_cache_quantization == "q4" else 8
@@ -1338,6 +1355,21 @@ class MLLMScheduler:
         self._tq_active = self._detect_turboquant_make_cache()
         self._tq_batch_api = self._detect_turboquant_batch_api()
         self._capture_hybrid_turboquant_policy()
+        if (
+            not self._tq_active
+            and not getattr(self, "_fp8_kv_active", False)
+            and not getattr(self, "_q8_kv_active", False)
+            and self.config.kv_cache_quantization == "none"
+            and not getattr(self.config, "kv_cache_quantization_explicit", False)
+            and not _is_mla
+            and not self._mixed_attention_cache_model
+        ):
+            from .cache.q8_kv_cache import install_q8_kv_cache_on_model
+
+            if install_q8_kv_cache_on_model(
+                self.model, group_size=self.config.kv_cache_group_size, force=False
+            ):
+                self._q8_kv_active = True
         if (
             self._tq_active
             and not getattr(self.config, "kv_cache_quantization_explicit", False)

@@ -541,3 +541,41 @@ def test_request_conversion_handles_null_text_blocks_and_null_tool_use_input():
     assert chat_req.messages[3].content == "pong"
     assert chat_req.messages[4].role == "user"
     assert chat_req.messages[4].content == "Continue"
+
+
+def test_post_merge_anthropic_hardening_null_index_dict_args_and_nan_input():
+    """Post-PR #432 audit: index=None, dict streaming arguments, and NaN input dicts never crash or emit single-quoted JSON."""
+    from vmlx_engine.api.anthropic_adapter import _encode_tool_input
+
+    # _encode_tool_input must sanitize non-finite dicts instead of raising ValueError
+    assert _encode_tool_input({"x": float("nan")}) == "{}"
+    assert _encode_tool_input({"x": float("inf")}) == "{}"
+    assert _encode_tool_input({"ok": 1}) == '{"ok": 1}'
+
+    # Streaming chunks with index=None and dict arguments must produce valid JSON string partial_json
+    events, _ = _run([
+        _chunk({
+            "tool_calls": [{
+                "index": None,
+                "id": "call_null_idx",
+                "function": {"name": "calc", "arguments": {"a": 1, "b": "hi"}},
+            }]
+        }),
+        _chunk({
+            "tool_calls": [{
+                "index": 1,
+                "id": "call_second",
+                "function": {"name": "echo", "arguments": {"msg": "ok"}},
+            }]
+        }, finish="tool_calls"),
+    ])
+    rows = _data(events)
+    _assert_balanced_monotonic_blocks(rows)
+    partials = [
+        row["delta"]["partial_json"]
+        for row in rows
+        if row.get("delta", {}).get("type") == "input_json_delta"
+    ]
+    assert partials == ['{"a": 1, "b": "hi"}', '{"msg": "ok"}']
+    for p in partials:
+        assert isinstance(json.loads(p), dict)
