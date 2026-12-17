@@ -15,11 +15,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from .abstract_tool_parser import (
-    is_valid_tool_name,
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
     generate_tool_id,
+    is_valid_tool_name,
 )
 
 # Gemma 4 tool call markers
@@ -33,15 +33,89 @@ _ETC = "<tool_call|>"    # end-of-tool-call
 _TRESP_OPEN = "<|tool_response>"
 _TRESP_CLOSE = "<tool_response|>"
 
-# Pattern to extract tool calls: <|tool_call>call:name{...}<tool_call|>
+# Thought channel & reasoning markers
+_CHANNEL_THOUGHT_OPEN = "<|channel>thought\n"
+_CHANNEL_CLOSE = "<channel|>"
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+_BRACKET_THINK_OPEN = "[THINK]"
+_BRACKET_THINK_CLOSE = "[/THINK]"
+
+# Hermes fallback markers
+_HERMES_OPEN = "<tool_call>"
+_HERMES_CLOSE = "</tool_call>"
+
+# Pattern retained for compatibility; primary extraction uses the quote- and
+# brace-aware structural scanner below so embedded `<tool_call|>`,
+# `<|tool_response>`, and `<think>` inside `<|"|>...<|"|>` arguments cannot
+# truncate or corrupt tool calls.
 _TOOL_CALL_PATTERN = re.compile(
-    r'<\|tool_call>call:(\w+)\{(.*?)\}<tool_call\|>',
+    r'<\|tool_call>call:([A-Za-z0-9_.:-]+)\{(.*?)\}<tool_call\|>',
     re.DOTALL,
 )
+
+_NATIVE_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+_UNQUOTED_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 # Gemma 4 escape token for string quoting
 _ESCAPE_OPEN = '<|"|>'
 _ESCAPE_CLOSE = '<|"|>'
+
+# Standalone special tokens that must never leak into user-visible content.
+_STRAY_SPECIAL_TOKENS = (
+    "<turn|>",
+    "<|turn>",
+    "<eos>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|tool>",
+    "<tool|>",
+    "<|channel>",
+    "<channel|>",
+    '<|"|>',
+    "<audio|>",
+    "<|audio>",
+    "<audio>",
+    "<image|>",
+    "<|image>",
+    "<image>",
+)
+
+# Opening markers held back when partially split across streaming chunk edges.
+_STREAM_HOLD_PREFIXES = (
+    _STC,
+    _TRESP_OPEN,
+    _CHANNEL_THOUGHT_OPEN,
+    _THINK_OPEN,
+    _THINK_CLOSE,
+    _BRACKET_THINK_OPEN,
+    _BRACKET_THINK_CLOSE,
+    _HERMES_OPEN,
+    *_STRAY_SPECIAL_TOKENS,
+)
+
+
+def _reject_non_finite(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {constant}")
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Parse JSON while rejecting non-standard ``NaN`` / ``Infinity`` constants."""
+    return json.loads(text, parse_constant=_reject_non_finite)
+
+
+def _trailing_marker_prefix_len(text: str, markers: Sequence[str] = _STREAM_HOLD_PREFIXES) -> int:
+    """Return the length of the longest trailing proper prefix of any marker in ``markers``."""
+    best = 0
+    for marker in markers:
+        max_len = min(len(text), len(marker) - 1)
+        for length in range(max_len, best, -1):
+            if text.endswith(marker[:length]):
+                best = length
+                break
+    return best
 
 
 def _parse_gemma4_value(raw_val: str) -> Any:
@@ -62,7 +136,7 @@ def _parse_gemma4_value(raw_val: str) -> Any:
             return []
         return [_parse_gemma4_value(item) for item in _split_gemma4_top_level(inner)]
     try:
-        return json.loads(v)
+        return _loads_strict_json(v)
     except (json.JSONDecodeError, ValueError):
         return v
 
@@ -173,11 +247,11 @@ def _parse_gemma4_args(args_str: str) -> dict[str, Any]:
     if not stripped:
         return {}
 
-    # When no Gemma <|"|> quote tokens are present, try direct JSON conversion first.
+    # When no Gemma <|"|> quote tokens are present, try strict quote-aware JSON conversion first.
     if _ESCAPE_OPEN not in stripped:
         try:
             json_str = _convert_to_json(stripped)
-            parsed = json.loads(json_str)
+            parsed = _loads_strict_json(json_str)
             if isinstance(parsed, dict):
                 return parsed
         except (json.JSONDecodeError, ValueError):
@@ -199,18 +273,388 @@ def _parse_gemma4_args(args_str: str) -> dict[str, Any]:
 
 
 def _convert_to_json(args_str: str) -> str:
-    """Attempt to convert Gemma 4 key:value format to JSON."""
+    """Attempt to convert Gemma 4 key:value format to JSON without mutating quoted strings."""
     s = args_str
     # Replace Gemma 4 escape tokens with double quotes
     s = s.replace(_ESCAPE_OPEN, '"').replace(_ESCAPE_CLOSE, '"')
-    # Wrap in braces first so the regex can anchor on { for the first key
+    # Wrap in braces first so the key scanner can anchor on `{` for the first key
     s = s.strip()
-    if not s.startswith('{'):
-        s = '{' + s + '}'
-    # Add quotes around unquoted keys at JSON key positions (after { or ,).
-    # This avoids corrupting values like URLs (http://...) or times (14:30).
-    s = re.sub(r'(?<=[{,])\s*(\w+)\s*:', r' "\1":', s)
-    return s
+    if not s.startswith("{"):
+        s = "{" + s + "}"
+
+    # Quote unquoted keys at JSON object key positions (immediately after `{` or `,`),
+    # strictly outside double-quoted strings so string contents like `"a, key: value"`
+    # or URLs (`"http://..."`) are never mutated.
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    expect_key = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+
+        if expect_key:
+            if ch.isspace():
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                expect_key = False
+                in_str = True
+                out.append(ch)
+                i += 1
+                continue
+            m = _UNQUOTED_KEY_RE.match(s, i)
+            if m:
+                j = m.end()
+                while j < n and s[j].isspace():
+                    j += 1
+                if j < n and s[j] == ":":
+                    out.append(f'"{m.group(0)}"')
+                    out.append(s[m.end() : j + 1])
+                    i = j + 1
+                    expect_key = False
+                    continue
+            expect_key = False
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch in ("{", ","):
+            out.append(ch)
+            expect_key = True
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_native_call(text: str, start: int) -> tuple[str, str | None, str | None, int]:
+    """Scan one native ``<|tool_call>call:<name>{...}<tool_call|>`` block starting at ``start``.
+
+    Returns ``(status, name, args_str, end_pos)`` where ``status`` is one of:
+    - ``"complete"``: valid closed native call ending at ``end_pos``
+    - ``"incomplete"``: truncated/streaming native call reaching end of ``text``
+    - ``"malformed"``: closed or unparseable native markup to suppress up to ``end_pos``
+    """
+    n = len(text)
+    pos = start + len(_STC)
+
+    # Check "call:" prefix (allow partial streaming prefix at EOF).
+    prefix = "call:"
+    if not text.startswith(prefix, pos):
+        rem = text[pos:]
+        if not rem or prefix.startswith(rem):
+            return ("incomplete", None, None, n)
+        close_idx = text.find(_ETC, pos)
+        next_open = text.find(_STC, pos)
+        if close_idx != -1 and (next_open == -1 or close_idx < next_open):
+            return ("malformed", None, None, close_idx + len(_ETC))
+        return ("malformed", None, None, next_open if next_open != -1 else n)
+    pos += len(prefix)
+
+    # Read tool name up to `{`.
+    m = _NATIVE_NAME_RE.match(text, pos)
+    if not m:
+        if pos == n:
+            return ("incomplete", None, None, n)
+        close_idx = text.find(_ETC, pos)
+        next_open = text.find(_STC, pos)
+        if close_idx != -1 and (next_open == -1 or close_idx < next_open):
+            return ("malformed", None, None, close_idx + len(_ETC))
+        return ("malformed", None, None, next_open if next_open != -1 else n)
+
+    name = m.group(0)
+    pos = m.end()
+    if pos == n:
+        return ("incomplete", None, None, n)
+    if text[pos] != "{":
+        close_idx = text.find(_ETC, pos)
+        next_open = text.find(_STC, pos)
+        if close_idx != -1 and (next_open == -1 or close_idx < next_open):
+            return ("malformed", None, None, close_idx + len(_ETC))
+        return ("malformed", None, None, next_open if next_open != -1 else n)
+
+    brace_start = pos
+    depth = 1
+    in_gemma = False
+    in_json = False
+    escaped = False
+    tok_len = len(_ESCAPE_OPEN)
+    i = brace_start + 1
+
+    while i < n:
+        if not in_json and text.startswith(_ESCAPE_OPEN, i):
+            in_gemma = not in_gemma
+            i += tok_len
+            continue
+        ch = text[i]
+        if in_gemma:
+            i += 1
+            continue
+        if in_json:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_json = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_json = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                args_str = text[brace_start + 1 : i]
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if text.startswith(_ETC, j):
+                    return ("complete", name, args_str, j + len(_ETC))
+                rem = text[j:]
+                if not rem or _ETC.startswith(rem):
+                    return ("incomplete", None, None, n)
+                close_idx = text.find(_ETC, j)
+                next_open = text.find(_STC, j)
+                if close_idx != -1 and (next_open == -1 or close_idx < next_open):
+                    return ("malformed", None, None, close_idx + len(_ETC))
+                return ("malformed", None, None, next_open if next_open != -1 else n)
+        i += 1
+
+    return ("incomplete", None, None, n)
+
+
+def _scan_hermes_call(text: str, start: int) -> tuple[str, dict[str, Any] | None, int]:
+    """Scan one quote-aware Hermes ``<tool_call>{...}</tool_call>`` block starting at ``start``."""
+    n = len(text)
+    pos = start + len(_HERMES_OPEN)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos == n:
+        return ("incomplete", None, n)
+    if text[pos] != "{":
+        close_idx = text.find(_HERMES_CLOSE, pos)
+        if close_idx != -1:
+            return ("malformed", None, close_idx + len(_HERMES_CLOSE))
+        return ("incomplete", None, n)
+
+    brace_start = pos
+    depth = 1
+    in_str = False
+    escaped = False
+    i = brace_start + 1
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    payload = text[brace_start : i + 1]
+                    j = i + 1
+                    while j < n and text[j].isspace():
+                        j += 1
+                    if text.startswith(_HERMES_CLOSE, j):
+                        try:
+                            data = _loads_strict_json(payload)
+                        except (json.JSONDecodeError, ValueError):
+                            return ("malformed", None, j + len(_HERMES_CLOSE))
+                        if isinstance(data, dict):
+                            return ("complete", data, j + len(_HERMES_CLOSE))
+                        return ("malformed", None, j + len(_HERMES_CLOSE))
+                    rem = text[j:]
+                    if not rem or _HERMES_CLOSE.startswith(rem):
+                        return ("incomplete", None, n)
+                    close_idx = text.find(_HERMES_CLOSE, j)
+                    if close_idx != -1:
+                        return ("malformed", None, close_idx + len(_HERMES_CLOSE))
+                    return ("malformed", None, j)
+        i += 1
+    return ("incomplete", None, n)
+
+
+def _format_hermes_arguments(arguments: Any) -> str:
+    """Serialize Hermes fallback ``arguments`` into a valid JSON string."""
+    if arguments is None:
+        return "{}"
+    if isinstance(arguments, dict):
+        return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+    if isinstance(arguments, str):
+        try:
+            parsed = _loads_strict_json(arguments)
+            return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+        except (json.JSONDecodeError, ValueError):
+            return arguments
+    return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+
+
+def _scan_top_level(
+    text: str, *, hold_trailing_prefix: bool
+) -> tuple[str, list[tuple[str, str, int, int]], list[tuple[dict[str, Any], int, int]], bool, bool]:
+    """Single-pass top-level scanner for Gemma 4 output.
+
+    Returns ``(visible, native_calls, hermes_calls, reset_visible, saw_tool_response)``:
+    - ``visible``: visible text outside thought blocks, tool-call blocks, and
+      hallucinated ``<|tool_response>`` tails.
+    - ``native_calls``: list of ``(name, args_str, start, end)`` for complete native calls.
+    - ``hermes_calls``: list of ``(data_dict, start, end)`` for complete Hermes fallback calls.
+    - ``reset_visible``: True if a top-level closing ``</think>`` / ``[/THINK]`` or
+      degraded ``thought\\n...<channel|>`` discarded earlier streaming text.
+    - ``saw_tool_response``: True if a top-level hallucinated ``<|tool_response>``
+      terminated scanning.
+    """
+    n = len(text)
+    visible_parts: list[str] = []
+    native_calls: list[tuple[str, str, int, int]] = []
+    hermes_calls: list[tuple[dict[str, Any], int, int]] = []
+    reset_visible = False
+    saw_tool_response = False
+
+    i = 0
+
+    # Degraded leading `thought\n` without `<|channel>` at start of output.
+    ws_end = 0
+    while ws_end < n and text[ws_end].isspace():
+        ws_end += 1
+    if text.startswith("thought\n", ws_end):
+        close_ch = text.find(_CHANNEL_CLOSE, ws_end + len("thought\n"))
+        if close_ch != -1:
+            i = close_ch + len(_CHANNEL_CLOSE)
+            reset_visible = True
+        else:
+            i = ws_end + len("thought\n")
+
+    while i < n:
+        # 1. Hallucinated model-generated tool response terminates the turn.
+        if text.startswith(_TRESP_OPEN, i):
+            saw_tool_response = True
+            break
+
+        # 2. Gemma 4 thought channel block: `<|channel>thought\n...<channel|>`
+        if text.startswith("<|channel>", i):
+            if text.startswith(_CHANNEL_THOUGHT_OPEN, i):
+                close_idx = text.find(_CHANNEL_CLOSE, i + len(_CHANNEL_THOUGHT_OPEN))
+                if close_idx == -1:
+                    break
+                i = close_idx + len(_CHANNEL_CLOSE)
+                continue
+            if hold_trailing_prefix and _CHANNEL_THOUGHT_OPEN.startswith(text[i:]):
+                break
+            i += len("<|channel>")
+            continue
+
+        # 3. `<think>...</think>` / `[THINK]...[/THINK]` blocks (closed or unclosed).
+        if text.startswith(_THINK_OPEN, i):
+            close_idx = text.find(_THINK_CLOSE, i + len(_THINK_OPEN))
+            if close_idx == -1:
+                break
+            i = close_idx + len(_THINK_CLOSE)
+            continue
+        if text.startswith(_BRACKET_THINK_OPEN, i):
+            close_idx = text.find(_BRACKET_THINK_CLOSE, i + len(_BRACKET_THINK_OPEN))
+            if close_idx == -1:
+                break
+            i = close_idx + len(_BRACKET_THINK_CLOSE)
+            continue
+
+        # 4. Implicit closing think tag (when `<think>` / `[THINK]` was in the prompt).
+        if text.startswith(_THINK_CLOSE, i):
+            visible_parts.clear()
+            native_calls.clear()
+            hermes_calls.clear()
+            reset_visible = True
+            i += len(_THINK_CLOSE)
+            continue
+        if text.startswith(_BRACKET_THINK_CLOSE, i):
+            visible_parts.clear()
+            native_calls.clear()
+            hermes_calls.clear()
+            reset_visible = True
+            i += len(_BRACKET_THINK_CLOSE)
+            continue
+
+        # 5. Native Gemma 4 tool call: `<|tool_call>call:<name>{...}<tool_call|>`
+        if text.startswith(_STC, i):
+            status, name, args_str, end_pos = _scan_native_call(text, i)
+            if status == "complete" and name is not None and args_str is not None:
+                native_calls.append((name, args_str, i, end_pos))
+                i = end_pos
+                continue
+            if status == "incomplete":
+                break
+            # Malformed closed/broken native block: suppress markup cleanly.
+            i = end_pos
+            continue
+
+        # 6. Hermes fallback: `<tool_call>{...}</tool_call>`
+        if text.startswith(_HERMES_OPEN, i):
+            status, data, end_pos = _scan_hermes_call(text, i)
+            if status == "complete" and data is not None:
+                hermes_calls.append((data, i, end_pos))
+                i = end_pos
+                continue
+            if status == "incomplete":
+                break
+            i = end_pos
+            continue
+
+        # 7. Stray special tokens outside tool calls never leak into visible text.
+        matched_stray = False
+        for tok in _STRAY_SPECIAL_TOKENS:
+            if text.startswith(tok, i):
+                i += len(tok)
+                matched_stray = True
+                break
+        if matched_stray:
+            continue
+
+        # 8. Advance to the next potential marker character (`<` or `[`).
+        next_lt = text.find("<", i + 1)
+        next_lb = text.find("[", i + 1)
+        candidates = [idx for idx in (next_lt, next_lb) if idx != -1]
+        next_pos = min(candidates) if candidates else n
+
+        chunk = text[i:next_pos]
+        if hold_trailing_prefix and next_pos == n:
+            hold_len = _trailing_marker_prefix_len(chunk)
+            if hold_len > 0:
+                chunk = chunk[:-hold_len]
+        if chunk:
+            visible_parts.append(chunk)
+        i = next_pos
+
+    return (
+        "".join(visible_parts),
+        native_calls,
+        hermes_calls,
+        reset_visible,
+        saw_tool_response,
+    )
 
 
 @ToolParserManager.register_module(["gemma4"])
@@ -238,64 +682,45 @@ class Gemma4ToolParser(ToolParser):
     # Also match Hermes format as fallback
     HERMES_PATTERN = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
+    @staticmethod
+    def _build_tool_calls(
+        native_calls: list[tuple[str, str, int, int]],
+        hermes_calls: list[tuple[dict[str, Any], int, int]],
+    ) -> list[dict[str, Any]]:
+        tool_calls: list[dict[str, Any]] = []
+        for name, args_str, _, _ in native_calls:
+            if not is_valid_tool_name(name):
+                continue
+            arguments = _parse_gemma4_args(args_str)
+            tool_calls.append({
+                "id": generate_tool_id(),
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False, allow_nan=False),
+            })
+
+        if not tool_calls and hermes_calls:
+            for data, _, _ in hermes_calls:
+                name = data.get("name", "")
+                arguments = data.get("arguments", {})
+                if is_valid_tool_name(name):
+                    tool_calls.append({
+                        "id": generate_tool_id(),
+                        "name": name,
+                        "arguments": _format_hermes_arguments(arguments),
+                    })
+        return tool_calls
+
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
     ) -> ExtractedToolCallInformation:
         """Extract tool calls from complete Gemma 4 model output."""
-        tool_calls: list[dict[str, Any]] = []
-        cleaned_text = model_output
+        visible, native_calls, hermes_calls, _, _ = _scan_top_level(
+            model_output, hold_trailing_prefix=False
+        )
+        tool_calls = self._build_tool_calls(native_calls, hermes_calls)
 
-        # Drop hallucinated tool-response blocks BEFORE any other parsing. A
-        # model must never generate a tool response; when a degraded bundle
-        # emits `<|tool_call>...<tool_call|><|tool_response>...<fabricated
-        # answer>` we must keep the real call but discard the invented result
-        # (and its orphan `thought` channel-name) so neither the fake data nor
-        # the leftover marker reaches the user. Fixes stream+nonstream alike.
-        cleaned_text = self._strip_hallucinated_tool_response(cleaned_text)
-
-        # Strip think/channel tags
-        cleaned_text = self._strip_thought_channel(cleaned_text)
-        cleaned_text = self.strip_think_tags(cleaned_text)
-
-        # Parse Gemma 4 native format: <|tool_call>call:name{args}<tool_call|>
-        matches = _TOOL_CALL_PATTERN.findall(cleaned_text)
-        for name, args_str in matches:
-            arguments = _parse_gemma4_args(args_str)
-            if name:
-                tool_calls.append({
-                    "id": generate_tool_id(),
-                    "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
-                })
-
-        if matches:
-            cleaned_text = _TOOL_CALL_PATTERN.sub("", cleaned_text).strip()
-
-        # Fallback: try Hermes format
-        if not tool_calls:
-            hermes_matches = self.HERMES_PATTERN.findall(cleaned_text)
-            for match in hermes_matches:
-                try:
-                    data = json.loads(match)
-                    name = data.get("name", "")
-                    arguments = data.get("arguments", {})
-                    if is_valid_tool_name(name):
-                        tool_calls.append({
-                            "id": generate_tool_id(),
-                            "name": name,
-                            "arguments": (
-                                json.dumps(arguments, ensure_ascii=False)
-                                if isinstance(arguments, dict)
-                                else str(arguments)
-                            ),
-                        })
-                except json.JSONDecodeError:
-                    continue
-            if hermes_matches:
-                cleaned_text = self.HERMES_PATTERN.sub("", cleaned_text).strip()
-
-        # Strip residual special tokens
-        cleaned_text = self._clean_special_tokens(cleaned_text)
+        # Clean residual markup / special tokens strictly on non-tool-call text.
+        cleaned_text = self._clean_special_tokens(visible)
 
         if tool_calls:
             return ExtractedToolCallInformation(
@@ -332,8 +757,11 @@ class Gemma4ToolParser(ToolParser):
 
         Fix: track how many tool calls have already been emitted this
         streaming session via `self._gemma4_emitted_count`. On each
-        end-marker fire, extract the full list but only emit the tail
-        that hasn't been streamed yet. Reset on state-machine reset
+        step, scan with the quote- and brace-aware top-level scanner so
+        in-progress native/Hermes tool calls, thought blocks, partial
+        markers, and hallucinated `<|tool_response>` tails never leak into
+        visible `content`, and split closing markers (`<tool_call` + `|>`)
+        still emit only the unstreamed tail. Reset on state-machine reset
         (new request).
         """
         # Lazy-init per-parser-instance emitted counter. Base class's
@@ -343,64 +771,47 @@ class Gemma4ToolParser(ToolParser):
             self._gemma4_emitted_count = 0
             self._gemma4_emitted_ids: list[str] = []
 
-        # Check for Gemma 4 native tool call end marker
-        if _STC in current_text and _ETC in delta_text:
-            result = self.extract_tool_calls(current_text, request)
-            if result.tools_called:
-                # Emit only the tail: tool calls past the ones we already streamed.
-                tail = result.tool_calls[self._gemma4_emitted_count:]
-                # Preserve prior IDs for the calls we already emitted so
-                # downstream re-runs of extract_tool_calls don't surprise
-                # clients that cached the first id.
-                if not tail:
-                    return None
-                start_index = self._gemma4_emitted_count
-                # Rewrite the first tail call's id to match the originally-
-                # emitted id, if extract_tool_calls produced a stale new one
-                # (defensive — only fires if the counter desyncs).
-                emitted = []
-                for offset, tc in enumerate(tail):
-                    tc_id = tc["id"]
-                    self._gemma4_emitted_ids.append(tc_id)
-                    emitted.append({
-                        "index": start_index + offset,
-                        "id": tc_id,
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
-                        },
-                    })
-                self._gemma4_emitted_count += len(tail)
-                return {"tool_calls": emitted}
-            return None
+        prev_vis, _, _, prev_implicit, _ = _scan_top_level(
+            previous_text, hold_trailing_prefix=True
+        )
+        curr_vis, curr_native, curr_hermes, curr_implicit, _ = _scan_top_level(
+            current_text, hold_trailing_prefix=True
+        )
 
-        # Check for Hermes format fallback
-        if "<tool_call>" in current_text and "</tool_call>" in delta_text:
-            result = self.extract_tool_calls(current_text, request)
-            if result.tools_called:
-                tail = result.tool_calls[self._gemma4_emitted_count:]
-                if not tail:
-                    return None
-                start_index = self._gemma4_emitted_count
-                emitted = []
-                for offset, tc in enumerate(tail):
-                    tc_id = tc["id"]
-                    self._gemma4_emitted_ids.append(tc_id)
-                    emitted.append({
-                        "index": start_index + offset,
-                        "id": tc_id,
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": tc["arguments"],
-                        },
-                    })
-                self._gemma4_emitted_count += len(tail)
-                return {"tool_calls": emitted}
-            return None
+        if curr_implicit and not prev_implicit:
+            content_delta = curr_vis
+        elif curr_vis.startswith(prev_vis):
+            content_delta = curr_vis[len(prev_vis) :]
+        else:
+            content_delta = curr_vis[len(prev_vis) :] if len(curr_vis) > len(prev_vis) else ""
 
-        return {"content": delta_text}
+        curr_calls = self._build_tool_calls(curr_native, curr_hermes)
+        emitted: list[dict[str, Any]] = []
+        if len(curr_calls) > self._gemma4_emitted_count:
+            tail = curr_calls[self._gemma4_emitted_count :]
+            start_index = self._gemma4_emitted_count
+            for offset, tc in enumerate(tail):
+                tc_id = tc["id"]
+                self._gemma4_emitted_ids.append(tc_id)
+                emitted.append({
+                    "index": start_index + offset,
+                    "id": tc_id,
+                    "type": "function",
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": tc["arguments"],
+                    },
+                })
+            self._gemma4_emitted_count += len(tail)
+
+        if not content_delta and not emitted:
+            return None
+        res: dict[str, Any] = {}
+        if content_delta:
+            res["content"] = content_delta
+        if emitted:
+            res["tool_calls"] = emitted
+        return res
 
     def reset_streaming_state(self) -> None:
         """Reset the emitted-count tracker — call on new request start.
@@ -415,14 +826,20 @@ class Gemma4ToolParser(ToolParser):
         """True once a complete native Gemma tool call has closed.
 
         Gemma 4 can continue by hallucinating a client-owned
-        ``<|tool_response>`` block after the real call. Once the native call is
-        parseable and no new call is opening in the tail, the server should stop
-        generation and execute the tool itself.
+        ``<|tool_response>`` block after the real call. Once a real native
+        call outside thought blocks is complete and no new call is opening in
+        the tail before any hallucinated ``<|tool_response>``, the server
+        should stop generation and execute the tool itself.
         """
-        matches = list(_TOOL_CALL_PATTERN.finditer(buffered_text))
-        if not matches:
+        _, native_calls, _, _, _ = _scan_top_level(
+            buffered_text, hold_trailing_prefix=False
+        )
+        if not native_calls:
             return False
-        tail = buffered_text[matches[-1].end():]
+        tail = buffered_text[native_calls[-1][3] :]
+        tresp_idx = tail.find(_TRESP_OPEN)
+        if tresp_idx >= 0:
+            tail = tail[:tresp_idx]
         if _STC in tail:
             return False
         for n in range(len(_STC) - 1, 0, -1):
@@ -432,10 +849,12 @@ class Gemma4ToolParser(ToolParser):
 
     def stream_tool_call_stop_truncate(self, buffered_text: str) -> str:
         """Drop hallucinated post-call text after the last complete call."""
-        matches = list(_TOOL_CALL_PATTERN.finditer(buffered_text))
-        if not matches:
+        _, native_calls, _, _, _ = _scan_top_level(
+            buffered_text, hold_trailing_prefix=False
+        )
+        if not native_calls:
             return buffered_text
-        return buffered_text[: matches[-1].end()]
+        return buffered_text[: native_calls[-1][3]]
 
     @staticmethod
     def _strip_hallucinated_tool_response(text: str) -> str:
@@ -490,19 +909,7 @@ class Gemma4ToolParser(ToolParser):
     @staticmethod
     def _clean_special_tokens(text: str) -> str:
         """Clean residual Gemma 4 special tokens from text."""
-        tokens_to_strip = [
-            '<turn|>', '<|turn>', '<eos>',
-            '<|tool_call>', '<tool_call|>',
-            '<|tool_response>', '<tool_response|>',
-            '<|tool>', '<tool|>',
-            '<|channel>', '<channel|>',
-            # Gemma 4 quote/escape token + media placeholders — never valid in
-            # user-visible content; 2-bit bundles leak these alongside tool calls.
-            '<|"|>',
-            '<audio|>', '<|audio>', '<audio>',
-            '<image|>', '<|image>', '<image>',
-        ]
-        for token in tokens_to_strip:
+        for token in _STRAY_SPECIAL_TOKENS:
             text = text.replace(token, '')
         # Strip malformed/residual bare tool-call markup the model sometimes
         # echoes OUTSIDE the <|tool_call>...<tool_call|> wrapper (observed:
