@@ -4291,7 +4291,7 @@ class Scheduler:
         if gen_end is not None:
             entries.append((list(gen_end[0]), gen_end[1], "assistant"))
         stored = []
-        for key, snap, cache_type in entries:
+        for _entry_idx, (key, snap, cache_type) in enumerate(entries):
             pos = len(key)
             offsets = {int(getattr(c, "offset", -1)) for c in snap}
             if offsets != {pos}:
@@ -4304,6 +4304,9 @@ class Scheduler:
                 if self.block_aware_cache is not None:
                     kwargs = dict(store_kwargs or {})
                     kwargs["cache_type"] = cache_type
+                    # Skip 2x full-heap gc.collect() (~100ms per tool turn!) inside cut-checkpoint stores;
+                    # request cleanup unwinds right after this helper returns.
+                    kwargs.setdefault("defer_post_fence_gc", True)
                     if extra:
                         kwargs["cache_extra_keys"] = dict(extra)
                     if getattr(self, "_m3_aligned_prefix", False):
@@ -4322,8 +4325,13 @@ class Scheduler:
                         if bt is not None:
                             self.block_aware_cache.paged_cache.release_request_refs(bt)
                         self.block_aware_cache.paged_cache.detach_request(cid)
+                        # In Pure-SSD mode, only block-drain intermediate cut checkpoints so RAM
+                        # never holds two snapshots at once; let the FINAL (generation-end)
+                        # checkpoint flush via async write-behind so rapid back-to-back tool calls
+                        # hit in <5ms while idle waits settle cleanly to 0 B persistent RAM KV!
                         if (
-                            bool(getattr(self.block_aware_cache.paged_cache, "disk_only", False))
+                            _entry_idx < len(entries) - 1
+                            and bool(getattr(self.block_aware_cache.paged_cache, "disk_only", False))
                             and getattr(self.block_aware_cache, "_write_behind_entries", None)
                         ):
                             try:

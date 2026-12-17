@@ -1365,19 +1365,22 @@ def dsv41_mxfp8_w2_add_out(
 #        directly into wo_a (eliminates 40 partial_rope dispatches + FP32 o copies!).
 # ---------------------------------------------------------------------------
 _DSV41_MLA_DEC_SPLIT_SRC = r"""
-  // Grid: (128 * (NH / 4), SPLIT_K, S), threadgroup: (128, 1, 1).
-  // 4 SGs (4 heads/TG) cooperatively load & 4-bit-dequant 4 keys into 4 KB kv_sh[4][512]:
-  //   - 4x fewer KV loads & dequants vs 1-head/TG, 1 barrier per 4 keys, max occupancy!
-  //   - Each lane owns 16 contiguous dims [lane*16 .. lane*16+15] in registers.
+  // Grid: (256 * (NH / 8), SPLIT_K, S), threadgroup: (256, 1, 1).
+  // 8 SGs (8 heads/TG) cooperatively load & 4-bit-dequant 8 keys into 8 KB kv_sh[8][512]:
+  //   - 2x fewer KV loads, 4-bit dequants & barriers vs BH=4 (8x vs 16x across 64 heads)!
+  //   - Optional inline causal window & contiguous-pool visibility (zero widx/cidx DRAM reads!).
   const uint sgi = simdgroup_index_in_threadgroup;
   const uint lane = thread_index_in_simdgroup;
-  const uint h_base = threadgroup_position_in_grid.x * 4u;
+  const uint h_base = threadgroup_position_in_grid.x * 8u;
   const uint sp = threadgroup_position_in_grid.y;
   const uint s = threadgroup_position_in_grid.z;
   const uint h = h_base + sgi;
 
   const uint W = uint(dims[0]);
   const uint KC = uint(dims[1]);
+  const int start_pos = dims[2];
+  const int base_raw = dims[3];
+  const int ratio = dims[4];
   const uint NK = W + KC;
   const float scale = scl[0];
 
@@ -1396,21 +1399,27 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
   float m = -INFINITY;
   float l = 0.0f;
 
-  threadgroup bfloat16_t kv_sh[4][512];
-  threadgroup uchar ok_sh[4];
+  threadgroup bfloat16_t kv_sh[8][512];
+  threadgroup uchar ok_sh[8];
 
-  const size_t wrow_off = (size_t)s * W;
+  const size_t wrow_off = (size_t)s * metal::max(W, 1u);
   const size_t crow_off = (size_t)s * metal::max(KC, 1u);
+  const int pool_lim = (INLINE_POOL && ratio > 0) ? ((start_pos + int(s) + 1) / ratio) : 0;
   const uint g_idx = (lane * 16u) / uint(GS);
   constexpr uint NG = 512u / uint(GS);
 
-  for (uint k0 = k_lo; k0 < k_hi; k0 += 4u) {
-    // 4 SGs cooperatively load & dequant 4 keys (SG `sgi` loads key `k0 + sgi`).
+  for (uint k0 = k_lo; k0 < k_hi; k0 += 8u) {
     const uint j = k0 + sgi;
     uchar ok = 0u;
     if (j < k_hi) {
       if (j < W) {
-        const int ix = widx[wrow_off + j];
+        int ix;
+        if constexpr (INLINE_WIN) {
+          const int wpos = (start_pos + int(s)) - int(W - 1u) + int(j);
+          ix = (wpos < 0) ? -1 : (wpos - base_raw);
+        } else {
+          ix = widx[wrow_off + j];
+        }
         if (ix >= 0) {
           ok = 1u;
           const device vec<bfloat16_t, 4>* rp =
@@ -1423,7 +1432,13 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
           dp[3] = rp[3];
         }
       } else {
-        const int ix = cidx[crow_off + (j - W)];
+        int ix;
+        if constexpr (INLINE_POOL) {
+          const int cj = int(j - W);
+          ix = (cj < pool_lim) ? cj : -1;
+        } else {
+          ix = cidx[crow_off + (j - W)];
+        }
         if (ix >= 0) {
           ok = 1u;
           const uint2 pk = reinterpret_cast<const device uint2*>(wq + (size_t)ix * 64u)[lane];
@@ -1449,9 +1464,8 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
     if (lane == 0u) ok_sh[sgi] = ok;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // All 4 heads attend to the 4 staged keys!
     #pragma clang loop unroll(full)
-    for (uint t = 0u; t < 4u; ++t) {
+    for (uint t = 0u; t < 8u; ++t) {
       if (ok_sh[t] != 0u) {
         const threadgroup vec<bfloat16_t, 4>* kp =
             reinterpret_cast<const threadgroup vec<bfloat16_t, 4>*>(&kv_sh[t][lane * 16u]);
@@ -1548,7 +1562,7 @@ _DSV41_MLA_DEC_MERGE_SRC = r"""
 @lru_cache(maxsize=16)
 def _dsv41_mla_dec_split_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_dsv41_mla_dec_split_v3_bh4",
+        name="vmlx_dsv41_mla_dec_split_v4_bh8",
         input_names=["Q", "raw", "widx", "cidx", "wq", "scales", "biases", "dims", "scl"],
         output_names=["po", "pml"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -1576,7 +1590,7 @@ _MLA_DEC_DUMMY_WL: Optional[mx.array] = None
 def dsv41_decode_mla_split_s(
     q: mx.array,
     raw: mx.array,
-    widx: mx.array,
+    widx: Optional[mx.array],
     cidx: Optional[mx.array],
     pool: Optional[Tuple[mx.array, mx.array, mx.array]],
     sink: mx.array,
@@ -1587,6 +1601,8 @@ def dsv41_decode_mla_split_s(
     rope_start: int = 0,
     rope_step: int = 1,
     out_groups: int = 0,
+    inline_window: Optional[Tuple[int, int, int]] = None,
+    inline_pool: Optional[Tuple[int, int]] = None,
 ) -> Optional[mx.array]:
     """Pure Metal 3 Shared-KV Split-K MLA decode/verify (M1-M5 Ultra, ZERO MPP switches).
 
@@ -1602,12 +1618,30 @@ def dsv41_decode_mla_split_s(
     if q.ndim != 3 or raw.ndim != 2 or q.dtype != mx.bfloat16 or raw.dtype != mx.bfloat16:
         return None
     S, H, D = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
-    W = int(widx.shape[1])
-    KC = 0 if (cidx is None or pool is None) else int(cidx.shape[1])
-    if S < 1 or S > 16 or D != 512 or (H % 4) != 0 or (W + KC) <= 0:
+    use_inline_win = inline_window is not None
+    if use_inline_win:
+        start_pos, base_raw, W = int(inline_window[0]), int(inline_window[1]), int(inline_window[2])
+    else:
+        if widx is None:
+            return None
+        start_pos, base_raw, W = 0, 0, int(widx.shape[1])
+    use_inline_pool = inline_pool is not None and pool is not None and int(inline_pool[0]) > 0 and int(inline_pool[1]) > 0
+    if use_inline_pool:
+        KC, ratio_v = int(inline_pool[0]), int(inline_pool[1])
+    else:
+        KC, ratio_v = (0 if (cidx is None or pool is None) else int(cidx.shape[1])), 0
+    if S < 1 or S > 16 or D != 512 or (H % 8) != 0 or (W + KC) <= 0:
         return None
     if out_groups not in (0, 8) or (out_groups == 8 and H != 64):
         return None
+    if _MLA_DEC_DUMMY_POOL is None:
+        _MLA_DEC_DUMMY_POOL = (
+            mx.zeros((2, D // 8), dtype=mx.uint32),
+            mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
+            mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
+            mx.zeros((16, 8), dtype=mx.int32),
+        )
+        mx.eval(*_MLA_DEC_DUMMY_POOL)
     if KC > 0:
         wq, scales, biases = pool
         if (
@@ -1618,35 +1652,32 @@ def dsv41_decode_mla_split_s(
             or (D % group_size) != 0
         ):
             return None
-        cidx_in = cidx if cidx.dtype == mx.int32 else cidx.astype(mx.int32)
+        cidx_in = _MLA_DEC_DUMMY_POOL[3][:S] if use_inline_pool else (cidx if cidx.dtype == mx.int32 else cidx.astype(mx.int32))
     else:
-        if _MLA_DEC_DUMMY_POOL is None:
-            _MLA_DEC_DUMMY_POOL = (
-                mx.zeros((2, D // 8), dtype=mx.uint32),
-                mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
-                mx.zeros((2, max(8, D // max(1, group_size))), dtype=mx.bfloat16),
-                mx.zeros((16, 8), dtype=mx.int32),
-            )
-            mx.eval(*_MLA_DEC_DUMMY_POOL)
         wq, scales, biases, c_dum = _MLA_DEC_DUMMY_POOL
         cidx_in = c_dum[:S]
 
     NK = W + KC
-    # Choose SPLIT_K so 132-tok prewarm compiles the exact same PSO used at ctx=2K..128K!
     if S == 1:
         split_k = 8 if NK >= 128 else (4 if NK >= 32 else 2)
     else:
         split_k = 4 if NK >= 64 else 2
 
-    widx_in = widx if widx.dtype == mx.int32 else widx.astype(mx.int32)
-    dims = mx.array([W, KC], dtype=mx.int32)
+    widx_in = _MLA_DEC_DUMMY_POOL[3][:S] if use_inline_win else (widx if widx.dtype == mx.int32 else widx.astype(mx.int32))
+    dims = mx.array([W, KC, start_pos, base_raw, ratio_v], dtype=mx.int32)
     scl = mx.array([float(scale)], dtype=mx.float32)
 
     po, pml = _dsv41_mla_dec_split_kernel()(
         inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
-        template=[("NH", H), ("GS", int(group_size)), ("SPLIT_K", int(split_k))],
-        grid=(128 * (H // 4), split_k, S),
-        threadgroup=(128, 1, 1),
+        template=[
+            ("NH", H),
+            ("GS", int(group_size)),
+            ("SPLIT_K", int(split_k)),
+            ("INLINE_WIN", bool(use_inline_win)),
+            ("INLINE_POOL", bool(use_inline_pool)),
+        ],
+        grid=(256 * (H // 8), split_k, S),
+        threadgroup=(256, 1, 1),
         output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )

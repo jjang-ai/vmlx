@@ -1927,20 +1927,30 @@ def _cast_cumulative_state_dtypes(state, dtypes):
 
 
 def _copy_mlx_tree(obj):
-    """Materialize independent MLX-array copies in a nested cache state tree."""
+    """Materialize independent MLX-array copies in a nested cache state tree with ONE batched mx.eval."""
     if obj is None or not HAS_MLX:
         return obj
-    if hasattr(obj, "shape") and hasattr(obj, "dtype"):
-        copied = obj * 1
-        mx.eval(copied)
-        return copied
-    if isinstance(obj, tuple):
-        return tuple(_copy_mlx_tree(x) for x in obj)
-    if isinstance(obj, list):
-        return [_copy_mlx_tree(x) for x in obj]
-    if isinstance(obj, dict):
-        return {key: _copy_mlx_tree(value) for key, value in obj.items()}
-    return obj
+    leaves = []
+
+    def _walk(node):
+        if node is None:
+            return None
+        if hasattr(node, "shape") and hasattr(node, "dtype"):
+            copied = node * 1
+            leaves.append(copied)
+            return copied
+        if isinstance(node, tuple):
+            return tuple(_walk(x) for x in node)
+        if isinstance(node, list):
+            return [_walk(x) for x in node]
+        if isinstance(node, dict):
+            return {key: _walk(value) for key, value in node.items()}
+        return node
+
+    out = _walk(obj)
+    if leaves:
+        mx.eval(*leaves)
+    return out
 
 
 def _is_zaya_cca_cache_list_state(layer_state: Dict[str, Any]) -> bool:
@@ -4661,6 +4671,27 @@ class BlockAwarePrefixCache:
         cumulative = 0
         saw_delta = False
         expected_layers = getattr(self, "_expected_num_layers", None)
+        # O(1) fast-exit for non-delta composite DSV4 chains (e.g. DeepseekV41Cache):
+        # reading all N-1 prefix deepseek_v4_pending blocks from SSD on fetch_cache
+        # costs 320-650ms at 512K-1M tokens. If the terminal block carries composite
+        # "deepseek_v4" (and no "deepseek_v4_delta_v1"), this chain is never a delta chain.
+        if blocks and len(blocks) >= 2:
+            _last_blk = blocks[-1]
+            _last_entries = list(
+                self._iter_terminal_check_entries(
+                    _last_blk,
+                    disk_store,
+                    validation_payload_cache=validation_payload_cache,
+                )
+            )
+            if _last_entries and any(
+                isinstance(e, (tuple, list)) and e and e[0] == "deepseek_v4"
+                for e in _last_entries
+            ) and not any(
+                isinstance(e, (tuple, list)) and e and e[0] == "deepseek_v4_delta_v1"
+                for e in _last_entries
+            ):
+                return None
         for index, block in enumerate(blocks or ()):
             token_count = int(getattr(block, "token_count", 0) or 0)
             if token_count <= 0:
@@ -5226,6 +5257,13 @@ class BlockAwarePrefixCache:
                 current_hash = getattr(block, "block_hash", block_hash)
                 if current_hash == block_hash:
                     self.paged_cache.make_resident_payload_evictable(block)
+                    if getattr(block, "_vmlx_release_on_durable", False):
+                        try:
+                            setattr(block, "_vmlx_release_on_durable", False)
+                            if int(getattr(block, "ref_count", 0) or 0) <= 0:
+                                self.paged_cache.release_resident_payload(block)
+                        except Exception:
+                            pass
                     released_paged = True
 
         if released_paged:
@@ -5545,6 +5583,37 @@ class BlockAwarePrefixCache:
                     request_id,
                     fence_error,
                 )
+
+        if (
+            sealed
+            and native_paged_holds
+            and not disk_only_fallbacks
+            and callable(getattr(disk_store, "wait_for_write_fence_blocks", None))
+            and all(
+                any(
+                    isinstance(e, (tuple, list)) and len(e) >= 4
+                    and e[0] == "deepseek_v4" and e[3] == "DeepseekV41Cache"
+                    for e in (getattr(blk, "cache_data", None) or ())
+                ) or all(
+                    isinstance(e, (tuple, list)) and len(e) >= 2
+                    and e[0] == "deepseek_v4_pending" and e[1] == "DeepseekV41Cache"
+                    for e in (getattr(blk, "cache_data", None) or ())
+                )
+                for blk in native_paged_holds.values()
+                if getattr(blk, "cache_data", None)
+            )
+        ):
+            # RAM+SSD fast path for DeepSeek-V4.1: the resident RAM payload is already
+            # live and protected by keep_resident=True; settle SSD durability off-thread
+            # so tool-call turns at 256K-1M never stall 400-900ms on the SSD writer fence.
+            self._schedule_eventual_native_fence_release(
+                request_id,
+                disk_store,
+                fence_id,
+                {},
+                native_paged_holds,
+            )
+            return
 
         if sealed and target_hashes:
             if not callable(
@@ -6783,8 +6852,43 @@ class BlockAwarePrefixCache:
 
             # Extract and store actual tensor slices for this block
             if is_tensor_data and HAS_MLX:
-                # is_last already computed above (for cumulative state checks)
-                if np_only_store:
+                # Fast path for non-terminal blocks of all-DSV4 composite caches
+                # (e.g. DeepseekV41Cache): every non-terminal block is identical
+                # ("deepseek_v4_pending", cls, meta). Precompute once per store_cache
+                # instead of rebuilding 40 x N dicts (163,840 allocations at 1M!).
+                if not is_last and has_dsv4_cache_data and not has_dsv4_delta_cache_data:
+                    if "_dsv4_pending_tpl" not in locals():
+                        if all(
+                            isinstance(ls, dict) and _is_dsv4_cache_class(ls.get("class_name", ""))
+                            for ls in cache_data
+                        ):
+                            _dsv4_pending_tpl = [
+                                ("deepseek_v4_pending", ls.get("class_name", ""), _dsv4_cache_meta(ls))
+                                for ls in cache_data
+                            ]
+                        else:
+                            _dsv4_pending_tpl = None
+                    if _dsv4_pending_tpl is not None:
+                        block_kv_data = _dsv4_pending_tpl
+                    elif np_only_store:
+                        block_kv_data = _numpy_block_slice(
+                            cache_data, np_sources,
+                            global_start, global_end, is_last, existing_tokens,
+                            store_cumulative_state,
+                            self.block_size,
+                            preserve_bounded_ring=self._preserve_bounded_ring,
+                        )
+                    else:
+                        block_kv_data = self._extract_block_tensor_slice(
+                            cache_data,
+                            global_start,
+                            global_end,
+                            is_last_block=is_last,
+                            np_sources=np_sources if np_sources else None,
+                            existing_tokens=existing_tokens,
+                            store_cumulative_state=store_cumulative_state,
+                        )
+                elif np_only_store:
                     block_kv_data = _numpy_block_slice(
                         cache_data, np_sources,
                         global_start, global_end, is_last, existing_tokens,
@@ -7205,8 +7309,55 @@ class BlockAwarePrefixCache:
         # Protect the brand-new tip block and its ancestry chain before budget trim!
         if block_table.block_ids:
             _tip_blk = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
-            if _tip_blk is not None and _tip_blk.block_hash is not None:
-                self.paged_cache.mark_protected_tip(_tip_blk.block_hash)
+            if _tip_blk is not None:
+                if has_dsv4_cache_data:
+                    setattr(_tip_blk, "_vmlx_dsv4_cache_type", norm_type)
+                    _tip_is_dsv41 = any(
+                        isinstance(e, (tuple, list)) and len(e) >= 4
+                        and e[0] == "deepseek_v4"
+                        and e[3] == "DeepseekV41Cache"
+                        for e in (_tip_blk.cache_data or ())
+                    )
+                    # DeepSeek-V4.1 strictly linear RAM growth (~863 MB per 1M context):
+                    # In RAM+SSD mode (disk_store attached -> earlier turns stay durable on SSD
+                    # for rewind/branching!) or budgeted RAM-only (max_resident_bytes > 0),
+                    # supersede strictly shorter non-system ancestor tips on the SAME token
+                    # prefix chain (covering BOTH block-aligned and partial-terminal turns!).
+                    if (
+                        _tip_is_dsv41
+                        and not _disk_only
+                        and norm_type != "system"
+                        and (disk_store is not None or self.paged_cache.max_resident_bytes > 0)
+                    ):
+                        _tips = getattr(self, "_dsv41_resident_tips", None)
+                        if _tips is None:
+                            _tips = {}
+                            self._dsv41_resident_tips = _tips
+                        _tok_len = len(tokens)
+                        _superseded = []
+                        for _prev_id, (_prev_toks, _prev_blk) in list(_tips.items()):
+                            if _prev_blk is _tip_blk:
+                                continue
+                            if _prev_blk.cache_data is None:
+                                _superseded.append(_prev_id)
+                                continue
+                            if getattr(_prev_blk, "_vmlx_dsv4_cache_type", None) == "system":
+                                continue
+                            _plen = len(_prev_toks)
+                            if 0 < _plen < _tok_len and tokens[:_plen] == _prev_toks:
+                                _in_own = _prev_blk.block_id in block_table.block_ids[:-1]
+                                _max_ref = 1 if _in_own else 0
+                                if int(getattr(_prev_blk, "ref_count", 0) or 0) <= _max_ref:
+                                    if bool(getattr(_prev_blk, "keep_resident", False)):
+                                        setattr(_prev_blk, "_vmlx_release_on_durable", True)
+                                    else:
+                                        self.paged_cache.release_resident_payload(_prev_blk)
+                                    _superseded.append(_prev_id)
+                        for _sid in _superseded:
+                            _tips.pop(_sid, None)
+                        _tips[_tip_blk.block_id] = (list(tokens), _tip_blk)
+                if _tip_blk.block_hash is not None:
+                    self.paged_cache.mark_protected_tip(_tip_blk.block_hash)
         if self.paged_cache.enforces_byte_budget:
             self.paged_cache.enforce_byte_budget()
         self._store_phase_mark("bookkeeping")
@@ -8487,12 +8638,58 @@ class BlockAwarePrefixCache:
         try:
             # Collect cache data from all blocks
             all_block_data = []
+            _dsv4_terminal_only_fast = False
+            # O(1) fast path for composite DSV4 chains (e.g. DeepseekV41Cache):
+            # the entire 40-layer state lives in block_table.block_ids[-1], and all
+            # N-1 prefix blocks are dummy "deepseek_v4_pending" placeholders. Load
+            # ONLY the single terminal block first (1 disk read instead of 2,048-4,096
+            # at 512K-1M tokens!) and skip prefix blocks when all layers are "deepseek_v4".
+            if len(block_table.block_ids) >= 2 and self._validate_dsv4_terminal:
+                _term_bid = block_table.block_ids[-1]
+                _term_blk = self.paged_cache.allocated_blocks.get(_term_bid)
+                if _term_blk is not None:
+                    _term_data = _term_blk.cache_data
+                    _term_from_disk = False
+                    if _term_data is None:
+                        _tdisk = getattr(self.paged_cache, "_disk_store", None)
+                        if _tdisk is not None and _term_blk.block_hash is not None:
+                            try:
+                                _term_data = _tdisk.read_block(_term_blk.block_hash)
+                                _term_from_disk = _term_data is not None
+                            except Exception:
+                                _term_data = None
+                    if (
+                        isinstance(_term_data, (list, tuple))
+                        and _term_data
+                        and all(
+                            isinstance(e, (tuple, list)) and e and e[0] in ("deepseek_v4", "skip")
+                            for e in _term_data
+                        )
+                        and any(
+                            isinstance(e, (tuple, list)) and e and e[0] == "deepseek_v4"
+                            for e in _term_data
+                        )
+                    ):
+                        all_block_data = [_term_data]
+                        if _term_from_disk:
+                            disk_backed_block_ids.add(_term_bid)
+                            _term_blk.cache_data = _term_data
+                            _term_blk.cache_data_from_disk = True
+                            _term_blk.cache_data_transient = True
+                            self.paged_cache._note_resident(
+                                _term_blk,
+                                self.paged_cache.estimate_block_nbytes(_term_data),
+                            )
+                        else:
+                            native_resident_block_ids.add(_term_bid)
+                        _dsv4_terminal_only_fast = True
+
             # Block group files (block_disk_store): a run of SSD-only blocks that
             # are consecutive members of one group file is read as ONE payload
             # spanning them; the loop then skips the blocks it covered.
             _span_skip = 0
             _span_reads = _span_blocks = 0
-            for _block_index, block_id in enumerate(block_table.block_ids):
+            for _block_index, block_id in ([] if _dsv4_terminal_only_fast else enumerate(block_table.block_ids)):
                 if _span_skip:
                     _span_skip -= 1
                     continue
@@ -8851,7 +9048,7 @@ class BlockAwarePrefixCache:
             # stays lazy — the single deferred eval below is the only sync.
             tq_predecoded: dict = {}
             tq_group_candidates: dict = {}
-            for _pre_layer_idx in range(num_layers):
+            for _pre_layer_idx in (() if _dsv4_terminal_only_fast else range(num_layers)):
                 _pre_top: list = []
                 _pre_subs: dict = {}
                 _pre_blocked = False
@@ -9592,10 +9789,12 @@ class BlockAwarePrefixCache:
 
                         # Both DeepseekV4Cache.state and
                         # PoolQuantizedV4Cache.storage_state retain the arrays
-                        # they are given. The live one-token kickoff mutates the
-                        # local rotating window, so detach the whole composite
-                        # tree from its reusable resident block first.
-                        state = _copy_mlx_tree(state)
+                        # they are given and mutate the local rotating window in-place.
+                        # DeepseekV41Cache.state emits exact-n QuantGrowBuffer slices
+                        # (wq.shape[1] == n) and rebinds window/pend on every update,
+                        # so its arrays are never mutated in-place -> zero-copy restore!
+                        if class_name != "DeepseekV41Cache":
+                            state = _copy_mlx_tree(state)
                         cache = cache_cls(
                             sliding_window=sliding_window,
                             compress_ratio=compress_ratio,

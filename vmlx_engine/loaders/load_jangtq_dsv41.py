@@ -18,8 +18,55 @@ from typing import Any, Tuple
 logger = logging.getLogger(__name__)
 
 
+def _patch_dsv41_bundlespecs() -> None:
+    """Allow jang_tools.dsv41.model.BundleSpecs to accept mixed JANGH (`jangtq2`) expert specs.
+
+    DeepSeek-V4.1-Flash-1214-JANGHT1.4 mixes JANGT (`jt1`/`jt1.5`) gate/up experts with JANGH
+    (`jangtq2` 2-bit `hadamard32`) down_proj on 15 layers. `vmlx_engine.jangt.switch.JTMixedSwitchGLU`
+    already builds `TQSwitchLinear` natively for `mode == "jangtq2"`; jang 2.5.53 only checked
+    `mxfp8` / `jangt` / `affine` in `BundleSpecs`.
+    """
+    try:
+        import jang_tools.dsv41.model as dm
+
+        bs_cls = getattr(dm, "BundleSpecs", None)
+        if bs_cls is None or getattr(bs_cls, "_vmlx_jangtq2_patched", False):
+            return
+
+        orig_wants = bs_cls.wants
+        orig_missing = bs_cls.__missing__
+
+        @staticmethod
+        def _wants_with_jangtq2(cfg: dict) -> bool:
+            if orig_wants(cfg):
+                return True
+            q = cfg.get("quantization")
+            return isinstance(q, dict) and any(
+                isinstance(v, dict) and v.get("mode") == "jangtq2" for v in q.values()
+            )
+
+        def _missing_with_jangtq2(self, key):
+            e = self.q.get(key)
+            if isinstance(e, dict) and e.get("mode") == "jangtq2":
+                v = {
+                    "mode": "jangtq2",
+                    "bits": int(e["bits"]),
+                    "rotation": e.get("rotation", "hadamard32"),
+                }
+                self[key] = v
+                return v
+            return orig_missing(self, key)
+
+        bs_cls.wants = _wants_with_jangtq2
+        bs_cls.__missing__ = _missing_with_jangtq2
+        bs_cls._vmlx_jangtq2_patched = True
+    except Exception as exc:  # pragma: no cover
+        logger.debug("DSV4.1: BundleSpecs jangtq2 patch skipped: %s", exc)
+
+
 def load_jangtq_dsv41_model(model_path: str, *, skip_params_eval: bool = False) -> Tuple[Any, Any]:
     """Return ``(model, tokenizer)`` for a DeepSeek-V4.1-Flash JANG bundle."""
+    _patch_dsv41_bundlespecs()
     from jang_tools.dsv4_1.mlx_model import load_deepseek_v41
 
     model, raw_tokenizer = load_deepseek_v41(model_path, skip_params_eval=skip_params_eval)
@@ -71,9 +118,10 @@ def _maybe_warmup_dsv41(model) -> None:
     t0 = time.perf_counter()
     try:
         sess = rt.new_session()
-        # 132-token scratch prefill (> GATHER_MAX_QUERIES=8, >= 33 affine NAX threshold, and
-        # 132 // compress_ratio(2) = 66 >= 32 so DSA Indexer + Sparse MLA compressed pool PSOs compile!)
-        pf_ids = [100 + (i * 17) % 1000 for i in range(132)]
+        # 1056-token scratch prefill (1056 // compress_ratio(2) = 528 > topk=512 so BOTH
+        # dense window_pool_mqa_nax AND sparse dsa_pool_index_scores_mpp + 2-phase dsv41_prefill_mla_nax
+        # + JANGT/JANGH NAX + mHC unsort_post_mix_norm compile at load -> ZERO Request #1 cold-JIT spike!)
+        pf_ids = [100 + (i * 17) % 1000 for i in range(1056)]
         lg = rt.forward(pf_ids, sess, all_logits=False)
         mx.eval(lg)
         tok_id = int(mx.argmax(lg.reshape(-1)).item())
@@ -216,10 +264,72 @@ def _attach_chat_encoder(tokenizer, bundle: Path) -> None:
     # with the numeric reasoning effort only (the server logs that once per request).
     # tool_choice reaches the template kwargs as for every model; the bundle encoder has no tool_choice input, so
     # nothing is rendered for it and the server enforces "required" after generation, as it does for other models.
+    # Incremental prefix-render cache: bundle encoding.py render_message calls
+    # find_last_user_index(messages) on every message -> O(N^2) across long agentic
+    # sessions (30ms @ 320 turns, >1s @ 1M). When a new call extends a previously
+    # rendered conversation prefix that has settled thinking-drop state (either
+    # tools are present so drop_thinking=False, or the split is at a non-tool
+    # boundary where no earlier assistant turn changes), reuse the cached rendered
+    # prefix string & token IDs in O(1) — byte- and token-exact!
+    from collections import OrderedDict
+    import copy as _copy
+
+    _prefix_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+    _PREFIX_CACHE_MAX = 16
+
+    def _msg_has_media(m: dict) -> bool:
+        c = m.get("content")
+        if isinstance(c, list):
+            return True
+        if m.get("content_blocks") or m.get("images"):
+            return True
+        return False
+
+    def _safe_split_idx(msgs: list, has_tools: bool) -> int:
+        """Return largest prefix length k < len(msgs) whose rendering is immutable when
+        further messages are appended after msgs[k:]."""
+        if len(msgs) < 4:
+            return 0
+        if has_tools:
+            # With tools defined, effective_drop_thinking is False, so any settled
+            # prefix ending on a finalized assistant message (before the trailing
+            # user/tool turn) never changes when future messages are appended.
+            for idx in range(len(msgs) - 1, 0, -1):
+                prev = msgs[idx - 1]
+                cur = msgs[idx]
+                if (
+                    prev.get("role") == "assistant"
+                    and not prev.get("wo_eos", False)
+                    and cur.get("role") in ("user", "tool")
+                ):
+                    return idx
+            return 0
+        # Without tools, drop_thinking=True only drops reasoning_content on assistant
+        # messages BEFORE last_user_idx. A prefix ending at a finalized assistant turn
+        # strictly before last_user_idx is already dropped and immutable.
+        last_u = -1
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i].get("role") == "user":
+                last_u = i
+                break
+        if last_u <= 1:
+            return 0
+        for idx in range(last_u, 0, -1):
+            prev = msgs[idx - 1]
+            cur = msgs[idx]
+            if (
+                prev.get("role") == "assistant"
+                and not prev.get("wo_eos", False)
+                and cur.get("role") == "user"
+            ):
+                return idx
+        return 0
+
     def apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                             enable_thinking=True, reasoning_effort=None, tools=None, **_):
         thinking_on = bool(enable_thinking) and not is_thinking_off_effort(reasoning_effort)
         mode = "thinking" if thinking_on else "chat"
+        eff = encoder_effort(reasoning_effort)
         msgs = [dict(m) for m in messages]
         # V4.1 renders tools natively (render_tools) ONLY inside a system message
         # (encode_messages reads msg["tools"]). The server passes tools here as a
@@ -231,8 +341,155 @@ def _attach_chat_encoder(tokenizer, bundle: Path) -> None:
                 msgs[0]["tools"] = tools
             else:
                 msgs = [{"role": "system", "content": "", "tools": tools}] + msgs
-        prompt = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=encoder_effort(reasoning_effort))
+        has_tools = any(m.get("tools") for m in msgs)
+        has_media = any(_msg_has_media(m) for m in msgs)
+
+        prompt = None
+        cached_ids = None
+        hit_len = 0
+        hit_prompt = ""
+        hit_ids = None
+        if not has_media and len(msgs) >= 4:
+            # Check cached immutable prefixes (longest match first)
+            best_hit = None
+            for ck, cv in reversed(list(_prefix_cache.items())):
+                c_mode, c_eff, c_has_tools, c_len = ck
+                if c_mode == mode and c_eff == eff and c_has_tools == has_tools and c_len < len(msgs):
+                    c_msgs, c_prompt, c_ids = cv
+                    if msgs[:c_len] == c_msgs:
+                        suf = msgs[c_len:]
+                        if suf and (
+                            suf[0].get("role") != "tool"
+                            or c_msgs[-1].get("role") == "assistant"
+                        ):
+                            best_hit = (ck, c_len, c_msgs, c_prompt, c_ids)
+                            break
+            if best_hit is not None:
+                ck, c_len, c_msgs, c_prompt, c_ids = best_hit
+                _prefix_cache.move_to_end(ck)
+                suf_msgs = msgs[c_len:]
+                dummy_sys = (
+                    {"role": "system", "content": "", "tools": msgs[0]["tools"]}
+                    if has_tools and msgs[0].get("tools")
+                    else {"role": "system", "content": ""}
+                )
+                ctx_msgs = [dummy_sys, c_msgs[-1]] if suf_msgs[0].get("role") == "tool" else [dummy_sys]
+                suf_prompt = enc.encode_messages(
+                    suf_msgs,
+                    thinking_mode=mode,
+                    context=ctx_msgs,
+                    reasoning_effort=eff,
+                )
+                prompt = c_prompt + suf_prompt
+                hit_len = c_len
+                hit_prompt = c_prompt
+                hit_ids = c_ids
+                if tokenize:
+                    if c_ids is None:
+                        try:
+                            pe = tokenizer.encode(c_prompt)
+                            c_ids = list(getattr(pe, "ids", pe))
+                            _prefix_cache[ck] = (c_msgs, c_prompt, c_ids)
+                            hit_ids = c_ids
+                        except Exception:
+                            c_ids = None
+                    if c_ids is not None:
+                        try:
+                            suf_enc = tokenizer.encode(suf_prompt, add_special_tokens=False)
+                            suf_ids = list(getattr(suf_enc, "ids", suf_enc))
+                            cached_ids = list(c_ids) + suf_ids
+                        except TypeError:
+                            cached_ids = None
+
+        if prompt is None:
+            prompt = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=eff)
+
+        # Save an immutable prefix checkpoint for the next turn in this conversation.
+        # Compute incrementally from hit_len -> split so even checkpoint creation is O(delta)!
+        if not has_media:
+            split = _safe_split_idx(msgs, has_tools)
+            if split >= 2:
+                ck = (mode, eff, has_tools, split)
+                if ck not in _prefix_cache:
+                    pref_msgs = _copy.deepcopy(msgs[:split])
+                    # In thinking mode without tools, render_message emits `</think>` (not `<think></think>`)
+                    # for every assistant message strictly BEFORE last_user_idx. Appending a sentinel user
+                    # message and slicing off its exact rendered tail guarantees byte-exactness!
+                    _need_sentinel = (not has_tools) and (mode == "thinking")
+                    _sentinel_msg = [{"role": "user", "content": "__VMLX_SENTINEL__"}]
+                    _sentinel_tail = (
+                        enc.encode_messages(
+                            _sentinel_msg,
+                            thinking_mode=mode,
+                            context=[{"role": "system", "content": ""}],
+                            reasoning_effort=eff,
+                        )
+                        if _need_sentinel
+                        else ""
+                    )
+                    if hit_len > 0 and hit_len < split:
+                        delta_msgs = msgs[hit_len:split]
+                        dummy_sys = (
+                            {"role": "system", "content": "", "tools": msgs[0]["tools"]}
+                            if has_tools and msgs[0].get("tools")
+                            else {"role": "system", "content": ""}
+                        )
+                        ctx_msgs = (
+                            [dummy_sys, msgs[hit_len - 1]]
+                            if delta_msgs[0].get("role") == "tool"
+                            else [dummy_sys]
+                        )
+                        if _need_sentinel:
+                            delta_full = enc.encode_messages(
+                                list(delta_msgs) + _sentinel_msg,
+                                thinking_mode=mode,
+                                context=ctx_msgs,
+                                reasoning_effort=eff,
+                            )
+                            delta_prompt = delta_full[:-len(_sentinel_tail)] if delta_full.endswith(_sentinel_tail) else delta_full
+                        else:
+                            delta_prompt = enc.encode_messages(
+                                delta_msgs,
+                                thinking_mode=mode,
+                                context=ctx_msgs,
+                                reasoning_effort=eff,
+                            )
+                        pref_prompt = hit_prompt + delta_prompt
+                        pref_ids = None
+                        if hit_ids is not None:
+                            try:
+                                de = tokenizer.encode(delta_prompt, add_special_tokens=False)
+                                pref_ids = list(hit_ids) + list(getattr(de, "ids", de))
+                            except Exception:
+                                pref_ids = None
+                    else:
+                        if _need_sentinel:
+                            pref_full = enc.encode_messages(
+                                list(pref_msgs) + _sentinel_msg,
+                                thinking_mode=mode,
+                                reasoning_effort=eff,
+                            )
+                            pref_prompt = pref_full[:-len(_sentinel_tail)] if pref_full.endswith(_sentinel_tail) else pref_full
+                        else:
+                            pref_prompt = enc.encode_messages(
+                                pref_msgs,
+                                thinking_mode=mode,
+                                reasoning_effort=eff,
+                            )
+                        pref_ids = None
+                        if tokenize:
+                            try:
+                                pe = tokenizer.encode(pref_prompt)
+                                pref_ids = list(getattr(pe, "ids", pe))
+                            except Exception:
+                                pref_ids = None
+                    _prefix_cache[ck] = (pref_msgs, pref_prompt, pref_ids)
+                    while len(_prefix_cache) > _PREFIX_CACHE_MAX:
+                        _prefix_cache.popitem(last=False)
+
         if tokenize:
+            if cached_ids is not None:
+                return cached_ids
             ids = tokenizer.encode(prompt)  # mlx_lm wrapper -> list[int]; raw tokenizers.Tokenizer -> Encoding
             return list(getattr(ids, "ids", ids))
         return prompt
@@ -281,7 +538,7 @@ _MARKOV_STEP_PARTIAL_SRC = r"""
     float best_val = -3.402823466e+38f;
     uint best_idx = 0u;
     const float inv_t = inv_temp[0];
-    const device float4* log4 = (const device float4*)logits_row;
+    const device vec<LT, 4>* log4 = (const device vec<LT, 4>*)logits_row;
 
     for (uint v4 = v4_0 + tid; v4 < v4_1; v4 += 256u) {
         float4 acc = float4(0.0f);
@@ -297,7 +554,7 @@ _MARKOV_STEP_PARTIAL_SRC = r"""
             );
             acc = fma(float4(mr), hv, acc);
         }
-        float4 sc = log4[v4] + acc;
+        float4 sc = float4(log4[v4]) + acc;
         const uint base_v = v4 * 4u;
         if (HAS_NOISE) {
             sc = sc * inv_t + float4(
@@ -323,7 +580,7 @@ _MARKOV_STEP_PARTIAL_SRC = r"""
             for (uint r = 0u; r < R; ++r) {
                 acc = fma(s_me[r], float(head_t[(size_t)r * V + tail_v]), acc);
             }
-            float sc = logits_row[tail_v] + acc;
+            float sc = float(logits_row[tail_v]) + acc;
             if (HAS_NOISE) sc = sc * inv_t + noise_row[tail_v];
             if (sc > best_val || (sc == best_val && tail_v < best_idx)) {
                 best_val = sc;
@@ -433,9 +690,10 @@ def _dsv41_markov_step_argmax(logits_row, me, head_t_bf16, noise_row=None, inv_t
         if _MARKOV_ZERO_NOISE is None:
             _MARKOV_ZERO_NOISE = mx.zeros((1,), dtype=mx.float32)
         noise_in = _MARKOV_ZERO_NOISE
+    lr_in = logits_row if logits_row.dtype in (mx.bfloat16, mx.float32) else logits_row.astype(mx.float32)
     p_val, p_idx = _MARKOV_KERNELS[has_noise](
-        inputs=[logits_row.astype(mx.float32), me.astype(mx.float32), head_t_bf16, noise_in, inv_arr, meta],
-        template=[("HAS_NOISE", int(has_noise))],
+        inputs=[lr_in, me.astype(mx.float32), head_t_bf16, noise_in, inv_arr, meta],
+        template=[("HAS_NOISE", int(has_noise)), ("LT", lr_in.dtype)],
         grid=(tiles * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(tiles,), (tiles,)],
@@ -509,8 +767,40 @@ def _install_dsv41_fast_hooks(model) -> None:
     #    - S > 16 prefill (T > topk): BF16 dsa_pool_index_scores (zero dead fp32 cast!) + metal_radix_topk
     try:
         import jang_tools.dsv41.model as dm
-        from vmlx_engine.metal.dsa_index_scores import dsa_decode_index_scores, dsa_pool_index_scores
+        from vmlx_engine.metal.dsa_index_scores import (
+            dsa_decode_index_scores,
+            dsa_decode_index_scores_q4,
+            dsa_decode_index_scores_q4_cand,
+            dsa_pool_index_scores,
+        )
         from vmlx_engine.metal.sparse_topk import metal_radix_topk
+
+        def _select_cand_blocks_and_rows(logits, compress_lens, topk_blocks, block_size, need_mask: bool):
+            """Level-one candidate selection returning (optional_bool_mask, compact_cand_rows[C, K*bs]).
+            Bit-identical to dm.select_candidate_blocks while also producing compact int32 row
+            indices for O(1)-in-context dsa_decode_index_scores_q4_cand on layers 24/28/32/36."""
+            C, T_len = logits.shape
+            pad = -T_len % block_size
+            sc_p = mx.concatenate([logits, mx.full((C, pad), -mx.inf)], axis=-1) if pad else logits
+            sc_b = mx.max(sc_p.reshape(C, -1, block_size), axis=-1)
+            nb = sc_b.shape[-1]
+            last = (compress_lens - 1) // block_size
+            sc_b = mx.where(mx.arange(nb)[None] == last, mx.inf, sc_b)
+            if topk_blocks >= nb:
+                keep = sc_b > -mx.inf
+                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len] if need_mask else None
+                return mask, None
+            top = mx.argpartition(-sc_b, kth=topk_blocks - 1, axis=-1)[:, :topk_blocks]
+            vals = mx.take_along_axis(sc_b, top, axis=-1)
+            mask = None
+            if need_mask:
+                keep = mx.put_along_axis(mx.zeros((C, nb), dtype=mx.bool_), top, vals > -mx.inf, axis=-1)
+                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len]
+            base = top.astype(mx.int32)[:, :, None] * int(block_size) + mx.arange(int(block_size), dtype=mx.int32)[None, None, :]
+            cand_rows = base.reshape(C, -1)
+            valid_b = mx.repeat(vals > -mx.inf, block_size, axis=-1)
+            cand_rows = mx.where(valid_b & (cand_rows < compress_lens.astype(mx.int32)), cand_rows, mx.array(-1, dtype=mx.int32))
+            return mask, cand_rows
 
         def _fast_select_body(self, x, qr, start_pos, rope, shared, fallback_fn):
             B, S, _ = x.shape
@@ -526,26 +816,100 @@ def _install_dsv41_fast_hooks(model) -> None:
                     vis = ar < lens
                     if self.is_candidate_source:
                         shared.candidates = vis
+                        shared._vmlx_cand_rows = None
+                        shared._vmlx_cand_rows_key = None
                     shared._vmlx_contig_pool_ok = True
                     return mx.where(vis, ar, -1)[None]
                 shared._vmlx_contig_pool_ok = False
                 if 1 <= S <= 16 and T >= 32:
+                    if getattr(shared, "_vmlx_ik_memo", None) is not None:
+                        shared._vmlx_ik_memo = None
                     q = self.wq_b(qr).reshape(B, S, self.n_heads, self.head_dim)
                     q = rope(q, (start_pos, 1))[0].astype(mx.bfloat16)
-                    index_k = shared.view(shared.index_k, T)[0].astype(mx.bfloat16)
                     w = (self.weights_proj(x) * (self.head_dim ** -0.5 * self.n_heads ** -0.5))[0]
-                    sc_fused = dsa_decode_index_scores(q[None], index_k[None], w[None], 1.0)
-                    if sc_fused is not None:
-                        sc = sc_fused[0]
+                    is_q4_buf = (
+                        isinstance(shared.index_k, dm.QuantGrowBuffer)
+                        and int(getattr(shared.index_k, "BITS", 0)) == 4
+                        and int(getattr(dm, "GROUP_SIZE", 0)) == 64
+                        and shared.index_k.wq is not None
+                    )
+                    # O(1)-in-context candidate-only Q4 path for layers 24/28/32/36 (uses_candidates=True):
+                    # Scores ONLY the ~16,384 candidate rows from layer 20 instead of all T rows (up to 1M)!
+                    cand_key = (id(shared.index_k.wq), T, int(start_pos), int(S)) if is_q4_buf else None
+                    lens_dec = ((start_pos + mx.arange(0, S, dtype=mx.int32) + 1) // r)[:, None]
+                    if (
+                        self.uses_candidates
+                        and is_q4_buf
+                        and T > 2 * cand_cap
+                        and getattr(shared, "_vmlx_cand_rows_key", None) == cand_key
+                        and getattr(shared, "_vmlx_cand_rows", None) is not None
+                    ):
+                        cand_rows = shared._vmlx_cand_rows
+                        sc_c = dsa_decode_index_scores_q4_cand(
+                            q[None],
+                            shared.index_k.wq,
+                            shared.index_k.scales,
+                            shared.index_k.biases,
+                            w[None],
+                            cand_rows,
+                            lens_dec,
+                            T,
+                        )
+                        if sc_c is not None:
+                            k = min(self.topk, int(cand_rows.shape[-1]))
+                            idx = None
+                            try:
+                                idx = metal_radix_topk(sc_c, k)
+                            except Exception:
+                                idx = None
+                            if idx is None:
+                                idx = dm.topk_indices(sc_c, k)
+                            idx_i = mx.take_along_axis(cand_rows, idx.astype(mx.int32), axis=-1)
+                            return mx.where((idx_i >= 0) & (idx_i < lens_dec), idx_i, mx.array(-1, dtype=mx.int32))[None]
+
+                    # Direct packed-Q4 full-T score kernel at long context (T >= 16384):
+                    # skips allocating & dequantizing a full [1, T, 128] bf16 buffer (256 MB at 1M!)
+                    # AND applies inline causal lens masking inside Metal!
+                    sc = None
+                    _q4_premasked = False
+                    if is_q4_buf and T >= 65536:
+                        sc = dsa_decode_index_scores_q4(
+                            q[None],
+                            shared.index_k.wq,
+                            shared.index_k.scales,
+                            shared.index_k.biases,
+                            w[None],
+                            lens_dec,
+                            T,
+                        )
+                        _q4_premasked = sc is not None
+                    if sc is None:
+                        index_k = shared.view(shared.index_k, T).reshape(T, -1).astype(mx.bfloat16)
+                        sc_fused = dsa_decode_index_scores(q[None], index_k[None], w[None], 1.0)
+                        if sc_fused is not None:
+                            sc = sc_fused[0]
+                    if sc is not None:
                         k = min(self.topk, T)
-                        lens = ((start_pos + mx.arange(0, S) + 1) // r)[:, None]
-                        sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
+                        lens = lens_dec
+                        if not _q4_premasked:
+                            sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
                         if self.is_candidate_source:
-                            shared.candidates = dm.select_candidate_blocks(
-                                sc, lens, self.cand_blocks, self.cand_size
-                            )
+                            if is_q4_buf and T > 2 * cand_cap:
+                                mask, cand_rows = _select_cand_blocks_and_rows(
+                                    sc, lens, self.cand_blocks, self.cand_size, need_mask=False
+                                )
+                                shared.candidates = mask
+                                shared._vmlx_cand_rows = cand_rows
+                                shared._vmlx_cand_rows_key = cand_key
+                            else:
+                                shared.candidates = dm.select_candidate_blocks(
+                                    sc, lens, self.cand_blocks, self.cand_size
+                                )
+                                shared._vmlx_cand_rows = None
+                                shared._vmlx_cand_rows_key = None
                         elif self.uses_candidates:
-                            sc = mx.where(shared.candidates, sc, -mx.inf)
+                            if shared.candidates is not None:
+                                sc = mx.where(shared.candidates, sc, -mx.inf)
                         idx = None
                         try:
                             idx = metal_radix_topk(sc, k)
@@ -560,7 +924,15 @@ def _install_dsv41_fast_hooks(model) -> None:
 
                     q = self.wq_b(qr).reshape(B, S, self.n_heads, self.head_dim)
                     q = rope(q, (start_pos, 1))[0].astype(mx.bfloat16)
-                    index_k = shared.view(shared.index_k, T)[0].astype(mx.bfloat16)
+                    # Memoize dequantized index_k across layers sharing shared.index_k
+                    # (L20, L24, L28, L32, L36 at ratio=1) -> 1 dequant per chunk instead of 5!
+                    _ik_key = (id(shared.index_k.wq) if hasattr(shared.index_k, "wq") else id(shared.index_k), T)
+                    _ik_memo = getattr(shared, "_vmlx_ik_memo", None)
+                    if _ik_memo is not None and _ik_memo[0] == _ik_key:
+                        index_k = _ik_memo[1]
+                    else:
+                        index_k = shared.view(shared.index_k, T).reshape(T, -1).astype(mx.bfloat16)
+                        shared._vmlx_ik_memo = (_ik_key, index_k)
                     w = (self.weights_proj(x) * (self.head_dim ** -0.5 * self.n_heads ** -0.5))[0].astype(mx.bfloat16)
                     k = min(self.topk, T)
                     chunk = max(16, min(S, (1 << 28) // T))
@@ -604,6 +976,98 @@ def _install_dsv41_fast_hooks(model) -> None:
                         return mx.concatenate(out_idx, axis=0)[None]
             shared._vmlx_contig_pool_ok = False
             return fallback_fn()
+
+        if hasattr(dm, "QuantGrowBuffer") and not getattr(dm.QuantGrowBuffer.append, "_vmlx_geom_patched", False):
+            def _fast_qgb_append(self, x):
+                k = x.shape[1]
+                if k == 0:
+                    return
+                self.D = x.shape[2]
+                wq, s, b = mx.quantize(x[0].astype(mx.bfloat16), group_size=dm.GROUP_SIZE, bits=self.BITS)
+                wq, s, b = wq[None], s[None], b[None]
+                if self.wq is None or self.n + k > self.wq.shape[1]:
+                    need = self.n + k
+                    cur = 0 if self.wq is None else int(self.wq.shape[1])
+                    # Bounded geometric growth: double up to +32768 slack (eliminates O(N^2)
+                    # full-pool copies across 100-500 chunks up to 1M while keeping slack <= ~25MB).
+                    grow = max(need, min(cur * 2, cur + 32768)) if cur > 0 else need
+                    step = int(self.STEP)
+                    cap = ((grow + step - 1) // step) * step
+                    nwq = mx.zeros((1, cap, wq.shape[2]), dtype=mx.uint32)
+                    ns = mx.zeros((1, cap, s.shape[2]), dtype=s.dtype)
+                    nb = mx.zeros((1, cap, b.shape[2]), dtype=b.dtype)
+                    if self.wq is not None and self.n > 0:
+                        nwq[:, : self.n] = self.wq[:, : self.n]
+                        ns[:, : self.n] = self.scales[:, : self.n]
+                        nb[:, : self.n] = self.biases[:, : self.n]
+                    self.wq, self.scales, self.biases = nwq, ns, nb
+                self.wq[:, self.n : self.n + k] = wq
+                self.scales[:, self.n : self.n + k] = s
+                self.biases[:, self.n : self.n + k] = b
+                self.n += k
+
+            _fast_qgb_append._vmlx_geom_patched = True
+            dm.QuantGrowBuffer.append = _fast_qgb_append
+
+        if hasattr(dm, "DSV41") and hasattr(dm.DSV41, "commit_prefix") and not getattr(dm.DSV41.commit_prefix, "_vmlx_zc_patched", False):
+            def _fast_commit_prefix(self, sess, ck, keep: int):
+                """Zero-copy commit_prefix: verify_forward already quantized & appended the exact
+                first `kept_groups` compressed/index rows into post-verify QuantGrowBuffers.
+                Reuse those post-verify buffers and truncate `.n = old_n + kept_groups` instead
+                of restoring ck and re-running SliceUpdate copies on 200-900 MB pools every step!"""
+                history = sess.history
+                # Capture post-verify QuantGrowBuffer snapshots BEFORE sess.restore(ck)
+                post_snaps = {}
+                for li, (layer, cache) in enumerate(zip(self.model.layers, sess.caches)):
+                    attn = layer.attn
+                    if attn.ratio and attn.is_kv_source:
+                        post_snaps[li] = (
+                            cache.compress_kv.snapshot(),
+                            cache.index_k.snapshot() if (attn.is_index_source and attn.indexer.owns_k) else None,
+                        )
+                sess.restore(ck)
+                start = sess.pos
+                for li, (layer, cache) in enumerate(zip(self.model.layers, sess.caches)):
+                    attn = layer.attn
+                    cap = getattr(cache, "verify_kv", None)
+                    if cap is None:
+                        raise RuntimeError("commit_prefix needs a capture_verify forward after the checkpoint")
+                    v_start, kv = cap
+                    assert v_start == start, (v_start, start)
+                    prev = cache.window
+                    raw = kv[:, :keep] if prev is None else mx.concatenate([prev, kv[:, :keep]], axis=1)
+                    cache.window = raw[:, -attn.window:]
+                    if attn.ratio and attn.is_kv_source:
+                        r = attn.ratio
+                        old_ckv_n = int(cache.compress_kv.n)
+                        old_ixk_n = int(cache.index_k.n)
+                        v_ckv, v_ixk = post_snaps[li]
+                        if r == 1:
+                            kept_groups = int(keep)
+                        else:
+                            # Replay compressor to restore exact pend_kv/pend_score for trailing unpaired token
+                            latent, _g0 = attn.compressor.commit(cache.verify_proj, keep, start, cache)
+                            kept_groups = 0 if latent is None else int(latent.shape[1])
+                        if kept_groups > 0:
+                            if v_ckv[0] is not None and int(v_ckv[3]) >= old_ckv_n + kept_groups:
+                                cache.compress_kv.load((v_ckv[0], v_ckv[1], v_ckv[2], old_ckv_n + kept_groups, v_ckv[4]))
+                            else:
+                                latent, g0 = attn.compressor.commit(cache.verify_proj, keep, start, cache) if r == 1 else (latent, _g0)
+                                cache.compress_kv.append(attn._rope(latent, (g0, r)))
+                            if attn.is_index_source and attn.indexer.owns_k:
+                                if v_ixk is not None and v_ixk[0] is not None and int(v_ixk[3]) >= old_ixk_n + kept_groups:
+                                    cache.index_k.load((v_ixk[0], v_ixk[1], v_ixk[2], old_ixk_n + kept_groups, v_ixk[4]))
+                                else:
+                                    ix = attn.indexer
+                                    latent, g0 = attn.compressor.commit(cache.verify_proj, keep, start, cache) if r == 1 else (latent, _g0)
+                                    cache.index_k.append(attn._rope(ix.k_norm(ix.wk(latent)), (g0, r)))
+                    cache.verify_kv = None
+                    cache.verify_proj = None
+                sess.history = history[: start + keep]
+                sess.pos = start + keep
+
+            _fast_commit_prefix._vmlx_zc_patched = True
+            dm.DSV41.commit_prefix = _fast_commit_prefix
 
         if hasattr(dm.Indexer, "select") and not getattr(dm.Indexer.select, "_vmlx_dsa_decode_patched", False):
             orig_select = dm.Indexer.select
@@ -697,8 +1161,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                     and q.dtype == mx.bfloat16
                 ):
                     raw_bf = raw[0] if raw.dtype == mx.bfloat16 else raw[0].astype(mx.bfloat16)
-                    if S >= 16 and T <= 65536:
-                        comp_bf = shared.view(shared.compress_kv, T)[0] if T else None
+                    if S >= 16 and T <= 16384:
+                        comp_bf = shared.view(shared.compress_kv, T).reshape(T, -1) if T else None
                         if comp_bf is not None and comp_bf.dtype != mx.bfloat16:
                             comp_bf = comp_bf.astype(mx.bfloat16)
                         if T == 0 or getattr(shared, "_vmlx_contig_pool_ok", False):
@@ -800,7 +1264,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                         _rope_defer = None
                     widx = _get_widx()
                     pool = shared.compress_kv
-                    pool_t = (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None
+                    pool_t = (pool.wq.reshape(-1, int(pool.wq.shape[-1])), pool.scales.reshape(-1, int(pool.scales.shape[-1])), pool.biases.reshape(-1, int(pool.biases.shape[-1]))) if T else None
                     o = dsv41_sparse_mla_nax(
                         q[0], raw_bf, widx[0],
                         cidx[0] if T else None, pool_t,
@@ -813,37 +1277,43 @@ def _install_dsv41_fast_hooks(model) -> None:
                     q = self._rope(q, (int(_rope_defer[0]), int(_rope_defer[1])))
                     _rope_defer = None
 
-                widx = _get_widx()
-
-                # Pure Metal 3 Shared-KV Split-K MLA decode/verify (M1-M5 Ultra, 5-10x smaller partials,
-                # optional fused inv_rope + out_groups=8 directly into wo_a!).
+                # Pure Metal 3 Shared-KV Split-K MLA decode/verify (BH=8 heads/TG, inline causal
+                # window/pool visibility, optional fused inv_rope + out_groups=8 directly into wo_a!).
                 if dm.ATTN_SPLIT and S <= dm.GATHER_MAX_QUERIES and (not T or isinstance(shared.compress_kv, dm.QuantGrowBuffer)) and dm._attn_split_ok():
                     from vmlx_engine.metal.dsv41_decode_kernels import dsv41_decode_mla_split_s
 
                     pool = shared.compress_kv
-                    pool_t = (pool.wq[0], pool.scales[0], pool.biases[0]) if T else None
+                    pool_t = (pool.wq.reshape(-1, int(pool.wq.shape[-1])), pool.scales.reshape(-1, int(pool.scales.shape[-1])), pool.biases.reshape(-1, int(pool.biases.shape[-1]))) if T else None
+                    K_win = min(win, start + S)
+                    inl_win = (int(start), int(base), int(K_win))
+                    inl_pool = (int(T), int(self.ratio)) if (T and self.ratio and getattr(shared, "_vmlx_contig_pool_ok", False)) else None
                     if _rope_defer is not None:
                         r_start, r_step, _q_wl, o_nwl, out_grp = _rope_defer
                         og_dec = dsv41_decode_mla_split_s(
-                            q[0], raw[0], widx[0], cidx[0] if T else None, pool_t,
+                            q[0], raw[0], None, None if inl_pool is not None else (cidx[0] if T else None), pool_t,
                             self.attn_sink, self.scale, dm.GROUP_SIZE,
                             neg_wavelen=o_nwl, rope_start=int(r_start), rope_step=int(r_step),
                             out_groups=int(out_grp),
+                            inline_window=inl_win, inline_pool=inl_pool,
                         )
                         if og_dec is not None:
                             return ("_vmlx_og_grp", og_dec)
                     else:
                         o_dec = dsv41_decode_mla_split_s(
-                            q[0], raw[0], widx[0], cidx[0] if T else None, pool_t,
+                            q[0], raw[0], None, None if inl_pool is not None else (cidx[0] if T else None), pool_t,
                             self.attn_sink, self.scale, dm.GROUP_SIZE,
+                            inline_window=inl_win, inline_pool=inl_pool,
                         )
                         if o_dec is not None:
                             return o_dec[None]
+                    widx = _get_widx()
                     from jang_tools.dsv41.metal_decode import attend_decode
                     o = attend_decode(q[0], raw[0], widx[0], cidx[0] if T else None,
                                       pool_t, self.attn_sink, self.scale, dm.GROUP_SIZE)
                     if o is not None:
                         return o[None]
+                else:
+                    widx = _get_widx()
                 if T:
                     raw, widx = dm.append_compressed_rows(raw, widx, cidx, shared.compress_kv, T, shared,
                                                           gather=S <= dm.GATHER_MAX_QUERIES)
@@ -1084,6 +1554,83 @@ def _install_dsv41_fast_hooks(model) -> None:
                 N = int(tokens.shape[1])
                 per_layer_async = getattr(dm, "LAYER_ASYNC", False) and N <= getattr(dm, "LAYER_ASYNC_MAX_ROWS", 0)
                 if (
+                    tokens.shape[0] == 1
+                    and 1 <= N <= dm.GATHER_MAX_QUERIES
+                    and len(segs) == 1
+                    and not per_layer_async
+                    and self.args.hc_mult == 4
+                    and dm.FUSED_HC
+                    and dm.HC_BOUNDARY
+                    and not images
+                    and os.environ.get("VMLX_DSV41_INTERLAYER_HC_DECODE", "1").strip().lower() not in _OFF_VALUES
+                ):
+                    # Decode/verify (R=1..8): defer layer i FFN hc_post into layer i+1 Attn _boundary!
+                    # Eliminates ~37 hc_post launches + 37 [R, 4, 5120] DRAM roundtrips per step.
+                    h = self.embed(tokens)
+                    xs = mx.repeat(h[0, :, None, :], 4, axis=1)  # [N, 4, D]
+                    pre_mix = mx.zeros((N, 4), mx.float32)
+                    pre_mix[:, 0] = 1.0
+                    text_mask = None if image_mask is None else (~image_mask).astype(mx.float32)
+                    main_hiddens = []
+                    pending_br = None
+                    n_layers = len(self.layers)
+                    for i, layer in enumerate(self.layers):
+                        if i in engram_rows:
+                            if pending_br is not None:
+                                xs = self.layers[i - 1]._post(pending_br[0], xs, pending_br[1], pending_br[2])
+                                pending_br = None
+                            rows = engram_rows[i]
+                            if callable(rows):
+                                mx.async_eval(xs, pre_mix)
+                                rows = rows()
+                            xs = layer.engram(xs[None], rows, text_mask)[0]
+                        if return_hidden and i in self.target_layer_ids:
+                            if pending_br is not None:
+                                xs = self.layers[i - 1]._post(pending_br[0], xs, pending_br[1], pending_br[2])
+                                pending_br = None
+                            main_hiddens.append(mx.mean(xs[None], axis=2))
+                        if dm._hc_boundary_ok(layer):
+                            st = layer._boundary(xs, pre_mix, "attn", pending_br)
+                        else:
+                            st = None
+                        if st is not None:
+                            pending_br = None
+                            xs, xin_a, a_pre, a_post, a_comb = st
+                            h_a = layer.attn(xin_a[None], segs)[0]
+                            xs, xin_f, f_pre, f_post, f_comb = layer._boundary(xs, a_pre, "ffn", (h_a, a_post, a_comb))
+                            h_f = layer.moe(xin_f[None], image_mask)[0]
+                            pre_mix = f_pre
+                            next_i = i + 1
+                            if (
+                                next_i < n_layers
+                                and next_i not in engram_rows
+                                and not (return_hidden and next_i in self.target_layer_ids)
+                                and dm._hc_boundary_ok(self.layers[next_i])
+                            ):
+                                pending_br = (h_f, f_post, f_comb)
+                            else:
+                                xs = layer._post(h_f, xs, f_post, f_comb)
+                        else:
+                            if pending_br is not None:
+                                xs = self.layers[i - 1]._post(pending_br[0], xs, pending_br[1], pending_br[2])
+                                pending_br = None
+                            h_out, pm_out = layer(xs[None], segs, pre_mix[None], image_mask)
+                            xs, pre_mix = h_out[0], pm_out[0]
+                    if pending_br is not None:
+                        xs = self.layers[-1]._post(pending_br[0], xs, pending_br[1], pending_br[2])
+                        pending_br = None
+                    if not all_logits:
+                        idx_last = segs[0].lo + segs[0].n - 1
+                        xs = xs[idx_last : idx_last + 1]
+                        pre_mix = pre_mix[idx_last : idx_last + 1]
+                    h_fin = dm.Block.hc_pre(xs[None], pre_mix[None])
+                    logits = self.head(self.norm(h_fin).astype(mx.float32))[0]
+                    if return_hidden:
+                        main_hidden = mx.concatenate(main_hiddens, axis=-1) if main_hiddens else None
+                        return logits, main_hidden
+                    return logits
+
+                if (
                     tokens.shape[0] != 1
                     or N <= dm.GATHER_MAX_QUERIES
                     or len(segs) != 1
@@ -1315,11 +1862,15 @@ def _install_dsv41_fast_hooks(model) -> None:
             idx, w = routed
             sw = self.ffn.experts
             if getattr(sw, "is_jangt", False):
-                # Avoid .astype(bf16).astype(fp32) round-trip when sorted prefill runs directly!
+                # Avoid .astype(bf16).astype(fp32) round-trip and fuse unsort into mHC post_mix_norm when bf16/fp16!
                 decode_max = getattr(sw, "decode_max_tokens", None)
                 use_dec = (n <= int(decode_max)) if decode_max is not None else (idx.size < (136 if getattr(sw, "act", "") == "inkling" else 64))
                 if not use_dec and hasattr(sw, "_prefill"):
-                    r_y = sw._prefill(xf, idx.astype(mx.int32), w.astype(mx.float32))
+                    res_pf = sw._prefill(xf, idx.astype(mx.int32), w.astype(mx.float32), return_unsort_parts=True)
+                    if isinstance(res_pf, tuple) and len(res_pf) == 3:
+                        dn_out, inv_p, wts_p = res_pf
+                        return ("_vmlx_unsort", dn_out, inv_p, wts_p, sh_y)
+                    r_y = res_pf
                 else:
                     r_y = sw.routed(xf, idx, w)
                 return r_y, sh_y
@@ -1461,22 +2012,25 @@ def _install_dsv41_fast_hooks(model) -> None:
         ):
             def _fast_mxlinear_call(self, x):
                 rows = x.size // x.shape[-1]
-                if 2 <= rows <= 8:
+                min_r = 1 if os.environ.get("VMLX_DSV41_R1_METAL3", "0") == "1" else 2
+                if min_r <= rows <= 8:
                     N = int(self.weight.shape[0])
                     K = int(self.weight.shape[1]) * 4
                     if (
                         x.dtype in (mx.bfloat16, mx.float16)
                         and K % 256 == 0
                         and (
-                            (N >= 16384 and K <= 2048)
+                            rows == 1
+                            or (N >= 16384 and K <= 2048)
                             or (N >= 4096 and K >= 4096)
                             or (rows >= 3 and N <= 2048 and K >= 4096)
+                            or (rows >= 6 and N >= 4096 and K >= 2048)
                         )
                     ):
                         y = ernie_mxfp8_multi_gemv(x.reshape(rows, K), self.weight, self.scales)
                         if y is not None:
                             return y.reshape(*x.shape[:-1], N)
-                    if x.dtype in (mx.bfloat16, mx.float16, mx.float32):
+                    if rows >= 2 and x.dtype in (mx.bfloat16, mx.float16, mx.float32):
                         y = fp8_rows_qmv(x.reshape(1, rows, K), self.weight, self.scales)
                         if y is not None:
                             return y.reshape(*x.shape[:-1], N)
@@ -1555,8 +2109,9 @@ def _install_dsv41_fast_hooks(model) -> None:
 
             orig_ds_draft = ds.DSpark.draft
 
-            def _fast_ds_draft(self, seed_tok, start_pos, noise=None, temperature=1.0):
+            def _fast_ds_draft(self, seed_tok, start_pos, noise=None, temperature=1.0, max_draft=None):
                 bs = self.bs
+                n_d = bs if max_draft is None else max(1, min(bs, int(max_draft)))
                 ids = np.full(bs, self.noise, np.int32)
                 ids[0] = seed_tok
                 x = self.embed(mx.array(ids)[None])
@@ -1568,6 +2123,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                     x, pre_mix = st.forward(x, pre_mix, positions)
                 last = self.stages[-1]
                 xc = ds._hc_pre(x, pre_mix)
+                xc_s = xc if n_d >= bs else xc[:, :n_d]
                 # Proposal-only Q4/g64 draft head (-341 MB/round); target verification still uses exact self.head!
                 p_head = getattr(self, "_vmlx_q4_proposal_head", None)
                 if p_head is None and not getattr(self, "_vmlx_q4_proposal_tried", False):
@@ -1576,21 +2132,21 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if p_head is not None:
                         object.__setattr__(self, "_vmlx_q4_proposal_head", p_head)
                 head_mod = p_head if p_head is not None else self.head
-                logits = head_mod(last.norm(xc)).astype(mx.float32)[0]
+                logits_raw = head_mod(last.norm(xc_s))[0]
+                logits = logits_raw if logits_raw.dtype in (mx.bfloat16, mx.float32) else logits_raw.astype(mx.float32)
                 inv_t = 1.0 / float(temperature) if noise is not None else 1.0
-                # Exact full-vocab fused Metal Markov argmax (~0.65 ms across all 5 steps).
-                # Note: DSV4.1 markov delta spans [-22, +14] (std ~3.5), so true argmax winners
-                # routinely sit at rank 1,000-18,000 in raw logits; top-256 prefiltering drops
-                # prose/code acceptance sharply and must NOT be enabled by default.
+                n_noise = noise[:n_d] if (noise is not None and n_d < bs) else noise
                 drafted, me = ds.markov_chain(
-                    logits, last.markov_embed, self._markov_head_t(), seed_tok, noise, inv_t
+                    logits, last.markov_embed, self._markov_head_t(), seed_tok, n_noise, inv_t
                 )
-                conf = (mx.concatenate([xc[0], me], axis=-1) @ last.conf_proj.T)[:, 0]
+                conf = (mx.concatenate([xc_s[0], me], axis=-1) @ last.conf_proj.T)[:, 0]
                 mx.eval(drafted, conf)
                 return [int(seed_tok)] + [int(t) for t in drafted.tolist()], conf
 
             _fast_ds_draft._vmlx_draft_fast_patched = True
             ds.DSpark.draft = _fast_ds_draft
+
+
             # Eagerly build Q4 proposal head & BF16 Markov head cache at load time (zero Request #1 stall)
             ds_inst = getattr(model, "_dspark", None)
             if ds_inst is not None:
@@ -1772,21 +2328,34 @@ def _install_dsv41_fast_hooks(model) -> None:
             orig_prefill = ds.DSparkRunner.prefill
 
             def _turbo_prefill(self, *args, clear_cache=True, **kwargs):
-                # Avoid unconditional mx.clear_cache() slab-thrash when plenty of allocator headroom exists.
+                # Avoid unconditional mx.clear_cache() slab-thrash when plenty of allocator headroom exists,
+                # and cap Metal allocator cache to 256 MiB during multi-chunk prefill on tight-headroom
+                # 128 GB hosts so intermediate slabs never push phys_footprint past the 75% working-set cliff.
                 eff_clear = bool(clear_cache)
-                if eff_clear and os.environ.get("VMLX_DSV41_CONDITIONAL_CLEAR_CACHE", "1").strip().lower() not in _OFF_VALUES:
+                tight_cap = False
+                prev_limit = None
+                if os.environ.get("VMLX_DSV41_CONDITIONAL_CLEAR_CACHE", "1").strip().lower() not in _OFF_VALUES:
                     try:
                         info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-                        gc_line = int(0.95 * int(info["max_recommended_working_set_size"]))
+                        max_rec = int(info["max_recommended_working_set_size"])
+                        gc_line = int(0.95 * max_rec)
                         active = int((getattr(mx, "get_active_memory", None) or mx.metal.get_active_memory)())
                         cache = int((getattr(mx, "get_cache_memory", None) or mx.metal.get_cache_memory)())
-                        # Keep 128 GB M5 Max (where active ~102 GB vs ~109 GB gc_line) strictly under
-                        # working-set pressure by clearing prefill slab cache whenever active+cache >= 78% gc_line.
                         if gc_line > 0 and (active + cache) < int(0.78 * gc_line):
                             eff_clear = False
+                        if max_rec > 0 and active >= int(0.72 * max_rec) and hasattr(mx, "set_cache_limit"):
+                            tight_cap = True
+                            prev_limit = mx.set_cache_limit(256 << 20)
                     except Exception:
                         pass
-                return orig_prefill(self, *args, clear_cache=eff_clear, **kwargs)
+                try:
+                    return orig_prefill(self, *args, clear_cache=eff_clear, **kwargs)
+                finally:
+                    if tight_cap and prev_limit is not None and hasattr(mx, "set_cache_limit"):
+                        try:
+                            mx.set_cache_limit(prev_limit)
+                        except Exception:
+                            pass
 
             _turbo_prefill._vmlx_turbo_patched = True
             ds.DSparkRunner.prefill = _turbo_prefill
@@ -1796,9 +2365,62 @@ def _install_dsv41_fast_hooks(model) -> None:
                 n_emitted = n_steps = n_drafted = n_accepted = n_spec = n_ar = 0
                 eos_ids = set(int(e) for e in eos_ids)
                 accept_ema = 1.0
-                # Respect monkeypatched ds._Governor.choose (unit tests), while reducing blind AR lockout 16 -> 4!
+                # Respect monkeypatched ds._Governor.choose (unit tests), while adding hysteresis + smoother
+                # spec EMA so prose (spec=17ms vs ar=27ms) never oscillates into AR on 1-2 low-accept steps!
                 eff_probe = min(int(self.probe_every), 4) if int(self.probe_every) == 16 else int(self.probe_every)
-                gov = ds._Governor(eff_probe, self.ar_probe_every, self.ema_alpha) if self.adaptive else None
+                eff_ar_probe = 128 if int(self.ar_probe_every) == 64 else int(self.ar_probe_every)
+                eff_alpha = 0.15 if abs(float(self.ema_alpha) - 0.3) < 1e-6 else float(self.ema_alpha)
+                if self.adaptive:
+                    if type(ds._Governor) is type and getattr(ds._Governor.record, "__qualname__", "") == "_Governor.record":
+                        class _HystGovernor(ds._Governor):
+                            def __init__(self, pe, ape, a, est_ar_s=0.025):
+                                super().__init__(pe, ape, a, warmup_spec=6)
+                                self.slow_streak = 0
+                                self._est_ar_s = float(est_ar_s)
+                            def choose(self):
+                                # If spec is already far faster than AR (e.g. code at <16ms/tok vs 25ms AR),
+                                # defer the first blind AR probe until ar_probe_every steps; otherwise probe normally!
+                                if (
+                                    not self.ar_mode
+                                    and self._ar is None
+                                    and self.n_spec >= self.warmup_spec
+                                    and self.spec is not None
+                                    and self.spec < self._est_ar_s * 0.80
+                                ):
+                                    if self.since_ar < self.ar_probe_every:
+                                        return "spec"
+                                return super().choose()
+                            def record(self, mode, seconds, emitted):
+                                seconds, tokens = float(seconds), float(max(1, int(emitted)))
+                                if mode == "spec":
+                                    if self.spec_stale and self._spec is not None:
+                                        self._spec = (0.5 * self._spec[0] + 0.5 * seconds, 0.5 * self._spec[1] + 0.5 * tokens)
+                                    else:
+                                        self._spec = self._ema(self._spec, seconds, tokens, False)
+                                    self.spec_stale = False
+                                    self.n_spec += 1
+                                    self.since_ar += 1
+                                else:
+                                    self._ar = self._ema(self._ar, seconds, tokens)
+                                    self.since_ar = 0
+                                    if self.ar_mode:
+                                        self.since_probe += 1
+                                if self.spec is not None and self.ar is not None:
+                                    if not self.ar_mode:
+                                        if self.n_spec >= 4 and self.spec >= self.ar * 1.06:
+                                            self.slow_streak += 1
+                                            if self.slow_streak >= 3:
+                                                self.ar_mode, self.since_probe, self.slow_streak = True, 0, 0
+                                        else:
+                                            self.slow_streak = 0
+                                    elif self.spec < self.ar * 1.02:
+                                        self.ar_mode = False
+                                        self.slow_streak = 0
+                        gov = _HystGovernor(eff_probe, eff_ar_probe, eff_alpha)
+                    else:
+                        gov = ds._Governor(eff_probe, self.ar_probe_every, eff_alpha)
+                else:
+                    gov = None
                 last = None
                 # Confidence-head calibration & online marginal verify cost model (Rule 0: adaptive width 1..bs)
                 conf_bias = 0.0
@@ -1811,8 +2433,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                 except Exception:
                     bw_scale = 1.0
                 t_base_ms = 24.0 * bw_scale
-                t_row_ms = 2.6 * bw_scale
-                t_draft_ms = 4.5 * bw_scale
+                t_row_ms = 4.2 * bw_scale
+                t_draft_ms = 4.2 * bw_scale
                 cached_p0 = None  # truth[k] carried from previous verify -> skips duplicate 129K argmax + sync!
                 vocab = None
                 seen_widths = set()
@@ -1874,18 +2496,23 @@ def _install_dsv41_fast_hooks(model) -> None:
                     n_spec += 1
                     bs_max = int(ds_head.bs)
                     t_d0 = self.clock()
+                    draft_cap = bs_max
+                    if self.adaptive and n_spec > 4 and getattr(ds_head.draft, "_vmlx_draft_fast_patched", False):
+                        # Adaptive slice of proposal_head + markov_chain (Rule 0: always leaves headroom to grow to bs_max!)
+                        draft_cap = bs_max if accept_ema >= 0.65 else min(bs_max, max(2, int(math.ceil(bs_max * accept_ema)) + 1))
                     if sampler is not None:
-                        # G_spec covers positions c+2 .. c+2+bs_max (length bs_max + 1)
-                        G_spec = sampler.noise(c + 2, 1 + bs_max, vocab)
-                        draft_ids, conf = ds_head.draft(p0, c, noise=G_spec[:bs_max], temperature=sampler.temperature)
+                        G_spec = sampler.noise(c + 2, 1 + draft_cap, vocab)
+                        kw_d = {"max_draft": draft_cap} if draft_cap < bs_max else {}
+                        draft_ids, conf = ds_head.draft(p0, c, noise=G_spec[:draft_cap], temperature=sampler.temperature, **kw_d)
                     else:
                         G_spec = None
-                        draft_ids, conf = ds_head.draft(p0, c)
+                        kw_d = {"max_draft": draft_cap} if draft_cap < bs_max else {}
+                        draft_ids, conf = ds_head.draft(p0, c, **kw_d)
                     dt_draft_ms = (self.clock() - t_d0) * 1000.0
                     if 0.5 < dt_draft_ms < 80.0:
                         t_draft_ms = 0.85 * t_draft_ms + 0.15 * dt_draft_ms
 
-                    W = int(self.width)
+                    W = min(int(self.width), len(draft_ids) - 1)
                     conf_vals = None
                     if self.adaptive and conf is not None:
                         try:
@@ -1939,13 +2566,16 @@ def _install_dsv41_fast_hooks(model) -> None:
                             break
                     n_accepted += k
                     accept_ema = 0.7 * accept_ema + 0.3 * (k / max(1, W))
-                    # Online logistic calibration of confidence head bias
+                    # Online logistic calibration of confidence head bias + stuck-width relaxation
+                    # (when full-accept at W < bs_max, gently relax bias upward so width ramps to bs_max on code!)
                     if conf_vals is not None:
                         for j in range(min(W, k + 1)):
                             y_j = 1.0 if j < k else 0.0
                             z = max(-12.0, min(12.0, conf_vals[j] + conf_bias))
                             p_j = 1.0 / (1.0 + math.exp(-z))
                             conf_bias = max(-2.5, min(2.5, conf_bias + 0.05 * (y_j - p_j)))
+                        if k == W and W >= 3 and W < bs_max:
+                            conf_bias = min(2.5, conf_bias + 0.25)
 
                     # Termination check (EOS or max_new reached within this block)
                     # Note: with _capture_kw, even k == 0 emits [p0] without a second backbone forward!
@@ -2483,7 +3113,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                 if w13 is not None:
                     h_sh = (
                         dsv41_mxfp8_w13_clamped_swiglu(xf, w13, float(lim))
-                        if xf.ndim == 2 and xf.shape[0] >= 2
+                        if xf.ndim == 2 and (xf.shape[0] >= 2 or os.environ.get("VMLX_DSV41_R1_METAL3", "0") == "1")
                         else None
                     )
                     if h_sh is not None:
@@ -2596,7 +3226,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                     dsv41_mxfp8_wqb_rope(
                         qr, self.wq_b, self._rope.wavelen, int(pos[0]), int(pos[1]), self.n_heads, self.head_dim
                     )
-                    if (is_fast_dec and N >= 2)
+                    if (is_fast_dec and (N >= 2 or os.environ.get("VMLX_DSV41_R1_METAL3", "0") == "1"))
                     else None
                 )
                 if q is not None and is_fast_dec and len(segs) == 1 and self.n_heads == 64 and self.head_dim == 512 and self._rope.dim == 64 and self.n_groups == 8:

@@ -1294,6 +1294,8 @@ def routed_down(h, idx2, w2, U, out_dtype=mx.float32, *, e4m3_per128: bool = Fal
                 return down4c(packed, h_in, idx2, w2, U, O=2, NOG=1, wload=DN_CFG["wload"], out_dtype=out_dtype)
         if (32 * DN_CFG["NOG"] * k) <= 1024:
             return down4c(packed, h_in, idx2, w2, U, out_dtype=out_dtype, **DN_CFG)
+    if T == 3 and k == 6 and N_out % 8 == 0 and (32 * 2 * k) <= 1024:
+        return down4c(packed, h_in, idx2, w2, U, O=4, NOG=2, wload=DN_CFG["wload"], out_dtype=out_dtype)
     dn_nog = 4 if (T >= 2 and N_out % (4 * DN_CFG["O"]) == 0) else DN_CFG["NOG"]
     return down4(packed, h_in, idx2, w2, U, KSPLIT=1, out_dtype=out_dtype,
                  O=DN_CFG["O"], NOG=dn_nog, wload=DN_CFG["wload"])
@@ -1303,8 +1305,9 @@ def routed_fast(x2, idx2, w2, U, limit, act, alpha, out_dtype=mx.float32):
     """The routed block of JTMixedSwitchGLU.routed for decode / verify rows: (T, D) out_dtype."""
     STATS["calls"] += 1
     STATS["rows"] += int(x2.shape[0])
+    h_dt = mx.float16 if os.environ.get("VMLX_JANGT_FAST_H16", "1") != "0" else mx.float32
     return routed_down(
-        routed_gate_up(x2, idx2, U, limit, act, alpha),
+        routed_gate_up(x2, idx2, U, limit, act, alpha, out_dtype=h_dt),
         idx2,
         w2,
         U,

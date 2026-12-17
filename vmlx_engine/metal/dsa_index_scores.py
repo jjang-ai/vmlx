@@ -401,3 +401,198 @@ def dsa_decode_index_scores(
         output_shapes=[(1, L, S)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+# =============================================================================
+# Direct 4-bit QuantGrowBuffer DSA Indexer Scoring (zero BF16 dequant buffer!)
+#   - dsa_decode_index_scores_q4: scores all T packed 4-bit index_k rows [T, 128]
+#     with inline causal mask (eliminates 256 MB BF16 dequant write+read @ 1M ctx!)
+#   - dsa_decode_index_scores_q4_cand: scores ONLY the [L, C] candidate rows
+#     (e.g. C=16,384 out of 1,000,000 = 1.6%!) on uses_candidates layers 24/28/32/36!
+# =============================================================================
+_DECODE_SCORE_Q4_SRC = r"""
+    // Grid: (((T + 7) / 8) * 256, 1, 1), TG: (256, 1, 1) -> 8 SGs, 1 key row per SG!
+    // D = 128, group_size = 64 -> 2 groups (lanes 0..15 = grp 0, lanes 16..31 = grp 1).
+    // Each lane unpacks 4 x 4-bit weights (16 bits = half of a uint32 word)!
+    // Stores Q[L, H, 128] in registers/L1, reads each packed key ONCE (64B + 8B = 72B vs 256B BF16!).
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint T = uint(meta[0]);
+    const uint s = tg * 8u + sg;
+    if (s >= T) return;
+
+    const uint g_idx = lane >> 4;          // 0 for lanes 0..15, 1 for lanes 16..31
+    const uint w_idx = lane >> 1;          // 0..15 uint32 words (128 * 4 / 32 = 16 words/row)
+    const uint shift = (lane & 1u) * 16u;  // low 16 bits (4 nibbles) or high 16 bits (4 nibbles)
+    const uint pk16 = (wq[size_t(s) * 16u + w_idx] >> shift) & 0xFFFFu;
+    const float sc = float(scales[size_t(s) * 2u + g_idx]);
+    const float bi = float(biases[size_t(s) * 2u + g_idx]);
+    const float4 kv = fma(
+        float4(float(pk16 & 15u), float((pk16 >> 4) & 15u), float((pk16 >> 8) & 15u), float((pk16 >> 12) & 15u)),
+        sc, bi);
+
+    #pragma clang loop unroll(full)
+    for (uint l = 0u; l < uint(LQ); ++l) {
+        if (int(s) >= lens[l]) {
+            if (lane == 0u) out[size_t(l) * size_t(T) + s] = -INFINITY;
+            continue;
+        }
+        const device T_Q* q_l = q + size_t(l) * uint(H * 128);
+        const device float* w_l = w + size_t(l) * uint(H);
+        float total = 0.0f;
+        for (uint h = 0u; h < uint(H); ++h) {
+            const float4 qv = float4(*(const device vec<T_Q, 4>*)(q_l + h * 128u + lane * 4u));
+            const float d = simd_sum(dot(qv, kv));
+            total += metal::max(d, 0.0f) * w_l[h];
+        }
+        if (lane == 0u) {
+            out[size_t(l) * size_t(T) + s] = total;
+        }
+    }
+"""
+
+_DECODE_SCORE_Q4_CAND_SRC = r"""
+    // Grid: (((C + 7) / 8) * 256, LQ, 1), TG: (256, 1, 1) -> 8 SGs per query l, 1 candidate per SG!
+    // Loads Q[l, H, 128] ONCE into 8 KB TG SRAM (H=32 -> 32*128*2 = 8192 B!) for zero L1 Q-miss!
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint l = threadgroup_position_in_grid.y;
+    const uint C = uint(meta[0]);
+    const uint T = uint(meta[1]);
+
+    threadgroup T_Q q_sh[H * 128];
+    threadgroup float w_sh[H];
+    const device T_Q* q_l = q + size_t(l) * uint(H * 128);
+    const device float* w_l = w + size_t(l) * uint(H);
+    for (uint i = tid; i < uint(H * 32); i += 256u) {
+        *(reinterpret_cast<threadgroup vec<T_Q, 4>*>(q_sh) + i) = *(reinterpret_cast<const device vec<T_Q, 4>*>(q_l) + i);
+    }
+    if (tid < uint(H)) w_sh[tid] = w_l[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint ci = tg * 8u + sg;
+    if (ci >= C) return;
+
+    const int row = cand_rows[size_t(l) * size_t(C) + ci];
+    if (row < 0 || row >= lens[l] || uint(row) >= T) {
+        if (lane == 0u) out[size_t(l) * size_t(C) + ci] = -INFINITY;
+        return;
+    }
+
+    const uint g_idx = lane >> 4;
+    const uint w_idx = lane >> 1;
+    const uint shift = (lane & 1u) * 16u;
+    const uint pk16 = (wq[size_t(row) * 16u + w_idx] >> shift) & 0xFFFFu;
+    const float sc = float(scales[size_t(row) * 2u + g_idx]);
+    const float bi = float(biases[size_t(row) * 2u + g_idx]);
+    const float4 kv = fma(
+        float4(float(pk16 & 15u), float((pk16 >> 4) & 15u), float((pk16 >> 8) & 15u), float((pk16 >> 12) & 15u)),
+        sc, bi);
+
+    float total = 0.0f;
+    for (uint h = 0u; h < uint(H); ++h) {
+        const float4 qv = float4(*(const threadgroup vec<T_Q, 4>*)(q_sh + h * 128u + lane * 4u));
+        const float d = simd_sum(dot(qv, kv));
+        total += metal::max(d, 0.0f) * w_sh[h];
+    }
+    if (lane == 0u) {
+        out[size_t(l) * size_t(C) + ci] = total;
+    }
+"""
+
+
+@lru_cache(maxsize=32)
+def _decode_score_q4_kernel(dtype_name: str, L: int, H: int):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsa_dec_q4_{dtype_name}_l{L}_h{H}",
+        input_names=["q", "wq", "scales", "biases", "w", "lens", "meta"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DECODE_SCORE_Q4_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=32)
+def _decode_score_q4_cand_kernel(dtype_name: str, H: int):
+    return mx.fast.metal_kernel(
+        name=f"vmlx_dsa_dec_q4_cand_{dtype_name}_h{H}",
+        input_names=["q", "wq", "scales", "biases", "w", "cand_rows", "lens", "meta"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DECODE_SCORE_Q4_CAND_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dsa_decode_index_scores_q4(
+    q: mx.array,
+    wq: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    w: mx.array,
+    lens: mx.array,
+    T: int,
+) -> mx.array | None:
+    """Direct 4-bit QuantGrowBuffer DSA indexer scores with inline causal mask (no BF16 dequant buffer)."""
+    if not dsa_index_scores_requested() or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if q.ndim != 4 or int(q.shape[0]) != 1 or int(q.shape[3]) != 128 or q.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    L, H = int(q.shape[1]), int(q.shape[2])
+    if not (1 <= L <= 16) or T < 1 or wq.dtype != mx.uint32 or int(wq.shape[-1]) != 16 or int(scales.shape[-1]) != 2:
+        return None
+    dname = "bf16" if q.dtype == mx.bfloat16 else "f16"
+    wf = w if w.dtype == mx.float32 else w.astype(mx.float32)
+    lens_i = lens.reshape(-1).astype(mx.int32)
+    n_tg = (T + 7) // 8
+    return _decode_score_q4_kernel(dname, L, H)(
+        inputs=[q, wq, scales, biases, wf, lens_i, mx.array([T], dtype=mx.int32)],
+        template=[("T_Q", q.dtype), ("LQ", L), ("H", H)],
+        grid=(n_tg * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(L, T)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def dsa_decode_index_scores_q4_cand(
+    q: mx.array,
+    wq: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    w: mx.array,
+    cand_rows: mx.array,
+    lens: mx.array,
+    T: int,
+) -> mx.array | None:
+    """Direct 4-bit gathered-candidate DSA indexer scores (scores ONLY [L, C] candidates, O(1) at 1M ctx!)."""
+    if not dsa_index_scores_requested() or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if q.ndim != 4 or int(q.shape[0]) != 1 or int(q.shape[3]) != 128 or q.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    L, H = int(q.shape[1]), int(q.shape[2])
+    if not (1 <= L <= 16) or H > 64 or T < 1 or wq.dtype != mx.uint32 or int(wq.shape[-1]) != 16 or int(scales.shape[-1]) != 2:
+        return None
+    if cand_rows.ndim != 2 or int(cand_rows.shape[0]) != L:
+        return None
+    C = int(cand_rows.shape[1])
+    if C < 1:
+        return None
+    dname = "bf16" if q.dtype == mx.bfloat16 else "f16"
+    wf = w if w.dtype == mx.float32 else w.astype(mx.float32)
+    lens_i = lens.reshape(-1).astype(mx.int32)
+    c_i = cand_rows if cand_rows.dtype == mx.int32 else cand_rows.astype(mx.int32)
+    n_tg = (C + 7) // 8
+    return _decode_score_q4_cand_kernel(dname, H)(
+        inputs=[q, wq, scales, biases, wf, c_i, lens_i, mx.array([C, T], dtype=mx.int32)],
+        template=[("T_Q", q.dtype), ("H", H)],
+        grid=(n_tg * 256, L, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(L, C)],
+        output_dtypes=[mx.float32],
+    )[0]

@@ -1698,6 +1698,41 @@ class MemoryAwarePrefixCache:
             self._current_memory += entry.memory_bytes
             self._bytes_by_type[entry.cache_type] += entry.memory_bytes
             self._lru_by_type[entry.cache_type][tokens_key] = True
+
+            # DeepSeek-V4.1 linear RAM growth: a growing conversation's non-system snapshot
+            # supersedes strictly shorter non-system ancestor snapshots on the same chain
+            # (keeps pinned "system" roots for subagents/new chats; avoids O(turns * ctx) bloat!).
+            if (
+                norm_type != "system"
+                and cache
+                and all(type(c).__name__ == "DeepseekV41Cache" for c in cache)
+            ):
+                new_toks = entry.tokens
+                new_len = len(new_toks)
+                new_extra = tokens_key[0] if (isinstance(tokens_key, tuple) and len(tokens_key) == 2 and isinstance(tokens_key[0], tuple)) else None
+                superseded = []
+                for old_k, old_e in self._entries.items():
+                    if old_k == tokens_key or old_e.cache_type == "system":
+                        continue
+                    old_extra = old_k[0] if (isinstance(old_k, tuple) and len(old_k) == 2 and isinstance(old_k[0], tuple)) else None
+                    if old_extra != new_extra:
+                        continue
+                    old_toks = old_e.tokens
+                    old_len = len(old_toks)
+                    if 0 < old_len < new_len and new_toks[:old_len] == old_toks:
+                        superseded.append(old_k)
+                for old_k in superseded:
+                    old_e = self._entries.pop(old_k, None)
+                    if old_e is None:
+                        continue
+                    self._lru_by_type[old_e.cache_type].pop(old_k, None)
+                    self._current_memory = max(0, self._current_memory - old_e.memory_bytes)
+                    self._bytes_by_type[old_e.cache_type] = max(
+                        0, self._bytes_by_type[old_e.cache_type] - old_e.memory_bytes
+                    )
+                    if hasattr(old_e, "cache"):
+                        del old_e.cache
+                    del old_e
             self._stats.entry_count = len(self._entries)
             self._stats.current_memory_bytes = self._current_memory
 
