@@ -235,6 +235,7 @@ jobs:
         working-directory: vmlx
         env:
           CANDIDATE_DIR: ${{ runner.temp }}/vmlx-candidate-${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$CANDIDATE_DIR/dmgs" "$CANDIDATE_DIR/python-dist"

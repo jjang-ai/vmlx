@@ -12,6 +12,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -140,6 +141,131 @@ def git_output(root: Path, *args: str, allow_failure: bool = False) -> str:
     return result.stdout.strip()
 
 
+
+PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
+COAUTHOR_RE = re.compile(r"(?im)^Co-authored-by:\s*(.+?)\s*<([^>]+)>\s*$")
+BOT_LOGINS = frozenset({"dependabot[bot]", "github-actions[bot]", "renovate[bot]"})
+
+
+def _fetch_pr_metadata(
+    repository: str, pr_number: int, token: str | None
+) -> dict[str, Any] | None:
+    """Fetch PR title and author login from GitHub API when a token is available."""
+    if not token:
+        return None
+    url = f"https://api.github.com/repos/{repository}/pulls/{pr_number}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "vmlx-release-metadata",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        user = payload.get("user") or {}
+        login = str(user.get("login") or "").strip()
+        title = str(payload.get("title") or "").strip()
+        if login:
+            return {"number": pr_number, "login": login, "title": title}
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        return None
+    return None
+
+
+def _extract_release_credits(
+    root: Path,
+    revision_range: str,
+    repository: str = PUBLIC_REPOSITORY,
+    token: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Discover merged PRs and contributors in ``revision_range``.
+
+    Uses GitHub API PR metadata when ``token`` is available and falls back
+    deterministically to Git commit authors, ``Co-authored-by`` trailers, and
+    ``(#NNN)`` subjects so offline builds and unit tests always work cleanly.
+    """
+    raw = git_output(
+        root,
+        "log",
+        "--no-merges",
+        "--reverse",
+        "--format=%H%x1f%an%x1f%ae%x1f%s%x1f%b%x1e",
+        revision_range,
+        allow_failure=True,
+    )
+    if not raw:
+        return [], []
+
+    prs: list[dict[str, Any]] = []
+    seen_prs: set[int] = set()
+    contributors: list[str] = []
+    seen_contrib_keys: set[str] = set()
+
+    def _add_contributor(label: str) -> None:
+        cleaned = label.strip()
+        if not cleaned:
+            return
+        low = cleaned.lstrip("@").lower()
+        if low in BOT_LOGINS or low.endswith("[bot]"):
+            return
+        if low not in seen_contrib_keys:
+            seen_contrib_keys.add(low)
+            contributors.append(cleaned)
+
+    for entry in raw.split("\x1e"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        parts = entry.split("\x1f")
+        if len(parts) < 4:
+            continue
+        _sha, author_name, author_email, subject = parts[0], parts[1].strip(), parts[2].strip(), parts[3].strip()
+        body = parts[4] if len(parts) > 4 else ""
+
+        # Parse GitHub noreply email handle if present (e.g. 12345+Pybsama@users.noreply.github.com)
+        noreply = re.match(r"^(?:\d+\+)?([^@]+)@users\.noreply\.github\.com$", author_email, re.IGNORECASE)
+        fallback_handle = f"@{noreply.group(1)}" if noreply else author_name
+
+        pr_matches = [int(m) for m in PR_NUMBER_RE.findall(subject)]
+        pr_author_found = False
+        for pr_num in pr_matches:
+            if pr_num in seen_prs:
+                continue
+            seen_prs.add(pr_num)
+            info = _fetch_pr_metadata(repository, pr_num, token)
+            if info:
+                login = info["login"]
+                title = info["title"] or subject
+                prs.append({"number": pr_num, "author": f"@{login}", "title": title})
+                _add_contributor(f"@{login}")
+                pr_author_found = True
+            else:
+                clean_title = PR_NUMBER_RE.sub("", subject).strip()
+                prs.append({"number": pr_num, "author": fallback_handle, "title": clean_title})
+                _add_contributor(fallback_handle)
+                pr_author_found = True
+
+        if not pr_author_found and fallback_handle:
+            _add_contributor(fallback_handle)
+
+        for co_name, co_email in COAUTHOR_RE.findall(body):
+            co_nr = re.match(r"^(?:\d+\+)?([^@]+)@users\.noreply\.github\.com$", co_email.strip(), re.IGNORECASE)
+            _add_contributor(f"@{co_nr.group(1)}" if co_nr else co_name.strip())
+
+    return prs, contributors
+
+
+def _linkify_pr_numbers(text: str, repository: str = PUBLIC_REPOSITORY) -> str:
+    return PR_NUMBER_RE.sub(
+        lambda m: f"([#{m.group(1)}](https://github.com/{repository}/pull/{m.group(1)}))",
+        text,
+    )
+
+
 def create_metadata(args: argparse.Namespace) -> None:
     version = require_version(args.version)
     source_sha = require_sha(args.source_sha, "source SHA")
@@ -211,6 +337,13 @@ def create_metadata(args: argparse.Namespace) -> None:
     )
     if not changes:
         changes = "- No source commits were found in the selected release range."
+    else:
+        changes = _linkify_pr_numbers(changes, PUBLIC_REPOSITORY)
+
+    gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
+    merged_prs, contributors = _extract_release_credits(
+        args.root, revision_range, PUBLIC_REPOSITORY, token=gh_token
+    )
 
     notes = [
         f"# vMLX {version}",
@@ -219,6 +352,24 @@ def create_metadata(args: argparse.Namespace) -> None:
         "",
         changes,
         "",
+    ]
+    if merged_prs or contributors:
+        notes.extend(["## Contributors & Pull Requests", ""])
+        if merged_prs:
+            for pr in merged_prs:
+                pr_url = f"https://github.com/{PUBLIC_REPOSITORY}/pull/{pr['number']}"
+                notes.append(f"- {pr['title']} ([#{pr['number']}]({pr_url})) — thank you {pr['author']}!")
+            notes.append("")
+        if contributors:
+            thanks_list = ", ".join(contributors)
+            notes.append(f"Special thanks to everyone who contributed to this release: {thanks_list}.")
+            notes.append("")
+    if previous_tag:
+        notes.append(
+            f"**Full Changelog**: https://github.com/{PUBLIC_REPOSITORY}/compare/{previous_tag}...v{version}"
+        )
+        notes.append("")
+    notes.extend([
         "## Runtime provenance",
         "",
         f"- vMLX source: `{source_sha}`",
@@ -228,7 +379,7 @@ def create_metadata(args: argparse.Namespace) -> None:
         "",
         "## Downloads",
         "",
-    ]
+    ])
     for flavor in ("tahoe", "sequoia"):
         record = records[flavor]
         notes.extend(

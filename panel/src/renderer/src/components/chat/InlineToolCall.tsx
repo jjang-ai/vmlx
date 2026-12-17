@@ -264,12 +264,27 @@ export function ToolCallBody({ toolName, args, callingDetail, resultDetail, isEr
   )
 }
 
+function normalizeDiffText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value == null) return ''
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value, null, 2)
+    } catch {
+      return String(value)
+    }
+  }
+  return String(value)
+}
+
 /** Side-by-side diff view: red for removed, green for added */
-function DiffView({ oldText, newText }: { oldText: string; newText: string }) {
-  const oldLines = oldText ? oldText.split('\n') : []
-  const newLines = newText ? newText.split('\n') : []
-  const hasOld = oldLines.length > 0 && oldText.length > 0
-  const hasNew = newLines.length > 0 && newText.length > 0
+function DiffView({ oldText, newText }: { oldText: unknown; newText: unknown }) {
+  const normalizedOld = normalizeDiffText(oldText)
+  const normalizedNew = normalizeDiffText(newText)
+  const oldLines = normalizedOld ? normalizedOld.split('\n') : []
+  const newLines = normalizedNew ? normalizedNew.split('\n') : []
+  const hasOld = oldLines.length > 0 && normalizedOld.length > 0
+  const hasNew = newLines.length > 0 && normalizedNew.length > 0
 
   return (
     <div className="rounded-lg border border-border/40 overflow-hidden text-[11px] font-mono">

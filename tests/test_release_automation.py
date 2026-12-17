@@ -468,3 +468,64 @@ def test_release_automation_excludes_private_docs_and_machine_paths():
         "screenshot",
     )
     assert not [needle for needle in forbidden if needle in public_text]
+
+
+def test_release_notes_automatically_credit_prs_and_contributors(tmp_path, monkeypatch):
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    module = _load_metadata_module()
+    dist, jang = _write_candidate(tmp_path, version="9.8.8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Jinho Jang")
+    _git(repo, "config", "user.email", "eric@jangq.ai")
+    (repo / "base").write_text("base")
+    _git(repo, "add", "base")
+    _git(repo, "commit", "-m", "Base release")
+    _git(repo, "tag", "v9.8.7")
+
+    (repo / "fix.py").write_text("x = 1\n")
+    _git(repo, "add", "fix.py")
+    _git(
+        repo,
+        "-c", "user.name=sama Pyb",
+        "-c", "user.email=12345+Pybsama@users.noreply.github.com",
+        "commit",
+        "-m", "fix(tool-parsers): harden Glm47ToolParser (#430)\n\nCo-authored-by: Alice <99+alice-dev@users.noreply.github.com>",
+    )
+    source_sha = _git(repo, "rev-parse", "HEAD")
+    source_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    python_dist = tmp_path / "python-dist"
+    python_dist.mkdir()
+    (python_dist / "vmlx-9.8.8-py3-none-any.whl").write_bytes(b"wheel")
+    (python_dist / "vmlx-9.8.8.tar.gz").write_bytes(b"sdist")
+    metadata = tmp_path / "release-info.json"
+    notes = tmp_path / "release-notes.md"
+
+    module.create_metadata(
+        type(
+            "Args",
+            (),
+            {
+                "version": "9.8.8",
+                "source_sha": source_sha,
+                "source_tree": source_tree,
+                "jang_sha": "b" * 40,
+                "final_notary_manifest_sha256": "c" * 64,
+                "dist": dist,
+                "python_dist": python_dist,
+                "jang_tools": jang,
+                "root": repo,
+                "previous_tag": "v9.8.7",
+                "output": metadata,
+                "notes_output": notes,
+            },
+        )()
+    )
+    rendered = notes.read_text(encoding="utf-8")
+    assert "## Contributors & Pull Requests" in rendered
+    assert "[#430](https://github.com/jjang-ai/vmlx/pull/430)" in rendered
+    assert "thank you @Pybsama!" in rendered
+    assert "@alice-dev" in rendered
+    assert "**Full Changelog**: https://github.com/jjang-ai/vmlx/compare/v9.8.7...v9.8.8" in rendered
