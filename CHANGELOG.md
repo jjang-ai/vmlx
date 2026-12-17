@@ -4,7 +4,7 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
-## [Unreleased]
+## [1.6.96] - 2026-12-16
 
 - DeepSeek-V4.1-Flash-1214-JANGHT1.4 M5 NAX prefill, Adaptive DSpark decode, 1M-context O(1) Indexer/zero-copy KV scaling, and Pure-SSD vs linear RAM+SSD prefix caching:
   - **M5 NAX INT8 Prefill & Cross-Layer Fused mHC (`vmlx_engine/jangt/prefill_int8.py`, `vmlx_engine/jangh/prefill_int8.py`, `vmlx_engine/jangt/switch.py`, `vmlx_engine/loaders/load_jangtq_dsv41.py`)**: Add Metal 4 NAX INT8×INT8->INT32 prefill kernels for JANGT (`jt1`/`jt1.5`) and JANGH (`jh2`/`jh3`/`jh4` odd-symmetric LUTs + `uint2`/`uint4` loads), `bm=32` BF16 dispatch for low-density JANGT layers, fused `dsv41_mhc_unsort_post_mix_norm_prefill` routing via `return_unsort_parts=True`, `S=1056` load-time prefill warmup eliminating Request #1 cold-JIT cliff (`394 -> 1,494 pp/s`), and scoped 256 MiB Metal cache cap during tight-headroom multi-chunk prefill (`2,159 pp/s` @ 16K, `2,118 pp/s` @ 32K, `1,483–1,869 pp/s` sustained 32K->204.8K multiturn prefill).
