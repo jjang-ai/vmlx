@@ -497,7 +497,7 @@ _METAL3_BODY = r"""
           }
         }
       }
-      *(threadgroup uint4*)(kv_sh + (size_t)kk * BK_PAD + c8 * 8u) = v;
+      *(threadgroup uint4*)(kv_sh + (size_t)kk * 512u + c8 * 8u) = v;
       if (c8 == 0u) ok_sh[kk] = valid;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

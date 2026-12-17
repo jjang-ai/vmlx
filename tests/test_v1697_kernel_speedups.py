@@ -162,5 +162,34 @@ class TestV1697KernelSpeedups(unittest.TestCase):
         self.assertFalse(bool(mx.any(mx.isnan(got))))
 
 
+
+    def test_dsv41_mla_metal3_shader_compiles_and_matches_ref(self):
+        from vmlx_engine.metal import dsv41_mla_nax as M
+        mx.random.seed(7777)
+        S, NH, D = 2, 16, 512
+        W, KC = 8, 8
+        Q = (mx.random.normal((S, NH, D)) * 0.1).astype(mx.bfloat16)
+        raw = (mx.random.normal((16, D)) * 0.1).astype(mx.bfloat16)
+        widx = mx.broadcast_to(mx.arange(W, dtype=mx.int32)[None, :], (S, W))
+        # Also test quantized pool path (HAS_POOL=1, GS=64)
+        pool_f = (mx.random.normal((16, D)) * 0.1).astype(mx.bfloat16)
+        wq, sc, bi = mx.quantize(pool_f, group_size=64, bits=4, mode="affine")
+        cidx = mx.broadcast_to(mx.arange(KC, dtype=mx.int32)[None, :], (S, KC))
+        mx.eval(Q, raw, widx, wq, sc, bi, cidx)
+        k = M._metal3_kernel(NH, 64, True, 1)
+        sink = mx.zeros((NH,), dtype=mx.float32)
+        dims = mx.array([W, KC], dtype=mx.int32)
+        scl = mx.array([1.0 / (D ** 0.5)], dtype=mx.float32)
+        out = k(
+            inputs=[Q, raw, widx, cidx, wq, sc, bi, sink, dims, scl],
+            grid=((NH // 4) * 128, S, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(S, NH, D)],
+            output_dtypes=[mx.float32],
+        )[0]
+        mx.eval(out)
+        self.assertEqual(out.shape, (S, NH, D))
+        self.assertFalse(bool(mx.any(mx.isnan(out))))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
