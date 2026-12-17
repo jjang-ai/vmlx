@@ -52,7 +52,7 @@ class TestImageGuidanceDefaults:
         source = (Path(mod.__file__).resolve().parents[1] /
                   "panel/src/shared/imageModels.ts").read_text()
         rows = re.findall(r"steps: ([\d.]+),\s+guidance: ([\d.]+),[\s\S]*?mfluxName: '([^']+)'", source)
-        assert len(rows) == 16
+        assert len(rows) == 29
         assert {"fibo", "seedvr2-3b", "flux2-klein-4b", "flux2-klein-9b"} <= {name for _, _, name in rows}
         for steps, guidance, name in rows:
             assert mod.DEFAULT_STEPS[name] == int(steps)
@@ -147,7 +147,8 @@ class TestSupportedModels:
     def test_only_native_dual_models_overlap(self):
         from vmlx_engine.image_gen import SUPPORTED_MODELS, EDIT_MODELS
         assert set(EDIT_MODELS) & set(SUPPORTED_MODELS) == {
-            "qwen-image-2.1", "qwen-image-2.1-turbo"}
+            "qwen-image-2.1", "qwen-image-2.1-turbo",
+            "minimax-h3-image", "minimax-h3-image-turbo"}
 
 
 

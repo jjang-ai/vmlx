@@ -525,7 +525,14 @@ export function registerImageHandlers(): void {
     negativePrompt?: string
     model: string
     imageBase64: string       // Base64-encoded source image
+    referenceImagesBase64?: string[] // Additional reference images (multi-ref edit)
     maskBase64?: string       // Base64-encoded mask (for inpainting)
+    scheduler?: string
+    stepCacheRatio?: number
+    cfgEnd?: number
+    useKvCache?: boolean
+    autoMask?: boolean
+    outputFormat?: 'png' | 'jpeg' | 'webp'
     width: number
     height: number
     steps: number

@@ -39,38 +39,95 @@ MODEL_CLASS_MAP: dict[str, tuple[str, str]] = {
     "Flux1": ("mflux.models.flux.variants.txt2img.flux", "Flux1"),
     "Flux2Klein": ("mflux.models.flux2.variants.txt2img.flux2_klein", "Flux2Klein"),
     "Flux2KleinEdit": ("mflux.models.flux2.variants.edit.flux2_klein_edit", "Flux2KleinEdit"),
+    "Flux3Klein": ("mflux.models.flux3.variants.txt2img.flux3_klein", "Flux3Klein"),
+    "Flux3KleinEdit": ("mflux.models.flux3.variants.edit.flux3_klein_edit", "Flux3KleinEdit"),
     "ZImage": ("mflux.models.z_image.variants.z_image", "ZImage"),
     "FIBO": ("mflux.models.fibo.variants.txt2img.fibo", "FIBO"),
+    "FIBOEdit": ("mflux.models.fibo.variants.edit.fibo_edit", "FIBOEdit"),
+    "Fibo2": ("mflux.models.fibo2.variants.txt2img.fibo2", "Fibo2"),
+    "Fibo2Edit": ("mflux.models.fibo2.variants.edit.fibo2_edit", "Fibo2Edit"),
     "QwenImage": ("mflux.models.qwen.variants.txt2img.qwen_image", "QwenImage"),
     "QwenImageEdit": ("mflux.models.qwen.variants.edit.qwen_image_edit", "QwenImageEdit"),
+    "QwenImage21": ("mflux.models.qwen21.variants.txt2img.qwen_image_21", "QwenImage21"),
     "QwenImage21Edit": ("mflux.models.qwen21.variants.edit.qwen_image_21_edit", "QwenImage21Edit"),
     "Flux1Kontext": ("mflux.models.flux.variants.kontext.flux_kontext", "Flux1Kontext"),
     "Flux1Fill": ("mflux.models.flux.variants.fill.flux_fill", "Flux1Fill"),
     "Ideogram4": ("mflux.models.ideogram4.variants.txt2img.ideogram4", "Ideogram4"),
+    "Krea2": ("mflux.models.krea2.variants.txt2img.krea2", "Krea2"),
+    "ErnieImage": ("mflux.models.ernie_image.variants.txt2img.ernie_image", "ErnieImage"),
+    "Anima": ("mflux.models.anima.variants.txt2img.anima", "Anima"),
+    "Iris": ("mflux.models.iris.variants.txt2img.iris", "Iris"),
+    "MOSSImage": ("mflux.models.moss_image.variants.txt2img.moss_image", "MOSSImage"),
+    "MingImage": ("mflux.models.ming_image.variants.ming_image", "MingImage"),
+    "BooguImage": ("mflux.models.boogu.variants.txt2img.boogu_image", "BooguImage"),
+    "LensImage": ("mflux.models.lens.variants.txt2img.lens_image", "LensImage"),
     "SeedVR2": ("mflux.models.seedvr2.variants.upscale.seedvr2", "SeedVR2"),
+    "MiniMaxH3Image": ("vmlx_engine.image_minimax_h3", "MiniMaxH3ImageAdapter"),
 }
+
+# Maximum reference images accepted by each editing/dual adapter class.
+MAX_REFERENCE_IMAGES: dict[str, int] = {
+    "MiniMaxH3Image": 16,
+    "Flux3KleinEdit": 10,
+    "QwenImage21Edit": 8,
+    "QwenImageEdit": 8,
+    "Flux2KleinEdit": 4,
+    "Fibo2Edit": 4,
+    "Flux1Kontext": 1,
+    "Flux1Fill": 1,
+    "FIBOEdit": 1,
+    "SeedVR2": 1,
+}
+
+# Non-mflux pure-MLX image adapter classes (do not require mflux ModelConfig).
+_NATIVE_NON_MFLUX_CLASSES = frozenset({"MiniMaxH3Image"})
 
 # Default inference steps per mflux canonical name
 DEFAULT_STEPS: dict[str, int] = {
     "ideogram-4-fp8": 20,
     "schnell": 4,
     "dev": 20,
+    "krea-dev": 20,
     "z-image": 20,
     "z-image-turbo": 4,
     "flux2-klein-4b": 20,
     "flux2-klein-9b": 20,
+    "flux2-klein-9b-kv": 4,
     "flux2-klein-base-4b": 20,
     "flux2-klein-base-9b": 20,
+    "flux3-image-klein": 4,
+    "flux3-image-klein-base": 20,
     "qwen-image": 20,
     "qwen-image-edit": 28,
+    "qwen-image-edit-2511": 28,
     "qwen-image-2.1": 40,
     "qwen-image-2.1-turbo": 8,
     "dev-kontext": 24,
     "dev-fill": 20,
     "fibo": 20,
     "fibo-lite": 20,
+    "fibo-edit": 20,
+    "fibo-edit-rmbg": 20,
+    "fibo2": 20,
+    "fibo2-edit-turbo": 8,
+    "krea-2": 8,
+    "krea-2-raw": 20,
+    "ernie-image": 28,
+    "ernie-image-turbo": 8,
+    "anima-turbo": 8,
+    "anima-aesthetic": 20,
+    "anima-base": 20,
+    "iris-3b": 8,
+    "iris-3b-base": 20,
+    "moss-image-sft": 20,
+    "moss-image-base": 20,
+    "ming-image-design": 20,
+    "boogu-image-turbo": 4,
+    "lens-turbo": 4,
     "seedvr2-3b": 1,
     "seedvr2-7b": 1,
+    "minimax-h3-image": 6,
+    "minimax-h3-image-turbo": 6,
 }
 
 # Established vMLX product presets, matching panel/shared/imageModels.ts.
@@ -81,20 +138,48 @@ DEFAULT_GUIDANCE: dict[str, float] = {
     "ideogram-4-fp8": 7.0,
     "schnell": 0.0,
     "dev": 3.5,
+    "krea-dev": 3.5,
+    "z-image": 3.5,
     "z-image-turbo": 1.0,
     "flux2-klein-4b": 3.5,
     "flux2-klein-9b": 3.5,
+    "flux2-klein-9b-kv": 1.0,
+    "flux2-klein-base-4b": 3.5,
+    "flux2-klein-base-9b": 3.5,
+    "flux3-image-klein": 1.0,
+    "flux3-image-klein-base": 3.5,
     "qwen-image": 4.0,
     "qwen-image-edit": 4.0,
+    "qwen-image-edit-2511": 4.0,
     "qwen-image-2.1": 1.0,
     "qwen-image-2.1-turbo": 1.0,
     "dev-kontext": 2.5,
     "dev-fill": 30.0,
     "fibo": 3.5,
     "fibo-lite": 3.5,
-    # Native upscaling has no guidance parameter; these mirror the UI metadata.
+    "fibo-edit": 3.5,
+    "fibo-edit-rmbg": 3.5,
+    "fibo2": 3.5,
+    "fibo2-edit-turbo": 1.0,
+    "krea-2": 1.0,
+    "krea-2-raw": 3.5,
+    "ernie-image": 4.0,
+    "ernie-image-turbo": 1.0,
+    "anima-turbo": 1.0,
+    "anima-aesthetic": 4.0,
+    "anima-base": 4.0,
+    "iris-3b": 1.0,
+    "iris-3b-base": 3.5,
+    "moss-image-sft": 3.5,
+    "moss-image-base": 3.5,
+    "ming-image-design": 3.5,
+    "boogu-image-turbo": 0.0,
+    "lens-turbo": 0.0,
+    # Native upscaling / guidance-distilled adapters have no guidance parameter.
     "seedvr2-3b": 0.0,
     "seedvr2-7b": 0.0,
+    "minimax-h3-image": 0.0,
+    "minimax-h3-image-turbo": 0.0,
 }
 
 # Legacy name aliases (kept for backward compat with CLI and stored configs)
@@ -102,18 +187,47 @@ SUPPORTED_MODELS: dict[str, str] = {
     "ideogram-4": "ideogram-4-fp8",
     "ideogram-4-fp8": "ideogram-4-fp8",
     "ideogram4": "ideogram-4-fp8",
+    "ideogram-4.6": "ideogram-4-fp8",
+    "ideogram-4.6-dev": "ideogram-4-fp8",
     "schnell": "schnell",
     "dev": "dev",
+    "krea-dev": "krea-dev",
     "z-image": "z-image",
     "z-image-turbo": "z-image-turbo",
     "flux2-klein-4b": "flux2-klein-4b",
     "flux2-klein-9b": "flux2-klein-9b",
+    "flux2-klein-9b-kv": "flux2-klein-9b-kv",
     "flux2-klein-base-4b": "flux2-klein-base-4b",
     "flux2-klein-base-9b": "flux2-klein-base-9b",
+    "flux3-image-klein": "flux3-image-klein",
+    "flux3-image-klein-base": "flux3-image-klein-base",
+    "flux-3-image-klein": "flux3-image-klein",
+    "flux-3-image-klein-base": "flux3-image-klein-base",
+    "flux3-klein": "flux3-image-klein",
     "qwen-image": "qwen-image",
+    "qwen-image-2512": "qwen-image",
     "qwen-image-2.1": "qwen-image-2.1",
     "qwen-image-2.1-turbo": "qwen-image-2.1-turbo",
     "fibo": "fibo",
+    "fibo-lite": "fibo-lite",
+    "fibo2": "fibo2",
+    "krea-2": "krea-2",
+    "krea-2-turbo": "krea-2",
+    "krea-2-raw": "krea-2-raw",
+    "ernie-image": "ernie-image",
+    "ernie-image-turbo": "ernie-image-turbo",
+    "anima-turbo": "anima-turbo",
+    "anima-aesthetic": "anima-aesthetic",
+    "anima-base": "anima-base",
+    "iris-3b": "iris-3b",
+    "iris-3b-base": "iris-3b-base",
+    "moss-image-sft": "moss-image-sft",
+    "moss-image-base": "moss-image-base",
+    "ming-image-design": "ming-image-design",
+    "boogu-image-turbo": "boogu-image-turbo",
+    "lens-turbo": "lens-turbo",
+    "minimax-h3-image": "minimax-h3-image",
+    "minimax-h3-image-turbo": "minimax-h3-image-turbo",
     # Aliases
     "flux-schnell": "schnell",
     "flux-dev": "dev",
@@ -121,11 +235,15 @@ SUPPORTED_MODELS: dict[str, str] = {
     "flux1-dev": "dev",
     "klein-4b": "flux2-klein-4b",
     "klein-9b": "flux2-klein-9b",
+    "klein-9b-kv": "flux2-klein-9b-kv",
     # HuggingFace repo name aliases (FLUX.2-klein-4B → flux2-klein-4b)
     "flux.2-klein-4b": "flux2-klein-4b",
     "flux.2-klein-9b": "flux2-klein-9b",
+    "flux.2-klein-9b-kv": "flux2-klein-9b-kv",
     "flux.2-klein-base-4b": "flux2-klein-base-4b",
     "flux.2-klein-base-9b": "flux2-klein-base-9b",
+    "flux.3-image-klein": "flux3-image-klein",
+    "flux.3-image-klein-base": "flux3-image-klein-base",
     # mlxstudio#82: FLUX.1 dotted HF repo forms (gen variants only; edit
     # variants live in EDIT_MODELS to keep the two tables non-overlapping).
     "flux.1-dev": "dev",
@@ -136,10 +254,16 @@ EDIT_MODELS: dict[str, str] = {
     "seedvr2": "seedvr2-3b",
     "seedvr2-3b": "seedvr2-3b",
     "seedvr2-7b": "seedvr2-7b",
-    # These edit-saved bundles use one native runtime for both endpoints.
+    # Dual-mode runtimes supporting both generation and multi-reference editing.
     "qwen-image-2.1": "qwen-image-2.1",
     "qwen-image-2.1-turbo": "qwen-image-2.1-turbo",
+    "minimax-h3-image": "minimax-h3-image",
+    "minimax-h3-image-turbo": "minimax-h3-image-turbo",
     "qwen-image-edit": "qwen-image-edit",
+    "qwen-image-edit-2511": "qwen-image-edit-2511",
+    "fibo-edit": "fibo-edit",
+    "fibo-edit-rmbg": "fibo-edit-rmbg",
+    "fibo2-edit-turbo": "fibo2-edit-turbo",
     "flux-kontext": "dev-kontext",
     "kontext": "dev-kontext",
     "kontext-dev": "dev-kontext",
@@ -158,22 +282,47 @@ _NAME_TO_CLASS: dict[str, str] = {
     "ideogram-4-fp8": "Ideogram4",
     "schnell": "Flux1",
     "dev": "Flux1",
+    "krea-dev": "Flux1",
     "z-image": "ZImage",
     "z-image-turbo": "ZImage",
     "flux2-klein-4b": "Flux2Klein",
     "flux2-klein-9b": "Flux2Klein",
+    "flux2-klein-9b-kv": "Flux2Klein",
     "flux2-klein-base-4b": "Flux2Klein",
     "flux2-klein-base-9b": "Flux2Klein",
+    "flux3-image-klein": "Flux3Klein",
+    "flux3-image-klein-base": "Flux3Klein",
     "qwen-image": "QwenImage",
     "qwen-image-edit": "QwenImageEdit",
+    "qwen-image-edit-2511": "QwenImageEdit",
     "qwen-image-2.1": "QwenImage21Edit",
     "qwen-image-2.1-turbo": "QwenImage21Edit",
     "dev-kontext": "Flux1Kontext",
     "dev-fill": "Flux1Fill",
     "fibo": "FIBO",
     "fibo-lite": "FIBO",
+    "fibo-edit": "FIBOEdit",
+    "fibo-edit-rmbg": "FIBOEdit",
+    "fibo2": "Fibo2",
+    "fibo2-edit-turbo": "Fibo2Edit",
+    "krea-2": "Krea2",
+    "krea-2-raw": "Krea2",
+    "ernie-image": "ErnieImage",
+    "ernie-image-turbo": "ErnieImage",
+    "anima-turbo": "Anima",
+    "anima-aesthetic": "Anima",
+    "anima-base": "Anima",
+    "iris-3b": "Iris",
+    "iris-3b-base": "Iris",
+    "moss-image-sft": "MOSSImage",
+    "moss-image-base": "MOSSImage",
+    "ming-image-design": "MingImage",
+    "boogu-image-turbo": "BooguImage",
+    "lens-turbo": "LensImage",
     "seedvr2-3b": "SeedVR2",
     "seedvr2-7b": "SeedVR2",
+    "minimax-h3-image": "MiniMaxH3Image",
+    "minimax-h3-image-turbo": "MiniMaxH3Image",
     # mlxstudio#82: dotted HF forms resolve via SUPPORTED_MODELS/EDIT_MODELS
     # -> canonical undotted name -> this table. No direct dotted entries
     # needed (would just duplicate and break test_default_steps_covers_all_names
@@ -194,15 +343,30 @@ _DIFFUSERS_CLASS_TO_MFLUX: dict[str, tuple[str, str]] = {
     "FluxControlPipeline": ("Flux1", "dev"),
     "Flux2KleinPipeline": ("Flux2Klein", "flux2-klein-9b"),  # default to larger
     "Flux2KleinBasePipeline": ("Flux2Klein", "flux2-klein-base-9b"),
+    "Flux3KleinPipeline": ("Flux3Klein", "flux3-image-klein"),
+    "Flux3ImageKleinPipeline": ("Flux3Klein", "flux3-image-klein"),
     "ZImagePipeline": ("ZImage", "z-image-turbo"),
     "ZImageTurboPipeline": ("ZImage", "z-image-turbo"),
     "FIBOPipeline": ("FIBO", "fibo"),
+    "FIBOEditPipeline": ("FIBOEdit", "fibo-edit"),
+    "Fibo2Pipeline": ("Fibo2", "fibo2"),
+    "Fibo2EditPipeline": ("Fibo2Edit", "fibo2-edit-turbo"),
     "QwenImagePipeline": ("QwenImage", "qwen-image"),
     "QwenImageEditPipeline": ("QwenImageEdit", "qwen-image-edit"),
     "QwenImage21Pipeline": ("QwenImage21Edit", "qwen-image-2.1"),
     "FluxKontextPipeline": ("Flux1Kontext", "dev-kontext"),
     "FluxFillPipeline": ("Flux1Fill", "dev-fill"),
+    "Ideogram4Pipeline": ("Ideogram4", "ideogram-4-fp8"),
+    "Krea2Pipeline": ("Krea2", "krea-2"),
+    "ErnieImagePipeline": ("ErnieImage", "ernie-image-turbo"),
+    "AnimaPipeline": ("Anima", "anima-turbo"),
+    "IrisPipeline": ("Iris", "iris-3b"),
+    "MOSSImagePipeline": ("MOSSImage", "moss-image-sft"),
+    "MingImagePipeline": ("MingImage", "ming-image-design"),
+    "BooguImagePipeline": ("BooguImage", "boogu-image-turbo"),
+    "LensImagePipeline": ("LensImage", "lens-turbo"),
     "SeedVR2Pipeline": ("SeedVR2", "seedvr2-3b"),
+    "MiniMaxH3ImagePipeline": ("MiniMaxH3Image", "minimax-h3-image"),
 }
 
 
@@ -222,6 +386,12 @@ def _detect_class_from_model_index(model_path: str | None) -> tuple[str, str] | 
     """
     if not model_path:
         return None
+    try:
+        from .image_minimax_h3 import is_minimax_h3_image_bundle
+        if is_minimax_h3_image_bundle(model_path):
+            return "MiniMaxH3Image", "minimax-h3-image"
+    except Exception:
+        pass
     try:
         import json
         idx_path = Path(model_path) / "model_index.json"
@@ -364,6 +534,32 @@ def _import_model_class(mflux_class: str):
     return getattr(mod, class_name)
 
 
+
+def _encode_pil_image(
+    pil_image,
+    *,
+    output_format: str = "png",
+    output_compression: int | None = None,
+) -> bytes:
+    """Encode a PIL image to PNG, JPEG, or WebP bytes."""
+    fmt = (output_format or "png").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt not in {"png", "jpeg", "webp"}:
+        raise ValueError(f"Unsupported output_format {output_format!r}. Use png, jpeg, or webp.")
+    buffer = io.BytesIO()
+    if fmt == "jpeg":
+        img = pil_image.convert("RGB") if getattr(pil_image, "mode", None) not in ("RGB", "L") else pil_image
+        quality = 90 if output_compression is None else max(1, min(100, int(output_compression)))
+        img.save(buffer, format="JPEG", quality=quality)
+    elif fmt == "webp":
+        quality = 90 if output_compression is None else max(1, min(100, int(output_compression)))
+        pil_image.save(buffer, format="WEBP", quality=quality)
+    else:
+        pil_image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 @dataclass
 class ImageGenResult:
     """Result from image generation."""
@@ -444,6 +640,12 @@ class ImageGenEngine:
         mflux_name: str | None = None,
         lora_paths: list[str] | None = None,
         lora_scales: list[float] | None = None,
+        compute_precision: str | None = None,
+        low_ram: bool | None = None,
+        small_text_encoder: bool | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
     ) -> None:
         """Load any image model (generation or editing).
 
@@ -572,10 +774,12 @@ class ImageGenEngine:
             allow_download=False,
         )
 
-        try:
-            from mflux.models.common.config.model_config import ModelConfig
-        except ImportError:
-            raise ImportError("mflux not installed. Install with: pip install mflux")
+        is_native_non_mflux = resolved_class in _NATIVE_NON_MFLUX_CLASSES
+        if not is_native_non_mflux:
+            try:
+                from mflux.models.common.config.model_config import ModelConfig
+            except ImportError:
+                raise ImportError("mflux not installed. Install with: pip install mflux")
 
         logger.info(f"Loading image model: {resolved_name} (class={resolved_class}, quantize={quantize})")
         start = time.perf_counter()
@@ -587,8 +791,9 @@ class ImageGenEngine:
                 cfg_path = Path(model_path) / "config.json"
                 if cfg_path.exists():
                     cfg = json.loads(cfg_path.read_text())
-                    if "quantization_config" in cfg:
-                        quantize = cfg["quantization_config"].get("bits")
+                    q_block = cfg.get("quantization_config") or cfg.get("quantization")
+                    if isinstance(q_block, dict) and q_block.get("bits") is not None:
+                        quantize = q_block.get("bits")
                         logger.info(f"Detected quantization from config: {quantize}-bit")
             except Exception:
                 pass
@@ -596,8 +801,8 @@ class ImageGenEngine:
         # Import the correct model class
         ModelClass = _import_model_class(resolved_class)
 
-        # Get mflux model config
-        model_config = ModelConfig.from_name(resolved_name)
+        # Get mflux model config (only for mflux-backed adapters)
+        model_config = None if is_native_non_mflux else ModelConfig.from_name(resolved_name)
 
         # Load from local path (NEVER silently download from HuggingFace)
         logger.info(f"Loading {resolved_class} from local path: {model_path}")
@@ -639,6 +844,16 @@ class ImageGenEngine:
                 model_kwargs["lora_paths"] = list(lora_paths or [])
             if lora_scales is not None and accepts_lora_scales:
                 model_kwargs["lora_scales"] = list(lora_scales)
+            for opt_key, opt_val in (
+                ("compute_precision", compute_precision),
+                ("low_ram", low_ram),
+                ("small_text_encoder", small_text_encoder),
+                ("precision", precision),
+                ("dit_mode", dit_mode),
+                ("backend", backend),
+            ):
+                if opt_val is not None and (accepts_kwargs or opt_key in params):
+                    model_kwargs[opt_key] = opt_val
         except (TypeError, ValueError):
             if requested_lora:
                 raise
@@ -753,6 +968,16 @@ class ImageGenEngine:
         image_path: str | None = None,
         image_strength: float | None = None,
         preset: str | None = None,
+        scheduler: str | None = None,
+        step_cache_ratio: float | None = None,
+        teacache_ratio: float | None = None,
+        cfg_end: float | None = None,
+        use_kv_cache: bool | None = None,
+        pid_decode: bool | None = None,
+        conditioning_sigma: float | None = None,
+        strict_caption_validation: bool | None = None,
+        output_format: str = "png",
+        output_compression: int | None = None,
     ) -> ImageGenResult:
         """Generate an image from a text prompt, optionally using a source image (img2img).
 
@@ -825,7 +1050,7 @@ class ImageGenEngine:
         # it on an edit-only class (QwenImageEdit / Flux1Kontext / Flux1Fill /
         # Flux2KleinEdit) surfaces as a deep mflux TypeError ("unexpected
         # keyword argument 'image_path'"). Fail fast with a clear message.
-        _gen_mclasses = {"Flux1", "Flux2Klein", "ZImage", "FIBO", "QwenImage", "QwenImage21Edit", "Ideogram4"}
+        _gen_mclasses = {"Flux1", "Flux2Klein", "Flux3Klein", "ZImage", "FIBO", "Fibo2", "QwenImage", "QwenImage21", "QwenImage21Edit", "Ideogram4", "Krea2", "ErnieImage", "Anima", "Iris", "MOSSImage", "MingImage", "BooguImage", "LensImage", "MiniMaxH3Image"}
         if self._mflux_class and self._mflux_class not in _gen_mclasses:
             raise ValueError(
                 f"Model '{self._model_name}' (class={self._mflux_class}) is an "
@@ -874,21 +1099,37 @@ class ImageGenEngine:
         if self._mflux_class == "QwenImage21Edit" and guidance > 1 and negative_prompt is None:
             kwargs["negative_prompt"] = ""
         if is_img2img:
-            if self._mflux_class == "QwenImage21Edit":
+            if self._mflux_class in {"QwenImage21Edit", "MiniMaxH3Image"}:
                 kwargs["image_paths"] = [image_path]
-                kwargs["strength"] = image_strength
+                if self._mflux_class == "QwenImage21Edit":
+                    kwargs["strength"] = image_strength
             else:
                 kwargs["image_path"] = image_path
                 kwargs["image_strength"] = image_strength
+
+        gen_params = self._get_generate_params()
+        if self._mflux_class in {"BooguImage", "LensImage"}:
+            kwargs.pop("guidance", None)
+
+        for opt_key, opt_val in (
+            ("scheduler", scheduler),
+            ("step_cache_ratio", step_cache_ratio),
+            ("teacache_ratio", teacache_ratio),
+            ("cfg_end", cfg_end),
+            ("use_kv_cache", use_kv_cache),
+            ("pid_decode", pid_decode),
+            ("conditioning_sigma", conditioning_sigma),
+            ("strict_caption_validation", strict_caption_validation),
+        ):
+            if opt_val is not None and (not gen_params or opt_key in gen_params):
+                kwargs[opt_key] = opt_val
 
         generated_image, trace = self._generate_with_trace(**kwargs)
 
         elapsed = time.perf_counter() - start
         trace.event("encoding_png")
         pil_image = generated_image.image
-        buffer = io.BytesIO()
-        pil_image.save(buffer, format="PNG")
-        image_bytes = buffer.getvalue()
+        image_bytes = _encode_pil_image(pil_image, output_format=output_format, output_compression=output_compression)
 
         logger.info(
             f"Image generated in {elapsed:.1f}s: {width}x{height}, "
@@ -921,6 +1162,16 @@ class ImageGenEngine:
         mask_path: str | None = None,
         resolution: int | str | None = None,
         softness: float | None = None,
+        image_paths: list[str] | None = None,
+        scheduler: str | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
+        use_kv_cache: bool | None = None,
+        auto_mask: bool | None = None,
+        output_resolution: str | None = None,
+        enhance_prompt: bool | None = None,
+        output_format: str = "png",
+        output_compression: int | None = None,
     ) -> ImageGenResult:
         """Edit an image using a loaded editing model.
 
@@ -975,19 +1226,49 @@ class ImageGenEngine:
         # calling edit() on a generation model (Flux1 / ZImage / Flux2Klein)
         # falls through to the generic img2img branch and silently performs
         # variations instead of instruction-based editing.
-        _edit_mclasses = {"QwenImageEdit", "QwenImage21Edit", "Flux1Kontext", "Flux1Fill", "Flux2KleinEdit"}
+        _edit_mclasses = {
+            "QwenImageEdit", "QwenImage21Edit", "Flux1Kontext", "Flux1Fill",
+            "Flux2KleinEdit", "Flux3KleinEdit", "FIBOEdit", "Fibo2Edit",
+            "MiniMaxH3Image",
+        }
         if mclass not in _edit_mclasses:
             raise ValueError(
                 f"Model '{self._model_name}' (class={mclass}) is not an editing "
                 f"model. Route to ImageGenEngine.generate() for text-to-image or "
-                f"img2img, or load qwen-image-edit / flux-kontext / flux-fill."
+                f"img2img, or load qwen-image-edit / qwen-image-2.1 / flux3-image-klein / "
+                f"minimax-h3-image / flux-kontext / flux-fill."
             )
+
+        ref_paths = [str(x) for x in (image_paths or [image_path]) if x]
+        if not ref_paths:
+            raise ValueError("At least one source/reference image is required for edit()")
+        max_refs = MAX_REFERENCE_IMAGES.get(mclass, 1)
+        if len(ref_paths) > max_refs:
+            raise ValueError(
+                f"{mclass} supports at most {max_refs} reference image(s), got {len(ref_paths)}"
+            )
+        primary_path = ref_paths[0]
+        gen_params = self._get_generate_params()
+
+        def _attach_optional(target: dict) -> dict:
+            for opt_key, opt_val in (
+                ("scheduler", scheduler),
+                ("step_cache_ratio", step_cache_ratio),
+                ("cfg_end", cfg_end),
+                ("use_kv_cache", use_kv_cache),
+                ("auto_mask", auto_mask),
+                ("output_resolution", output_resolution),
+                ("enhance_prompt", enhance_prompt),
+            ):
+                if opt_val is not None and (not gen_params or opt_key in gen_params):
+                    target[opt_key] = opt_val
+            return target
 
         if mclass in {"QwenImageEdit", "QwenImage21Edit"}:
             qwen_kwargs: dict = dict(
                 seed=seed,
                 prompt=prompt,
-                image_paths=[image_path],
+                image_paths=ref_paths,
                 num_inference_steps=steps,
                 height=height,
                 width=width,
@@ -1002,65 +1283,104 @@ class ImageGenEngine:
                     qwen_kwargs["negative_prompt"] = ""
                 if mask_path:
                     qwen_kwargs["mask_image"] = mask_path
-            generated_image, trace = self._generate_with_trace(**qwen_kwargs)
-        elif mclass == "Flux1Kontext":
-            # Kontext uses reference image for subject conditioning
-            # image_strength=None (default) = full denoising with reference conditioning
-            # Passing a strength value skips denoising steps, causing noisy output
-            generated_image, trace = self._generate_with_trace(
+            generated_image, trace = self._generate_with_trace(**_attach_optional(qwen_kwargs))
+        elif mclass == "MiniMaxH3Image":
+            h3_kwargs: dict = dict(
                 seed=seed,
                 prompt=prompt,
-                image_path=image_path,
+                image_paths=ref_paths,
                 num_inference_steps=steps,
                 height=height,
                 width=width,
                 guidance=guidance,
+            )
+            generated_image, trace = self._generate_with_trace(**h3_kwargs)
+        elif mclass in {"Flux2KleinEdit", "Flux3KleinEdit"}:
+            klein_kwargs: dict = dict(
+                seed=seed,
+                prompt=prompt,
+                image_paths=ref_paths,
+                num_inference_steps=steps,
+                height=height,
+                width=width,
+                guidance=guidance,
+            )
+            generated_image, trace = self._generate_with_trace(**_attach_optional(klein_kwargs))
+        elif mclass == "Fibo2Edit":
+            fibo2_kwargs: dict = dict(
+                seed=seed,
+                prompt=prompt,
+                image_paths=ref_paths,
+                num_inference_steps=steps,
+                height=height,
+                width=width,
+                guidance=guidance,
+            )
+            if mask_path:
+                fibo2_kwargs["mask_path"] = mask_path
+            if negative_prompt is not None and self._supports_negative_prompt():
+                fibo2_kwargs["negative_prompt"] = negative_prompt
+            generated_image, trace = self._generate_with_trace(**_attach_optional(fibo2_kwargs))
+        elif mclass == "FIBOEdit":
+            fibo_kwargs: dict = dict(
+                seed=seed,
+                prompt=prompt,
+                image_path=primary_path,
+                num_inference_steps=steps,
+                height=height,
+                width=width,
+                guidance=guidance,
+            )
+            if mask_path:
+                fibo_kwargs["mask_path"] = mask_path
+            if negative_prompt is not None and self._supports_negative_prompt():
+                fibo_kwargs["negative_prompt"] = negative_prompt
+            generated_image, trace = self._generate_with_trace(**_attach_optional(fibo_kwargs))
+        elif mclass == "Flux1Kontext":
+            generated_image, trace = self._generate_with_trace(
+                **_attach_optional(dict(
+                    seed=seed,
+                    prompt=prompt,
+                    image_path=primary_path,
+                    num_inference_steps=steps,
+                    height=height,
+                    width=width,
+                    guidance=guidance,
+                ))
             )
         elif mclass == "Flux1Fill":
             if not mask_path:
                 raise ValueError("Flux Fill requires a mask_path for inpainting")
-            # Fill uses the mask to define regions — do NOT pass image_strength
-            # (defaults to None = full denoising in masked area, which is correct)
             generated_image, trace = self._generate_with_trace(
-                seed=seed,
-                prompt=prompt,
-                image_path=image_path,
-                masked_image_path=mask_path,
-                num_inference_steps=steps,
-                height=height,
-                width=width,
-                guidance=guidance,
-            )
-        elif mclass == "Flux2KleinEdit":
-            # Klein Edit uses image_paths for reference — no image_strength
-            generated_image, trace = self._generate_with_trace(
-                seed=seed,
-                prompt=prompt,
-                image_paths=[image_path],
-                num_inference_steps=steps,
-                height=height,
-                width=width,
-                guidance=guidance,
+                **_attach_optional(dict(
+                    seed=seed,
+                    prompt=prompt,
+                    image_path=primary_path,
+                    masked_image_path=mask_path,
+                    num_inference_steps=steps,
+                    height=height,
+                    width=width,
+                    guidance=guidance,
+                ))
             )
         else:
-            # Generic img2img fallback (works for Flux1, ZImage, etc.)
             generated_image, trace = self._generate_with_trace(
-                seed=seed,
-                prompt=prompt,
-                image_path=image_path,
-                image_strength=strength,
-                num_inference_steps=steps,
-                height=height,
-                width=width,
-                guidance=guidance,
+                **_attach_optional(dict(
+                    seed=seed,
+                    prompt=prompt,
+                    image_path=primary_path,
+                    image_strength=strength,
+                    num_inference_steps=steps,
+                    height=height,
+                    width=width,
+                    guidance=guidance,
+                ))
             )
 
         elapsed = time.perf_counter() - start
         trace.event("encoding_png")
         pil_image = generated_image.image
-        buffer = io.BytesIO()
-        pil_image.save(buffer, format="PNG")
-        image_bytes = buffer.getvalue()
+        image_bytes = _encode_pil_image(pil_image, output_format=output_format, output_compression=output_compression)
 
         logger.info(f"Image edited in {elapsed:.1f}s: {width}x{height}")
 
@@ -1136,7 +1456,8 @@ class ImageGenEngine:
     # Explicit edit classes handled by edit(); each has its own branch and none
     # of them forwards image_strength (Kontext/Fill/Klein condition on the
     # reference or the mask; Qwen edit conditions on the source image).
-    _EDIT_CLASSES = frozenset({"QwenImageEdit", "QwenImage21Edit", "Flux1Kontext", "Flux1Fill", "Flux2KleinEdit", "SeedVR2"})
+    _EDIT_CLASSES = frozenset({"QwenImageEdit", "QwenImage21Edit", "Flux1Kontext", "Flux1Fill", "Flux2KleinEdit", "Flux3KleinEdit", "FIBOEdit", "Fibo2Edit", "MiniMaxH3Image", "SeedVR2"})
+    _DUAL_CLASSES = frozenset({"QwenImage21Edit", "MiniMaxH3Image"})
 
     def capabilities(self) -> dict:
         """What the LOADED model actually accepts, from its class and its
@@ -1155,17 +1476,22 @@ class ImageGenEngine:
         params = self._get_generate_params()
         mclass = self._mflux_class or ""
         is_edit = mclass in self._EDIT_CLASSES
-        dual = mclass == "QwenImage21Edit"
+        dual = mclass in self._DUAL_CLASSES
         upscale = mclass == "SeedVR2"
         # Flux1's actual model configuration controls whether a guidance
         # embedding exists. Schnell accepts the argument but does not use it;
         # Dev does. Do not infer other adapters' semantics from this flag.
         guidance = getattr(getattr(self._model, "model_config", None), "supports_guidance", None)
         guidance = guidance if mclass == "Flux1" and isinstance(guidance, bool) else None
-        if dual:
+        if mclass == "QwenImage21Edit":
             guidance = self._model_name != "qwen-image-2.1-turbo"
-        if upscale:
+        elif mclass in {"MiniMaxH3Image", "BooguImage", "LensImage"} or upscale:
             guidance = False
+        max_refs = MAX_REFERENCE_IMAGES.get(mclass, 0)
+        mask_mode = (
+            "required" if mclass == "Flux1Fill"
+            else ("optional" if mclass in {"QwenImage21Edit", "Fibo2Edit", "FIBOEdit"} else "none")
+        )
         return {
             "loaded": bool(self.is_loaded),
             "model": self._model_name,
@@ -1174,14 +1500,19 @@ class ImageGenEngine:
             "mode": "dual" if dual else ("edit" if is_edit else "generate"),
             "upscale": upscale,
             "prompt": not upscale,
-            "prompt_format": "json" if mclass == "FIBO" else "text",
+            "prompt_format": "json" if mclass in {"FIBO", "FIBOEdit", "Fibo2", "Fibo2Edit"} else "text",
             "steps": not upscale,
             "negative_prompt": self._supports_negative_prompt(),
             "guidance": guidance,
-            "variation_strength": dual or ((not is_edit) and "image_strength" in params),
-            "edit_strength": True if dual else (False if is_edit else None),
-            "mask": "optional" if dual else ("required" if mclass == "Flux1Fill" else "none"),
+            "variation_strength": (mclass == "QwenImage21Edit") or ((not is_edit) and "image_strength" in params),
+            "edit_strength": True if mclass == "QwenImage21Edit" else (False if is_edit else None),
+            "mask": mask_mode,
             "count": dual or not is_edit,
+            "max_reference_images": max_refs,
+            "multi_reference": max_refs > 1,
+            "scheduler": "scheduler" in params,
+            "step_cache": ("step_cache_ratio" in params) or ("use_step_cache" in params) or ("teacache_ratio" in params),
+            "kv_cache": "use_kv_cache" in params,
         }
 
     def _supports_negative_prompt(self) -> bool:

@@ -14,7 +14,8 @@ export function isNativeJsonPrompt(prompt: string): boolean {
 }
 
 export interface ImageEditInputs {
-  prompt: string; model: string; imageBase64: string; maskBase64?: string
+  prompt: string; model: string; imageBase64: string; referenceImagesBase64?: string[]; maskBase64?: string
+  scheduler?: string; stepCacheRatio?: number; cfgEnd?: number; useKvCache?: boolean; autoMask?: boolean; outputFormat?: 'png' | 'jpeg' | 'webp'
   width: number; height: number; steps: number; guidance: number; strength: number
   negativePrompt?: string; seed?: number
   operation?: 'upscale'; resolution?: number | string; softness?: number
@@ -40,6 +41,17 @@ export function imageEditBody(params: ImageEditInputs): Record<string, unknown> 
   Object.assign(body, {prompt: params.prompt, size: `${params.width}x${params.height}`, steps: params.steps, guidance: params.guidance, strength: params.strength})
   if (params.negativePrompt) body.negative_prompt = params.negativePrompt
   if (params.maskBase64) body.mask = params.maskBase64.replace(/^data:image\/[\w+.-]+;base64,/, '')
+  if (Array.isArray(params.referenceImagesBase64) && params.referenceImagesBase64.length > 0) {
+    const strip = (s: string) => s.replace(/^data:image\/[\w+.-]+;base64,/, '')
+    const extras = params.referenceImagesBase64.map(strip).filter(Boolean)
+    if (extras.length > 0) body.images = [body.image as string, ...extras]
+  }
+  if (params.scheduler) body.scheduler = params.scheduler
+  if (params.stepCacheRatio != null) body.step_cache_ratio = params.stepCacheRatio
+  if (params.cfgEnd != null) body.cfg_end = params.cfgEnd
+  if (params.useKvCache != null) body.use_kv_cache = params.useKvCache
+  if (params.autoMask != null) body.auto_mask = params.autoMask
+  if (params.outputFormat) body.output_format = params.outputFormat
   return body
 }
 

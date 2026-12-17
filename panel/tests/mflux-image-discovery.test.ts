@@ -45,7 +45,7 @@ describe('mflux-only image discovery', () => {
     expect(isMfluxImageCandidate({ ...bundle(), siblings: [{ rfilename: 'adapter.safetensors' }] })).toBe(false)
   })
   it('excludes mflux families unsupported by this image server', () => {
-    expect(isMfluxImageCandidate(bundle('other/seedvr2-7b-8bit'))).toBe(false)
+    expect(isMfluxImageCandidate(bundle('other/unknown-custom-diffusion-8bit'))).toBe(false)
   })
   it('recognizes nested quant folders and tag-only mflux exports', () => {
     const m = { ...bundle(), library_name: 'mlx', siblings: [{ rfilename: 'q8/transformer/0.safetensors' }, { rfilename: 'q8/text_encoder/0.safetensors' }] }

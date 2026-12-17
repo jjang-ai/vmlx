@@ -164,7 +164,21 @@ export function ImageModelPicker({ onSelect, currentModel, onKeepCurrent }: Imag
                     <option value="Flux1Fill">{t('image.picker.classFlux1Fill')}</option>
                     <option value="Flux2KleinEdit">{t('image.picker.classFlux2KleinEdit')}</option>
                     <option value="FIBO">{t('image.picker.classFIBO')}</option>
+                    <option value="MiniMaxH3Image">MiniMax H3 Image / Turbo</option>
+                    <option value="Flux3Klein">FLUX 3 Image Klein</option>
+                    <option value="Flux3KleinEdit">FLUX 3 Image Klein Edit</option>
                     <option value="Ideogram4">{t('image.picker.classIdeogram4')}</option>
+                    <option value="Fibo2">FIBO 2</option>
+                    <option value="Fibo2Edit">FIBO 2 Edit</option>
+                    <option value="FiboEdit">FIBO Edit</option>
+                    <option value="Krea2">Krea 2</option>
+                    <option value="ErnieImage">ERNIE Image</option>
+                    <option value="Anima">Anima</option>
+                    <option value="Moss">MOSS</option>
+                    <option value="Iris">Iris</option>
+                    <option value="Ming">Ming</option>
+                    <option value="Boogu">Boogu</option>
+                    <option value="Lens">Lens</option>
                     <option value="SeedVR2">{t('image.picker.classSeedVR2')}</option>
                   </select>
                 </div>

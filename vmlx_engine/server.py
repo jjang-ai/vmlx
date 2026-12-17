@@ -1468,6 +1468,7 @@ _inference_endpoints: list[str] = [
     "/v1/chat/",
     "/v1/completions",
     "/v1/images/",
+    "/v1/videos/",
     "/v1/mcp/execute",
     "/v1/messages",
     "/v1/responses",
@@ -7542,7 +7543,7 @@ async def track_request_time(request: Request, call_next):
 
     # Gate: image servers only serve /health, /v1/models, /v1/images/*
     if _model_type == "image" and path.startswith("/v1/"):
-        allowed_image_paths = ["/v1/images/", "/v1/models"]
+        allowed_image_paths = ["/v1/images/", "/v1/videos/", "/v1/models"]
         if not any(path.startswith(p) for p in allowed_image_paths):
             from starlette.responses import JSONResponse
 
@@ -21298,9 +21299,18 @@ async def create_image(request: Request):
                 image_request.check()
                 img_seed = (seed + i) if seed is not None else None
                 try:
+                    extra_gen_controls = {
+                        k: body[k]
+                        for k in (
+                            "preset", "scheduler", "step_cache_ratio", "teacache_ratio",
+                            "cfg_end", "use_kv_cache", "pid_decode", "conditioning_sigma",
+                            "strict_caption_validation", "output_format", "output_compression",
+                        )
+                        if body.get(k) is not None
+                    }
                     result = await _run_image_gen_call(
                         _image_gen.generate,
-                        **({"preset": body["preset"]} if body.get("preset") is not None else {}),
+                        **extra_gen_controls,
                         prompt=prompt,
                         width=width,
                         height=height,
@@ -21396,7 +21406,19 @@ async def create_image_edit(request: Request):
 
     model = body.get("model")
     prompt = body.get("prompt", "")
-    image_b64 = body.get("image", "")
+    raw_image_field = body.get("image", "")
+    raw_images_list = body.get("images") or body.get("reference_images")
+    image_b64_list: list[str] = []
+    if isinstance(raw_images_list, list):
+        image_b64_list.extend(x for x in raw_images_list if isinstance(x, str) and x)
+    if isinstance(raw_image_field, list):
+        for x in raw_image_field:
+            if isinstance(x, str) and x and x not in image_b64_list:
+                image_b64_list.append(x)
+    elif isinstance(raw_image_field, str) and raw_image_field:
+        if raw_image_field not in image_b64_list:
+            image_b64_list.insert(0, raw_image_field)
+    image_b64 = image_b64_list[0] if image_b64_list else ""
     mask_b64 = body.get("mask")
     size = body.get("size", "1024x1024")
     n = min(body.get("n", 1), 4)
@@ -21414,13 +21436,19 @@ async def create_image_edit(request: Request):
     )
     if not prompt and not upscale_requested:
         raise HTTPException(status_code=400, detail="prompt is required")
-    if not image_b64:
+    if not image_b64_list:
         raise HTTPException(status_code=400, detail="image (base64) is required")
-    if isinstance(image_b64, str) and image_b64.strip().lower().startswith(("file://", "http://", "https://")):
+    if len(image_b64_list) > 16:
         raise HTTPException(
             status_code=400,
-            detail="image must be base64-encoded image data (file:// and remote URLs are not permitted)",
+            detail=f"At most 16 reference images are supported per edit request, got {len(image_b64_list)}",
         )
+    for _img_item in image_b64_list:
+        if _img_item.strip().lower().startswith(("file://", "http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="image must be base64-encoded image data (file:// and remote URLs are not permitted)",
+            )
     if isinstance(mask_b64, str) and mask_b64.strip().lower().startswith(("file://", "http://", "https://")):
         raise HTTPException(
             status_code=400,
@@ -21492,6 +21520,24 @@ async def create_image_edit(request: Request):
                 f"(format={src_format}, mode={src_original_mode}, size={src_img.size}), "
                 f"converted to {src_img.mode} PNG at {image_path}"
             )
+            image_paths_list = [image_path]
+            for _ref_idx, _ref_b64 in enumerate(image_b64_list[1:], start=1):
+                _ref_clean = re.sub(r"^data:image/[^;]+;base64,", "", _ref_b64)
+                _ref_bytes = base64.b64decode(_ref_clean)
+                _ref_img = _PILImage.open(_io.BytesIO(_ref_bytes))
+                if getattr(_ref_img, "is_animated", False):
+                    _ref_img.seek(0)
+                try:
+                    _ref_img = _ImageOps.exif_transpose(_ref_img)
+                except Exception:
+                    pass
+                if _ref_img.mode in ("RGBA", "LA", "PA") or "transparency" in _ref_img.info:
+                    _ref_img = _ref_img.convert("RGBA")
+                elif _ref_img.mode != "RGB":
+                    _ref_img = _ref_img.convert("RGB")
+                _ref_path = Path(tmp_dir) / f"ref_{_ref_idx}.png"
+                _ref_img.save(str(_ref_path), format="PNG")
+                image_paths_list.append(_ref_path)
         except Exception as conv_err:
             # Provide actionable error instead of silently saving raw bytes
             err_msg = str(conv_err)
@@ -21601,7 +21647,7 @@ async def create_image_edit(request: Request):
             # the name alone must never authorize a generation-only adapter.
             selected_klein_edit = (
                 same_image_model
-                and getattr(_image_gen, "_mflux_class", None) == "Flux2KleinEdit"
+                and getattr(_image_gen, "_mflux_class", None) in {"Flux2KleinEdit", "Flux3KleinEdit"}
             )
 
             # Reject gen-only models on the edit endpoint. Without this
@@ -21653,12 +21699,13 @@ async def create_image_edit(request: Request):
 
             # Normalize for the actual adapter after load, under the model lock.
             # Preserve the old RGB contract everywhere except native Qwen 2.1.
-            if getattr(_image_gen, "_mflux_class", None) != "QwenImage21Edit":
-                with _PILImage.open(str(image_path)) as source:
-                    if source.mode == "RGBA":
-                        background = _PILImage.new("RGB", source.size, "white")
-                        background.paste(source, mask=source.getchannel("A"))
-                        background.save(str(image_path), format="PNG")
+            if getattr(_image_gen, "_mflux_class", None) not in {"QwenImage21Edit", "MiniMaxH3Image"}:
+                for _p in image_paths_list:
+                    with _PILImage.open(str(_p)) as source:
+                        if source.mode == "RGBA":
+                            background = _PILImage.new("RGB", source.size, "white")
+                            background.paste(source, mask=source.getchannel("A"))
+                            background.save(str(_p), format="PNG")
 
             # Generate edited images (inside lock)
             # Verify the input image can be opened
@@ -21687,6 +21734,17 @@ async def create_image_edit(request: Request):
                 upscale_controls = {
                     key: body[key] for key in ("resolution", "softness") if key in body
                 }
+                extra_edit_controls = {
+                    k: body[k]
+                    for k in (
+                        "scheduler", "step_cache_ratio", "cfg_end", "use_kv_cache",
+                        "auto_mask", "output_resolution", "enhance_prompt",
+                        "output_format", "output_compression",
+                    )
+                    if body.get(k) is not None
+                }
+                if len(image_paths_list) > 1:
+                    extra_edit_controls["image_paths"] = [str(p) for p in image_paths_list]
                 try:
                     result = await _run_image_gen_call(
                         _image_gen.edit,
@@ -21701,6 +21759,7 @@ async def create_image_edit(request: Request):
                         negative_prompt=body.get("negative_prompt"),
                         mask_path=str(mask_path) if mask_path else None,
                         **upscale_controls,
+                        **extra_edit_controls,
                     )
                 except (HTTPException, ImageRequestCancelled):
                     raise
@@ -21773,8 +21832,10 @@ async def _parse_image_edit_request_body(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Invalid multipart body: {e}")
 
     parsed: dict[str, Any] = {}
-    int_fields = {"n", "steps", "seed"}
-    float_fields = {"strength", "guidance", "softness"}
+    int_fields = {"n", "steps", "seed", "output_compression"}
+    float_fields = {"strength", "guidance", "softness", "step_cache_ratio", "cfg_end"}
+    bool_fields = {"use_kv_cache", "auto_mask", "enhance_prompt"}
+    uploaded_images: list[str] = []
 
     async def _file_to_b64(value: Any) -> str:
         data = await value.read()
@@ -21783,7 +21844,12 @@ async def _parse_image_edit_request_body(request: Request) -> dict[str, Any]:
         return base64.b64encode(data).decode("ascii")
 
     for key, value in form.multi_items():
-        if key in {"image", "mask"} and hasattr(value, "read"):
+        if key in {"image", "image[]", "images", "reference_images"} and hasattr(value, "read"):
+            b64_val = await _file_to_b64(value)
+            if b64_val:
+                uploaded_images.append(b64_val)
+            continue
+        if key == "mask" and hasattr(value, "read"):
             parsed[key] = await _file_to_b64(value)
             continue
 
@@ -21804,10 +21870,290 @@ async def _parse_image_edit_request_body(request: Request) -> dict[str, Any]:
                 parsed[key] = float(text)
             except ValueError:
                 raise HTTPException(status_code=400, detail=f"{key} must be a number")
+        elif key in bool_fields and text.strip():
+            parsed[key] = text.strip().lower() in {"1", "true", "yes", "on"}
         else:
             parsed[key] = text
 
+    if uploaded_images:
+        parsed["image"] = uploaded_images[0]
+        if len(uploaded_images) > 1:
+            parsed["images"] = uploaded_images
+
     return parsed
+
+
+# =============================================================================
+# Video Generation Endpoints (OpenAI-compatible /v1/videos/*)
+# =============================================================================
+
+_video_gen = None
+_video_gen_lock: asyncio.Lock | None = None
+_video_gen_executor: ThreadPoolExecutor | None = None
+
+
+def _get_video_gen():
+    global _video_gen
+    if _video_gen is None:
+        from .video_gen import VideoGenEngine
+        _video_gen = VideoGenEngine()
+    return _video_gen
+
+
+def _get_video_gen_executor() -> ThreadPoolExecutor:
+    global _video_gen_executor
+    if _video_gen_executor is None:
+        _video_gen_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="video-worker"
+        )
+    return _video_gen_executor
+
+
+async def _run_video_gen_call(fn, /, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    call = functools.partial(fn, *args, **kwargs)
+    return await loop.run_in_executor(_get_video_gen_executor(), call)
+
+
+@app.get("/v1/videos/models", dependencies=[Depends(verify_api_key)])
+async def list_video_models():
+    """List supported video generation families, defaults, and backend availability."""
+    from .video_gen import VIDEO_MODELS, installed_video_backends
+
+    return {
+        "object": "list",
+        "backends": installed_video_backends(),
+        "data": [
+            {
+                "id": spec.id,
+                "family": spec.family,
+                "name": spec.name,
+                "default_size": f"{spec.default_width}x{spec.default_height}",
+                "default_frames": spec.default_frames,
+                "default_fps": spec.default_fps,
+                "default_steps": spec.default_steps,
+                "default_guidance": spec.default_guidance,
+                "supports_i2v": spec.supports_i2v,
+                "supports_audio": spec.supports_audio,
+                "supports_last_frame": spec.supports_last_frame,
+                "supports_reference_images": spec.supports_reference_images,
+                "max_reference_images": spec.max_reference_images,
+                "supports_lora": spec.supports_lora,
+                "supports_remote_only": spec.supports_remote_only,
+                "quantize_options": list(spec.quantize_options),
+            }
+            for spec in VIDEO_MODELS.values()
+        ],
+    }
+
+
+@app.post("/v1/videos/cancel", dependencies=[Depends(verify_api_key)])
+async def cancel_video_generation():
+    """Cancel an active video generation request."""
+    engine = _get_video_gen()
+    engine.cancel()
+    return {"cancelled": True}
+
+
+@app.post(
+    "/v1/videos/generations",
+    dependencies=[
+        Depends(verify_api_key),
+        Depends(check_rate_limit),
+        Depends(check_memory_pressure),
+    ],
+)
+async def create_video_generation(request: Request):
+    """Generate a video using Wan 2.1/2.2, LTX-2/2.3/2.5, MiniMax H3/Turbo, or Seedance remote API."""
+    global _video_gen_lock
+    import tempfile
+    import shutil
+
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type.lower():
+        try:
+            form = await request.form()
+        except Exception as e:
+            raise HTTPException(400, detail=f"Invalid multipart body: {e}")
+        body: dict[str, Any] = {}
+        ref_b64s: list[str] = []
+        for k, v in form.multi_items():
+            if hasattr(v, "read"):
+                raw = await v.read()
+                b64 = base64.b64encode(raw).decode("ascii") if raw else ""
+                if k in {"reference_images", "reference_images[]"}:
+                    if b64:
+                        ref_b64s.append(b64)
+                elif k in {"image", "first_frame", "last_frame"}:
+                    body[k] = b64
+            else:
+                body[k] = str(v)
+        if ref_b64s:
+            body["reference_images"] = ref_b64s
+    else:
+        try:
+            body = await request.json()
+        except Exception as e:
+            raise HTTPException(400, detail=f"Invalid JSON body: {e}")
+        if not isinstance(body, dict):
+            raise HTTPException(400, detail="JSON object required")
+
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(400, detail="prompt is required")
+
+    width = body.get("width")
+    height = body.get("height")
+    size = body.get("size")
+    if size and isinstance(size, str) and "x" in size.lower():
+        try:
+            w_s, h_s = size.lower().split("x", 1)
+            width = int(w_s)
+            height = int(h_s)
+        except ValueError:
+            raise HTTPException(400, detail=f"Invalid size format: {size}. Use WxH.")
+    if width is not None:
+        width = int(width)
+    if height is not None:
+        height = int(height)
+
+    fps = int(body["fps"]) if body.get("fps") not in (None, "") else None
+    num_frames = int(body["num_frames"]) if body.get("num_frames") not in (None, "") else None
+    if num_frames is None and body.get("duration") not in (None, ""):
+        dur = float(body["duration"])
+        eff_fps = fps or 24
+        num_frames = max(9, int(round(dur * eff_fps)) + 1)
+
+    steps = int(body["steps"]) if body.get("steps") not in (None, "") else None
+    guidance_raw = body.get("guidance_scale", body.get("cfg_scale", body.get("guidance")))
+    guidance_scale = float(guidance_raw) if guidance_raw not in (None, "") else None
+    shift = float(body["shift"]) if body.get("shift") not in (None, "") else None
+    seed = int(body["seed"]) if body.get("seed") not in (None, "") else None
+    image_strength = float(body["image_strength"]) if body.get("image_strength") not in (None, "") else 1.0
+    raw_audio = body.get("audio", True)
+    audio = raw_audio if isinstance(raw_audio, bool) else str(raw_audio).strip().lower() not in {"0", "false", "no", "off"}
+    raw_enhance = body.get("enhance_prompt", False)
+    enhance_prompt = raw_enhance if isinstance(raw_enhance, bool) else str(raw_enhance).strip().lower() in {"1", "true", "yes", "on"}
+    response_format = str(body.get("response_format") or "b64_json").strip().lower()
+
+    # Reject unsafe file:// or remote URLs in base64 image inputs
+    def _decode_frame(b64_val: Any, dest: Path) -> str | None:
+        if not b64_val or not isinstance(b64_val, str):
+            return None
+        if b64_val.strip().lower().startswith(("file://", "http://", "https://")):
+            raise HTTPException(400, detail="Frame image inputs must be base64-encoded image data")
+        cleaned = re.sub(r"^data:image/[^;]+;base64,", "", b64_val)
+        dest.write_bytes(base64.b64decode(cleaned))
+        return str(dest)
+
+    tmp_in = Path(tempfile.mkdtemp(prefix="vmlx_vid_in_"))
+    try:
+        first_frame = _decode_frame(body.get("image") or body.get("first_frame"), tmp_in / "first.png")
+        last_frame = _decode_frame(body.get("last_frame"), tmp_in / "last.png")
+        ref_paths: list[str] = []
+        raw_refs = body.get("reference_images")
+        if isinstance(raw_refs, list):
+            for idx, r_b64 in enumerate(raw_refs[:8]):
+                rp = _decode_frame(r_b64, tmp_in / f"ref_{idx}.png")
+                if rp:
+                    ref_paths.append(rp)
+
+        if _video_gen_lock is None:
+            _video_gen_lock = asyncio.Lock()
+        engine = _get_video_gen()
+
+        async with _video_gen_lock:
+            engine.clear_cancel()
+            try:
+                result = await _run_video_gen_call(
+                    engine.generate,
+                    prompt,
+                    model=body.get("model"),
+                    model_path=body.get("model_path") or (_model_path if _model_path else None),
+                    video_family=body.get("video_family") or body.get("video_backend"),
+                    negative_prompt=body.get("negative_prompt"),
+                    width=width,
+                    height=height,
+                    num_frames=num_frames,
+                    fps=fps,
+                    steps=steps,
+                    guidance_scale=guidance_scale,
+                    shift=shift,
+                    seed=seed,
+                    scheduler=str(body.get("scheduler") or "unipc"),
+                    audio=audio,
+                    image_path=first_frame,
+                    last_frame_path=last_frame,
+                    reference_image_paths=ref_paths or None,
+                    image_strength=image_strength,
+                    lora_paths=body.get("lora_paths") if isinstance(body.get("lora_paths"), list) else None,
+                    loras_high=body.get("loras_high") if isinstance(body.get("loras_high"), list) else None,
+                    loras_low=body.get("loras_low") if isinstance(body.get("loras_low"), list) else None,
+                    tiling=str(body.get("tiling") or "auto"),
+                    enhance_prompt=enhance_prompt,
+                    text_encoder_path=body.get("text_encoder_path"),
+                    remote_url=body.get("remote_url"),
+                    remote_api_key=body.get("remote_api_key"),
+                )
+            except (ValueError,) as e:
+                raise HTTPException(400, detail=str(e))
+            except (ImportError, RuntimeError) as e:
+                raise HTTPException(400, detail=str(e))
+            except Exception as e:
+                logger.exception("Video generation failed")
+                raise HTTPException(500, detail=f"Video generation failed: {e}")
+
+        item: dict[str, Any] = {
+            "id": result.video_id,
+            "model": result.model,
+            "family": result.family,
+            "width": result.width,
+            "height": result.height,
+            "num_frames": result.num_frames,
+            "fps": result.fps,
+            "has_audio": result.has_audio,
+            "seed": result.seed,
+            "steps": result.steps,
+            "elapsed_seconds": round(result.elapsed_seconds, 3),
+            "content_url": f"/v1/videos/{result.video_id}/content",
+        }
+        if response_format == "b64_json":
+            item["b64_json"] = result.b64_json
+        return {
+            "id": result.video_id,
+            "object": "video.generation",
+            "created": int(time.time()),
+            "data": [item],
+        }
+    finally:
+        shutil.rmtree(tmp_in, ignore_errors=True)
+
+
+@app.get("/v1/videos/{video_id}", dependencies=[Depends(verify_api_key)])
+async def get_video_job(video_id: str):
+    """Fetch metadata/status for a generated video."""
+    rec = _get_video_gen().get_job(video_id)
+    if rec is None:
+        raise HTTPException(404, detail=f"Video '{video_id}' not found")
+    return rec.to_dict()
+
+
+@app.get("/v1/videos/{video_id}/content", dependencies=[Depends(verify_api_key)])
+async def get_video_content(video_id: str):
+    """Download the generated MP4 video bytes."""
+    rec = _get_video_gen().get_job(video_id)
+    if rec is None or not rec.video_path or not Path(rec.video_path).is_file():
+        raise HTTPException(404, detail=f"Video content for '{video_id}' not found")
+    return Response(content=Path(rec.video_path).read_bytes(), media_type="video/mp4")
+
+
+@app.delete("/v1/videos/{video_id}", dependencies=[Depends(verify_api_key)])
+async def delete_video_job(video_id: str):
+    """Delete a generated video and remove its temporary artifact from disk."""
+    deleted = _get_video_gen().delete_job(video_id)
+    if not deleted:
+        raise HTTPException(404, detail=f"Video '{video_id}' not found")
+    return {"id": video_id, "deleted": True}
 
 
 # =============================================================================

@@ -25,6 +25,11 @@ export interface ImageCapabilities {
   upscale?: boolean
   prompt?: boolean
   steps?: boolean
+  max_reference_images?: number
+  multi_reference?: boolean
+  scheduler?: boolean
+  step_cache?: boolean
+  kv_cache?: boolean
   error?: string
 }
 

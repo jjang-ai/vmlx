@@ -1,0 +1,911 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by Jinho Jang (eric@jangq.ai) for vMLX / mlxstudio
+"""
+Video Generation Engine — Native Apple Silicon MLX & Remote Video Generation.
+
+Supports:
+  - Wan 2.1 / Wan 2.2 (T2V, I2V, TI2V-5B, T2V-A14B, I2V-A14B, VACE-1.3B, Bernini)
+    via ``mlx-video-with-audio`` (``mlx_video.generate_wan``).
+  - LTX-2 / LTX-2.3 / LTX-2.5 (T2V, I2V, keyframes, synchronized audio)
+    via ``mlx-video-with-audio`` (``mlx_video.generate_av`` / ``mlx_video.generate``).
+  - MiniMax H3 & MiniMax H3 Turbo (joint Video + Stereo 32 kHz Audio, T2V/I2V/
+    Ref2VA/FL2VA, 8-step Turbo) via ``minimax_h3_mlx`` or ``mlx_h3``.
+  - Seedance (1.0 / 1.5 / 2.0) & OpenAI-compatible remote video endpoints, plus
+    local config-detected Seedance MLX weights if/when provided locally.
+
+Family detection inspects ``config.json`` / ``model_index.json`` metadata (never
+regex on user-renamed directories) or explicit ``video_family`` selection.
+"""
+
+from __future__ import annotations
+
+import base64
+import importlib
+import inspect
+import json
+import logging
+import os
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .mlx_memory import clear_mlx_memory_cache
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class VideoModelSpec:
+    id: str
+    family: str  # "wan" | "ltx2" | "minimax_h3" | "seedance"
+    name: str
+    default_width: int
+    default_height: int
+    default_frames: int
+    default_fps: int
+    default_steps: int
+    default_guidance: float
+    supports_i2v: bool = True
+    supports_audio: bool = False
+    supports_last_frame: bool = False
+    supports_reference_images: bool = False
+    max_reference_images: int = 1
+    supports_lora: bool = False
+    supports_remote_only: bool = False
+    quantize_options: tuple[int, ...] = (4, 8, 0)
+
+
+VIDEO_MODELS: dict[str, VideoModelSpec] = {
+    # ── Alibaba Wan 2.1 / 2.2 ───────────────────────────────────────────
+    "wan2.2-ti2v-5b": VideoModelSpec(
+        id="wan2.2-ti2v-5b", family="wan", name="Wan 2.2 TI2V 5B",
+        default_width=1280, default_height=704, default_frames=81, default_fps=24,
+        default_steps=50, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+    ),
+    "wan2.2-t2v-a14b": VideoModelSpec(
+        id="wan2.2-t2v-a14b", family="wan", name="Wan 2.2 T2V A14B",
+        default_width=1280, default_height=704, default_frames=81, default_fps=24,
+        default_steps=40, default_guidance=4.0, supports_i2v=False, supports_lora=True,
+    ),
+    "wan2.2-i2v-a14b": VideoModelSpec(
+        id="wan2.2-i2v-a14b", family="wan", name="Wan 2.2 I2V A14B",
+        default_width=1280, default_height=704, default_frames=81, default_fps=24,
+        default_steps=40, default_guidance=3.5, supports_i2v=True, supports_lora=True,
+    ),
+    "wan2.1-t2v-1.3b": VideoModelSpec(
+        id="wan2.1-t2v-1.3b", family="wan", name="Wan 2.1 T2V 1.3B",
+        default_width=832, default_height=480, default_frames=81, default_fps=16,
+        default_steps=30, default_guidance=6.0, supports_i2v=False, supports_lora=True,
+    ),
+    "wan2.1-t2v-14b": VideoModelSpec(
+        id="wan2.1-t2v-14b", family="wan", name="Wan 2.1 T2V 14B",
+        default_width=1280, default_height=720, default_frames=81, default_fps=16,
+        default_steps=40, default_guidance=5.0, supports_i2v=False, supports_lora=True,
+    ),
+    "wan2.1-vace-1.3b": VideoModelSpec(
+        id="wan2.1-vace-1.3b", family="wan", name="Wan 2.1 VACE 1.3B",
+        default_width=832, default_height=480, default_frames=81, default_fps=16,
+        default_steps=30, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+    ),
+    "bernini-r-1.3b": VideoModelSpec(
+        id="bernini-r-1.3b", family="wan", name="Bernini-R 1.3B",
+        default_width=832, default_height=480, default_frames=81, default_fps=24,
+        default_steps=30, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+    ),
+    # ── Lightricks LTX-2 / 2.3 / 2.5 (Video + Synchronized Audio) ───────
+    "ltx-2": VideoModelSpec(
+        id="ltx-2", family="ltx2", name="LTX-2 19B Audio+Video",
+        default_width=768, default_height=512, default_frames=97, default_fps=24,
+        default_steps=30, default_guidance=3.0, supports_i2v=True, supports_audio=True,
+        supports_lora=True,
+    ),
+    "ltx-2.3": VideoModelSpec(
+        id="ltx-2.3", family="ltx2", name="LTX-2.3 Audio+Video",
+        default_width=768, default_height=512, default_frames=97, default_fps=24,
+        default_steps=25, default_guidance=3.0, supports_i2v=True, supports_audio=True,
+        supports_lora=True,
+    ),
+    "ltx-2.5": VideoModelSpec(
+        id="ltx-2.5", family="ltx2", name="LTX-2.5 Audio+Video",
+        default_width=768, default_height=512, default_frames=97, default_fps=24,
+        default_steps=20, default_guidance=3.0, supports_i2v=True, supports_audio=True,
+        supports_lora=True,
+    ),
+    "ltx-2-turbo": VideoModelSpec(
+        id="ltx-2-turbo", family="ltx2", name="LTX-2 Distilled Turbo",
+        default_width=768, default_height=512, default_frames=65, default_fps=24,
+        default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+    ),
+    # ── MiniMax H3 / H3 Turbo (33B Joint Video + Stereo Audio) ──────────
+    "minimax-h3": VideoModelSpec(
+        id="minimax-h3", family="minimax_h3", name="MiniMax H3 Video+Audio",
+        default_width=1280, default_height=736, default_frames=121, default_fps=24,
+        default_steps=30, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
+        supports_lora=True,
+    ),
+    "minimax-h3-turbo": VideoModelSpec(
+        id="minimax-h3-turbo", family="minimax_h3", name="MiniMax H3 Turbo (8-step)",
+        default_width=1280, default_height=736, default_frames=121, default_fps=24,
+        default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
+        supports_lora=True,
+    ),
+    "minimax-h3-turbo-544p": VideoModelSpec(
+        id="minimax-h3-turbo-544p", family="minimax_h3", name="MiniMax H3 Turbo 544p",
+        default_width=960, default_height=544, default_frames=121, default_fps=24,
+        default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
+    ),
+    # ── Seedance (Remote OpenAI/BytePlus API or future local MLX bundle) ─
+    "seedance-1.0-pro": VideoModelSpec(
+        id="seedance-1.0-pro", family="seedance", name="Seedance 1.0 Pro",
+        default_width=1280, default_height=720, default_frames=121, default_fps=24,
+        default_steps=30, default_guidance=5.0, supports_i2v=True, supports_audio=False,
+        supports_last_frame=True, supports_remote_only=True, quantize_options=(0,),
+    ),
+    "seedance-1.5-pro": VideoModelSpec(
+        id="seedance-1.5-pro", family="seedance", name="Seedance 1.5 Pro",
+        default_width=1280, default_height=720, default_frames=121, default_fps=24,
+        default_steps=30, default_guidance=5.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_remote_only=True, quantize_options=(0,),
+    ),
+    "seedance-2.0": VideoModelSpec(
+        id="seedance-2.0", family="seedance", name="Seedance 2.0",
+        default_width=1280, default_height=720, default_frames=121, default_fps=24,
+        default_steps=30, default_guidance=5.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
+        supports_remote_only=True, quantize_options=(0,),
+    ),
+}
+
+VIDEO_MODEL_ALIASES: dict[str, str] = {
+    "wan": "wan2.2-ti2v-5b",
+    "wan2.2": "wan2.2-ti2v-5b",
+    "wan2.1": "wan2.1-t2v-1.3b",
+    "wan-2.2-ti2v-5b": "wan2.2-ti2v-5b",
+    "wan-2.2-t2v-a14b": "wan2.2-t2v-a14b",
+    "wan-2.2-i2v-a14b": "wan2.2-i2v-a14b",
+    "ltx": "ltx-2",
+    "ltx2": "ltx-2",
+    "ltx2.3": "ltx-2.3",
+    "ltx2.5": "ltx-2.5",
+    "h3": "minimax-h3",
+    "h3-turbo": "minimax-h3-turbo",
+    "minimax-h3-video": "minimax-h3",
+    "seedance": "seedance-2.0",
+    "seedance-1.5": "seedance-1.5-pro",
+    "seedance-1.0": "seedance-1.0-pro",
+}
+
+_DIFFUSERS_CLASS_TO_VIDEO_FAMILY: dict[str, tuple[str, str]] = {
+    "WanPipeline": ("wan", "wan2.2-ti2v-5b"),
+    "WanImageToVideoPipeline": ("wan", "wan2.2-i2v-a14b"),
+    "WanVACEPipeline": ("wan", "wan2.1-vace-1.3b"),
+    "LTXPipeline": ("ltx2", "ltx-2"),
+    "LTX2Pipeline": ("ltx2", "ltx-2.5"),
+    "LTXImageToVideoPipeline": ("ltx2", "ltx-2"),
+    "MiniMaxH3Pipeline": ("minimax_h3", "minimax-h3"),
+    "MiniMaxH3VideoPipeline": ("minimax_h3", "minimax-h3"),
+    "SeedancePipeline": ("seedance", "seedance-2.0"),
+}
+
+
+def resolve_video_model_spec(model_name: str | None) -> VideoModelSpec | None:
+    if not model_name:
+        return None
+    key = model_name.strip().lower()
+    if "/" in key:
+        key = key.rsplit("/", 1)[-1]
+    key = VIDEO_MODEL_ALIASES.get(key, key)
+    return VIDEO_MODELS.get(key)
+
+
+def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, str] | None:
+    """Detect ``(video_family, default_model_id)`` strictly from JSON metadata.
+
+    Never uses regex on directory names. Reads ``model_index.json``,
+    ``config.json``, and ``transformer/config.json``.
+    """
+    if not model_path:
+        return None
+    root = Path(model_path)
+    if not root.is_dir():
+        return None
+
+    for rel in ("model_index.json", "config.json", "transformer/config.json"):
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        cls_name = data.get("_class_name")
+        if isinstance(cls_name, str) and cls_name in _DIFFUSERS_CLASS_TO_VIDEO_FAMILY:
+            return _DIFFUSERS_CLASS_TO_VIDEO_FAMILY[cls_name]
+
+        mt = str(data.get("model_type") or "").strip().lower()
+        arch_list = data.get("architectures") or []
+        arch_str = " ".join(str(a) for a in arch_list).lower() if isinstance(arch_list, list) else ""
+        combined = f"{mt} {arch_str}"
+
+        if "minimax_h3" in combined and str(data.get("partition") or "").lower() != "image":
+            return "minimax_h3", "minimax-h3"
+        if "wan" in mt or "wantransformer" in combined:
+            return "wan", "wan2.2-ti2v-5b"
+        if mt in ("ti2v", "t2v", "i2v") and "t5_vocab_size" in data and "vae_stride" in data:
+            ver = str(data.get("model_version") or "").strip()
+            if mt == "ti2v":
+                return "wan", "wan2.2-ti2v-5b"
+            if ver.startswith("2.1"):
+                return "wan", "wan2.1-i2v-14b" if mt == "i2v" else "wan2.1-t2v-14b"
+            return "wan", "wan2.2-i2v-14b" if mt == "i2v" else "wan2.2-t2v-14b"
+        if "ltx" in mt or "ltxvideo" in combined:
+            return "ltx2", "ltx-2.5"
+        if "seedance" in mt or "seedance" in combined:
+            return "seedance", "seedance-2.0"
+
+    return None
+
+
+def installed_video_backends() -> dict[str, bool]:
+    """Report which optional local MLX video runtimes are currently importable."""
+    def _has(mod: str) -> bool:
+        try:
+            return importlib.util.find_spec(mod) is not None
+        except Exception:
+            return False
+
+    return {
+        "wan": _has("mlx_video.generate_wan"),
+        "ltx2": _has("mlx_video.generate_av") or _has("mlx_video.generate"),
+        "minimax_h3": _has("minimax_h3_mlx") or _has("mlx_h3"),
+        "seedance_remote": True,
+    }
+
+
+@dataclass
+class VideoGenResult:
+    video_id: str
+    video_path: str
+    width: int
+    height: int
+    num_frames: int
+    fps: int
+    model: str
+    family: str
+    seed: int
+    steps: int
+    elapsed_seconds: float
+    has_audio: bool = False
+    audio_path: str | None = None
+
+    @property
+    def video_bytes(self) -> bytes:
+        return Path(self.video_path).read_bytes()
+
+    @property
+    def b64_json(self) -> str:
+        return base64.b64encode(self.video_bytes).decode("ascii")
+
+
+@dataclass
+class VideoJobRecord:
+    video_id: str
+    status: str  # "queued" | "running" | "completed" | "failed" | "cancelled"
+    model: str
+    family: str
+    created_at: float
+    width: int = 0
+    height: int = 0
+    num_frames: int = 0
+    fps: int = 24
+    has_audio: bool = False
+    video_path: str | None = None
+    audio_path: str | None = None
+    error: str | None = None
+    elapsed_seconds: float = 0.0
+    seed: int | None = None
+    steps: int | None = None
+    _temp_dir: str | None = field(default=None, repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.video_id,
+            "object": "video",
+            "status": self.status,
+            "model": self.model,
+            "family": self.family,
+            "created_at": int(self.created_at),
+            "width": self.width,
+            "height": self.height,
+            "num_frames": self.num_frames,
+            "fps": self.fps,
+            "has_audio": self.has_audio,
+            "seed": self.seed,
+            "steps": self.steps,
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "error": self.error,
+        }
+
+
+class VideoGenEngine:
+    """Unified Apple Silicon MLX & remote video generation engine.
+
+    Manages model binding, cancellation, bounded temporary output storage
+    (automatically pruning old generated MP4s so disk never leaks), and clean
+    dispatch to Wan 2.1/2.2, LTX-2/2.3/2.5, MiniMax H3 / H3 Turbo, and
+    Seedance / OpenAI-compatible remote video servers.
+    """
+
+    MAX_STORED_JOBS = 16
+
+    def __init__(self, output_root: str | Path | None = None) -> None:
+        self._model_name: str | None = None
+        self._family: str | None = None
+        self._model_path: str | None = None
+        self._text_encoder_path: str | None = None
+        self._quantize: int | None = None
+        self._loaded: bool = False
+        self._cancel_event = threading.Event()
+        self._jobs: dict[str, VideoJobRecord] = {}
+        self._jobs_lock = threading.Lock()
+        self._output_root = Path(
+            output_root or os.path.join(tempfile.gettempdir(), "vmlx_video_outputs")
+        )
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    @property
+    def model_name(self) -> str | None:
+        return self._model_name
+
+    @property
+    def family(self) -> str | None:
+        return self._family
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel_event.clear()
+
+    def load(
+        self,
+        model_name: str,
+        *,
+        model_path: str | None = None,
+        video_family: str | None = None,
+        text_encoder_path: str | None = None,
+        quantize: int | None = None,
+    ) -> None:
+        spec = resolve_video_model_spec(model_name)
+        resolved_family = video_family or (spec.family if spec else None)
+        resolved_name = spec.id if spec else model_name
+
+        if not resolved_family and model_path:
+            detected = detect_video_family_from_path(model_path)
+            if detected:
+                resolved_family, resolved_name = detected
+
+        if not resolved_family:
+            raise ValueError(
+                f"Cannot determine video family for {model_name}. "
+                f"Pass video_family explicitly (wan, ltx2, minimax_h3, seedance) "
+                f"or provide a local model_path with config.json / model_index.json."
+            )
+
+        self._model_name = resolved_name
+        self._family = resolved_family
+        self._model_path = str(Path(model_path).expanduser().resolve()) if model_path and Path(model_path).expanduser().exists() else model_path
+        self._text_encoder_path = text_encoder_path
+        self._quantize = quantize
+        self._loaded = True
+        logger.info(
+            "VideoGenEngine configured: model=%s family=%s path=%s quantize=%s",
+            self._model_name, self._family, self._model_path, self._quantize,
+        )
+
+    def unload(self) -> None:
+        self._loaded = False
+        clear_mlx_memory_cache(log=logger)
+
+    def cleanup_all_jobs(self) -> int:
+        """Delete all stored temp video artifacts from disk."""
+        removed = 0
+        with self._jobs_lock:
+            for rec in list(self._jobs.values()):
+                if rec._temp_dir and Path(rec._temp_dir).exists():
+                    shutil.rmtree(rec._temp_dir, ignore_errors=True)
+                    removed += 1
+            self._jobs.clear()
+        return removed
+
+    def delete_job(self, video_id: str) -> bool:
+        with self._jobs_lock:
+            rec = self._jobs.pop(video_id, None)
+        if rec is None:
+            return False
+        if rec._temp_dir and Path(rec._temp_dir).exists():
+            shutil.rmtree(rec._temp_dir, ignore_errors=True)
+        return True
+
+    def get_job(self, video_id: str) -> VideoJobRecord | None:
+        with self._jobs_lock:
+            return self._jobs.get(video_id)
+
+    def _register_job(self, rec: VideoJobRecord) -> None:
+        with self._jobs_lock:
+            self._jobs[rec.video_id] = rec
+            # Bounded LRU disk cleanup so temp MP4s never fill the SSD
+            while len(self._jobs) > self.MAX_STORED_JOBS:
+                oldest_id = next(iter(self._jobs))
+                if oldest_id == rec.video_id:
+                    break
+                old = self._jobs.pop(oldest_id)
+                if old._temp_dir and Path(old._temp_dir).exists():
+                    shutil.rmtree(old._temp_dir, ignore_errors=True)
+
+    def capabilities(self) -> dict[str, Any]:
+        spec = resolve_video_model_spec(self._model_name)
+        return {
+            "loaded": self._loaded,
+            "model": self._model_name,
+            "family": self._family,
+            "quantize": self._quantize,
+            "supports_i2v": spec.supports_i2v if spec else True,
+            "supports_audio": spec.supports_audio if spec else (self._family in {"ltx2", "minimax_h3"}),
+            "supports_last_frame": spec.supports_last_frame if spec else (self._family in {"minimax_h3", "seedance"}),
+            "supports_reference_images": spec.supports_reference_images if spec else (self._family == "minimax_h3"),
+            "max_reference_images": spec.max_reference_images if spec else 1,
+            "supports_lora": spec.supports_lora if spec else (self._family in {"wan", "ltx2", "minimax_h3"}),
+            "installed_backends": installed_video_backends(),
+        }
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        model_path: str | None = None,
+        video_family: str | None = None,
+        negative_prompt: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        num_frames: int | None = None,
+        fps: int | None = None,
+        steps: int | None = None,
+        guidance_scale: float | None = None,
+        shift: float | None = None,
+        seed: int | None = None,
+        scheduler: str = "unipc",
+        audio: bool = True,
+        image_path: str | None = None,
+        last_frame_path: str | None = None,
+        reference_image_paths: list[str] | None = None,
+        image_strength: float = 1.0,
+        lora_paths: list[str] | None = None,
+        loras_high: list[str] | None = None,
+        loras_low: list[str] | None = None,
+        tiling: str = "auto",
+        enhance_prompt: bool = False,
+        text_encoder_path: str | None = None,
+        remote_url: str | None = None,
+        remote_api_key: str | None = None,
+    ) -> VideoGenResult:
+        """Generate a video synchronously and return a ``VideoGenResult``."""
+        if model or model_path or video_family or not self._loaded:
+            self.load(
+                model or self._model_name or "wan2.2-ti2v-5b",
+                model_path=model_path or self._model_path,
+                video_family=video_family or self._family,
+                text_encoder_path=text_encoder_path or self._text_encoder_path,
+            )
+
+        spec = resolve_video_model_spec(self._model_name)
+        eff_width = int(width or (spec.default_width if spec else 768))
+        eff_height = int(height or (spec.default_height if spec else 512))
+        eff_frames = int(num_frames or (spec.default_frames if spec else 49))
+        eff_fps = int(fps or (spec.default_fps if spec else 24))
+        eff_steps = int(steps or (spec.default_steps if spec else 20))
+        eff_guidance = float(guidance_scale if guidance_scale is not None else (spec.default_guidance if spec else 3.5))
+        if seed is None or seed < 0:
+            import random
+            eff_seed = random.randint(0, 2**31 - 1)
+        else:
+            eff_seed = int(seed)
+
+        self._output_root.mkdir(parents=True, exist_ok=True)
+        video_id = f"vid_{uuid.uuid4().hex[:16]}"
+        job_dir = Path(tempfile.mkdtemp(prefix=f"{video_id}_", dir=str(self._output_root)))
+        out_mp4 = job_dir / "output.mp4"
+
+        rec = VideoJobRecord(
+            video_id=video_id,
+            status="running",
+            model=self._model_name or "unknown",
+            family=self._family or "unknown",
+            created_at=time.time(),
+            width=eff_width,
+            height=eff_height,
+            num_frames=eff_frames,
+            fps=eff_fps,
+            has_audio=bool(audio and self._family in {"ltx2", "minimax_h3", "seedance"}),
+            seed=eff_seed,
+            steps=eff_steps,
+            _temp_dir=str(job_dir),
+        )
+        self._register_job(rec)
+        start = time.perf_counter()
+
+        try:
+            if remote_url:
+                self._generate_remote(
+                    remote_url=remote_url,
+                    remote_api_key=remote_api_key,
+                    model=self._model_name or "seedance-2.0",
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    width=eff_width,
+                    height=eff_height,
+                    num_frames=eff_frames,
+                    fps=eff_fps,
+                    steps=eff_steps,
+                    guidance_scale=eff_guidance,
+                    seed=eff_seed,
+                    audio=audio,
+                    image_path=image_path,
+                    last_frame_path=last_frame_path,
+                    out_mp4=out_mp4,
+                )
+            elif self._family == "wan":
+                self._generate_wan(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    width=eff_width,
+                    height=eff_height,
+                    num_frames=eff_frames,
+                    steps=eff_steps,
+                    guidance_scale=eff_guidance,
+                    shift=shift,
+                    seed=eff_seed,
+                    scheduler=scheduler,
+                    image_path=image_path,
+                    loras=lora_paths,
+                    loras_high=loras_high,
+                    loras_low=loras_low,
+                    tiling=tiling,
+                    out_mp4=out_mp4,
+                )
+            elif self._family == "ltx2":
+                self._generate_ltx2(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    width=eff_width,
+                    height=eff_height,
+                    num_frames=eff_frames,
+                    fps=eff_fps,
+                    steps=eff_steps,
+                    guidance_scale=eff_guidance,
+                    seed=eff_seed,
+                    audio=audio,
+                    image_path=image_path,
+                    image_strength=image_strength,
+                    tiling=tiling,
+                    enhance_prompt=enhance_prompt,
+                    out_mp4=out_mp4,
+                )
+            elif self._family == "minimax_h3":
+                self._generate_minimax_h3(
+                    prompt=prompt,
+                    width=eff_width,
+                    height=eff_height,
+                    num_frames=eff_frames,
+                    fps=eff_fps,
+                    steps=eff_steps,
+                    seed=eff_seed,
+                    audio=audio,
+                    image_path=image_path,
+                    last_frame_path=last_frame_path,
+                    reference_image_paths=reference_image_paths,
+                    lora_paths=lora_paths,
+                    out_mp4=out_mp4,
+                )
+            elif self._family == "seedance":
+                raise RuntimeError(
+                    "Seedance has no open local MLX weights yet. Provide `remote_url` "
+                    "(and optional `remote_api_key`) for a Seedance / OpenAI-compatible "
+                    "video API endpoint, or select a local MLX video family (wan, ltx2, minimax_h3)."
+                )
+            else:
+                raise ValueError(f"Unsupported video family: {self._family}")
+
+            elapsed = time.perf_counter() - start
+            rec.status = "completed"
+            rec.video_path = str(out_mp4)
+            rec.elapsed_seconds = elapsed
+            clear_mlx_memory_cache(log=logger)
+            return VideoGenResult(
+                video_id=video_id,
+                video_path=str(out_mp4),
+                width=eff_width,
+                height=eff_height,
+                num_frames=eff_frames,
+                fps=eff_fps,
+                model=rec.model,
+                family=rec.family,
+                seed=eff_seed,
+                steps=eff_steps,
+                elapsed_seconds=elapsed,
+                has_audio=rec.has_audio,
+            )
+        except Exception as exc:
+            rec.status = "failed"
+            rec.error = str(exc)
+            rec.elapsed_seconds = time.perf_counter() - start
+            clear_mlx_memory_cache(log=logger)
+            raise
+
+    def _generate_wan(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None,
+        width: int,
+        height: int,
+        num_frames: int,
+        steps: int,
+        guidance_scale: float,
+        shift: float | None,
+        seed: int,
+        scheduler: str,
+        image_path: str | None,
+        loras: list[str] | None,
+        loras_high: list[str] | None,
+        loras_low: list[str] | None,
+        tiling: str,
+        out_mp4: Path,
+    ) -> None:
+        if not self._model_path or not Path(self._model_path).is_dir():
+            raise RuntimeError(
+                f"Wan video generation requires a local model directory (`model_path`). "
+                f"Download a Wan 2.1 / Wan 2.2 MLX bundle first."
+            )
+        try:
+            from mlx_video.generate_wan import generate_video as wan_generate
+        except ImportError as exc:
+            raise ImportError(
+                "Wan video generation requires `mlx-video-with-audio`. "
+                "Install with: pip install mlx-video-with-audio"
+            ) from exc
+
+        kwargs: dict[str, Any] = {
+            "model_dir": self._model_path,
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "image": image_path,
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
+            "steps": steps,
+            "guide_scale": guidance_scale,
+            "shift": shift,
+            "seed": seed,
+            "output_path": str(out_mp4),
+            "scheduler": scheduler,
+            "loras": loras,
+            "loras_high": loras_high,
+            "loras_low": loras_low,
+            "tiling": tiling,
+        }
+        sig = inspect.signature(wan_generate)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        wan_generate(**filtered)
+        if not out_mp4.is_file():
+            raise RuntimeError(f"Wan generator finished without writing {out_mp4}")
+
+    def _generate_ltx2(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None,
+        width: int,
+        height: int,
+        num_frames: int,
+        fps: int,
+        steps: int,
+        guidance_scale: float,
+        seed: int,
+        audio: bool,
+        image_path: str | None,
+        image_strength: float,
+        tiling: str,
+        enhance_prompt: bool,
+        out_mp4: Path,
+    ) -> None:
+        if not self._model_path:
+            raise RuntimeError(
+                "LTX-2 video generation requires a local model directory (`model_path`)."
+            )
+        try:
+            if audio:
+                from mlx_video.generate_av import generate_video_with_audio as ltx_fn
+            else:
+                from mlx_video.generate import generate_video as ltx_fn
+        except ImportError as exc:
+            raise ImportError(
+                "LTX-2 video generation requires `mlx-video-with-audio`. "
+                "Install with: pip install mlx-video-with-audio"
+            ) from exc
+
+        kwargs: dict[str, Any] = {
+            "model_repo": self._model_path,
+            "text_encoder_repo": self._text_encoder_path or self._model_path,
+            "prompt": prompt,
+            "height": height,
+            "width": width,
+            "num_frames": num_frames,
+            "seed": seed,
+            "fps": fps,
+            "output_path": str(out_mp4),
+            "negative_prompt": negative_prompt,
+            "cfg_scale": guidance_scale,
+            "num_inference_steps": steps,
+            "image": image_path,
+            "image_strength": image_strength,
+            "tiling": tiling,
+            "enhance_prompt": enhance_prompt,
+            "no_audio": not audio,
+            "verbose": False,
+        }
+        sig = inspect.signature(ltx_fn)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters and (v is not None or k in {"text_encoder_repo", "negative_prompt", "image"})}
+        ltx_fn(**filtered)
+        if not out_mp4.is_file():
+            raise RuntimeError(f"LTX-2 generator finished without writing {out_mp4}")
+
+    def _generate_minimax_h3(
+        self,
+        *,
+        prompt: str,
+        width: int,
+        height: int,
+        num_frames: int,
+        fps: int,
+        steps: int,
+        seed: int,
+        audio: bool,
+        image_path: str | None,
+        last_frame_path: str | None,
+        reference_image_paths: list[str] | None,
+        lora_paths: list[str] | None,
+        out_mp4: Path,
+    ) -> None:
+        if not self._model_path or not Path(self._model_path).is_dir():
+            raise RuntimeError(
+                "MiniMax H3 video generation requires a local model directory (`model_path`)."
+            )
+        # Prefer Apache-2.0 PipeNetwork minimax_h3_mlx if installed, else mlx_h3
+        if importlib.util.find_spec("minimax_h3_mlx") is not None:
+            mod = importlib.import_module("minimax_h3_mlx")
+            gen_fn = getattr(mod, "generate_video", None) or getattr(mod, "generate", None)
+            if gen_fn is None:
+                raise RuntimeError("Installed `minimax_h3_mlx` does not expose generate_video/generate")
+            sig = inspect.signature(gen_fn)
+            kwargs = {
+                "model_dir": self._model_path,
+                "model_path": self._model_path,
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "num_frames": num_frames,
+                "fps": fps,
+                "steps": steps,
+                "seed": seed,
+                "audio": audio,
+                "image": image_path,
+                "last_frame": last_frame_path,
+                "reference_images": reference_image_paths,
+                "lora_paths": lora_paths,
+                "output_path": str(out_mp4),
+            }
+            gen_fn(**{k: v for k, v in kwargs.items() if k in sig.parameters and v is not None})
+            if not out_mp4.is_file():
+                raise RuntimeError(f"MiniMax H3 generator finished without writing {out_mp4}")
+            return
+
+        if importlib.util.find_spec("mlx_h3") is not None:
+            from mlx_h3.pipeline import generate as h3_generate
+            sig = inspect.signature(h3_generate)
+            kwargs = {
+                "model_dir": self._model_path,
+                "prompt": prompt,
+                "width": width,
+                "height": height,
+                "num_frames": num_frames,
+                "steps": steps,
+                "seed": seed,
+                "output_path": str(out_mp4),
+            }
+            h3_generate(**{k: v for k, v in kwargs.items() if k in sig.parameters})
+            if not out_mp4.is_file():
+                raise RuntimeError(f"mlx-h3 finished without writing {out_mp4}")
+            return
+
+        raise ImportError(
+            "MiniMax H3 video+audio generation requires `minimax_h3_mlx` "
+            "(https://github.com/PipeNetwork/minimax-h3-mlx) or `mlx-h3` (Python 3.13+)."
+        )
+
+    def _generate_remote(
+        self,
+        *,
+        remote_url: str,
+        remote_api_key: str | None,
+        model: str,
+        prompt: str,
+        negative_prompt: str | None,
+        width: int,
+        height: int,
+        num_frames: int,
+        fps: int,
+        steps: int,
+        guidance_scale: float,
+        seed: int,
+        audio: bool,
+        image_path: str | None,
+        last_frame_path: str | None,
+        out_mp4: Path,
+    ) -> None:
+        """Forward to a Seedance / OpenAI-compatible remote video endpoint."""
+        import httpx
+
+        base = remote_url.rstrip("/")
+        endpoint = base if base.endswith("/generations") else f"{base}/v1/videos/generations"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if remote_api_key:
+            headers["Authorization"] = f"Bearer {remote_api_key}"
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt,
+            "size": f"{width}x{height}",
+            "num_frames": num_frames,
+            "fps": fps,
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "seed": seed,
+            "audio": audio,
+            "response_format": "b64_json",
+        }
+        if negative_prompt:
+            payload["negative_prompt"] = negative_prompt
+        if image_path and Path(image_path).is_file():
+            payload["image"] = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        if last_frame_path and Path(last_frame_path).is_file():
+            payload["last_frame"] = base64.b64encode(Path(last_frame_path).read_bytes()).decode("ascii")
+
+        with httpx.Client(timeout=600.0) as client:
+            resp = client.post(endpoint, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            item = (data.get("data") or [{}])[0] if isinstance(data, dict) else {}
+            if item.get("b64_json"):
+                out_mp4.write_bytes(base64.b64decode(item["b64_json"]))
+            elif item.get("url"):
+                vid_resp = client.get(item["url"], headers=headers)
+                vid_resp.raise_for_status()
+                out_mp4.write_bytes(vid_resp.content)
+            else:
+                raise RuntimeError(f"Remote video endpoint returned unexpected payload: {list(data.keys()) if isinstance(data, dict) else type(data)}")

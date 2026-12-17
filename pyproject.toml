@@ -206,7 +206,7 @@ jang = [
 ]
 # Image generation dependencies (Flux, Z-Image-Turbo via mflux)
 image = [
-    "mflux>=0.23.0",
+    "mflux>=0.24.0",
     "pillow==12.3.0",
 ]
 
