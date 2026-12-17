@@ -2112,18 +2112,8 @@ def _install_dsv41_fast_hooks(model) -> None:
             def _fast_ds_draft(self, seed_tok, start_pos, noise=None, temperature=1.0, max_draft=None):
                 bs = self.bs
                 n_d = bs if max_draft is None else max(1, min(bs, int(max_draft)))
-                ids = np.full(bs, self.noise, np.int32)
-                ids[0] = seed_tok
-                x = self.embed(mx.array(ids)[None])
-                x = mx.repeat(x[:, :, None, :], self.hc, axis=2)
-                pre_mix = mx.zeros((1, bs, self.hc), mx.float32)
-                pre_mix[..., 0] = 1.0
-                positions = (start_pos + 1, 1)
-                for st in self.stages:
-                    x, pre_mix = st.forward(x, pre_mix, positions)
-                last = self.stages[-1]
-                xc = ds._hc_pre(x, pre_mix)
-                xc_s = xc if n_d >= bs else xc[:, :n_d]
+                slice_stages = os.environ.get("VMLX_DSV41_DRAFT_SLICE_STAGES", "1").strip().lower() not in _OFF_VALUES
+                run_n = n_d if slice_stages else bs
                 # Proposal-only Q4/g64 draft head (-341 MB/round); target verification still uses exact self.head!
                 p_head = getattr(self, "_vmlx_q4_proposal_head", None)
                 if p_head is None and not getattr(self, "_vmlx_q4_proposal_tried", False):
@@ -2132,14 +2122,52 @@ def _install_dsv41_fast_hooks(model) -> None:
                     if p_head is not None:
                         object.__setattr__(self, "_vmlx_q4_proposal_head", p_head)
                 head_mod = p_head if p_head is not None else self.head
-                logits_raw = head_mod(last.norm(xc_s))[0]
-                logits = logits_raw if logits_raw.dtype in (mx.bfloat16, mx.float32) else logits_raw.astype(mx.float32)
+                last = self.stages[-1]
+
+                # Compiled stateless embed-init & tail-head (keyed by (run_n, n_d), zero start_pos recompiles!)
+                ccache = getattr(self, "_vmlx_draft_compile_cache", None)
+                if ccache is None:
+                    ccache = {}
+                    object.__setattr__(self, "_vmlx_draft_compile_cache", ccache)
+                ck = (run_n, n_d)
+                compiled_pair = ccache.get(ck)
+                if compiled_pair is None:
+                    hc_val = int(self.hc)
+                    noise_id = int(self.noise)
+                    pad_tail = mx.full((max(0, run_n - 1),), noise_id, dtype=mx.int32)
+                    pm_const = mx.concatenate(
+                        [mx.ones((1, run_n, 1), mx.float32), mx.zeros((1, run_n, hc_val - 1), mx.float32)],
+                        axis=-1,
+                    )
+                    mx.eval(pad_tail, pm_const)
+
+                    def _embed_init(seed_arr):
+                        ids_1d = seed_arr if run_n == 1 else mx.concatenate([seed_arr, pad_tail], axis=0)
+                        xe = self.embed(ids_1d[None])
+                        return mx.repeat(xe[:, :, None, :], hc_val, axis=2), pm_const
+
+                    def _tail_head(x_in, pm_in):
+                        xc_f = ds._hc_pre(x_in, pm_in)
+                        xc_sl = xc_f if n_d >= run_n else xc_f[:, :n_d]
+                        lg_r = head_mod(last.norm(xc_sl))[0]
+                        lg_o = lg_r if lg_r.dtype in (mx.bfloat16, mx.float32) else lg_r.astype(mx.float32)
+                        return xc_sl[0], lg_o
+
+                    compiled_pair = (mx.compile(_embed_init), mx.compile(_tail_head))
+                    ccache[ck] = compiled_pair
+
+                embed_fn, tail_fn = compiled_pair
+                x, pre_mix = embed_fn(mx.array([int(seed_tok)], dtype=mx.int32))
+                positions = (start_pos + 1, 1)
+                for st in self.stages:
+                    x, pre_mix = st.forward(x, pre_mix, positions)
+                xc0, logits = tail_fn(x, pre_mix)
                 inv_t = 1.0 / float(temperature) if noise is not None else 1.0
                 n_noise = noise[:n_d] if (noise is not None and n_d < bs) else noise
                 drafted, me = ds.markov_chain(
                     logits, last.markov_embed, self._markov_head_t(), seed_tok, n_noise, inv_t
                 )
-                conf = (mx.concatenate([xc_s[0], me], axis=-1) @ last.conf_proj.T)[:, 0]
+                conf = (mx.concatenate([xc0, me], axis=-1) @ last.conf_proj.T)[:, 0]
                 mx.eval(drafted, conf)
                 return [int(seed_tok)] + [int(t) for t in drafted.tolist()], conf
 
@@ -2272,6 +2300,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                 xf = x.reshape(-1, D)
                 if xf.shape[0] <= md.MAX_ROWS and xf.dtype == mx.bfloat16:
                     logits = md.router_logits(xf, self.gate_w)
+                    if logits is None:
+                        logits = xf.astype(mx.float32) @ self.gate_w.astype(mx.float32).T
                     if logits is not None:
                         routed = md.route_decode(logits, self.gate_bias, self.topk, float(self.route_scale), bool(self.norm_topk))
                         if routed is not None:

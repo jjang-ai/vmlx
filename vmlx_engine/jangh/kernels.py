@@ -2101,6 +2101,7 @@ _DEDUP_TQ_DOWN_SRC = r"""
     const uint cnt = tile_count[tile];
 
     constexpr uint K_STEPS = uint(K) / 512u;
+    constexpr uint K_TAIL_LANES = (uint(K) % 512u) / 16u;
     const size_t sbase = (size_t)e * uint(N) + col0;
     const float sc0 = float(sg_in[sbase + 0u]);
     const float sc1 = float(sg_in[sbase + 1u]);
@@ -2185,6 +2186,40 @@ _DEDUP_TQ_DOWN_SRC = r"""
               }
             }
           }
+          if constexpr (K_TAIL_LANES > 0u) {
+            if (lane < K_TAIL_LANES) {
+              const uint w_off = K_STEPS * (32u * W_PER_LANE) + lane * W_PER_LANE;
+              uint ww0[W_PER_LANE], ww1[W_PER_LANE], ww2[W_PER_LANE], ww3[W_PER_LANE];
+              #pragma clang loop unroll(full)
+              for (uint u = 0u; u < W_PER_LANE; ++u) {
+                ww0[u] = ew_base[0u * RB_U32 + w_off + u];
+                ww1[u] = ew_base[1u * RB_U32 + w_off + u];
+                ww2[u] = ew_base[2u * RB_U32 + w_off + u];
+                ww3[u] = ew_base[3u * RB_U32 + w_off + u];
+              }
+              for (uint m = 0u; m < nc; ++m) {
+                const device vec<XT, 4>* xp4 = reinterpret_cast<const device vec<XT, 4>*>(
+                  x + (size_t)slots[m] * uint(K) + K_STEPS * 512u + lane * 16u
+                );
+                const float4 a0 = float4(xp4[0]), a1 = float4(xp4[1]), a2 = float4(xp4[2]), a3 = float4(xp4[3]);
+                float xv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                                a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+                #pragma clang loop unroll(full)
+                for (uint u = 0u; u < W_PER_LANE; ++u) {
+                  const uint v0 = ww0[u], v1 = ww1[u], v2 = ww2[u], v3 = ww3[u];
+                  #pragma clang loop unroll(full)
+                  for (uint t = 0u; t < PER_WORD; ++t) {
+                    const uint sh = t * uint(BITS);
+                    const float xj = xv[u * PER_WORD + t];
+                    d0[m] = fma(xj, tq_level<BITS>((v0 >> sh) & MASK), d0[m]);
+                    d1[m] = fma(xj, tq_level<BITS>((v1 >> sh) & MASK), d1[m]);
+                    d2[m] = fma(xj, tq_level<BITS>((v2 >> sh) & MASK), d2[m]);
+                    d3[m] = fma(xj, tq_level<BITS>((v3 >> sh) & MASK), d3[m]);
+                  }
+                }
+              }
+            }
+          }
           for (uint m = 0u; m < nc; ++m) {
             float v0 = simd_sum(d0[m]) * sc0;
             float v1 = simd_sum(d1[m]) * sc1;
@@ -2237,6 +2272,36 @@ _DEDUP_TQ_DOWN_SRC = r"""
             }
           }
         }
+        if constexpr (K_TAIL_LANES > 0u) {
+          if (lane < K_TAIL_LANES) {
+            const uint w_off = K_STEPS * 96u + lane * 3u;
+            uint g0[4], g1[4];
+            #pragma clang loop unroll(full)
+            for (uint c = 0u; c < 4u; ++c) {
+              const device uint16_t* wr = ew_base + c * RB_U16 + w_off;
+              uint s0 = wr[0], s1 = wr[1], s2 = wr[2];
+              g0[c] = s0 | ((s1 & 0xffu) << 16);
+              g1[c] = (s1 >> 8) | (s2 << 8);
+            }
+            for (uint m = 0u; m < nc; ++m) {
+              const device vec<XT, 4>* xp4 = reinterpret_cast<const device vec<XT, 4>*>(
+                x + (size_t)slots[m] * uint(K) + K_STEPS * 512u + lane * 16u
+              );
+              const float4 a0 = float4(xp4[0]), a1 = float4(xp4[1]), a2 = float4(xp4[2]), a3 = float4(xp4[3]);
+              float xv[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                              a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+              #pragma clang loop unroll(full)
+              for (uint t = 0u; t < 8u; ++t) {
+                const uint sh = 3u * t;
+                const float xa = xv[t], xb = xv[8u + t];
+                d0[m] = fma(xa, tq_level<3>((g0[0] >> sh) & 7u), fma(xb, tq_level<3>((g1[0] >> sh) & 7u), d0[m]));
+                d1[m] = fma(xa, tq_level<3>((g0[1] >> sh) & 7u), fma(xb, tq_level<3>((g1[1] >> sh) & 7u), d1[m]));
+                d2[m] = fma(xa, tq_level<3>((g0[2] >> sh) & 7u), fma(xb, tq_level<3>((g1[2] >> sh) & 7u), d2[m]));
+                d3[m] = fma(xa, tq_level<3>((g0[3] >> sh) & 7u), fma(xb, tq_level<3>((g1[3] >> sh) & 7u), d3[m]));
+              }
+            }
+          }
+        }
         for (uint m = 0u; m < nc; ++m) {
           float v0 = simd_sum(d0[m]) * sc0;
           float v1 = simd_sum(d1[m]) * sc1;
@@ -2274,7 +2339,7 @@ _DEDUP_TQ_REDUCE_SRC = r"""
 @functools.lru_cache(maxsize=1)
 def _dedup_tq_down_kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_jangh_dedup_tq_down_v1",
+        name="vmlx_jangh_dedup_tq_down_v2",
         input_names=["x", "wg", "sg_in", "sorted_slots", "tile_expert", "tile_start", "tile_count", "tile_total"],
         output_names=["out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n" + _cb_header(),
@@ -2305,8 +2370,9 @@ def gather_qmv_weighted_down_dedup(
     out_dtype,
     *,
     rotate: bool = False,
+    plan=None,
 ):
-    """Deduplicated 1-TG-planned TQ2/3/4 weighted down for multi-row verify (T >= 6, n_tok <= 256, E <= 512)."""
+    """Deduplicated 1-TG-planned TQ2/3/4 weighted down for multi-row verify (T >= 2, n_tok <= 256, E <= 512)."""
     if (
         not _dedup_down_enabled()
         or mx.default_device() != mx.gpu
@@ -2321,12 +2387,12 @@ def gather_qmv_weighted_down_dedup(
     K = int(h.shape[-1])
     n_tok = T * kt
     if (
-        T < 6
+        T < 2
         or kt < 1
         or n_tok > 256
         or E <= 0
         or E > 512
-        or (K % 512) != 0
+        or (K % 128) != 0
         or (N % 32) != 0
     ):
         return None
@@ -2339,15 +2405,18 @@ def gather_qmv_weighted_down_dedup(
     e_max = 256 if E <= 256 else 512
     max_tiles = min(n_tok, E)
     hr = h32_rows(h, out_dtype) if rotate else (h if h.dtype == out_dtype else h.astype(out_dtype))
-    inds_u = idx.reshape(n_tok).astype(mx.uint32)
-    te, ts, tc, tt, ss = _direct_plan_kernel()(
-        inputs=[inds_u],
-        template=[("E_MAX", e_max)],
-        grid=(256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(n_tok,), (n_tok,), (n_tok,), (1,), (n_tok,)],
-        output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.uint32],
-    )
+    if plan is not None:
+        te, ts, tc, tt, ss = plan
+    else:
+        inds_u = idx.reshape(n_tok).astype(mx.uint32)
+        te, ts, tc, tt, ss = _direct_plan_kernel()(
+            inputs=[inds_u],
+            template=[("E_MAX", e_max)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_tok,), (n_tok,), (n_tok,), (1,), (n_tok,)],
+            output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+        )
     slot_out = _dedup_tq_down_kernel()(
         inputs=[hr, packed, scales, ss, te, ts, tc, tt],
         template=[("XT", hr.dtype), ("OT", out_dtype), ("K", K), ("N", N), ("BITS", int(bits))],
@@ -2372,7 +2441,8 @@ def gather_qmv_weighted_down(h, packed, scales, cb_unused, idx, weights, bits, o
     T, kt = idx.shape
     K = h.shape[-1]
     N = packed.shape[1]
-    if T >= 10 and int(T) * int(kt) <= 256:
+    min_t = int(os.environ.get('VMLX_JANGH_DEDUP_MIN_T', '10'))
+    if T >= min_t and int(T) * int(kt) <= 256:
         dedup_out = gather_qmv_weighted_down_dedup(
             h, packed, scales, idx, weights, int(bits), out_dtype, rotate=bool(rotate)
         )
