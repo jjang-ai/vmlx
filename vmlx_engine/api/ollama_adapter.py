@@ -25,6 +25,107 @@ class OllamaRequestValidationError(ValueError):
     """Invalid translated client input, not an engine/runtime exception."""
 
 
+def ensure_ollama_request_dict(body: Any) -> dict[str, Any]:
+    """Ensure the decoded Ollama request payload is a JSON object."""
+    if not isinstance(body, dict):
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: request body must be a JSON object"
+        )
+    return body
+
+
+def _extract_ollama_options(body: dict) -> dict[str, Any]:
+    """Return a validated options dict, treating omitted or null options as empty."""
+    opts = body.get("options")
+    if opts is None:
+        return {}
+    if not isinstance(opts, dict):
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: options: Input should be a valid dictionary"
+        )
+    return opts
+
+
+def _reject_non_finite(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {constant}")
+
+
+def normalize_ollama_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    """Decode OpenAI tool arguments into a strict RFC 8259 JSON object for Ollama."""
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return {}
+        try:
+            decoded = json.loads(stripped, parse_constant=_reject_non_finite)
+        except (json.JSONDecodeError, ValueError):
+            return {"_raw": raw_args}
+        if decoded is None:
+            return {}
+        if not isinstance(decoded, dict):
+            return {"_raw": raw_args}
+        try:
+            json.dumps(decoded, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return {"_raw": raw_args}
+        return decoded
+    if isinstance(raw_args, dict):
+        try:
+            json.dumps(raw_args, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return {"_raw": repr(raw_args)}
+        return raw_args
+    try:
+        serialized = json.dumps(raw_args, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        serialized = repr(raw_args)
+    return {"_raw": serialized}
+
+
+def normalize_ollama_tool_calls(
+    raw_tool_calls: Any,
+    *,
+    require_name: bool = True,
+) -> list[dict[str, Any]]:
+    """Normalize OpenAI tool_calls into Ollama's object-arguments schema."""
+    if not isinstance(raw_tool_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for tc in raw_tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            continue
+        raw_name = fn.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        if require_name and not name:
+            continue
+        out.append(
+            {
+                "function": {
+                    "name": name,
+                    "arguments": normalize_ollama_tool_arguments(fn.get("arguments")),
+                }
+            }
+        )
+    return out
+
+
+def _normalize_media_list(value: Any, field_name: str) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    raise OllamaRequestValidationError(
+        f"Invalid Ollama request: {field_name}: Input should be a list of strings"
+    )
+
+
 def validate_ollama_request(model_class, values: dict):
     """Keep model validation at the request boundary and preserve its meaning.
 
@@ -112,7 +213,7 @@ def _apply_ollama_thinking(body: dict, req: dict[str, Any]) -> None:
 
 def _apply_ollama_prompt_context_limit(body: dict, req: dict[str, Any]) -> None:
     """Forward Ollama/vMLX prompt context caps to the internal API shape."""
-    opts = body.get("options", {})
+    opts = _extract_ollama_options(body)
     for key in (
         "num_ctx",
         "num_context",
@@ -165,7 +266,7 @@ def _apply_ollama_seed(body: dict, opts: dict, req: dict[str, Any]) -> None:
         req["seed"] = value
 
 
-def _ollama_media_content_parts(source: dict, text: str) -> list[dict] | None:
+def _ollama_media_content_parts(source: dict, content: Any) -> list[dict] | None:
     """Translate Ollama-convention media arrays into OpenAI content parts.
 
     ``source`` is any dict carrying Ollama-style ``images`` (plus the vMLX
@@ -181,21 +282,22 @@ def _ollama_media_content_parts(source: dict, text: str) -> list[dict] | None:
     and the downstream content-part decoder surfaces malformed data.
     Non-string entries are skipped.
     """
-    images = source.get("images")
-    videos = source.get("videos")
-    audio = source.get("audio", source.get("audios"))
-    if isinstance(images, str):
-        images = [images]
-    if isinstance(videos, str):
-        videos = [videos]
-    if isinstance(audio, str):
-        audio = [audio]
+    images = _normalize_media_list(source.get("images"), "images")
+    videos = _normalize_media_list(source.get("videos"), "videos")
+    raw_audio = source.get("audio")
+    audio_field = "audio"
+    if raw_audio is None:
+        raw_audio = source.get("audios")
+        audio_field = "audios"
+    audio = _normalize_media_list(raw_audio, audio_field)
     if not images and not videos and not audio:
         return None
     parts: list[dict] = []
-    if text:
-        parts.append({"type": "text", "text": text})
-    for img in images or []:
+    if isinstance(content, list):
+        parts.extend(content)
+    elif isinstance(content, str) and content:
+        parts.append({"type": "text", "text": content})
+    for img in images:
         if not isinstance(img, str):
             continue
         # Ollama accepts either raw base64 or a data URL — normalize
@@ -203,12 +305,12 @@ def _ollama_media_content_parts(source: dict, text: str) -> list[dict] | None:
         # inspects the dataUrl mime prefix) can decode.
         url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
         parts.append({"type": "image_url", "image_url": {"url": url}})
-    for video in videos or []:
+    for video in videos:
         if not isinstance(video, str):
             continue
         url = video if video.startswith("data:") else f"data:video/mp4;base64,{video}"
         parts.append({"type": "video_url", "video_url": {"url": url}})
-    for audio_item in audio or []:
+    for audio_item in audio:
         if not isinstance(audio_item, str):
             continue
         url = (
@@ -247,7 +349,8 @@ def _apply_ollama_cache_controls(body: dict, req: dict[str, Any]) -> None:
 
 def ollama_chat_to_openai(body: dict) -> dict:
     """Convert Ollama /api/chat request to OpenAI /v1/chat/completions."""
-    opts = body.get("options", {})
+    body = ensure_ollama_request_dict(body)
+    opts = _extract_ollama_options(body)
 
     # Ollama convention for VL models: each message may have an
     # `images: [<base64>, ...]` field alongside `content: <string>`.
@@ -260,48 +363,58 @@ def ollama_chat_to_openai(body: dict) -> dict:
     # reporter has no indication of why. Surfaced during live VL test
     # against Qwen3.5-VL-4B-JANG_4S-CRACK.
     src_messages = body.get("messages", [])
-    translated_messages = []
-    for msg in src_messages:
-        if not isinstance(msg, dict):
-            translated_messages.append(msg)
-            continue
-        # Ollama exposes private reasoning as ``message.thinking``.  Normalize
-        # it into the shared Chat history field before either the text-only or
-        # multimodal path runs, keeping it out of visible ``content``.
-        normalized_msg = dict(msg)
-        if (
-            normalized_msg.get("role") == "assistant"
-            and "thinking" in normalized_msg
-        ):
-            thinking = normalized_msg.pop("thinking")
-            existing_reasoning = normalized_msg.get("reasoning_content")
+    if isinstance(src_messages, list):
+        translated_messages: Any = []
+        for msg in src_messages:
+            if not isinstance(msg, dict):
+                translated_messages.append(msg)
+                continue
+            # Ollama exposes private reasoning as ``message.thinking``.  Normalize
+            # it into the shared Chat history field before either the text-only or
+            # multimodal path runs, keeping it out of visible ``content``.
+            normalized_msg = dict(msg)
             if (
-                isinstance(thinking, str)
-                and thinking
-                and not (
-                    isinstance(existing_reasoning, str)
-                    and existing_reasoning
-                )
+                normalized_msg.get("role") == "assistant"
+                and "thinking" in normalized_msg
             ):
-                normalized_msg["reasoning_content"] = thinking
-        msg = normalized_msg
-        parts = _ollama_media_content_parts(msg, msg.get("content", "") or "")
-        if parts is None:
-            translated_messages.append(msg)
-            continue
-        new_msg = {
-            k: v
-            for k, v in msg.items()
-            if k not in {"images", "videos", "audio", "audios", "content"}
-        }
-        new_msg["role"] = msg.get("role", "user")
-        new_msg["content"] = parts
-        translated_messages.append(new_msg)
+                thinking = normalized_msg.pop("thinking")
+                existing_reasoning = normalized_msg.get("reasoning_content")
+                if (
+                    isinstance(thinking, str)
+                    and thinking
+                    and not (
+                        isinstance(existing_reasoning, str)
+                        and existing_reasoning
+                    )
+                ):
+                    normalized_msg["reasoning_content"] = thinking
+            msg = normalized_msg
+            raw_content = msg.get("content")
+            parts = _ollama_media_content_parts(
+                msg, raw_content if raw_content is not None else ""
+            )
+            if parts is None:
+                translated_messages.append(msg)
+                continue
+            new_msg = {
+                k: v
+                for k, v in msg.items()
+                if k not in {"images", "videos", "audio", "audios", "content"}
+            }
+            new_msg["role"] = msg.get("role", "user")
+            new_msg["content"] = parts
+            translated_messages.append(new_msg)
+    else:
+        # Preserve non-list payloads (including explicit null) so Pydantic
+        # validation reports a clean 400 client error instead of crashing.
+        translated_messages = src_messages
 
+    raw_model = body.get("model")
+    raw_stream = body.get("stream")
     req: dict[str, Any] = {
-        "model": body.get("model", "default"),
+        "model": "default" if raw_model is None else raw_model,
         "messages": translated_messages,
-        "stream": body.get("stream", True),
+        "stream": True if raw_stream is None else raw_stream,
         # Always request usage so Ollama clients get eval_count/prompt_eval_count
         "stream_options": {"include_usage": True},
     }
@@ -368,11 +481,15 @@ def ollama_generate_to_openai(body: dict) -> dict:
     delivered on this path today. Rejecting them loudly (or rerouting) is a
     server.py/models.py decision, not an adapter translation.
     """
-    opts = body.get("options", {})
+    body = ensure_ollama_request_dict(body)
+    opts = _extract_ollama_options(body)
+    raw_model = body.get("model")
+    raw_prompt = body.get("prompt")
+    raw_stream = body.get("stream")
     req: dict[str, Any] = {
-        "model": body.get("model", "default"),
-        "prompt": body.get("prompt", ""),
-        "stream": body.get("stream", True),
+        "model": "default" if raw_model is None else raw_model,
+        "prompt": "" if raw_prompt is None else raw_prompt,
+        "stream": True if raw_stream is None else raw_stream,
     }
     _apply_ollama_num_predict(opts, req)
     _apply_ollama_seed(body, opts, req)
@@ -412,7 +529,8 @@ def ollama_generate_to_openai_chat(body: dict) -> dict:
     true` is the opt-out. vMLX previously always routed /api/generate through
     raw completions, which breaks instruction-tuned/chat-template families.
     """
-    opts = body.get("options", {})
+    body = ensure_ollama_request_dict(body)
+    opts = _extract_ollama_options(body)
     messages: list[dict[str, Any]] = []
     system = body.get("system")
     if isinstance(system, str) and system:
@@ -430,10 +548,12 @@ def ollama_generate_to_openai_chat(body: dict) -> dict:
     else:
         messages.append({"role": "user", "content": media_parts})
 
+    raw_model = body.get("model")
+    raw_stream = body.get("stream")
     req: dict[str, Any] = {
-        "model": body.get("model", "default"),
+        "model": "default" if raw_model is None else raw_model,
         "messages": messages,
-        "stream": body.get("stream", True),
+        "stream": True if raw_stream is None else raw_stream,
         "stream_options": {"include_usage": True},
     }
     _apply_ollama_num_predict(opts, req)
@@ -530,57 +650,43 @@ def openai_chat_response_to_ollama(
     load_ns: int = 0,
 ) -> dict:
     """Convert non-streaming OpenAI chat response to Ollama format."""
-    choices = openai_resp.get("choices", [])
+    raw_choices = openai_resp.get("choices") if isinstance(openai_resp, dict) else None
+    choices = raw_choices if isinstance(raw_choices, list) else []
+    first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    raw_message = first_choice.get("message")
+    message = raw_message if isinstance(raw_message, dict) else {}
+    raw_usage = openai_resp.get("usage") if isinstance(openai_resp, dict) else None
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+
     # A thinking model may omit `content` entirely if every token was reasoning
     # (rare but observed on Qwen3 with small max_tokens). Use .get() so we
     # don't KeyError — `thinking` mapping below carries the reasoning across.
-    content = (choices[0].get("message", {}).get("content") if choices else "") or ""
-    usage = openai_resp.get("usage", {})
-    msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
+    content = message.get("content") or ""
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
     # Ollama 0.3.12+ `thinking` field in message.
     # Without this mapping, thinking models (Qwen3 auto, MiniMax, DeepSeek-R1)
     # produced empty content for Ollama clients because their reasoning was
     # routed to `reasoning_content` which the adapter never forwarded. Copilot
     # and Continue.dev show nothing when the assistant message has empty content.
-    if choices:
-        _reasoning = (
-            choices[0].get("message", {}).get("reasoning_content")
-            or choices[0].get("message", {}).get("reasoning")
-        )
-        if _reasoning:
-            msg["thinking"] = _reasoning
+    _reasoning = message.get("reasoning_content") or message.get("reasoning")
+    if _reasoning:
+        msg["thinking"] = _reasoning
     # Forward tool calls if present. mlxstudio#72: Ollama's tool_calls schema
     # expects `arguments` as an object, while OpenAI emits a JSON-encoded
     # string. Parse it so Copilot / Continue.dev / other Ollama clients can
     # consume it directly. Also preserve done_reason="tool_calls" — prior
     # code was collapsing it to "stop", which hid the tool-call signal from
     # clients that gate tool execution on that field.
-    if choices:
-        oai_tcs = choices[0].get("message", {}).get("tool_calls")
-        if oai_tcs:
-            _out_tcs: list[dict[str, Any]] = []
-            for tc in oai_tcs:
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if not fn:
-                    continue
-                args = fn.get("arguments", "")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args) if args else {}
-                    except json.JSONDecodeError:
-                        args = {"_raw": args}
-                elif args is None:
-                    args = {}
-                _out_tcs.append({"function": {"name": fn.get("name", ""), "arguments": args}})
-            if _out_tcs:
-                msg["tool_calls"] = _out_tcs
-    finish_reason = choices[0].get("finish_reason", "stop") if choices else "stop"
+    _out_tcs = normalize_ollama_tool_calls(message.get("tool_calls"))
+    if _out_tcs:
+        msg["tool_calls"] = _out_tcs
+    finish_reason = first_choice.get("finish_reason") or "stop"
     result: dict[str, Any] = {
         "model": model,
         "created_at": _now_iso(),
         "message": msg,
         "done": True,
-        "done_reason": finish_reason or "stop",
+        "done_reason": finish_reason,
         "total_duration": 0,
         "eval_count": usage.get("completion_tokens", 0),
         "prompt_eval_count": usage.get("prompt_tokens", 0),
@@ -599,18 +705,22 @@ def openai_chat_response_to_ollama_generate(
     load_ns: int = 0,
 ) -> dict:
     """Convert non-streaming chat-completions response to /api/generate shape."""
-    choices = openai_resp.get("choices", [])
-    usage = openai_resp.get("usage", {})
-    msg = choices[0].get("message", {}) if choices else {}
+    raw_choices = openai_resp.get("choices") if isinstance(openai_resp, dict) else None
+    choices = raw_choices if isinstance(raw_choices, list) else []
+    first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    raw_usage = openai_resp.get("usage") if isinstance(openai_resp, dict) else None
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    raw_msg = first_choice.get("message")
+    msg = raw_msg if isinstance(raw_msg, dict) else {}
     content = msg.get("content") or ""
     reasoning = msg.get("reasoning_content") or msg.get("reasoning")
-    finish_reason = choices[0].get("finish_reason", "stop") if choices else "stop"
+    finish_reason = first_choice.get("finish_reason") or "stop"
     result: dict[str, Any] = {
         "model": model,
         "created_at": _now_iso(),
         "response": content,
         "done": True,
-        "done_reason": finish_reason or "stop",
+        "done_reason": finish_reason,
         "total_duration": 0,
         "eval_count": usage.get("completion_tokens", 0),
         "prompt_eval_count": usage.get("prompt_tokens", 0),
@@ -671,9 +781,11 @@ def _ollama_error_usage(chunk: dict) -> dict:
 
 def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
     """Convert a single SSE line to Ollama NDJSON line. Returns None to skip."""
-    if not sse_line.startswith("data: "):
+    if not sse_line.startswith("data:"):
         return None
-    payload = sse_line[6:].strip()
+    payload = sse_line[5:].strip()
+    if not payload:
+        return None
     if payload == "[DONE]":
         # If we already sent a done chunk (from usage-bearing chunk), skip
         # Otherwise emit a minimal done
@@ -681,18 +793,22 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
             "model": model, "created_at": _now_iso(),
             "message": {"role": "assistant", "content": ""},
             "done": True, "done_reason": "stop",
-        }) + "\n"
+        }, allow_nan=False) + "\n"
     try:
         chunk = json.loads(payload)
     except json.JSONDecodeError:
         return None
+    if not isinstance(chunk, dict):
+        return None
 
     stream_error = _openai_stream_error_to_ollama(chunk)
     if stream_error is not None:
-        return json.dumps({"error": stream_error, **_ollama_error_usage(chunk)}) + "\n"
+        return json.dumps({"error": stream_error, **_ollama_error_usage(chunk)}, allow_nan=False) + "\n"
 
-    choices = chunk.get("choices", [])
-    usage = chunk.get("usage", {})
+    raw_choices = chunk.get("choices")
+    choices = raw_choices if isinstance(raw_choices, list) else []
+    raw_usage = chunk.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
     content = ""
     done = False
     done_reason = None
@@ -704,14 +820,16 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
     # diagnostic prose as a content chunk so the user sees the explanation
     # instead of an empty response.
     warnings = chunk.get("warnings")
-    if not choices and isinstance(warnings, list) and warnings:
-        notice_text = "\n\n[vMLX notice] " + "; ".join(str(w) for w in warnings if w)
-        return json.dumps({
-            "model": model,
-            "created_at": _now_iso(),
-            "message": {"role": "assistant", "content": notice_text},
-            "done": False,
-        }) + "\n"
+    if not choices and isinstance(warnings, list):
+        non_empty_warnings = [str(w) for w in warnings if w]
+        if non_empty_warnings:
+            notice_text = "\n\n[vMLX notice] " + "; ".join(non_empty_warnings)
+            return json.dumps({
+                "model": model,
+                "created_at": _now_iso(),
+                "message": {"role": "assistant", "content": notice_text},
+                "done": False,
+            }, allow_nan=False) + "\n"
 
     # Usage-only chunk (choices empty, usage present) — emit as done with metrics
     if not choices and usage:
@@ -721,12 +839,14 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
             "done": True, "done_reason": "stop",
             "eval_count": usage.get("completion_tokens", 0),
             "prompt_eval_count": usage.get("prompt_tokens", 0),
-        }) + "\n"
+        }, allow_nan=False) + "\n"
 
     tool_calls_data = None
     thinking_delta = ""
-    if choices:
-        delta = choices[0].get("delta", {})
+    first_choice = choices[0] if choices and isinstance(choices[0], dict) else None
+    if first_choice is not None:
+        raw_delta = first_choice.get("delta")
+        delta = raw_delta if isinstance(raw_delta, dict) else {}
         content = delta.get("content") or ""
         # Map delta.reasoning → message.thinking. Without this every streaming
         # chunk of a thinking model produced empty content for Ollama clients
@@ -735,7 +855,7 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
         _r = delta.get("reasoning") or delta.get("reasoning_content")
         if _r:
             thinking_delta = _r
-        fr = choices[0].get("finish_reason")
+        fr = first_choice.get("finish_reason")
         if fr is not None:
             done = True
             done_reason = fr
@@ -744,25 +864,9 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
         # can consume them. Skip entries with no name — those are OpenAI
         # delta fragments carrying only partial arguments, which our engine
         # shouldn't produce but we guard against anyway.
-        oai_tcs = delta.get("tool_calls")
-        if oai_tcs:
-            _out_tcs: list[dict[str, Any]] = []
-            for tc in oai_tcs:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                name = fn.get("name", "")
-                if not name:
-                    continue
-                args = fn.get("arguments", "")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args) if args else {}
-                    except json.JSONDecodeError:
-                        args = {"_raw": args}
-                elif args is None:
-                    args = {}
-                _out_tcs.append({"function": {"name": name, "arguments": args}})
-            if _out_tcs:
-                tool_calls_data = _out_tcs
+        _out_tcs = normalize_ollama_tool_calls(delta.get("tool_calls"))
+        if _out_tcs:
+            tool_calls_data = _out_tcs
 
     msg: dict[str, Any] = {"role": "assistant", "content": content}
     if thinking_delta:
@@ -785,11 +889,10 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
         # Preserve done_reason="tool_calls" — clients like Copilot gate
         # tool execution on this. Prior code collapsed it to "stop".
         result["done_reason"] = done_reason or "stop"
-        usage = chunk.get("usage", {})
         if usage:
             result["eval_count"] = usage.get("completion_tokens", 0)
             result["prompt_eval_count"] = usage.get("prompt_tokens", 0)
-    return json.dumps(result) + "\n"
+    return json.dumps(result, allow_nan=False) + "\n"
 
 
 def merge_ollama_stream_terminal(
@@ -827,13 +930,18 @@ def merge_ollama_stream_terminal(
     _curr_thinking = current_message.get("thinking") or ""
     if _prev_thinking or _curr_thinking:
         message["thinking"] = _prev_thinking + _curr_thinking
-    _tool_calls = current_message.get("tool_calls") or previous_message.get("tool_calls")
+    _prev_tcs = previous_message.get("tool_calls")
+    _curr_tcs = current_message.get("tool_calls")
+    if isinstance(_prev_tcs, list) and isinstance(_curr_tcs, list):
+        _tool_calls = [*_prev_tcs, *_curr_tcs]
+    else:
+        _tool_calls = _curr_tcs or _prev_tcs
     if _tool_calls:
         message["tool_calls"] = _tool_calls
     merged["message"] = message
 
     for key in ("eval_count", "prompt_eval_count", "total_duration"):
-        if key in current:
+        if current.get(key) is not None:
             merged[key] = current[key]
 
     current_reason = current.get("done_reason")
@@ -920,7 +1028,7 @@ def merge_ollama_generate_stream_terminal(
     if current.get("thinking") or merged.get("thinking"):
         merged["thinking"] = (merged.get("thinking") or "") + (current.get("thinking") or "")
     for key in ("eval_count", "prompt_eval_count", "total_duration"):
-        if key in current:
+        if current.get(key) is not None:
             merged[key] = current[key]
     current_reason = current.get("done_reason")
     previous_reason = merged.get("done_reason", "stop")
@@ -942,34 +1050,55 @@ def merge_ollama_generate_stream_terminal(
 
 def openai_completion_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
     """Convert a single SSE line from /v1/completions to Ollama /api/generate NDJSON."""
-    if not sse_line.startswith("data: "):
+    if not sse_line.startswith("data:"):
         return None
-    payload = sse_line[6:].strip()
+    payload = sse_line[5:].strip()
+    if not payload:
+        return None
     if payload == "[DONE]":
         return json.dumps({
             "model": model, "created_at": _now_iso(),
             "response": "", "done": True, "done_reason": "stop",
-        }) + "\n"
+        }, allow_nan=False) + "\n"
     try:
         chunk = json.loads(payload)
     except json.JSONDecodeError:
         return None
+    if not isinstance(chunk, dict):
+        return None
 
     stream_error = _openai_stream_error_to_ollama(chunk)
     if stream_error is not None:
-        return json.dumps({"error": stream_error, **_ollama_error_usage(chunk)}) + "\n"
+        return json.dumps({"error": stream_error, **_ollama_error_usage(chunk)}, allow_nan=False) + "\n"
 
-    choices = chunk.get("choices", [])
+    raw_choices = chunk.get("choices")
+    choices = raw_choices if isinstance(raw_choices, list) else []
+    raw_usage = chunk.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+
+    # Usage-only chunk (choices empty, usage present) — emit as done with metrics
+    if not choices and usage:
+        return json.dumps({
+            "model": model, "created_at": _now_iso(),
+            "response": "", "done": True, "done_reason": "stop",
+            "eval_count": usage.get("completion_tokens", 0),
+            "prompt_eval_count": usage.get("prompt_tokens", 0),
+        }, allow_nan=False) + "\n"
+
     text = ""
     done = False
     done_reason = None
 
-    if choices:
-        text = choices[0].get("text", "")
-        fr = choices[0].get("finish_reason")
+    first_choice = choices[0] if choices and isinstance(choices[0], dict) else None
+    if first_choice is not None:
+        text = first_choice.get("text") or ""
+        fr = first_choice.get("finish_reason")
         if fr is not None:
             done = True
             done_reason = fr
+
+    if not done and not text:
+        return None
 
     result: dict[str, Any] = {
         "model": model,
@@ -979,11 +1108,10 @@ def openai_completion_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str |
     }
     if done:
         result["done_reason"] = done_reason or "stop"
-        usage = chunk.get("usage", {})
         if usage:
             result["eval_count"] = usage.get("completion_tokens", 0)
             result["prompt_eval_count"] = usage.get("prompt_tokens", 0)
-    return json.dumps(result) + "\n"
+    return json.dumps(result, allow_nan=False) + "\n"
 
 
 def build_tags_response(model_name: str, model_path: str, extra_models: list[str] | None = None) -> dict:
