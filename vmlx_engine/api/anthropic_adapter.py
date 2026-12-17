@@ -48,6 +48,52 @@ from .models import (
 )
 
 
+def _reject_non_finite(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {constant}")
+
+
+def _nonneg_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return max(0, value)
+
+
+def _decode_tool_input(raw_args: Any, tool_name: str) -> dict[str, Any]:
+    """Decode OpenAI tool arguments into a strict RFC 8259 JSON object for Anthropic."""
+    if raw_args is None or raw_args == "":
+        return {}
+    if isinstance(raw_args, dict):
+        try:
+            json.dumps(raw_args, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            logger.warning(f"Malformed tool arguments for {tool_name}: {exc}")
+            return {}
+        return raw_args
+    if not isinstance(raw_args, str):
+        logger.warning(f"Malformed tool arguments for {tool_name}: expected JSON object string")
+        return {}
+    try:
+        decoded = json.loads(raw_args, parse_constant=_reject_non_finite)
+    except (json.JSONDecodeError, ValueError) as exc:
+        logger.warning(f"Malformed tool arguments for {tool_name}: {exc}")
+        return {}
+    if not isinstance(decoded, dict):
+        logger.warning(f"Malformed tool arguments for {tool_name}: expected JSON object")
+        return {}
+    try:
+        json.dumps(decoded, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        logger.warning(f"Malformed tool arguments for {tool_name}: {exc}")
+        return {}
+    return decoded
+
+
+def _encode_tool_input(raw_input: Any) -> str:
+    """Encode Anthropic tool_use.input into a strict RFC 8259 JSON object string."""
+    payload = raw_input if isinstance(raw_input, dict) else {}
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False)
+
+
 # ─── Anthropic Request Models ──────────────────────────────────────────
 
 
@@ -208,7 +254,9 @@ def to_chat_completion(req: AnthropicRequest) -> ChatCompletionRequest:
             text_parts = []
             for block in req.system:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    text_parts.append(block["text"])
+                    text_val = block.get("text")
+                    if isinstance(text_val, str):
+                        text_parts.append(text_val)
                 elif isinstance(block, str):
                     text_parts.append(block)
             if text_parts:
@@ -394,7 +442,9 @@ def _convert_assistant_message(msg: dict) -> Message:
             block_type = block.get("type", "text")
 
             if block_type == "text":
-                text_parts.append(block.get("text", ""))
+                text_val = block.get("text")
+                if isinstance(text_val, str):
+                    text_parts.append(text_val)
             elif block_type == "thinking":
                 # Anthropic requires prior assistant thinking blocks to be sent
                 # back during tool-result continuation.  Preserve the plain-text
@@ -404,11 +454,11 @@ def _convert_assistant_message(msg: dict) -> Message:
                     thinking_parts.append(_thinking)
             elif block_type == "tool_use":
                 tool_calls.append({
-                    "id": block.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                    "id": block.get("id") or f"call_{uuid.uuid4().hex[:8]}",
                     "type": "function",
                     "function": {
-                        "name": block.get("name", ""),
-                        "arguments": json.dumps(block.get("input", {})),
+                        "name": block.get("name") or "",
+                        "arguments": _encode_tool_input(block.get("input")),
                     },
                 })
 
@@ -473,20 +523,26 @@ def _convert_user_message(msg: dict) -> Message | list[Message]:
 
             if block_type == "tool_result":
                 # Convert to tool response message
-                result_content = block.get("content", "")
-                if isinstance(result_content, list):
+                result_content = block.get("content")
+                if result_content is None:
+                    result_content = ""
+                elif isinstance(result_content, list):
                     # Extract text from content blocks
                     result_content = "\n".join(
-                        b.get("text", "") for b in result_content
-                        if isinstance(b, dict) and b.get("type") == "text"
+                        b["text"] for b in result_content
+                        if isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and isinstance(b.get("text"), str)
                     )
                 result_messages.append(Message(
                     role="tool",
                     content=str(result_content),
-                    tool_call_id=block.get("tool_use_id", ""),
+                    tool_call_id=block.get("tool_use_id") or "",
                 ))
             elif block_type == "text":
-                content_parts.append({"type": "text", "text": block.get("text", "")})
+                text_val = block.get("text")
+                if isinstance(text_val, str):
+                    content_parts.append({"type": "text", "text": text_val})
             elif block_type == "image":
                 # Convert Anthropic image to OpenAI image_url format for VLM support
                 source = block.get("source", {})
@@ -589,11 +645,13 @@ def to_anthropic_response(
     content = []
     stop_reason = "end_turn"
 
-    choices = chat_response.get("choices", [])
-    if choices:
+    choices = chat_response.get("choices") or []
+    if choices and isinstance(choices[0], dict):
         choice = choices[0]
-        message = choice.get("message", {})
-        finish = choice.get("finish_reason", "stop")
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {}
+        finish = choice.get("finish_reason") or "stop"
 
         # Map finish reason
         if finish == "tool_calls":
@@ -621,23 +679,29 @@ def to_anthropic_response(
             })
 
         # Tool calls
-        tool_calls = message.get("tool_calls", [])
+        tool_calls = message.get("tool_calls") or []
+        has_tool_use = False
         for tc in tool_calls:
-            func = tc.get("function", {})
-            try:
-                input_data = json.loads(func.get("arguments", "{}"))
-            except json.JSONDecodeError as e:
-                logger.warning(f"Malformed tool arguments for {func.get('name', '?')}: {e}")
-                input_data = {}
+            if not isinstance(tc, dict):
+                continue
+            func = tc.get("function")
+            if not isinstance(func, dict):
+                func = {}
+            tool_name = func.get("name") or ""
+            input_data = _decode_tool_input(func.get("arguments"), tool_name or "?")
             content.append({
                 "type": "tool_use",
-                "id": tc.get("id", f"toolu_{uuid.uuid4().hex[:12]}"),
-                "name": func.get("name", ""),
+                "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                "name": tool_name,
                 "input": input_data,
             })
+            has_tool_use = True
+        if has_tool_use and stop_reason != "max_tokens":
+            stop_reason = "tool_use"
 
     # Usage
-    usage = chat_response.get("usage", {})
+    raw_usage = chat_response.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
 
     return {
         "id": msg_id,
@@ -651,16 +715,18 @@ def to_anthropic_response(
     }
 
 
-def _cached_prompt_tokens(usage: dict) -> int:
+def _cached_prompt_tokens(usage: dict | None) -> int:
     """Return prefix-cache hits from a Chat Completions usage block."""
+    if not isinstance(usage, dict):
+        return 0
     details = usage.get("prompt_tokens_details")
     if not isinstance(details, dict):
         return 0
     cached = details.get("cached_tokens")
-    return cached if isinstance(cached, int) and cached > 0 else 0
+    return cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else 0
 
 
-def _anthropic_usage(usage: dict) -> dict:
+def _anthropic_usage(usage: dict | None) -> dict:
     """Map Chat Completions usage onto Anthropic's usage shape.
 
     Anthropic clients read ``cache_read_input_tokens`` to show how much of the
@@ -669,11 +735,12 @@ def _anthropic_usage(usage: dict) -> dict:
     separate cache-creation billing step, so ``cache_creation_input_tokens`` is
     reported as 0 whenever any cache read occurred.
     """
+    usage_dict = usage if isinstance(usage, dict) else {}
     out = {
-        "input_tokens": usage.get("prompt_tokens", 0),
-        "output_tokens": usage.get("completion_tokens", 0),
+        "input_tokens": _nonneg_int(usage_dict.get("prompt_tokens"), 0),
+        "output_tokens": _nonneg_int(usage_dict.get("completion_tokens"), 0),
     }
-    cached = _cached_prompt_tokens(usage)
+    cached = _cached_prompt_tokens(usage_dict)
     if cached:
         # Chat prompt_tokens includes reused tokens; Anthropic input_tokens
         # is the uncached portion. The three input categories are disjoint.
@@ -712,6 +779,7 @@ class AnthropicStreamAdapter:
         self._pending_tool_calls: dict[int, dict[str, str]] = {}
         self._tool_block_open = False
         self._active_tool_index: int | None = None
+        self._emitted_tool_use = False
         self._input_tokens = 0
         self._output_tokens = 0
         self._cached_tokens = 0
@@ -720,7 +788,52 @@ class AnthropicStreamAdapter:
         self._finalized = False
 
     def _sse(self, event_type: str, data: dict) -> str:
-        return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n"
+        return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=True, allow_nan=False)}\n\n"
+
+    def _update_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        prompt_tokens = usage.get("prompt_tokens")
+        if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool):
+            self._input_tokens = max(0, prompt_tokens)
+        completion_tokens = usage.get("completion_tokens")
+        if isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool):
+            self._output_tokens = max(0, completion_tokens)
+        cached = _cached_prompt_tokens(usage)
+        if cached:
+            self._cached_tokens = cached
+
+    def _emit_tool_block(
+        self,
+        events: list[str],
+        tc_index: int,
+        tool_id: str,
+        name: str,
+        arguments: str,
+    ) -> None:
+        self._close_open_blocks(events)
+        events.append(self._sse("content_block_start", {
+            "type": "content_block_start",
+            "index": self._content_index,
+            "content_block": {
+                "type": "tool_use",
+                "id": tool_id,
+                "name": name,
+                "input": {},
+            },
+        }))
+        self._tool_block_open = True
+        self._active_tool_index = tc_index
+        self._emitted_tool_use = True
+        if arguments:
+            events.append(self._sse("content_block_delta", {
+                "type": "content_block_delta",
+                "index": self._content_index,
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": arguments,
+                },
+            }))
 
     # Placeholder base64 signature so strict Anthropic clients (Claude Code,
     # Anthropic SDK) accept thinking blocks on replay. vMLX does not verify
@@ -798,6 +911,9 @@ class AnthropicStreamAdapter:
         except json.JSONDecodeError:
             return events
 
+        if not isinstance(chunk, dict):
+            return events
+
         # Bug 5 relay: upstream Chat Completions sometimes emits a chunk shaped
         # {choices:[], warnings:["..."]} carrying engine diagnostics (dropped
         # tool call, reasoning-only truncation, etc.). Anthropic has no native
@@ -805,12 +921,15 @@ class AnthropicStreamAdapter:
         # text content block so the user sees the explanation instead of an
         # empty response. Must come BEFORE the regular choices-extraction
         # branch since a warnings chunk has choices=[].
-        if isinstance(chunk, dict) and chunk.get("warnings") and not chunk.get("choices"):
+        if chunk.get("warnings") and not chunk.get("choices"):
             warnings_list = chunk["warnings"]
-            if isinstance(warnings_list, list) and warnings_list:
-                notice_text = "\n\n[vMLX notice] " + "; ".join(
-                    str(w) for w in warnings_list if w
-                )
+            clean_warnings = (
+                [str(w) for w in warnings_list if w]
+                if isinstance(warnings_list, list)
+                else []
+            )
+            if clean_warnings:
+                notice_text = "\n\n[vMLX notice] " + "; ".join(clean_warnings)
                 # Ensure message_start fired first so the block index sequence is valid.
                 if not self._started:
                     self._started = True
@@ -849,7 +968,7 @@ class AnthropicStreamAdapter:
 
         # Surface mid-stream engine errors as an Anthropic error event instead
         # of silently ending the stream (harnesses cannot recover from silent EOF).
-        if isinstance(chunk, dict) and chunk.get("error"):
+        if chunk.get("error"):
             err = chunk["error"]
             ecode = None
             if isinstance(err, dict):
@@ -887,31 +1006,24 @@ class AnthropicStreamAdapter:
             }))
 
         # Extract delta from choices
-        choices = chunk.get("choices", [])
-        if not choices:
+        choices = chunk.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
             # Usage-only chunk
-            usage = chunk.get("usage")
-            if usage:
-                self._input_tokens = usage.get("prompt_tokens", self._input_tokens)
-                self._output_tokens = usage.get("completion_tokens", self._output_tokens)
-                self._cached_tokens = (
-                    _cached_prompt_tokens(usage) or self._cached_tokens
-                )
+            self._update_usage(chunk.get("usage"))
             return events
 
-        delta = choices[0].get("delta", {})
-        finish_reason = choices[0].get("finish_reason")
+        choice = choices[0]
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            delta = {}
+        finish_reason = choice.get("finish_reason")
 
         # Store finish_reason for use in finalize() stop_reason mapping
         if finish_reason:
             self._finish_reason = finish_reason
 
         # Track usage from streaming chunks
-        usage = chunk.get("usage")
-        if usage:
-            self._input_tokens = usage.get("prompt_tokens", self._input_tokens)
-            self._output_tokens = usage.get("completion_tokens", self._output_tokens)
-            self._cached_tokens = _cached_prompt_tokens(usage) or self._cached_tokens
+        self._update_usage(chunk.get("usage"))
 
         # Handle reasoning/thinking content
         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -956,10 +1068,14 @@ class AnthropicStreamAdapter:
             }))
 
         # Handle tool calls
-        tool_calls = delta.get("tool_calls", [])
+        tool_calls = delta.get("tool_calls") or []
         for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
             tc_index = tc.get("index", 0)
-            function = tc.get("function", {}) or {}
+            function = tc.get("function")
+            if not isinstance(function, dict):
+                function = {}
             args_delta = function.get("arguments", "") or ""
 
             # Once a block is open, later argument fragments for that same
@@ -997,30 +1113,31 @@ class AnthropicStreamAdapter:
             # Anthropic has no name-delta event. Do not open a malformed
             # tool_use block until both the id and non-empty name are known.
             if pending["id"] and pending["name"]:
-                # Close any open blocks before starting tool block
-                self._close_open_blocks(events)
+                # Flush any earlier lower-index calls that already have a name
+                # (only missing an id) so parallel tool_use blocks preserve order.
+                for prior_idx in sorted(
+                    idx for idx in self._pending_tool_calls if idx < tc_index
+                ):
+                    prior = self._pending_tool_calls[prior_idx]
+                    if not prior.get("name"):
+                        continue
+                    prior_id = prior.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"
+                    self._emit_tool_block(
+                        events,
+                        prior_idx,
+                        prior_id,
+                        prior["name"],
+                        prior.get("arguments") or "",
+                    )
+                    self._pending_tool_calls.pop(prior_idx, None)
 
-                events.append(self._sse("content_block_start", {
-                    "type": "content_block_start",
-                    "index": self._content_index,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": pending["id"],
-                        "name": pending["name"],
-                        "input": {},
-                    },
-                }))
-                self._tool_block_open = True
-                self._active_tool_index = tc_index
-                if pending["arguments"]:
-                    events.append(self._sse("content_block_delta", {
-                        "type": "content_block_delta",
-                        "index": self._content_index,
-                        "delta": {
-                            "type": "input_json_delta",
-                            "partial_json": pending["arguments"],
-                        },
-                    }))
+                self._emit_tool_block(
+                    events,
+                    tc_index,
+                    pending["id"],
+                    pending["name"],
+                    pending["arguments"],
+                )
                 self._pending_tool_calls.pop(tc_index, None)
 
         # Handle finish
@@ -1046,11 +1163,12 @@ class AnthropicStreamAdapter:
             return events
 
         # Determine stop reason from Chat Completions finish_reason. Tool calls
-        # must map to tool_use even if the tool block was already closed.
+        # must map to tool_use even if the tool block was already closed (e.g.
+        # by trailing text, late reasoning, or a warnings notice).
         # Budget exhaustion takes precedence over an unfinished tool block.
         if self._finish_reason == "length":
             stop_reason = "max_tokens"
-        elif self._finish_reason == "tool_calls" or self._tool_block_open:
+        elif self._finish_reason == "tool_calls" or self._tool_block_open or self._emitted_tool_use:
             stop_reason = "tool_use"
         elif stop_sequence:
             stop_reason = "stop_sequence"
@@ -1067,25 +1185,8 @@ class AnthropicStreamAdapter:
                 if not _p.get("name"):
                     continue
                 _tid = _p.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"
-                events.append(self._sse("content_block_start", {
-                    "type": "content_block_start",
-                    "index": self._content_index,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": _tid,
-                        "name": _p["name"],
-                        "input": {},
-                    },
-                }))
-                self._tool_block_open = True
-                self._active_tool_index = _idx
                 _args = _p.get("arguments") or _p.get("args") or ""
-                if _args:
-                    events.append(self._sse("content_block_delta", {
-                        "type": "content_block_delta",
-                        "index": self._content_index,
-                        "delta": {"type": "input_json_delta", "partial_json": _args},
-                    }))
+                self._emit_tool_block(events, _idx, _tid, _p["name"], _args)
                 self._close_open_blocks(events)
                 if stop_reason != "max_tokens":
                     stop_reason = "tool_use"

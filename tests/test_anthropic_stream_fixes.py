@@ -342,3 +342,202 @@ async def test_non_stream_messages_merges_split_tool_id_and_name(monkeypatch):
         }
     ]
     assert response["stop_reason"] == "tool_use"
+
+
+def test_to_anthropic_response_handles_null_fields_dict_args_non_dict_json_and_nan():
+    """Null OpenAI fields, dict/non-dict/NaN arguments, and stop+tool_calls never crash or violate schema."""
+    from vmlx_engine.api.anthropic_adapter import to_anthropic_response
+
+    null_resp = to_anthropic_response(
+        {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": "hi", "tool_calls": None},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": None,
+        },
+        "test-model",
+    )
+    assert null_resp["content"] == [{"type": "text", "text": "hi"}]
+    assert null_resp["stop_reason"] == "end_turn"
+    assert null_resp["usage"] == {"input_tokens": 0, "output_tokens": 0}
+
+    none_tokens = to_anthropic_response(
+        {
+            "choices": [{"message": None, "finish_reason": None}],
+            "usage": {
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "prompt_tokens_details": {"cached_tokens": 5},
+            },
+        },
+        "test-model",
+    )
+    assert none_tokens["usage"]["input_tokens"] == 0
+    assert none_tokens["usage"]["output_tokens"] == 0
+    assert none_tokens["usage"]["cache_read_input_tokens"] == 5
+
+    tool_resp = to_anthropic_response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "c_none", "function": {"name": "a", "arguments": None}},
+                            {"id": "c_empty", "function": {"name": "b", "arguments": ""}},
+                            {"id": "c_dict", "function": {"name": "c", "arguments": {"k": "v"}}},
+                            {"id": "c_list", "function": {"name": "d", "arguments": "[1, 2]"}},
+                            {"id": "c_nan_str", "function": {"name": "e", "arguments": '{"x": NaN}'}},
+                            {"id": "c_nan_dict", "function": {"name": "f", "arguments": {"x": float("nan")}}},
+                        ],
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+        "test-model",
+    )
+    assert tool_resp["stop_reason"] == "tool_use"
+    assert [(b["id"], b["input"]) for b in tool_resp["content"]] == [
+        ("c_none", {}),
+        ("c_empty", {}),
+        ("c_dict", {"k": "v"}),
+        ("c_list", {}),
+        ("c_nan_str", {}),
+        ("c_nan_dict", {}),
+    ]
+    # Output must be strictly RFC 8259 serializable.
+    json.dumps(tool_resp, allow_nan=False)
+
+    # Budget exhaustion still takes precedence over tool_use.
+    length_resp = to_anthropic_response(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [{"id": "c1", "function": {"name": "a", "arguments": "{}"}}],
+                    },
+                    "finish_reason": "length",
+                }
+            ],
+        },
+        "test-model",
+    )
+    assert length_resp["stop_reason"] == "max_tokens"
+
+
+def test_stream_preserves_tool_use_stop_reason_after_trailing_text_or_notice():
+    """Closing a tool_use block via trailing text or a warnings notice must still emit stop_reason=tool_use."""
+    events, _ = _run([
+        _chunk({
+            "tool_calls": [{
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"q":"x"}'},
+            }]
+        }),
+        _chunk({"content": "Trailing note."}),
+        "data: " + json.dumps({"choices": [], "warnings": ["truncated tail"]}) + "\n\n",
+        _chunk({}, finish="stop"),
+    ])
+    rows = _data(events)
+    _assert_balanced_monotonic_blocks(rows)
+    stops = [row["delta"]["stop_reason"] for row in rows if row.get("type") == "message_delta"]
+    assert stops == ["tool_use"]
+
+
+def test_stream_tolerates_null_tool_calls_null_usage_non_dict_chunks_and_empty_warnings():
+    """Null delta fields, null usage counts, non-dict JSON chunks, and blank warnings never crash."""
+    events, _ = _run([
+        _chunk({"content": "Hello", "tool_calls": None}),
+        _chunk(None),
+        "data: " + json.dumps(["not", "a", "dict"]) + "\n\n",
+        "data: " + json.dumps({"choices": [], "warnings": ["", None]}) + "\n\n",
+        "data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": None, "completion_tokens": None}}) + "\n\n",
+        _chunk({}, finish="stop"),
+    ])
+    rows = _data(events)
+    _assert_balanced_monotonic_blocks(rows)
+    texts = [row["delta"]["text"] for row in rows if row.get("delta", {}).get("type") == "text_delta"]
+    assert texts == ["Hello"]
+    stops = [row["delta"]["stop_reason"] for row in rows if row.get("type") == "message_delta"]
+    assert stops == ["end_turn"]
+
+
+def test_stream_preserves_parallel_tool_call_order_when_earlier_call_omits_id():
+    """An earlier pending tool call with a name (missing id) flushes before a later index opens."""
+    events, _ = _run([
+        _chunk({
+            "tool_calls": [{
+                "index": 0,
+                "function": {"name": "first_tool", "arguments": '{"a":1}'},
+            }]
+        }),
+        _chunk({
+            "tool_calls": [{
+                "index": 1,
+                "id": "call_second",
+                "function": {"name": "second_tool", "arguments": '{"b":2}'},
+            }]
+        }, finish="tool_calls"),
+    ])
+    rows = _data(events)
+    _assert_balanced_monotonic_blocks(rows)
+    starts = [
+        (row["index"], row["content_block"]["name"], row["content_block"]["id"])
+        for row in rows
+        if row.get("type") == "content_block_start"
+    ]
+    assert [(idx, name) for idx, name, _ in starts] == [(0, "first_tool"), (1, "second_tool")]
+    assert starts[0][2].startswith("toolu_")
+    assert starts[1][2] == "call_second"
+    stops = [row["delta"]["stop_reason"] for row in rows if row.get("type") == "message_delta"]
+    assert stops == ["tool_use"]
+
+
+def test_request_conversion_handles_null_text_blocks_and_null_tool_use_input():
+    """Null text blocks and tool_use input=None convert to valid ChatCompletionRequest objects."""
+    from vmlx_engine.api.anthropic_adapter import AnthropicRequest, to_chat_completion
+
+    req = AnthropicRequest(
+        model="test-model",
+        system=[{"type": "text", "text": None}, {"type": "text", "text": "System ok"}],
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": None},
+                    {"type": "tool_use", "id": "toolu_1", "name": "ping", "input": None},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": None},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_2",
+                        "content": [{"type": "text", "text": None}, {"type": "text", "text": "pong"}],
+                    },
+                    {"type": "text", "text": None},
+                    {"type": "text", "text": "Continue"},
+                ],
+            },
+        ],
+    )
+    chat_req = to_chat_completion(req)
+    assert chat_req.messages[0].role == "system"
+    assert chat_req.messages[0].content == "System ok"
+    assert chat_req.messages[1].role == "assistant"
+    assert chat_req.messages[1].tool_calls[0]["function"]["arguments"] == "{}"
+    assert chat_req.messages[2].role == "tool"
+    assert chat_req.messages[2].content == ""
+    assert chat_req.messages[3].role == "tool"
+    assert chat_req.messages[3].content == "pong"
+    assert chat_req.messages[4].role == "user"
+    assert chat_req.messages[4].content == "Continue"
