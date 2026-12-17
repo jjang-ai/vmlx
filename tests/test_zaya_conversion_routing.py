@@ -73,8 +73,8 @@ def test_uniform_convert_routes_zaya_to_zaya_mxfp_converter(
     monkeypatch.setattr(
         convert_mod,
         "_finish_zaya_conversion",
-        lambda output_dir, skip_verify: calls.setdefault(
-            "finish", (output_dir, skip_verify)
+        lambda output_dir, skip_verify, trust_remote_code=False: calls.setdefault(
+            "finish", (output_dir, skip_verify, trust_remote_code)
         ),
     )
 
@@ -101,7 +101,7 @@ def test_uniform_convert_routes_zaya_to_zaya_mxfp_converter(
         "--group-size",
         "32",
     ]
-    assert calls["finish"] == (out_dir, True)
+    assert calls["finish"] == (out_dir, True, True)
 
 
 def test_jang_convert_routes_zaya_to_zaya_jangtq_converter(tmp_path, monkeypatch):
