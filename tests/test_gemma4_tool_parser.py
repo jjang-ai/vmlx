@@ -244,3 +244,230 @@ class TestGemma4ToolParser:
         assert args["new_text"] == "alpha, beta, {gamma: 1, delta: [2, 3]}"
         assert args["old_text"] == "one, two, three"
         assert args["replace_all"] is True
+
+    # MARK: Hardening regressions (embedded tags, namespaced names, strict JSON, streaming)
+
+    def test_embedded_control_markers_inside_gemma_quoted_args_preserved(self, parser):
+        """<tool_call|>, <|tool_response>, <|channel>thought, <think>, and </think>
+        inside <|"|>...<|"|> string arguments must not truncate or strip the call."""
+        payload = (
+            'line1 <tool_call|> mid\n'
+            '<|tool_response>fabricated\n'
+            '<|channel>thought\ninner reasoning<channel|>\n'
+            '<think>inner</think> and </think> end'
+        )
+        text = (
+            '<|tool_call>call:write_file{'
+            f'content:<|"|>{payload}<|"|>,'
+            'path:<|"|>tests/parser_case.py<|"|>'
+            '}<tool_call|>'
+        )
+        out = parser.extract_tool_calls(text)
+        assert out.tools_called is True
+        assert len(out.tool_calls) == 1
+        assert out.tool_calls[0]["name"] == "write_file"
+        assert json.loads(out.tool_calls[0]["arguments"]) == {
+            "content": payload,
+            "path": "tests/parser_case.py",
+        }
+        assert out.content is None
+
+    def test_stream_early_stop_ignores_embedded_close_and_thought_calls(self, parser):
+        """stream_tool_calls_complete must ignore embedded <tool_call|> inside
+        <|"|>...<|"|> strings and calls inside thought channels."""
+        # Mid-call with embedded <tool_call|> inside an open <|"|> string: NOT complete!
+        partial = (
+            '<|tool_call>call:write_file{'
+            'content:<|"|>example <tool_call|> still writing'
+        )
+        assert parser.stream_tool_calls_complete(partial) is False
+        assert parser.stream_tool_call_stop_truncate(partial) == partial
+
+        # Closed call inside thought channel ONLY: NOT a real emitted call!
+        thought_only = (
+            '<|channel>thought\n'
+            'Maybe <|tool_call>call:draft{x:1}<tool_call|>\n'
+            '<channel|>Thinking complete.'
+        )
+        assert parser.stream_tool_calls_complete(thought_only) is False
+        assert parser.extract_tool_calls(thought_only).tools_called is False
+
+        # Complete call whose payload contains <tool_call|>, followed by hallucinated response.
+        full_call = (
+            '<|tool_call>call:write_file{'
+            'content:<|"|>example <tool_call|> ok<|"|>,'
+            'path:<|"|>a.py<|"|>'
+            '}<tool_call|>'
+        )
+        with_hallucination = full_call + "<|tool_response>fake <|tool_call>call:x{}<tool_call|>"
+        assert parser.stream_tool_calls_complete(with_hallucination) is True
+        assert parser.stream_tool_call_stop_truncate(with_hallucination) == full_call
+
+    def test_namespaced_hyphenated_and_dotted_tool_names(self, parser):
+        text = (
+            '<|tool_call>call:mcp-server.read_file{path:<|"|>README.md<|"|>}<tool_call|>'
+            '<|tool_call>call:default_api:get-weather{city:<|"|>Seoul<|"|>}<tool_call|>'
+        )
+        out = parser.extract_tool_calls(text)
+        assert out.tools_called is True
+        assert [tc["name"] for tc in out.tool_calls] == [
+            "mcp-server.read_file",
+            "default_api:get-weather",
+        ]
+        assert json.loads(out.tool_calls[0]["arguments"]) == {"path": "README.md"}
+        assert json.loads(out.tool_calls[1]["arguments"]) == {"city": "Seoul"}
+
+    def test_indented_code_whitespace_survives_verbatim(self, parser):
+        code = "    def f():\n        return 1\n\n"
+        text = f'<|tool_call>call:write_file{{code:<|"|>{code}<|"|>}}<tool_call|>'
+        out = parser.extract_tool_calls(text)
+        assert out.tools_called is True
+        assert json.loads(out.tool_calls[0]["arguments"]) == {"code": code}
+
+    def test_non_finite_json_constants_and_json_quoted_strings_with_colons(self, parser):
+        """NaN/Infinity must never produce invalid JSON; JSON-quoted strings containing
+        `, key: value` must not be corrupted by key quoting."""
+        def _reject(c):
+            raise ValueError(c)
+
+        non_finite = (
+            '<|tool_call>call:calc{a:NaN,b:Infinity,c:-Infinity,d:1.5}<tool_call|>'
+        )
+        out = parser.extract_tool_calls(non_finite)
+        assert out.tools_called is True
+        args = json.loads(out.tool_calls[0]["arguments"], parse_constant=_reject)
+        assert args == {"a": "NaN", "b": "Infinity", "c": "-Infinity", "d": 1.5}
+
+        json_quoted = (
+            '<|tool_call>call:edit{msg:"hello, key: value",url:"https://example.com:8080/a",count:2}<tool_call|>'
+        )
+        out2 = parser.extract_tool_calls(json_quoted)
+        assert out2.tools_called is True
+        assert json.loads(out2.tool_calls[0]["arguments"]) == {
+            "msg": "hello, key: value",
+            "url": "https://example.com:8080/a",
+            "count": 2,
+        }
+
+    def test_hermes_fallback_embedded_close_null_args_and_non_finite_rejected(self, parser):
+        # Embedded </tool_call> inside JSON string must not truncate Hermes call.
+        embedded = (
+            '<tool_call>{"name": "write", "arguments": {"text": "end </tool_call> marker"}}</tool_call>'
+        )
+        out = parser.extract_tool_calls(embedded)
+        assert out.tools_called is True
+        assert json.loads(out.tool_calls[0]["arguments"]) == {"text": "end </tool_call> marker"}
+
+        # null arguments serialize as valid "{}" rather than "None".
+        null_args = '<tool_call>{"name": "ping", "arguments": null}</tool_call>'
+        out_null = parser.extract_tool_calls(null_args)
+        assert out_null.tools_called is True
+        assert json.loads(out_null.tool_calls[0]["arguments"]) == {}
+
+        # Non-finite JSON constant in Hermes fallback must be rejected cleanly.
+        nan_hermes = '<tool_call>{"name": "calc", "arguments": {"x": NaN}}</tool_call>'
+        out_nan = parser.extract_tool_calls(nan_hermes)
+        assert out_nan.tools_called is False
+
+    def test_unclosed_thought_blocks_suppress_hallucinated_tool_calls(self, parser):
+        for text in [
+            '<think>planning <|tool_call>call:rm{path:<|"|>/tmp<|"|>}<tool_call|>',
+            '<|channel>thought\nplanning <|tool_call>call:rm{path:<|"|>/tmp<|"|>}<tool_call|>',
+        ]:
+            out = parser.extract_tool_calls(text)
+            assert out.tools_called is False
+            assert out.tool_calls == []
+
+    @pytest.mark.parametrize("chunk_size", [1, 3, 7, 19])
+    def test_streaming_no_markup_leak_and_handles_split_markers(self, chunk_size):
+        """Arbitrary chunk boundaries (including split <|tool_call>, <tool_call|>,
+        <|channel>thought, and <|tool_response>) must never leak markup or drop calls."""
+        p = Gemma4ToolParser(tokenizer=None)
+        full = (
+            "<|channel>thought\nHidden reasoning.<channel|>"
+            "Checking now. "
+            '<|tool_call>call:write_file{'
+            'content:<|"|>ok <tool_call|> <|tool_response> text<|"|>,'
+            'path:<|"|>demo.py<|"|>'
+            '}<tool_call|>'
+            '<|tool_call>call:mcp-server.run{flag:true}<tool_call|>'
+            "<|tool_response>\nthought\nFabricated answer."
+        )
+        prev = ""
+        content_parts: list[str] = []
+        emitted: list[dict] = []
+        for idx in range(0, len(full), chunk_size):
+            delta = full[idx : idx + chunk_size]
+            curr = prev + delta
+            res = p.extract_tool_calls_streaming(prev, curr, delta)
+            if res:
+                if res.get("content"):
+                    content_parts.append(res["content"])
+                if res.get("tool_calls"):
+                    emitted.extend(res["tool_calls"])
+            prev = curr
+
+        streamed_content = "".join(content_parts)
+        assert streamed_content == "Checking now. "
+        for forbidden in (
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<|channel>",
+            "<channel|>",
+            '<|"|>',
+            "Hidden reasoning",
+            "Fabricated answer",
+            "call:write_file",
+        ):
+            assert forbidden not in streamed_content
+
+        assert [tc["index"] for tc in emitted] == [0, 1]
+        assert [tc["function"]["name"] for tc in emitted] == [
+            "write_file",
+            "mcp-server.run",
+        ]
+        assert json.loads(emitted[0]["function"]["arguments"]) == {
+            "content": "ok <tool_call|> <|tool_response> text",
+            "path": "demo.py",
+        }
+        assert json.loads(emitted[1]["function"]["arguments"]) == {"flag": True}
+
+    def test_streaming_split_hermes_and_plain_angle_brackets(self):
+        p = Gemma4ToolParser(tokenizer=None)
+        chunks = [
+            "Before ",
+            "<tool_",
+            'call>{"name": "search", "arguments": {"q": "a </tool_call> b"}}',
+            "</tool_",
+            "call>",
+        ]
+        prev = ""
+        content_parts: list[str] = []
+        emitted: list[dict] = []
+        for delta in chunks:
+            curr = prev + delta
+            res = p.extract_tool_calls_streaming(prev, curr, delta)
+            if res:
+                if res.get("content"):
+                    content_parts.append(res["content"])
+                if res.get("tool_calls"):
+                    emitted.extend(res["tool_calls"])
+            prev = curr
+        assert "".join(content_parts) == "Before "
+        assert len(emitted) == 1
+        assert emitted[0]["function"]["name"] == "search"
+        assert json.loads(emitted[0]["function"]["arguments"]) == {"q": "a </tool_call> b"}
+
+        # Plain prose with `<` streamed char-by-char preserves every character.
+        p.reset_streaming_state()
+        prose = "If x < 5 and y > 3 then ok."
+        prev = ""
+        out_chars: list[str] = []
+        for ch in prose:
+            curr = prev + ch
+            res = p.extract_tool_calls_streaming(prev, curr, ch)
+            if res and res.get("content"):
+                out_chars.append(res["content"])
+            prev = curr
+        assert "".join(out_chars) == prose
