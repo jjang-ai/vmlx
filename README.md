@@ -2,37 +2,34 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/logo-wide-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/logo-wide-light.png">
-    <img alt="vMLX" src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/logo-wide-light.png" width="400">
+    <img alt="vMLX" src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/logo-wide-light.png" width="460">
   </picture>
 </p>
 
-<h3 align="center">MLX Inference Server for Apple Silicon</h3>
+<h3 align="center">MLX Inference Engine &amp; Studio for Apple Silicon</h3>
 
 <p align="center">
-  Self-hosted inference server for LLMs, VLMs, and image generation on Apple Silicon.<br>
-  OpenAI + Anthropic + Ollama compatible HTTP API. Self-hosted; no third-party API keys required.<br>
-  Native MTP artifact detection and family-specific cache policy gates keep speculative/cache settings explicit and model-safe.
-</p>
-
-<p align="center">
-  <em>Looking for a native Swift macOS app or Swift inference engine? See <a href="https://osaurus.ai">osaurus.ai</a>.</em>
+  Self-hosted inference engine for LLMs, VLMs, multi-reference image generation/editing, and local video generation on Apple Silicon.<br>
+  OpenAI, Responses, Anthropic, and Ollama compatible HTTP APIs — 100% offline, no cloud API keys required.<br>
+  Metal 4 NAX &amp; Metal 3 kernels, JANG/JANGH/JANGT quantization, Adaptive DSpark speculative decoding, and Pure-SSD or Linear RAM+SSD prefix caching.
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/vmlx/"><img src="https://img.shields.io/pypi/v/vmlx?color=%234B8BBE&label=PyPI&logo=python&logoColor=white" alt="PyPI" /></a>
   <a href="https://github.com/jjang-ai/vmlx/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green?logo=apache" alt="License" /></a>
   <a href="https://github.com/jjang-ai/vmlx"><img src="https://img.shields.io/github/stars/jjang-ai/vmlx?style=social" alt="Stars" /></a>
-  <img src="https://img.shields.io/badge/Apple_Silicon-M1%2FM2%2FM3%2FM4-black?logo=apple" alt="Apple Silicon" />
-  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white" alt="Python" />
-  <img src="https://img.shields.io/badge/Electron-28-47848F?logo=electron&logoColor=white" alt="Electron" />
+  <img src="https://img.shields.io/badge/Apple_Silicon-M1%2FM2%2FM3%2FM4%2FM5-191B1F?logo=apple" alt="Apple Silicon M1-M5" />
+  <img src="https://img.shields.io/badge/Python-3.10--3.13-3776AB?logo=python&logoColor=white" alt="Python" />
+  <a href="https://mlx.studio"><img src="https://img.shields.io/badge/Desktop_App-MLX_Studio-202328?logo=apple" alt="MLX Studio" /></a>
   <a href="https://ko-fi.com/jangml"><img src="https://img.shields.io/badge/Support-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white" alt="Ko-fi" /></a>
 </p>
 
 <p align="center">
+  <a href="#benchmarks-on-a-128-gb-mac">Benchmarks</a> &bull;
   <a href="#quickstart">Quickstart</a> &bull;
   <a href="#model-support">Models</a> &bull;
   <a href="#features">Features</a> &bull;
-  <a href="#image-generation--editing">Image Gen</a> &bull;
+  <a href="#image-generation--editing">Image &amp; Video</a> &bull;
   <a href="#api-reference">API</a> &bull;
   <a href="#desktop-app">Desktop App</a> &bull;
   <a href="#advanced-quantization">JANG</a> &bull;
@@ -44,27 +41,40 @@
 
 ---
 
-> **JANG 2-bit destroys MLX 4-bit on [MiniMax M2.5](https://huggingface.co/JANGQ-AI/MiniMax-M2.5-JANG_2L):**
->
-> | Quantization | MMLU (200q) | Size |
-> |---|---|---|
-> | **JANG\_2L (2-bit)** | **74%** | **89 GB** |
-> | MLX 4-bit | 26.5% | 120 GB |
-> | MLX 3-bit | 24.5% | 93 GB |
-> | MLX 2-bit | 25% | 68 GB |
->
-> Adaptive mixed-precision keeps critical layers at higher precision. Scores at [jangq.ai](https://jangq.ai). Models at [JANGQ-AI](https://huggingface.co/JANGQ-AI).
-
 <table align="center">
 <tr>
-<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/chat-tab.png" width="500" alt="Chat interface" /></td>
-<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/agentic-chat.png" width="500" alt="Agentic coding chat" /></td>
+<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/chat-tab.png" width="480" alt="MLX Studio Chat — Studio Graphite" /></td>
+<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/agentic-chat.png" width="480" alt="Multi-turn Reasoning & Tool Calling" /></td>
 </tr>
 <tr>
-<td align="center"><em>Chat with any MLX model -- thinking mode, streaming, and syntax highlighting</em></td>
-<td align="center"><em>Agentic chat with full coding capabilities -- tool use and structured output</em></td>
+<td align="center"><em>Studio Graphite UI with sculpted platinum V identity &amp; macOS titlebar live telemetry pill</em></td>
+<td align="center"><em>Multi-turn reasoning, inline tool diffs, streaming metrics &amp; 5-language UI (EN/ZH/JA/KO/ES)</em></td>
+</tr>
+<tr>
+<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/servers-dashboard.png" width="480" alt="Servers Dashboard" /></td>
+<td align="center"><img src="https://raw.githubusercontent.com/jjang-ai/vmlx/main/assets/session-cache.png" width="480" alt="RAM & SSD Prefix Cache Controls" /></td>
+</tr>
+<tr>
+<td align="center"><em>Multi-model server management across OpenAI, Responses, Anthropic &amp; Ollama APIs</em></td>
+<td align="center"><em>Pure-SSD (0 B idle RAM) vs bounded Linear RAM+SSD prefix cache &amp; session monitor</em></td>
 </tr>
 </table>
+
+---
+
+## Benchmarks on a 128 GB Mac
+
+Measured live on a **128 GB MacBook Pro (Apple M5 Max, 614 GB/s)** with vMLX (Metal 4 NAX prefill + Metal 3 decode + Adaptive DSpark):
+
+| Model &amp; Quantization | Context | Prefill | Decode / Speculative | Memory &amp; Cache Notes |
+|---|---|---|---|---|
+| **DeepSeek-V4.1-Flash-1214** (`JANGHT1.4`) | `4K → 25K → 1M` | **2,114–2,181 pp/s** (`16K–32K`) · `1,856 pp/s` (`4K`) | **103–113 tok/s** code (Adaptive DSpark) · **51 tok/s** prose | **917 MB KV @ 1M ctx** (`< 1 GB`) · `< 5 ms` SSD terminal-wait reuse |
+| **Gemma 4 26B-A4B-it-qat** (`JANG_4M`) | `1K / 4K` | **7,221 pp/s** (`4K`) · `5,648 pp/s` (`1K`) | **93.6 tok/s** decode · **270 tok/s eq** (`S=4` verify) | Fused Metal GeGLU MoE (`3.89×` faster experts) + NAX SWA |
+| **Nemotron-3.5-Lightning 30B-A3B** (`JANG_6M`) | `4K` | **5,649 pp/s** | **121.8 tok/s** | Hybrid Mamba-2 SSM + NAX SwitchMLP |
+| **Qwen3.8-Flash-Next** (`JANGH4`) | `4K` | **2,621 pp/s** | fast decode | INT8×INT8 NAX Dual-Z SwitchGLU (`5.1 KB` TG SRAM) |
+| **Qwen3.8-27B** (`JANGH2`) | `1K / 4K` | **1,227 pp/s** (`4K`) · `1,209 pp/s` (`1K`, `+43.7%`) | dense 2-bit | INT8×INT8 NAX Dual-Z (`cos = 0.999986` vs FP32) |
+
+> **JANG mixed-precision quantization** keeps critical layers at higher precision while compressing routed experts down to 1.4–2.5 bits. Browse models at [JANGQ-AI on Hugging Face](https://huggingface.co/JANGQ-AI) and [jangq.ai](https://jangq.ai).
 
 ---
 
@@ -176,7 +186,10 @@ vMLX runs any MLX model. Point it at a HuggingFace repo or local path and go.
 | **Speculative Decoding** | Small draft model proposes tokens for 20-90% speedup |
 | **Prompt Lookup Decoding** | No draft model needed — reuses n-gram matches from the prompt/context. Best for structured or repetitive output (code, JSON, schemas). Enable with `--enable-pld`. |
 | **JIT Compilation** | `mx.compile` Metal kernel fusion (experimental) |
-| **Hybrid SSM Support** | Mamba/GatedDeltaNet layers handled correctly alongside attention |
+| **Hybrid SSM &amp; SWA Support** | Mamba-2, GatedDeltaNet, Linear Attention, and Gemma 4 SWA handled alongside full attention |
+| **Pure-SSD vs Linear RAM+SSD Cache** | Pure-SSD keeps persistent RAM KV at `0 B` (`< 5 ms` terminal-wait hits); optional In-RAM cache grows linearly with oldest-first eviction at configured GB cap |
+| **Adaptive Speculative Decoding** | Native MTP, Adaptive DSpark (compiled + sliced drafter), DFlash2, and LiLiCorr — width adapts dynamically per turn |
+| **Metal 4 NAX &amp; Metal 3 Kernels** | Custom INT8×INT8 NAX Dual-Z prefill, fused Gemma 4 GeGLU MoE, JANGT/JANGH trellis/Hadamard kernels, and M1–M4 Metal 3 parity |
 | **Distributed Compute** | Pipeline parallelism across multiple Macs via Thunderbolt 5 / Ethernet / WiFi |
 
 ### Distributed Inference (Multi-Mac)
@@ -241,89 +254,43 @@ Auto-detected reasoning parsers that extract `<think>` blocks:
 
 ## Image Generation & Editing
 
-Generate and edit images locally with Flux models via [mflux](https://github.com/filipstrand/mflux).
+Generate, edit (single or multi-reference), upscale, and render local video natively on Apple Silicon — 100% offline.
+
+- **27 Image Adapters &amp; 29+ Quantized Models (`vmlx[image]`)**:
+  - **MiniMax H3 Image &amp; Turbo** (`h3-image-mlx` — 4K T2I and **up to 16-reference editing** in ~7 GB streaming INT8/BF16)
+  - **FLUX 3 Image Klein / Edit**, **Ideogram 4** (4/8/FP8), **Qwen Image 2.1 + Turbo** (4/6/8-bit) &amp; **Qwen Image Edit-2511** (3/4/6/8-bit), **Z-Image / Turbo** (3/4/6/8-bit), **FLUX.2 Klein 4B/9B/9B-KV**, **FLUX.1 Schnell / Dev / Kontext / Fill**, **FIBO 1 / 2 / Edit**, **Krea 2**, **ERNIE Image**, **Anima**, **MOSS**, **Iris**, **Ming**, **Boogu**, **Lens**, and **SeedVR2 3B/7B** upscaling via `mflux 0.24.0`
+  - **PNG, JPEG, and WebP** output formats + full runtime parameters (`steps`, `guidance`, `negative_prompt`, `seed`, `lora_paths`, `lora_scales`, `scheduler`, `quantize`, `output_format`)
+  - **Multi-reference `/v1/images/edits`**: pass multiple reference images via multipart `image[]` / repeated `image` fields or JSON `images` / `reference_images` arrays
 
 ```bash
-pip install vmlx[image]
+pip install "vmlx[image]"
 
 # Image generation
-vmlx serve schnell                    # or dev, z-image-turbo
-vmlx serve ~/.mlxstudio/models/image/flux1-schnell-4bit
+vmlx serve flux-3-klein                  # or z-image-turbo, ideogram-4, minimax-h3-image
+vmlx serve ~/.mlxstudio/models/image/flux-3-image-klein-mflux-q4
 
-# Image editing
-vmlx serve qwen-image-edit            # instruction-based editing
+# Multi-reference image editing
+vmlx serve qwen-image-2.1-turbo          # or flux-3-klein-edit, minimax-h3-image
 ```
-
-### Generation API
 
 ```bash
-curl http://localhost:8000/v1/images/generations \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "schnell",
-    "prompt": "A cat astronaut floating in space with Earth in the background",
-    "size": "1024x1024",
-    "n": 1
-  }'
+# OpenAI-compatible multi-reference edit
+curl -X POST http://localhost:8000/v1/images/edits \
+  -F "model=flux-3-klein-edit" \
+  -F "prompt=Combine the subject from image 1 into the studio lighting of image 2" \
+  -F "image[]=@subject.png" \
+  -F "image[]=@lighting.png"
 ```
 
-```python
-# Python (OpenAI SDK)
-response = client.images.generate(
-    model="schnell",
-    prompt="A cat astronaut floating in space",
-    size="1024x1024",
-    n=1,
-)
-```
+### Local Video Generation (`/v1/videos/*`)
 
-### Editing API
+OpenAI-compatible video generation API supporting local Apple Silicon MLX video pipelines and compatible remote backends:
 
-```bash
-# Edit an image with a text prompt (Flux Kontext / Qwen Image Edit)
-curl http://localhost:8000/v1/images/edits \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "flux-kontext",
-    "prompt": "Change the background to a sunset",
-    "image": "<base64-encoded-image>",
-    "size": "1024x1024",
-    "strength": 0.8
-  }'
-```
-
-```python
-# Python
-import base64
-with open("source.png", "rb") as f:
-    image_b64 = base64.b64encode(f.read()).decode()
-
-response = requests.post("http://localhost:8000/v1/images/edits", json={
-    "model": "flux-kontext",
-    "prompt": "Make the sky purple",
-    "image": image_b64,
-    "size": "1024x1024",
-    "strength": 0.8,
-})
-```
-
-### Supported Image Models
-
-**Generation Models:**
-
-| Model | Steps | Speed | Memory |
-|-------|-------|-------|--------|
-| **Flux Schnell** | 4 | Fastest | ~6-24 GB |
-| **Z-Image Turbo** | 4 | Fast | ~6-24 GB |
-| **Flux Dev** | 20 | Slow | ~6-24 GB |
-
-**Editing Models:**
-
-| Model | Steps | Type | Memory |
-|-------|-------|------|--------|
-| **Qwen Image Edit** | 28 | Instruction-based editing | ~54 GB |
-
----
+- **Wan 2.1 / 2.2** (T2V, I2V, TI2V 5B/14B via `mlx-video-with-audio`)
+- **LTX-2 / 2.3 / 2.5 Audio+Video** (synchronized local video + audio synthesis)
+- **MiniMax H3 / H3 Turbo Video+Audio**
+- **Seedance 1.0 / 1.5 / 2.0** (OpenAI/Seedance-compatible endpoint + local config detection)
+- Endpoints: `GET /v1/videos/models`, `POST /v1/videos/generations`, `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}`, `POST /v1/videos/cancel`
 
 ## API Reference
 
