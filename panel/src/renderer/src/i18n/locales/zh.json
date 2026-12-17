@@ -1087,7 +1087,8 @@
       "lilicorrTopActive": "此模型包包含 LiLiCorr 草稿模型，已默认启用并支持自适应验证深度。可在推测解码中调整。",
       "lilicorrTopAvailable": "此模型包包含 LiLiCorr 草稿模型，当前已关闭。可在推测解码中启用。",
       "nativeMtpTopActive": "已检测到内置原生 MTP 并默认启用（自适应深度）。可在推测解码中调整。",
-      "nativeMtpTopAvailable": "已检测到内置原生 MTP（当前已关闭）。可在推测解码中启用自适应 MTP。"
+      "nativeMtpTopAvailable": "已检测到内置原生 MTP（当前已关闭）。可在推测解码中启用自适应 MTP。",
+      "additionalArgsIgnoredNote": "已忽略受管标志：{{flags}}。受管标志由上方的会话设置或每次请求选项自动控制。"
     },
     "create": {
       "title": "创建会话",

@@ -543,6 +543,13 @@ class ExactBoundaryMemoryStore:
                 evicted_bytes += max(0, before_mem - self._current_memory)
             if evicted_bytes > 0:
                 self._evicted_bytes_since_gc += evicted_bytes
+        if evicted_bytes > 0:
+            try:
+                import mlx.core as _mx
+                if hasattr(_mx, "clear_cache"):
+                    _mx.clear_cache()
+            except Exception:
+                pass
         # Avoid stalling decode/turn transitions with a 45-70 ms gc.collect() on every
         # single LRU pop; collect only once substantial evicted bytes accumulate or
         # under genuine phys_footprint pressure below.

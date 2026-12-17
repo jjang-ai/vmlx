@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { filterAdditionalArgs, splitAdditionalArgs } from '../src/shared/launchArgValues'
+import { TEXT_ADDITIONAL_ARG_BLOCKLIST, filterAdditionalArgs, findIgnoredAdditionalArgs, splitAdditionalArgs } from '../src/shared/launchArgValues'
 
 describe('additional argv quoting without shell execution', () => {
   it.each([
@@ -18,5 +18,20 @@ describe('additional argv quoting without shell execution', () => {
   })
   it.each(['--path "unfinished', "--path 'unfinished", '--path trailing\\'])('rejects incomplete input %s', raw => {
     expect(() => filterAdditionalArgs(raw, new Set())).toThrow('Additional Arguments')
+  })
+
+  it('reports managed flags dropped from additional arguments (mlxstudio #142)', () => {
+    expect(
+      findIgnoredAdditionalArgs('--default-enable-thinking false --custom-flag 1', TEXT_ADDITIONAL_ARG_BLOCKLIST),
+    ).toEqual({ ignored: ['--default-enable-thinking'] })
+    expect(
+      findIgnoredAdditionalArgs('--default-enable-thinking=false --port 9000 --port=9001', TEXT_ADDITIONAL_ARG_BLOCKLIST),
+    ).toEqual({ ignored: ['--default-enable-thinking', '--port'] })
+    expect(
+      findIgnoredAdditionalArgs('--custom-flag 1', TEXT_ADDITIONAL_ARG_BLOCKLIST),
+    ).toEqual({ ignored: [] })
+    expect(
+      findIgnoredAdditionalArgs('--path "unclosed', TEXT_ADDITIONAL_ARG_BLOCKLIST).error,
+    ).toContain('Additional Arguments')
   })
 })

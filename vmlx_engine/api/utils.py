@@ -329,7 +329,7 @@ def _is_gemma4_unified_text_runtime_path(local_path: str) -> bool:
         if str(config.get("model_type") or "").lower() != "gemma4_unified":
             return False
         text_type = str((config.get("text_config") or {}).get("model_type") or "").lower()
-        if text_type != "gemma4_unified_text":
+        if text_type not in ("gemma4_unified_text", "gemma4_text", "gemma4", ""):
             return False
         try:
             from vmlx_engine.models.gemma4_unified_register import (

@@ -1087,7 +1087,8 @@
       "lilicorrTopActive": "このバンドルには LiLiCorr ドラフターが含まれており、適応検証深度でデフォルト有効です。投機的デコードで調整できます。",
       "lilicorrTopAvailable": "このバンドルには LiLiCorr ドラフターが含まれています（現在オフ）。投機的デコードで有効化できます。",
       "nativeMtpTopActive": "内蔵ネイティブ MTP を検出しました（適応深度でデフォルト有効）。投機的デコードで調整できます。",
-      "nativeMtpTopAvailable": "内蔵ネイティブ MTP を検出しました（現在オフ）。投機的デコードで適応 MTP を有効化できます。"
+      "nativeMtpTopAvailable": "内蔵ネイティブ MTP を検出しました（現在オフ）。投機的デコードで適応 MTP を有効化できます。",
+      "additionalArgsIgnoredNote": "管理対象フラグは無視されました: {{flags}}。管理対象フラグは上のセッション設定またはリクエスト単位のオプションで制御されます。"
     },
     "create": {
       "title": "セッションを作成",

@@ -198,3 +198,49 @@ class TestGemma4ToolParser:
                 )
                 assert "<tool_call|>" not in content
                 assert '<|"|>' not in content
+
+
+    def test_quoted_args_with_commas_braces_and_code_issue_140(self, parser):
+        """Regression test for mlxstudio #140: Gemma 4 <|"|> string arguments
+        containing commas, braces, newlines, and quotes must not be truncated
+        during fallback parsing."""
+        go_code = (
+            'package mathutil\n\n'
+            'func Add(a, b int) int {\n'
+            '\treturn a + b\n'
+            '}\n'
+            '// key: "value", list: [1, 2, 3]\n'
+        )
+        text = (
+            '<|tool_call>call:write_file{'
+            f'content:<|"|>{go_code}<|"|>,'
+            'path:<|"|>mathutil/add.go<|"|>'
+            '}<tool_call|>'
+        )
+        out = parser.extract_tool_calls(text)
+        assert out.tools_called is True
+        assert len(out.tool_calls) == 1
+        call = out.tool_calls[0]
+        assert call["name"] == "write_file"
+        args = json.loads(call["arguments"]) if isinstance(call["arguments"], str) else call["arguments"]
+        assert args["path"] == "mathutil/add.go"
+        assert "func Add(a, b int) int {" in args["content"]
+        assert "return a + b" in args["content"]
+        assert 'list: [1, 2, 3]' in args["content"]
+
+    def test_multiple_comma_quoted_args_and_fallback_issue_140(self, parser):
+        """Commas inside <|"|> values alongside unquoted values & nested objects."""
+        text = (
+            '<|tool_call>call:edit_file{'
+            'new_text:<|"|>alpha, beta, {gamma: 1, delta: [2, 3]}<|"|>,'
+            'old_text:<|"|>one, two, three<|"|>,'
+            'replace_all:true'
+            '}<tool_call|>'
+        )
+        out = parser.extract_tool_calls(text)
+        assert out.tools_called is True
+        call = out.tool_calls[0]
+        args = json.loads(call["arguments"]) if isinstance(call["arguments"], str) else call["arguments"]
+        assert args["new_text"] == "alpha, beta, {gamma: 1, delta: [2, 3]}"
+        assert args["old_text"] == "one, two, three"
+        assert args["replace_all"] is True

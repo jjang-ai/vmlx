@@ -1087,7 +1087,8 @@
       "lilicorrTopActive": "Este paquete incluye un borrador LiLiCorr, activo por defecto con profundidad de verificación adaptativa. Ajústalo en Decodificación Especulativa.",
       "lilicorrTopAvailable": "Este paquete incluye un borrador LiLiCorr, actualmente desactivado. Actívalo en Decodificación Especulativa.",
       "nativeMtpTopActive": "MTP nativo integrado detectado y activo por defecto (profundidad adaptativa). Ajústalo en Decodificación Especulativa.",
-      "nativeMtpTopAvailable": "MTP nativo integrado detectado (actualmente desactivado). Activa MTP adaptativo en Decodificación Especulativa."
+      "nativeMtpTopAvailable": "MTP nativo integrado detectado (actualmente desactivado). Activa MTP adaptativo en Decodificación Especulativa.",
+      "additionalArgsIgnoredNote": "Indicador(es) gestionado(s) ignorado(s): {{flags}}. Los indicadores gestionados se controlan desde la configuración de sesión superior o por solicitud."
     },
     "create": {
       "title": "Crear sesión",

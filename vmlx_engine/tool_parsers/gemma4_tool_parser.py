@@ -44,66 +44,157 @@ _ESCAPE_OPEN = '<|"|>'
 _ESCAPE_CLOSE = '<|"|>'
 
 
+def _parse_gemma4_value(raw_val: str) -> Any:
+    """Parse a single Gemma 4 argument value (quoted <|"|>...<|"|>, object, array, or scalar)."""
+    v = raw_val.strip()
+    if not v:
+        return ""
+    # Opaque Gemma 4 quoted string: preserve embedded quotes, commas, braces, and newlines verbatim!
+    if v.startswith(_ESCAPE_OPEN) and v.endswith(_ESCAPE_CLOSE) and len(v) >= len(_ESCAPE_OPEN) + len(_ESCAPE_CLOSE):
+        return v[len(_ESCAPE_OPEN) : -len(_ESCAPE_CLOSE)]
+    # Nested Gemma 4 object: recurse with the same opaque-quote scanner
+    if v.startswith("{") and v.endswith("}"):
+        return _parse_gemma4_args(v[1:-1])
+    # Nested Gemma 4 array: split top-level items respecting <|"|> quotes and nesting
+    if v.startswith("[") and v.endswith("]"):
+        inner = v[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_gemma4_value(item) for item in _split_gemma4_top_level(inner)]
+    try:
+        return json.loads(v)
+    except (json.JSONDecodeError, ValueError):
+        return v
+
+
+def _split_gemma4_top_level(text: str) -> list[str]:
+    """Split ``text`` on top-level commas while treating ``<|"|>...<|"|>`` and JSON
+    ``"..."`` quoted spans as completely opaque (fixes mlxstudio #140)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_gemma_quote = False
+    in_json_quote = False
+    escaped = False
+    i = 0
+    n = len(text)
+    tok_len = len(_ESCAPE_OPEN)
+
+    while i < n:
+        if not in_json_quote and text.startswith(_ESCAPE_OPEN, i):
+            in_gemma_quote = not in_gemma_quote
+            buf.append(_ESCAPE_OPEN)
+            i += tok_len
+            continue
+        ch = text[i]
+        if in_gemma_quote:
+            buf.append(ch)
+            i += 1
+            continue
+        if in_json_quote:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_json_quote = False
+            i += 1
+            continue
+        if ch == '"':
+            in_json_quote = True
+            buf.append(ch)
+        elif ch in ("{", "["):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _find_top_level_colon(pair: str) -> int:
+    """Locate the first ``:`` outside ``<|"|>`` and ``"..."`` quotes."""
+    in_gemma = False
+    in_json = False
+    escaped = False
+    i = 0
+    n = len(pair)
+    tok_len = len(_ESCAPE_OPEN)
+    while i < n:
+        if not in_json and pair.startswith(_ESCAPE_OPEN, i):
+            in_gemma = not in_gemma
+            i += tok_len
+            continue
+        ch = pair[i]
+        if in_gemma:
+            i += 1
+            continue
+        if in_json:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_json = False
+            i += 1
+            continue
+        if ch == '"':
+            in_json = True
+        elif ch == ":":
+            return i
+        i += 1
+    return -1
+
+
 def _parse_gemma4_args(args_str: str) -> dict[str, Any]:
     """Parse Gemma 4's key:value argument format into a dict.
 
     Format: key1:value1,key2:value2
     Values may be:
-    - Quoted strings: <|"|>text<|"|>
+    - Quoted strings: <|"|>text<|"|> (opaque — may contain commas, quotes, braces, newlines)
     - Nested objects: {key:value}
     - Arrays: [item1,item2]
     - Numbers/booleans: unquoted
     """
-    if not args_str.strip():
+    stripped = args_str.strip()
+    if not stripped:
         return {}
 
+    # When no Gemma <|"|> quote tokens are present, try direct JSON conversion first.
+    if _ESCAPE_OPEN not in stripped:
+        try:
+            json_str = _convert_to_json(stripped)
+            parsed = json.loads(json_str)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # Structural top-level key:value scanner treating <|"|>...<|"|> spans as opaque.
     result: dict[str, Any] = {}
-
-    # Try to parse as JSON first (some models may output JSON-like format)
-    try:
-        # Convert key:value format to JSON
-        json_str = _convert_to_json(args_str)
-        return json.loads(json_str)
-    except (json.JSONDecodeError, ValueError):
-        pass
-
-    # Fallback: simple key:value parsing
-    # Split on commas that aren't inside braces/brackets/quotes
-    depth = 0
-    current = ""
-    pairs: list[str] = []
-
-    for char in args_str:
-        if char in ('{', '['):
-            depth += 1
-            current += char
-        elif char in ('}', ']'):
-            depth -= 1
-            current += char
-        elif char == ',' and depth == 0:
-            pairs.append(current.strip())
-            current = ""
-        else:
-            current += char
-    if current.strip():
-        pairs.append(current.strip())
-
-    for pair in pairs:
-        colon_idx = pair.find(':')
-        if colon_idx > 0:
-            key = pair[:colon_idx].strip()
-            value = pair[colon_idx + 1:].strip()
-            # Strip Gemma 4 quote tokens
-            value = value.replace(_ESCAPE_OPEN, '').replace(_ESCAPE_CLOSE, '')
-            # Try to parse value as JSON
-            try:
-                result[key] = json.loads(value)
-            except (json.JSONDecodeError, ValueError):
-                result[key] = value
-        else:
-            # Can't parse — skip
+    for pair in _split_gemma4_top_level(stripped):
+        colon_idx = _find_top_level_colon(pair)
+        if colon_idx <= 0:
             continue
-
+        key = pair[:colon_idx].strip().strip('"').strip("'")
+        if key.startswith(_ESCAPE_OPEN) and key.endswith(_ESCAPE_CLOSE):
+            key = key[len(_ESCAPE_OPEN) : -len(_ESCAPE_CLOSE)]
+        raw_val = pair[colon_idx + 1 :]
+        if key:
+            result[key] = _parse_gemma4_value(raw_val)
     return result
 
 

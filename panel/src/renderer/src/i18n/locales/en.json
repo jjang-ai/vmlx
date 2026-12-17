@@ -1087,7 +1087,8 @@
       "fp8KvCompatComposite": "Note: Custom non-KV compressed attention architectures (DeepSeek-V4 SWA+CSA/HCA, MiniMax-M3 sparse MSA, Lyber-HY4 / Hy4-flash MLA, GLM-5.3 KDA/MLA/DSA, ERNIE-5.5, openPangu, ZAYA CCA, and JANGTQ TurboQuant) automatically retain their own native compressed caches.",
       "fp8KvDisabledTurboQuant": "This bundle uses calibrated TurboQuant KV compression; Native FP8 KV Cache is bypassed automatically.",
       "fp8KvDisabledComposite": "This architecture uses a custom compressed/sparse attention cache (MLA/MSA/CSA/CCA) and keeps its native cache format automatically.",
-      "fp8WeightsDetectedNote": "Detected native {{scheme}} weight metadata from config.json / safetensors headers (loaded directly without BF16 weight expansion)."
+      "fp8WeightsDetectedNote": "Detected native {{scheme}} weight metadata from config.json / safetensors headers (loaded directly without BF16 weight expansion).",
+      "additionalArgsIgnoredNote": "Ignored managed flag(s): {{flags}}. Managed flags are controlled by the session settings above or per-request options."
     },
     "create": {
       "title": "Create Session",

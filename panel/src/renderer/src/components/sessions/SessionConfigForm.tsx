@@ -12,6 +12,12 @@ import {
   resolveSimpleCacheTier,
   type CacheControlUpdate,
 } from '../../../../shared/cacheControlPolicy'
+import {
+  DSV4_ADDITIONAL_ARG_BLOCKLIST,
+  IMAGE_ADDITIONAL_ARG_BLOCKLIST,
+  TEXT_ADDITIONAL_ARG_BLOCKLIST,
+  findIgnoredAdditionalArgs,
+} from '../../../../shared/launchArgValues'
 import { isLagunaMixedSwaTurboQuantEffective } from '../../../../shared/lagunaCachePolicy'
 import { normalizeMcpPolicyList } from '../../../../shared/mcpPolicy'
 import { canonicalizeToolParserId, describeDetectedToolParser } from '../../../../shared/toolParserAliases'
@@ -1750,6 +1756,29 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
         <Field settingKey="additionalArgs" label={t('sessions.config.additionalArgs')} tooltip={t('sessions.config.additionalArgsTooltip')}>
           <input type="text" value={config.additionalArgs} onChange={e => onChange('additionalArgs', e.target.value)} placeholder={t('sessions.config.additionalArgsPlaceholder')} className="cfg-input" />
         </Field>
+        {(() => {
+          const check = findIgnoredAdditionalArgs(
+            config.additionalArgs,
+            isImage
+              ? IMAGE_ADDITIONAL_ARG_BLOCKLIST
+              : dsv4Active
+                ? DSV4_ADDITIONAL_ARG_BLOCKLIST
+                : TEXT_ADDITIONAL_ARG_BLOCKLIST,
+          )
+          if (check.error) {
+            return <InfoNote text={check.error} />
+          }
+          if (check.ignored.length > 0) {
+            return (
+              <InfoNote
+                text={t('sessions.config.additionalArgsIgnoredNote', {
+                  flags: check.ignored.join(', '),
+                })}
+              />
+            )
+          }
+          return null
+        })()}
       </div>
 
       {/* Reset to Defaults */}

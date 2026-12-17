@@ -296,14 +296,14 @@ const TEXT_ADDITIONAL_ARG_BLOCKLIST = new Set(
     [
         ...IMAGE_ADDITIONAL_ARG_BLOCKLIST,
         ...extractFlagSetFromSource(
-            'src/main/sessions.ts',
+            'src/shared/launchArgValues.ts',
             'TEXT_ADDITIONAL_ARG_BLOCKLIST',
         ),
     ],
 )
 
 const DSV4_ADDITIONAL_ARG_BLOCKLIST = extractFlagSetFromSource(
-    'src/main/sessions.ts',
+    'src/shared/launchArgValues.ts',
     'DSV4_ADDITIONAL_ARG_BLOCKLIST',
 )
 
@@ -2290,13 +2290,16 @@ describe('Additional Arguments', () => {
         expect(normalized).not.toContain('--no-state-machine-stops')
         expect(normalized).not.toContain('--prefill-keep-alloc')
 
+        const sharedSource = readFileSync('src/shared/launchArgValues.ts', 'utf8')
+        expect(sharedSource).toContain("'--native-mtp-depth-policy'")
+        expect(sharedSource).toContain("'--native-mtp-sampling-policy'")
+        expect(sharedSource).toContain("'--disable-native-mtp'")
+        expect(sharedSource).toContain("'--dsv4-enable-prefix-cache'")
         const sessionsSource = readFileSync('src/main/sessions.ts', 'utf8')
         const settingsSource = readFileSync('src/renderer/src/components/sessions/SessionSettings.tsx', 'utf8')
         for (const source of [sessionsSource, settingsSource]) {
-            expect(source).toContain("'--native-mtp-depth-policy'")
-            expect(source).toContain("'--native-mtp-sampling-policy'")
-            expect(source).toContain("'--disable-native-mtp'")
-            expect(source).toContain("'--dsv4-enable-prefix-cache'")
+            expect(source).toContain('DSV4_ADDITIONAL_ARG_BLOCKLIST')
+            expect(source).toContain('TEXT_ADDITIONAL_ARG_BLOCKLIST')
         }
     })
 

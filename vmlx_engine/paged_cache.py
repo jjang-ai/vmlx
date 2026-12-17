@@ -1446,23 +1446,46 @@ class PagedCacheManager:
                     protected_chain.add(cur_h)
                     blk_obj = by_hash.get(cur_h)
                     cur_h = getattr(blk_obj, "parent_hash", None) if blk_obj is not None else None
-            # Evict leaf blocks first (oldest leaf -> newest leaf) before any parent
-            # block so prefix root blocks are evicted last, never first.
+            # Pass 1: evict non-protected-chain blocks first (oldest leaves before
+            # parents so old conversations peel cleanly without dropping shared roots).
             resident_parents = {
                 getattr(b, "parent_hash", None)
                 for b in self.blocks
                 if b.cache_data is not None and getattr(b, "parent_hash", None) is not None
             }
-            candidates.sort(
+            non_protected = [
+                b for b in candidates if b.block_hash not in protected_chain
+            ]
+            non_protected.sort(
                 key=lambda b: (1 if b.block_hash in resident_parents else 0, b.last_access)
             )
-            for block in candidates:
+            for block in non_protected:
                 if self.resident_bytes <= target_resident_bytes:
                     break
-                if block.block_hash in protected_chain and len(candidates) > len(protected_chain):
-                    continue
                 if self._maybe_evict_cached_block(block):
                     evicted += 1
+
+            # Pass 2: if the single active protected_chain itself exceeds the
+            # configured RAM budget, evict its OLDEST blocks first (oldest -> newest)
+            # while keeping the brand-new post-tool-call tip (`protected_hash`) hot
+            # in RAM whenever other blocks remain to spill.
+            if self.resident_bytes > target_resident_bytes:
+                protected_cands = [
+                    b for b in candidates
+                    if b.block_hash in protected_chain and b.cache_data is not None
+                ]
+                protected_cands.sort(key=lambda b: b.last_access)
+                for block in protected_cands:
+                    if self.resident_bytes <= target_resident_bytes:
+                        break
+                    if (
+                        protected_hash is not None
+                        and block.block_hash == protected_hash
+                        and len(candidates) > 1
+                    ):
+                        continue
+                    if self._maybe_evict_cached_block(block):
+                        evicted += 1
 
             forced = 0
             if self.resident_bytes > target_resident_bytes:
@@ -1471,13 +1494,22 @@ class PagedCacheManager:
                     protect_hash=protected_hash,
                 )
                 evicted += forced
-        if evicted and pressure_overage > 0:
-            logger.info(
-                "Paged L1 pressure eviction: evicted %d oldest block(s) "
-                "(%.2fGB overage, protected newest tip) to stay under memory ceiling",
-                evicted,
-                pressure_overage / 1024**3,
-            )
+        if evicted:
+            # Release freed Metal KV arrays back to unified memory immediately
+            # (outside self._lock) so resident physical RAM tracks the configured cap.
+            try:
+                import mlx.core as _mx
+                if hasattr(_mx, "clear_cache"):
+                    _mx.clear_cache()
+            except Exception:
+                pass
+            if pressure_overage > 0:
+                logger.info(
+                    "Paged L1 pressure eviction: evicted %d oldest block(s) "
+                    "(%.2fGB overage, protected newest tip) to stay under memory ceiling",
+                    evicted,
+                    pressure_overage / 1024**3,
+                )
         return evicted
 
     def _force_drop_undrainable_locked(
