@@ -498,19 +498,27 @@ def _scan_hermes_call(text: str, start: int) -> tuple[str, dict[str, Any] | None
     return ("incomplete", None, n)
 
 
-def _format_hermes_arguments(arguments: Any) -> str:
-    """Serialize Hermes fallback ``arguments`` into a valid JSON string."""
+def _format_hermes_arguments(arguments: Any) -> str | None:
+    """Serialize Hermes fallback ``arguments`` into a strict RFC 8259 JSON object string."""
     if arguments is None:
         return "{}"
     if isinstance(arguments, dict):
-        return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
-    if isinstance(arguments, str):
         try:
-            parsed = _loads_strict_json(arguments)
+            return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(arguments, str):
+        stripped = arguments.strip()
+        if not stripped:
+            return "{}"
+        try:
+            parsed = _loads_strict_json(stripped)
+            if not isinstance(parsed, dict):
+                return None
             return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
         except (json.JSONDecodeError, ValueError):
-            return arguments
-    return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+            return None
+    return None
 
 
 def _scan_top_level(
@@ -703,10 +711,13 @@ class Gemma4ToolParser(ToolParser):
                 name = data.get("name", "")
                 arguments = data.get("arguments", {})
                 if is_valid_tool_name(name):
+                    formatted_args = _format_hermes_arguments(arguments)
+                    if formatted_args is None:
+                        continue
                     tool_calls.append({
                         "id": generate_tool_id(),
                         "name": name,
-                        "arguments": _format_hermes_arguments(arguments),
+                        "arguments": formatted_args,
                     })
         return tool_calls
 

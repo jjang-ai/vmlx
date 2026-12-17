@@ -15,7 +15,9 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -61,81 +63,68 @@ class FunctionaryToolParser(ToolParser):
         """
         Extract tool calls from Functionary model output.
         """
+        cleaned_input = self.strip_think_tags(model_output)
         tool_calls = []
-        cleaned_text = model_output
+        cleaned_text = cleaned_input
 
         # Try recipient pattern (Functionary v3)
-        recipient_matches = self.RECIPIENT_PATTERN.findall(model_output)
-        for func_name, args_str in recipient_matches:
-            if func_name.lower() in ["all", "user"]:
-                continue  # Skip non-function recipients
-            try:
-                json.loads(args_str)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": args_str,
-                    }
-                )
-            except json.JSONDecodeError:
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": args_str,
-                    }
-                )
+        v3_matches = self.RECIPIENT_PATTERN.findall(cleaned_input)
+        for func_name, args_str in v3_matches:
+            func_name = func_name.strip()
+            if func_name.lower() in ("all", "user"):
+                continue
+            args_json = coerce_strict_json_arguments(args_str)
+            if args_json is None:
+                continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": func_name,
+                    "arguments": args_json,
+                }
+            )
 
-        if recipient_matches:
-            cleaned_text = self.RECIPIENT_PATTERN.sub("", cleaned_text)
-            cleaned_text = re.sub(r"<\|from\|>assistant\s*", "", cleaned_text).strip()
+        if v3_matches:
+            cleaned_text = self.RECIPIENT_PATTERN.sub("", cleaned_text).strip()
 
         # Try function pattern
         function_matches = self.FUNCTION_PATTERN.findall(cleaned_text)
         for func_name, args_str in function_matches:
-            try:
-                json.loads(args_str)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": args_str,
-                    }
-                )
-            except json.JSONDecodeError:
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": args_str,
-                    }
-                )
+            args_json = coerce_strict_json_arguments(args_str)
+            if args_json is None:
+                continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": func_name.strip(),
+                    "arguments": args_json,
+                }
+            )
 
         if function_matches:
             cleaned_text = self.FUNCTION_PATTERN.sub("", cleaned_text).strip()
 
         # Try JSON array format
-        if not tool_calls and self.JSON_ARRAY_PATTERN.match(model_output.strip()):
+        if not tool_calls and self.JSON_ARRAY_PATTERN.match(cleaned_input.strip()):
             try:
-                parsed = json.loads(model_output.strip())
+                parsed = loads_strict_json(cleaned_input.strip())
                 if isinstance(parsed, list):
                     for call in parsed:
                         if isinstance(call, dict) and "name" in call:
                             args = call.get("arguments", {})
+                            args_json = coerce_strict_json_arguments(args)
+                            if args_json is None:
+                                continue
                             tool_calls.append(
                                 {
                                     "id": generate_tool_id(),
                                     "name": call["name"],
-                                    "arguments": (
-                                        json.dumps(args, ensure_ascii=False)
-                                        if isinstance(args, dict)
-                                        else str(args)
-                                    ),
+                                    "arguments": args_json,
                                 }
                             )
-                    cleaned_text = None
-            except json.JSONDecodeError:
+                    if tool_calls:
+                        cleaned_text = ""
+            except (json.JSONDecodeError, ValueError):
                 pass
 
         if tool_calls:
@@ -144,10 +133,10 @@ class FunctionaryToolParser(ToolParser):
                 tool_calls=tool_calls,
                 content=cleaned_text if cleaned_text else None,
             )
-
-        return ExtractedToolCallInformation(
-            tools_called=False, tool_calls=[], content=model_output
-        )
+        else:
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=cleaned_input
+            )
 
     def extract_tool_calls_streaming(
         self,

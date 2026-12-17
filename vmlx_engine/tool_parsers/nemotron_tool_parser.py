@@ -17,7 +17,11 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 from .xml_function_tool_parser import XMLFunctionToolParser
 
@@ -39,12 +43,15 @@ class NemotronToolParser(ToolParser):
     NATIVE_MARKERS = ("<tool_call>", "<function=")
 
     # Pattern for Nemotron-style with parameters
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<tool_call>")
+    FUNCTION_OPEN_PATTERN = re.compile(r"<function=([^>]+)>")
     TOOL_CALL_PATTERN = re.compile(
         r"(?:<tool_call>\s*)?<function=([^>]+)>(.*?)</function>\s*(?:</tool_call>)?",
         re.DOTALL,
     )
 
     # Pattern to extract parameters
+    PARAM_OPEN_PATTERN = re.compile(r"<parameter=([^>]+)>")
     PARAM_PATTERN = re.compile(
         # Strip at most ONE framing newline per side. `\s*` ate the payload's
         # own leading indentation, so a code argument came back with its first
@@ -54,42 +61,42 @@ class NemotronToolParser(ToolParser):
         re.DOTALL,
     )
 
-    def extract_tool_calls(
-        self, model_output: str, request: dict[str, Any] | None = None
-    ) -> ExtractedToolCallInformation:
-        """
-        Extract tool calls from Nemotron model output.
-        """
-        if "<tool_call>" not in model_output and "<function=" not in model_output:
-            return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
-            )
+    def _extract_from_function_blocks(
+        self, text: str, request: dict[str, Any] | None
+    ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+        tool_calls: list[dict[str, Any]] = []
+        spans: list[tuple[int, int]] = []
+        for start, end, m, raw_content in scan_delimited_blocks(
+            text, self.FUNCTION_OPEN_PATTERN, "</function>"
+        ):
+            adj_end = end
+            tail_m = re.match(r"\s*</tool_call>", text[end:])
+            if tail_m:
+                adj_end += tail_m.end()
+            spans.append((start, adj_end))
+            func_name = m.group(1).strip()
+            content = raw_content.strip()
 
-        tool_calls = []
-        cleaned_text = model_output
-
-        matches = self.TOOL_CALL_PATTERN.findall(model_output)
-        for func_name, content in matches:
-            func_name = func_name.strip()
-
-            # Try to parse content as JSON first
-            content = content.strip()
+            # Try to parse content as strict JSON object first
             if content.startswith("{"):
-                try:
-                    json.loads(content)
+                args_json = coerce_strict_json_arguments(content)
+                if args_json is not None:
                     tool_calls.append(
                         {
                             "id": generate_tool_id(),
                             "name": func_name,
-                            "arguments": content,
+                            "arguments": args_json,
                         }
                     )
                     continue
-                except json.JSONDecodeError:
-                    pass
 
-            # Parse parameter tags
-            params = self.PARAM_PATTERN.findall(content)
+            # Parse parameter tags (tolerating embedded </parameter> inside payloads)
+            params = [
+                (pm.group(1), pval)
+                for _, _, pm, pval in scan_delimited_blocks(
+                    content, self.PARAM_OPEN_PATTERN, "</parameter>"
+                )
+            ]
             if params:
                 arguments = {}
                 properties = self._argument_properties(request, func_name)
@@ -103,10 +110,7 @@ class NemotronToolParser(ToolParser):
                             else raw
                         )
                         continue
-                    # The native template applies ``| string`` to scalar
-                    # None, including nullable numbers/booleans/containers.
-                    # Resolve only an explicit non-string nullable hint;
-                    # unresolved or mixed string schemas must not guess.
+
                     hinted_types = hint.get("type") if isinstance(hint, dict) else None
                     if (raw.strip() == "None"
                             and isinstance(hinted_types, (str, list, tuple))
@@ -114,36 +118,75 @@ class NemotronToolParser(ToolParser):
                             and self._schema_allows_null(hint)):
                         arguments[param_name] = None
                         continue
-                    # The native template stringifies scalar booleans as
-                    # True/False, while mappings and sequences use JSON.
                     if raw.strip() in ("True", "False") and XMLFunctionToolParser._schema_is_boolean_or_null(hint):
                         arguments[param_name] = raw.strip() == "True"
                         continue
+
                     try:
-                        arguments[param_name] = json.loads(raw.strip())
-                    except json.JSONDecodeError:
+                        arguments[param_name] = loads_strict_json(raw.strip())
+                    except (json.JSONDecodeError, ValueError):
                         arguments[param_name] = raw
 
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": func_name,
-                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                        "arguments": dumps_strict_json(arguments),
                     }
                 )
-            else:
-                # Raw content without parameter tags, or empty content
+            elif not content:
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": func_name,
-                        "arguments": content if content else "{}",
+                        "arguments": "{}",
                     }
                 )
+            else:
+                args_json = coerce_strict_json_arguments(content)
+                if args_json is not None:
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": func_name,
+                            "arguments": args_json,
+                        }
+                    )
+        return tool_calls, spans
 
-        # Clean the text
-        if matches:
-            cleaned_text = self.TOOL_CALL_PATTERN.sub("", cleaned_text).strip()
+    def extract_tool_calls(
+        self, model_output: str, request: dict[str, Any] | None = None
+    ) -> ExtractedToolCallInformation:
+        """
+        Extract tool calls from Nemotron model output.
+        """
+        cleaned_input = self.strip_think_tags(model_output)
+        if "<tool_call>" not in cleaned_input and "<function=" not in cleaned_input:
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=cleaned_input
+            )
+
+        tool_calls: list[dict[str, Any]] = []
+        strip_spans: list[tuple[int, int]] = []
+
+        tc_blocks = scan_delimited_blocks(
+            cleaned_input, self.TOOL_CALL_OPEN_PATTERN, "</tool_call>"
+        )
+        if tc_blocks:
+            for start, end, _, block_body in tc_blocks:
+                calls, _ = self._extract_from_function_blocks(block_body, request)
+                if calls:
+                    tool_calls.extend(calls)
+                    strip_spans.append((start, end))
+        if not tool_calls:
+            calls, spans = self._extract_from_function_blocks(cleaned_input, request)
+            tool_calls.extend(calls)
+            strip_spans.extend(spans)
+
+        cleaned_text = cleaned_input
+        for start, end in reversed(strip_spans):
+            cleaned_text = cleaned_text[:start] + cleaned_text[end:]
+        cleaned_text = cleaned_text.strip()
 
         if tool_calls:
             return ExtractedToolCallInformation(
@@ -153,7 +196,7 @@ class NemotronToolParser(ToolParser):
             )
         else:
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
+                tools_called=False, tool_calls=[], content=cleaned_input
             )
 
     def extract_tool_calls_streaming(

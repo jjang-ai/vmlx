@@ -19,6 +19,7 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
 )
 
@@ -76,59 +77,54 @@ class DeepSeekToolParser(ToolParser):
         # `tools_called=False` on those. Fallback-fixed for mlxstudio#71
         # sibling regression report: DeepSeek-family tool calls silently
         # drop when the plural wrapper is missing.
-        if self.TOOL_CALLS_START not in model_output and self.TOOL_CALL_START not in model_output:
+        cleaned_output = self.strip_think_tags(model_output)
+        if self.TOOL_CALLS_START not in cleaned_output and self.TOOL_CALL_START not in cleaned_output:
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
+                tools_called=False, tool_calls=[], content=cleaned_output
             )
 
         tool_calls = []
 
         # Extract content before tool calls (prefer plural wrapper, then singular)
         _first_marker = None
-        if self.TOOL_CALLS_START in model_output:
+        if self.TOOL_CALLS_START in cleaned_output:
             _first_marker = self.TOOL_CALLS_START
-        elif self.TOOL_CALL_START in model_output:
+        elif self.TOOL_CALL_START in cleaned_output:
             _first_marker = self.TOOL_CALL_START
         if _first_marker:
-            content_end = model_output.find(_first_marker)
-            content = model_output[:content_end].strip() if content_end > 0 else None
+            content_end = cleaned_output.find(_first_marker)
+            content = cleaned_output[:content_end].strip() if content_end > 0 else None
         else:
             content = None
 
         # Try full pattern with type first
-        matches = self.TOOL_CALL_PATTERN.findall(model_output)
+        matches = self.TOOL_CALL_PATTERN.findall(cleaned_output)
         for match in matches:
             tool_type, func_name, func_args = match
-            try:
-                # Validate JSON
-                json.loads(func_args)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": func_args.strip(),
-                    }
-                )
-            except json.JSONDecodeError:
-                # Keep raw arguments
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": func_args.strip(),
-                    }
-                )
+            args_json = coerce_strict_json_arguments(func_args)
+            if args_json is None:
+                continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": func_name.strip(),
+                    "arguments": args_json,
+                }
+            )
 
         # Try simple pattern if no matches
         if not tool_calls:
-            simple_matches = self.TOOL_CALL_SIMPLE_PATTERN.findall(model_output)
+            simple_matches = self.TOOL_CALL_SIMPLE_PATTERN.findall(cleaned_output)
             for match in simple_matches:
                 func_name, func_args = match
+                args_json = coerce_strict_json_arguments(func_args)
+                if args_json is None:
+                    continue
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": func_name.strip(),
-                        "arguments": func_args.strip(),
+                        "arguments": args_json,
                     }
                 )
 

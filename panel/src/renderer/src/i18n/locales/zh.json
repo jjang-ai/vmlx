@@ -1837,7 +1837,21 @@
       "descKontext": "主体一致性编辑（24 步）",
       "descFill": "蒙版修复填充（20 步）",
       "keepCurrent": "保留 {model}",
-      "classFlux2KleinEdit": "Flux2KleinEdit（Klein 编辑）"
+      "classFlux2KleinEdit": "Flux2KleinEdit（Klein 编辑）",
+      "classMiniMaxH3Image": "MiniMax H3 Image / Turbo",
+      "classFlux3Klein": "FLUX 3 Image Klein",
+      "classFlux3KleinEdit": "FLUX 3 Image Klein Edit",
+      "classFibo2": "FIBO 2",
+      "classFibo2Edit": "FIBO 2 Edit",
+      "classFiboEdit": "FIBO Edit",
+      "classKrea2": "Krea 2",
+      "classErnieImage": "ERNIE Image",
+      "classAnima": "Anima",
+      "classMoss": "MOSS",
+      "classIris": "Iris",
+      "classMing": "Ming",
+      "classBoogu": "Boogu",
+      "classLens": "Lens"
     },
     "prompt": {
       "upscale": "放大",

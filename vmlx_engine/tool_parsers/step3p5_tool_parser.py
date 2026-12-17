@@ -11,6 +11,7 @@ on the tool schema provided in the request.
 """
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -19,7 +20,11 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 
 
@@ -50,6 +55,9 @@ class Step3p5ToolParser(ToolParser):
     NATIVE_MARKERS = ("<tool_call>",)
 
     # Pattern for XML-style with <function=name>...</function> inside <tool_call>
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<tool_call>")
+    FUNCTION_OPEN_PATTERN = re.compile(r"<function=([^>]+)>")
+    PARAM_OPEN_PATTERN = re.compile(r"<parameter=([^>]+)>")
     TOOL_CALL_PATTERN = re.compile(
         r"<tool_call>\s*<function=([^>]+)>(.*?)</function>\s*</tool_call>",
         re.DOTALL,
@@ -108,7 +116,8 @@ class Step3p5ToolParser(ToolParser):
                 return value
         elif param_type == "number":
             try:
-                return float(value)
+                num = float(value)
+                return num if math.isfinite(num) else value
             except (ValueError, TypeError):
                 return value
         elif param_type == "boolean":
@@ -120,8 +129,8 @@ class Step3p5ToolParser(ToolParser):
             return value
         elif param_type == "array" or param_type == "object":
             try:
-                return json.loads(value)
-            except json.JSONDecodeError:
+                return loads_strict_json(value)
+            except (json.JSONDecodeError, ValueError):
                 return value
 
         return value
@@ -145,7 +154,7 @@ class Step3p5ToolParser(ToolParser):
             name = name.strip()
             schema = self._get_param_schema(func_name, name, request)
             arguments[name] = self._coerce_value(value.strip(), schema)
-        return json.dumps(arguments, ensure_ascii=False)
+        return dumps_strict_json(arguments)
 
     def extract_tool_calls(
         self, model_output: str, request: dict[str, Any] | None = None
@@ -162,69 +171,91 @@ class Step3p5ToolParser(ToolParser):
             )
 
         tool_calls = []
-        cleaned_text = cleaned_output
+        matched_spans: list[tuple[int, int]] = []
 
-        matches = self.TOOL_CALL_PATTERN.findall(cleaned_output)
-        for func_name, content in matches:
-            func_name = func_name.strip()
+        for tc_start, tc_end, _, tc_body in scan_delimited_blocks(
+            cleaned_output, self.TOOL_CALL_OPEN_PATTERN, "</tool_call>"
+        ):
+            func_blocks = scan_delimited_blocks(
+                tc_body, self.FUNCTION_OPEN_PATTERN, "</function>"
+            )
+            if not func_blocks:
+                continue
+            matched_spans.append((tc_start, tc_end))
+            for _, _, fm, raw_content in func_blocks:
+                func_name = fm.group(1).strip()
 
-            # Try to parse content as JSON first
-            content = content.strip()
-            if content.startswith("{"):
-                try:
-                    json.loads(content)
+                # Try to parse content as strict JSON object first
+                content = raw_content.strip()
+                if content.startswith("{"):
+                    args_json = coerce_strict_json_arguments(content)
+                    if args_json is not None:
+                        tool_calls.append(
+                            {
+                                "id": generate_tool_id(),
+                                "name": func_name,
+                                "arguments": args_json,
+                            }
+                        )
+                        continue
+
+                # Parse parameter tags (tolerating embedded </parameter> inside payloads)
+                params = [
+                    (pm.group(1), pval)
+                    for _, _, pm, pval in scan_delimited_blocks(
+                        content, self.PARAM_OPEN_PATTERN, "</parameter>"
+                    )
+                ]
+                if params:
+                    arguments = {}
+                    for param_name, param_value in params:
+                        param_name = param_name.strip()
+                        param_value = param_value.strip()
+
+                        # Type coercion based on schema
+                        schema = self._get_param_schema(func_name, param_name, request)
+                        arguments[param_name] = self._coerce_value(param_value, schema)
+
                     tool_calls.append(
                         {
                             "id": generate_tool_id(),
                             "name": func_name,
-                            "arguments": content,
+                            "arguments": dumps_strict_json(arguments),
                         }
                     )
-                    continue
-                except json.JSONDecodeError:
-                    pass
-
-            # Parse parameter tags
-            params = self.PARAM_PATTERN.findall(content)
-            if params:
-                arguments = {}
-                for param_name, param_value in params:
-                    param_name = param_name.strip()
-                    param_value = param_value.strip()
-
-                    # Type coercion based on schema
-                    schema = self._get_param_schema(func_name, param_name, request)
-                    arguments[param_name] = self._coerce_value(param_value, schema)
-
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": json.dumps(arguments, ensure_ascii=False),
-                    }
-                )
-            elif (args_json := self._parse_args_block(func_name, content, request)) is not None:
-                # Step-3.7 <args><name>value</name>...</args> variant
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": args_json,
-                    }
-                )
-            else:
-                # Raw content without parameter tags, or empty content
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": content if content else "{}",
-                    }
-                )
+                elif (args_json := self._parse_args_block(func_name, content, request)) is not None:
+                    # Step-3.7 <args><name>value</name>...</args> variant
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": func_name,
+                            "arguments": args_json,
+                        }
+                    )
+                elif not content:
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": func_name,
+                            "arguments": "{}",
+                        }
+                    )
+                else:
+                    args_json = coerce_strict_json_arguments(content)
+                    if args_json is not None:
+                        tool_calls.append(
+                            {
+                                "id": generate_tool_id(),
+                                "name": func_name,
+                                "arguments": args_json,
+                            }
+                        )
 
         # Clean the text
-        if matches:
-            cleaned_text = self.TOOL_CALL_PATTERN.sub("", cleaned_text).strip()
+        cleaned_text = cleaned_output
+        for start, end in reversed(matched_spans):
+            cleaned_text = cleaned_text[:start] + cleaned_text[end:]
+        cleaned_text = cleaned_text.strip()
 
         if tool_calls:
             return ExtractedToolCallInformation(

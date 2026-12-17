@@ -15,6 +15,7 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
 )
 
@@ -44,33 +45,22 @@ class LlamaToolParser(ToolParser):
         """
         Extract tool calls from a complete Llama model response.
         """
+        cleaned_input = self.strip_think_tags(model_output)
         tool_calls = []
-        cleaned_text = model_output
+        cleaned_text = cleaned_input
 
-        matches = self.FUNCTION_PATTERN.findall(model_output)
+        matches = self.FUNCTION_PATTERN.findall(cleaned_input)
         for name, args_str in matches:
-            try:
-                arguments = json.loads(args_str)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name.strip(),
-                        "arguments": (
-                            json.dumps(arguments, ensure_ascii=False)
-                            if isinstance(arguments, dict)
-                            else str(arguments)
-                        ),
-                    }
-                )
-            except json.JSONDecodeError:
-                # Keep the raw arguments string
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name.strip(),
-                        "arguments": args_str,
-                    }
-                )
+            args_json = coerce_strict_json_arguments(args_str)
+            if args_json is None:
+                continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": name.strip(),
+                    "arguments": args_json,
+                }
+            )
 
         if matches:
             cleaned_text = self.FUNCTION_PATTERN.sub("", cleaned_text).strip()

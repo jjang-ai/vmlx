@@ -4,6 +4,17 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+- **Cross-Parser Hardening Sweep (`PR #431` + 18 Tool Parsers, `vmlx_engine/tool_parsers/`, `tests/test_tool_parser_hardening_sweep.py`)**:
+  - Merge `@Pybsama`'s PR `#431` hardening `MiniMaxM3ToolParser` against malformed envelopes, non-finite JSON, and streaming leaks.
+  - Add shared RFC 8259 strict JSON helpers (`loads_strict_json`, `dumps_strict_json`, `coerce_strict_json_arguments`) and nesting-aware `scan_delimited_blocks` in `abstract_tool_parser.py`, and harden `auto`, `hermes`, `mistral`, `deepseek`, `kimi`, `xlam`, `gemma4`, `glm47`, `spark25`, `xml_function`, `nemotron`, `step3p5`, `minimax`, `qwen`, `functionary`, `granite`, `llama`, and `openpangu` tool parsers — eliminating non-finite `NaN`/`Infinity` JSON leaks, non-dict `arguments` serialization, `<think>`-block tool hallucinations, and embedded close-tag (`</parameter>`, `</function>`, `</tool_call>`, `</invoke>`, `</minimax:tool_call>`) payload truncation across all 31 concrete tool parser classes.
+  - Add permanent 90-case cross-parser regression suite (`tests/test_tool_parser_hardening_sweep.py`) covering all 31 concrete tool parser classes and all 20 reasoning parsers (batch + 1-char streaming).
+- **Packaging, Panel i18n & Cache Test Parity (`pyproject.toml`, `panel/src/renderer/src/components/image/ImageModelPicker.tsx`, `panel/src/renderer/src/i18n/locales/`, `tests/test_memory_cache.py`)**:
+  - Resolve `pillow>=10.0.0` dependency conflict with `mflux>=0.24.0` (`pillow>=13.0.0`) in `pyproject.toml`.
+  - Localize all 14 new image/video generation picker class labels across all 5 languages (`en`, `zh`, `ja`, `ko`, `es`) and sync `panel/tests/download-system.test.ts`.
+  - Align `tests/test_memory_cache.py::test_per_entry_limit_95_percent` with the 100% explicit-cap admission boundary while asserting strict rejection above 100%.
+
 ## [1.6.97] - 2026-12-17
 
 - **Studio Graphite Dark-Grey Retheme, New Icon & macOS UX Modernization (`panel/`)**:

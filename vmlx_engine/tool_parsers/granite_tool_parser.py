@@ -15,7 +15,9 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -47,7 +49,7 @@ class GraniteToolParser(ToolParser):
         """
         Extract tool calls from Granite model output.
         """
-        stripped = model_output.strip()
+        stripped = self.strip_think_tags(model_output).strip()
 
         # Remove tool call markers
         if stripped.startswith(self.BOT_TOKEN):
@@ -62,7 +64,7 @@ class GraniteToolParser(ToolParser):
             )
 
         try:
-            raw_calls = json.loads(stripped)
+            raw_calls = loads_strict_json(stripped)
             if not isinstance(raw_calls, list):
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
@@ -75,15 +77,14 @@ class GraniteToolParser(ToolParser):
                     func_name = call.get("name") or call.get("type")
                     if func_name:
                         args = call.get("arguments", {})
+                        args_json = coerce_strict_json_arguments(args)
+                        if args_json is None:
+                            continue
                         tool_calls.append(
                             {
                                 "id": generate_tool_id(),
                                 "name": func_name,
-                                "arguments": (
-                                    json.dumps(args, ensure_ascii=False)
-                                    if isinstance(args, dict)
-                                    else str(args)
-                                ),
+                                "arguments": args_json,
                             }
                         )
 
@@ -94,7 +95,7 @@ class GraniteToolParser(ToolParser):
                     content=None,
                 )
 
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             pass
 
         return ExtractedToolCallInformation(

@@ -62,19 +62,27 @@ def _trailing_marker_prefix_len(
     return best
 
 
-def _format_json_arguments(arguments: Any) -> str:
-    """Serialize JSON-format fallback arguments into valid RFC 8259 JSON."""
+def _format_json_arguments(arguments: Any) -> str | None:
+    """Serialize JSON-format fallback arguments into a strict RFC 8259 JSON object string."""
     if arguments is None:
         return "{}"
     if isinstance(arguments, dict):
-        return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
-    if isinstance(arguments, str):
         try:
-            parsed = _loads_strict_json(arguments)
+            return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(arguments, str):
+        stripped = arguments.strip()
+        if not stripped:
+            return "{}"
+        try:
+            parsed = _loads_strict_json(stripped)
+            if not isinstance(parsed, dict):
+                return None
             return json.dumps(parsed, ensure_ascii=False, allow_nan=False)
         except (json.JSONDecodeError, ValueError):
-            return arguments
-    return json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+            return None
+    return None
 
 
 def _scan_json_tool_call(
@@ -485,11 +493,14 @@ class Glm47ToolParser(ToolParser):
                 if valid_names and name not in valid_names:
                     continue
                 args = data.get("arguments", data.get("parameters", {}))
+                formatted_args = _format_json_arguments(args)
+                if formatted_args is None:
+                    continue
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": name,
-                        "arguments": _format_json_arguments(args),
+                        "arguments": formatted_args,
                     }
                 )
 

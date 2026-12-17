@@ -30,7 +30,9 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -85,16 +87,9 @@ class OpenPanguToolParser(ToolParser):
     )
 
     @staticmethod
-    def _serialize_arguments(arguments: Any) -> str:
-        """Serialize a tool call's arguments to a JSON string (OpenAI schema).
-
-        The openPangu format carries arguments as a JSON object; the template
-        also accepts a pre-serialized string ("arguments is string" branch),
-        so pass strings through verbatim.
-        """
-        if isinstance(arguments, str):
-            return arguments
-        return json.dumps(arguments, ensure_ascii=False)
+    def _serialize_arguments(arguments: Any) -> str | None:
+        """Serialize a tool call's arguments to a strict RFC 8259 JSON object string."""
+        return coerce_strict_json_arguments(arguments)
 
     @classmethod
     def _tool_calls_from_payload(cls, payload: str) -> list[dict[str, Any]]:
@@ -103,8 +98,8 @@ class OpenPanguToolParser(ToolParser):
         if not payload:
             return []
         try:
-            data = json.loads(payload)
-        except json.JSONDecodeError:
+            data = loads_strict_json(payload)
+        except (json.JSONDecodeError, ValueError):
             return []
         return cls._tool_calls_from_data(data)
 
@@ -124,11 +119,14 @@ class OpenPanguToolParser(ToolParser):
             if not isinstance(name, str) or not name.strip():
                 continue
             arguments = item.get("arguments", item.get("parameters", {}))
+            serialized = cls._serialize_arguments(arguments)
+            if serialized is None:
+                continue
             tool_calls.append(
                 {
                     "id": generate_tool_id(),
                     "name": name.strip(),
-                    "arguments": cls._serialize_arguments(arguments),
+                    "arguments": serialized,
                 }
             )
         return tool_calls
@@ -153,8 +151,8 @@ class OpenPanguToolParser(ToolParser):
         if not payload.startswith("[") or payload.endswith("]"):
             return []
         try:
-            data = json.loads(payload + "]")
-        except json.JSONDecodeError:
+            data = loads_strict_json(payload + "]")
+        except (json.JSONDecodeError, ValueError):
             return []
         return cls._tool_calls_from_data(data)
 

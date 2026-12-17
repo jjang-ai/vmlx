@@ -21,7 +21,10 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 
 
@@ -58,10 +61,12 @@ class XMLFunctionToolParser(ToolParser):
 
     SUPPORTS_NATIVE_TOOL_FORMAT = True
 
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<tool_call>")
     TOOL_CALL_PATTERN = re.compile(
         r"<tool_call>\s*(.*?)\s*</tool_call>",
         re.DOTALL,
     )
+    FUNCTION_OPEN_PATTERN = re.compile(r"<function=([^>]+)>")
     FUNCTION_PATTERN = re.compile(
         r"<function=([^>]+)>\s*(.*?)\s*</function>",
         re.DOTALL,
@@ -72,6 +77,7 @@ class XMLFunctionToolParser(ToolParser):
     # argument's own leading indentation and trailing newlines — a file whose
     # first line is indented, or that ends in blank lines, was written wrong
     # (LOSSLESS-API-TOOL-HISTORY-CONTRACT: escaping and whitespace are data).
+    PARAM_OPEN_PATTERN = re.compile(r"<parameter=([^>]+)>")
     PARAM_PATTERN = re.compile(
         r"<parameter=([^>]+)>(.*?)</parameter>",
         re.DOTALL,
@@ -167,7 +173,7 @@ class XMLFunctionToolParser(ToolParser):
         if candidate in ("True", "False") and cls._schema_is_boolean_or_null(prop_schema):
             return candidate == "True"
         try:
-            return json.loads(candidate)
+            return loads_strict_json(candidate)
         except (json.JSONDecodeError, ValueError):
             return raw
 
@@ -200,8 +206,9 @@ class XMLFunctionToolParser(ToolParser):
         validator then dropped)."""
         arguments: dict[str, Any] = {}
         properties = properties or {}
-        for param_name, param_value in cls.PARAM_PATTERN.findall(body):
-            arguments[param_name.strip()] = cls._coerce_value(param_value, properties.get(param_name.strip()))
+        for _, _, m, param_value in scan_delimited_blocks(body, cls.PARAM_OPEN_PATTERN, "</parameter>"):
+            param_name = m.group(1).strip()
+            arguments[param_name] = cls._coerce_value(param_value, properties.get(param_name))
         if not arguments:
             for k, v in cls._RECOVERY_SPLIT_KEY_PARAM.findall(body):
                 arguments[k.strip()] = cls._coerce_value(v, properties.get(k.strip()))
@@ -216,7 +223,7 @@ class XMLFunctionToolParser(ToolParser):
             # call's string `arguments` (and custom-tool `input`) verbatim inside <function=NAME>...</function>, so the
             # model emits it after such a history turn.
             try:
-                parsed = json.loads(body.strip())
+                parsed = loads_strict_json(body.strip())
             except (TypeError, ValueError):
                 parsed = None
             if isinstance(parsed, dict):
@@ -229,7 +236,10 @@ class XMLFunctionToolParser(ToolParser):
         request: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         tool_calls: list[dict[str, Any]] = []
-        matches = list(cls.FUNCTION_PATTERN.findall(text))
+        matches = [
+            (m.group(1), body.strip())
+            for _, _, m, body in scan_delimited_blocks(text, cls.FUNCTION_OPEN_PATTERN, "</function>")
+        ]
         if not matches:
             # Fallback: Ornith-1.0 may emit `<function=name>` without `</function>`.
             matches = list(cls.RELAXED_FUNCTION_PATTERN.findall(text))
@@ -242,7 +252,7 @@ class XMLFunctionToolParser(ToolParser):
                 {
                     "id": generate_tool_id(),
                     "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                    "arguments": dumps_strict_json(arguments),
                 }
             )
         return tool_calls
@@ -271,7 +281,7 @@ class XMLFunctionToolParser(ToolParser):
                 {
                     "id": generate_tool_id(),
                     "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                    "arguments": dumps_strict_json(arguments),
                 }
             )
         return tool_calls
@@ -292,18 +302,22 @@ class XMLFunctionToolParser(ToolParser):
         model_output: str,
         request: dict[str, Any] | None = None,
     ) -> ExtractedToolCallInformation:
-        if "<tool_call>" not in model_output:
+        has_think_marker = any(
+            m in model_output for m in ("<think>", "</think>", "[THINK]", "[/THINK]")
+        )
+        cleaned_input = self.strip_think_tags(model_output) if has_think_marker else model_output
+        if "<tool_call>" not in cleaned_input:
             allowed_names = self._request_tool_names(request)
             if (
                 allowed_names
-                and "</tool_call>" in model_output
-                and "<function=" in model_output
+                and "</tool_call>" in cleaned_input
+                and "<function=" in cleaned_input
             ):
                 repaired_calls = self._parameter_parser._parse_functions(
-                    model_output, allowed_names=allowed_names, request=request
+                    cleaned_input, allowed_names=allowed_names, request=request
                 )
                 if repaired_calls:
-                    cleaned_text = self._strip_repaired_function_blocks(model_output)
+                    cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
                     return ExtractedToolCallInformation(
                         tools_called=True,
                         tool_calls=repaired_calls,
@@ -312,12 +326,18 @@ class XMLFunctionToolParser(ToolParser):
             return ExtractedToolCallInformation(
                 tools_called=False,
                 tool_calls=[],
-                content=model_output,
+                content=cleaned_input,
             )
 
         tool_calls: list[dict[str, Any]] = []
         allowed_names_for_recovery = self._request_tool_names(request)
-        for block in self.TOOL_CALL_PATTERN.findall(model_output):
+        scanned_blocks = scan_delimited_blocks(
+            cleaned_input, self.TOOL_CALL_OPEN_PATTERN, "</tool_call>"
+        )
+        matched_spans: list[tuple[int, int]] = []
+        for start, end, _, raw_block in scanned_blocks:
+            block = raw_block.strip()
+            matched_spans.append((start, end))
             parsed = self._parameter_parser._parse_functions(block, request=request)
             # A doubled `<function=function>` wrapper parses as one bogus call
             # named "function" with no arguments; recover the real nested call
@@ -337,30 +357,33 @@ class XMLFunctionToolParser(ToolParser):
             if not tool_calls:
                 tool_calls.extend(self._parameter_parser._parse_nested_invoke_functions(block, request=request))
 
-        cleaned_text = self.TOOL_CALL_PATTERN.sub("", model_output).strip()
+        cleaned_text = cleaned_input
+        for start, end in reversed(matched_spans):
+            cleaned_text = cleaned_text[:start] + cleaned_text[end:]
+        cleaned_text = cleaned_text.strip()
         if not tool_calls:
             allowed_names = self._request_tool_names(request)
-            if allowed_names and "<function=" in model_output:
+            if allowed_names and "<function=" in cleaned_input:
                 repaired_calls = self._parameter_parser._parse_functions(
-                    model_output,
+                    cleaned_input,
                     allowed_names=allowed_names,
                     request=request,
                 )
                 if repaired_calls:
-                    cleaned_text = self._strip_repaired_function_blocks(model_output)
+                    cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
                     return ExtractedToolCallInformation(
                         tools_called=True,
                         tool_calls=repaired_calls,
                         content=cleaned_text if cleaned_text else None,
                     )
-            if allowed_names and "<tool_name>" in model_output:
+            if allowed_names and "<tool_name>" in cleaned_input:
                 repaired_calls = self._parameter_parser._parse_nested_invoke_functions(
-                    model_output,
+                    cleaned_input,
                     allowed_names=allowed_names,
                     request=request,
                 )
                 if repaired_calls:
-                    cleaned_text = self._strip_repaired_function_blocks(model_output)
+                    cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
                     return ExtractedToolCallInformation(
                         tools_called=True,
                         tool_calls=repaired_calls,
@@ -384,7 +407,7 @@ class XMLFunctionToolParser(ToolParser):
         return ExtractedToolCallInformation(
             tools_called=False,
             tool_calls=[],
-            content=model_output,
+            content=cleaned_input,
         )
 
     # XML parameter values are text: a model writes ``None``/``null`` for a

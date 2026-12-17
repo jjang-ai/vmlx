@@ -27,6 +27,114 @@ IMPLICIT_THINK_PATTERN = re.compile(r"^.*?(?:</think>|\[/THINK\])", re.DOTALL)
 UNCLOSED_THINK_PATTERN = re.compile(r"(?:<think>|\[THINK\]).*$", re.DOTALL)
 
 
+def _reject_non_finite_json(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {constant}")
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parse JSON while strictly rejecting RFC 8259 non-finite constants (NaN/Infinity)."""
+    return json.loads(text, parse_constant=_reject_non_finite_json)
+
+
+def dumps_strict_json(obj: Any) -> str:
+    """Serialize to RFC 8259 JSON, rejecting NaN/Infinity."""
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
+def coerce_strict_json_arguments(raw_args: Any) -> str | None:
+    """Normalize tool-call arguments to a strict RFC 8259 JSON object string, or None if invalid."""
+    if raw_args is None:
+        return "{}"
+    if isinstance(raw_args, dict):
+        try:
+            return dumps_strict_json(raw_args)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return "{}"
+        try:
+            parsed = loads_strict_json(stripped)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        try:
+            return dumps_strict_json(parsed)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def scan_delimited_blocks(
+    text: str,
+    open_re: re.Pattern[str],
+    close_tag: str,
+) -> list[tuple[int, int, re.Match[str], str]]:
+    """Scan top-level ``<open>...</close>`` blocks tolerating embedded close tags inside payloads.
+
+    If a block's payload contains a literal ``close_tag`` followed by more payload and a later
+    ``close_tag`` before the next ``open_re`` match, captures through that outermost ``close_tag``
+    so editing XML/HTML/parser files does not truncate the tool call.
+    """
+    out: list[tuple[int, int, re.Match[str], str]] = []
+    pos = 0
+    n = len(text)
+    clen = len(close_tag)
+    while pos < n:
+        m = open_re.search(text, pos)
+        if not m:
+            break
+        nxt_open = open_re.search(text, m.end())
+        # Find the FIRST close_tag; if another close_tag exists before nxt_open
+        # (and before any non-matching open), use the last close_tag in this span
+        # ONLY when the text after the first close_tag is clearly continuation
+        # (i.e. ends with another close_tag and does not start another block).
+        first_close = text.find(close_tag, m.end())
+        if first_close == -1:
+            break
+        bound = nxt_open.start() if nxt_open is not None else n
+        if first_close >= bound:
+            # Another open tag appeared before the first close tag.
+            # Track balanced nesting depth: if the outer block closes cleanly
+            # (e.g., payload contains a literal `<parameter=x>y</parameter>`),
+            # capture the full outer block; otherwise the outer open was
+            # unclosed prose, so advance past it.
+            depth = 1
+            scan = m.end()
+            matched_close = -1
+            while scan < n:
+                no = open_re.search(text, scan)
+                nc = text.find(close_tag, scan)
+                if nc == -1:
+                    break
+                if no is not None and no.start() < nc:
+                    depth += 1
+                    scan = no.end()
+                else:
+                    depth -= 1
+                    if depth == 0:
+                        matched_close = nc
+                        break
+                    scan = nc + clen
+            if matched_close == -1:
+                pos = m.end()
+                continue
+            after_match_open = open_re.search(text, matched_close + clen)
+            ext_bound = after_match_open.start() if after_match_open is not None else n
+            last_close = text.rfind(close_tag, matched_close, ext_bound)
+            chosen_close = last_close if last_close > matched_close else matched_close
+            out.append((m.start(), chosen_close + clen, m, text[m.end():chosen_close]))
+            pos = chosen_close + clen
+            continue
+        last_close = text.rfind(close_tag, first_close, bound)
+        chosen_close = last_close if last_close > first_close else first_close
+        out.append((m.start(), chosen_close + clen, m, text[m.end():chosen_close]))
+        pos = chosen_close + clen
+    return out
+
+
 def generate_tool_id() -> str:
     """Generate a unique tool call ID (OpenAI format: call_<8hex>)."""
     return f"call_{uuid.uuid4().hex[:8]}"
@@ -434,7 +542,7 @@ class ToolParser(ABC):
         request: dict[str, Any] | None = None,
     ) -> str:
         if isinstance(arguments, dict):
-            return json.dumps(arguments, ensure_ascii=False)
+            return dumps_strict_json(arguments)
         if not isinstance(arguments, str):
             return str(arguments)
 

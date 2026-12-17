@@ -13,11 +13,15 @@ from collections.abc import Sequence
 from typing import Any
 
 from .abstract_tool_parser import (
-    is_valid_tool_name,
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    is_valid_tool_name,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 
 
@@ -36,6 +40,7 @@ class QwenToolParser(ToolParser):
     NATIVE_MARKERS = ("<tool_call>", "<function")
 
     # Pattern for XML-style: <tool_call>{"json"}</tool_call>
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<tool_call>")
     XML_PATTERN = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
     # Pattern for bracket-style: [Calling tool: func_name({...})]
@@ -50,6 +55,9 @@ class QwenToolParser(ToolParser):
     # The colon separator (`<function:name>`) is the same dialect as the colon
     # parameter form below; tolerated defensively so a mixed-dialect bundle
     # can't drop the whole call.
+    FUNCTION_OPEN_PATTERN = re.compile(
+        r"<function(?:=|:|\s+name=[\"'])([^>\"':]+)[\"']?>"
+    )
     FUNCTION_PATTERN = re.compile(
         r"<function(?:=|:|\s+name=[\"'])([^>\"':]+)[\"']?>\s*(.*?)\s*</function>",
         re.DOTALL,
@@ -74,6 +82,9 @@ class QwenToolParser(ToolParser):
     # spaces, i.e. broken Python once written to disk. Strip at most ONE
     # framing newline per side (plus spaces/tabs on the marker's own line), so
     # the XML framing goes and the payload's relative indentation survives.
+    PARAMETER_OPEN_PATTERN = re.compile(
+        r"<parameter(?:=|:|\s+name=[\"']|>)([^>\"'\s]+)[\"']?>"
+    )
     PARAMETER_PATTERN = re.compile(
         r"<parameter(?:=|:|\s+name=[\"']|>)([^>\"'\s]+)[\"']?>"
         r"[ \t]*\n?(.*?)\n?[ \t]*</parameter>",
@@ -394,9 +405,15 @@ class QwenToolParser(ToolParser):
             # decoder and retain their generated types.
             return candidate.lower() == "true"
         try:
-            return json.loads(candidate)
+            return loads_strict_json(candidate)
         except (json.JSONDecodeError, ValueError):
             return value
+
+    @staticmethod
+    def _unframe_xml_param(raw: str) -> str:
+        """Strip at most one framing newline + marker-line spaces/tabs per side."""
+        m = re.match(r"^[ \t]*\n?(.*?)\n?[ \t]*$", raw, re.DOTALL)
+        return m.group(1) if m else raw
 
     @classmethod
     def _parse_function_blocks(
@@ -408,16 +425,20 @@ class QwenToolParser(ToolParser):
         bare <p>v</p> params when no <parameter=> tags are present.
         """
         calls: list[dict[str, Any]] = []
-        for func_name, body in cls.FUNCTION_PATTERN.findall(text):
-            name = func_name.strip()
+        for _, _, m, raw_body in scan_delimited_blocks(
+            text, cls.FUNCTION_OPEN_PATTERN, "</function>"
+        ):
+            name = m.group(1).strip()
             if not name:
                 continue
-            arguments = cls._xml_arguments_from_body(body, cls._argument_properties(request, name))
+            arguments = cls._xml_arguments_from_body(
+                raw_body.strip(), cls._argument_properties(request, name)
+            )
             calls.append(
                 {
                     "id": generate_tool_id(),
                     "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                    "arguments": dumps_strict_json(arguments),
                 }
             )
         return calls
@@ -426,9 +447,20 @@ class QwenToolParser(ToolParser):
     def _xml_arguments_from_body(
         cls, body: str, properties: dict[str, Any]
     ) -> dict[str, Any]:
-        # Preserve the existing dialect order. Split keys precede bare tags so
-        # <parameter>\ncontent>... is not mistaken for a key named parameter.
-        for pattern in (cls.PARAMETER_PATTERN, cls._RECOVERY_SPLIT_KEY_PARAM,
+        # Preserve the existing dialect order. Scan `<parameter...>` with
+        # `scan_delimited_blocks` first so embedded `</parameter>` inside code
+        # payloads does not truncate the parameter value.
+        scanned = scan_delimited_blocks(body, cls.PARAMETER_OPEN_PATTERN, "</parameter>")
+        if scanned:
+            return {
+                m.group(1).strip(): cls._coerce_arg_value(
+                    cls._unframe_xml_param(raw_val), properties.get(m.group(1).strip())
+                )
+                for _, _, m, raw_val in scanned
+            }
+        # Split keys precede bare tags so <parameter>\ncontent>... is not
+        # mistaken for a key named parameter.
+        for pattern in (cls._RECOVERY_SPLIT_KEY_PARAM,
                         cls.BARE_ARG_PATTERN, cls._RECOVERY_MISKEYED_PARAM):
             params = pattern.findall(body)
             if params:
@@ -450,47 +482,55 @@ class QwenToolParser(ToolParser):
         # Try bracket pattern first (Qwen3 style)
         bracket_matches = self.BRACKET_PATTERN.findall(cleaned_text)
         for name, args_str in bracket_matches:
-            try:
-                arguments = json.loads(args_str)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name.strip(),
-                        "arguments": (
-                            json.dumps(arguments, ensure_ascii=False)
-                            if isinstance(arguments, dict)
-                            else str(arguments)
-                        ),
-                    }
-                )
-            except json.JSONDecodeError:
+            args_json = coerce_strict_json_arguments(args_str)
+            if args_json is None:
                 continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": name.strip(),
+                    "arguments": args_json,
+                }
+            )
 
         if bracket_matches:
             cleaned_text = self.BRACKET_PATTERN.sub("", cleaned_text).strip()
 
-        # Try XML pattern (traditional Qwen style)
-        xml_matches = self.XML_PATTERN.findall(cleaned_text)
-        for match in xml_matches:
-            try:
-                data = json.loads(match)
-                name = data.get("name", "")
-                arguments = data.get("arguments", {})
-                if is_valid_tool_name(name):
-                    tool_calls.append(
-                        {
-                            "id": generate_tool_id(),
-                            "name": name,
-                            "arguments": self._serialize_tool_arguments(
-                                name, arguments, request
-                            ),
-                        }
-                    )
-            except json.JSONDecodeError:
+        # Try XML pattern (traditional Qwen style; tolerates embedded </tool_call> in JSON values)
+        xml_spans: list[tuple[int, int]] = []
+        for start, end, _, raw_block in scan_delimited_blocks(
+            cleaned_text, self.TOOL_CALL_OPEN_PATTERN, "</tool_call>"
+        ):
+            block = raw_block.strip()
+            if not block.startswith("{"):
                 continue
+            try:
+                data = loads_strict_json(block)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            name = data.get("name", "")
+            arguments = data.get("arguments", {})
+            if not is_valid_tool_name(name):
+                continue
+            serialized = self._serialize_tool_arguments(name, arguments, request)
+            args_json = coerce_strict_json_arguments(serialized)
+            if args_json is None:
+                continue
+            xml_spans.append((start, end))
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": name,
+                    "arguments": args_json,
+                }
+            )
 
-        if xml_matches:
-            cleaned_text = self.XML_PATTERN.sub("", cleaned_text).strip()
+        if xml_spans:
+            for start, end in reversed(xml_spans):
+                cleaned_text = cleaned_text[:start] + cleaned_text[end:]
+            cleaned_text = cleaned_text.strip()
 
         # Qwen3-Coder / Qwen3.6 XML function-parameter format (issue #192)
         if not tool_calls and "<function" in cleaned_text:

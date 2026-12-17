@@ -22,7 +22,11 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 
 
@@ -49,9 +53,9 @@ def _convert_param_value(value: str) -> Any:
     if not value:
         return value
 
-    # Try JSON parsing (handles null, true, false, numbers, objects, arrays)
+    # Try strict RFC 8259 JSON parsing (handles null, true, false, finite numbers, objects, arrays)
     try:
-        return json.loads(value)
+        return loads_strict_json(value)
     except (json.JSONDecodeError, ValueError):
         return value
 
@@ -81,18 +85,22 @@ class MiniMaxToolParser(ToolParser):
     SUPPORTS_NATIVE_TOOL_FORMAT = True
 
     # Pattern to match entire <minimax:tool_call>...</minimax:tool_call> blocks
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<minimax:tool_call>")
     TOOL_CALL_PATTERN = re.compile(
         r"<minimax:tool_call>(.*?)</minimax:tool_call>",
         re.DOTALL,
     )
 
     # Pattern to match <invoke name="func_name">...</invoke> within a block
+    INVOKE_OPEN_PATTERN = re.compile(r"<invoke name=([^>]+)>")
     INVOKE_PATTERN = re.compile(
         r"<invoke name=([^>]+)>(.*?)</invoke>",
         re.DOTALL,
     )
 
     # Pattern to match <parameter name="key">value</parameter> within an invoke
+    PARAM_ONLY_OPEN_PATTERN = re.compile(r"<parameter name=([^>]+)>")
+    FIELD_ONLY_OPEN_PATTERN = re.compile(r"<field name=([^>]+)>")
     PARAM_PATTERN = re.compile(
         r"<(?:parameter|field) name=([^>]+)>(.*?)</(?:parameter|field)>",  # MiniMax-M2.7-Small uses <field>
         re.DOTALL,
@@ -181,17 +189,23 @@ class MiniMaxToolParser(ToolParser):
 
         tool_calls: list[dict[str, Any]] = []
 
-        # Find all <minimax:tool_call> blocks
-        for block_match in self.TOOL_CALL_PATTERN.finditer(normalized_text):
-            block_content = block_match.group(1).strip()
+        # Find all <minimax:tool_call> blocks (tolerating embedded closing tags in payloads)
+        matched_block_spans: list[tuple[int, int]] = []
+        for b_start, b_end, _, raw_block in scan_delimited_blocks(
+            normalized_text, self.TOOL_CALL_OPEN_PATTERN, "</minimax:tool_call>"
+        ):
+            matched_block_spans.append((b_start, b_end))
+            block_content = raw_block.strip()
 
             # Strategy 1: <invoke name="func">...</invoke> (standard format)
             invoke_found = False
-            for invoke_match in self.INVOKE_PATTERN.finditer(block_content):
+            for _, _, inv_m, inv_body in scan_delimited_blocks(
+                block_content, self.INVOKE_OPEN_PATTERN, "</invoke>"
+            ):
                 invoke_found = True
                 tool_call = self._tool_call_from_invoke(
-                    invoke_match.group(1),
-                    invoke_match.group(2),
+                    inv_m.group(1),
+                    inv_body,
                     lenient=False,
                     request=request,
                 )
@@ -234,7 +248,10 @@ class MiniMaxToolParser(ToolParser):
                         tool_calls.append(tool_call)
 
         # Remove tool call blocks from text to get remaining content
-        content_text = self.TOOL_CALL_PATTERN.sub("", normalized_text).strip()
+        content_text = normalized_text
+        for b_start, b_end in reversed(matched_block_spans):
+            content_text = content_text[:b_start] + content_text[b_end:]
+        content_text = content_text.strip()
         if tool_calls and "<minimax:tool_call>" in content_text:
             content_text = re.sub(
                 r"<minimax:tool_call>.*$",
@@ -272,11 +289,19 @@ class MiniMaxToolParser(ToolParser):
         request: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
         func_name = _extract_name(raw_func_name)
-        params = (
-            self.LENIENT_PARAM_PATTERN.findall(invoke_content)
-            if lenient
-            else self.PARAM_PATTERN.findall(invoke_content)
-        )
+        if lenient:
+            params = self.LENIENT_PARAM_PATTERN.findall(invoke_content)
+        else:
+            p_blocks = scan_delimited_blocks(
+                invoke_content, self.PARAM_ONLY_OPEN_PATTERN, "</parameter>"
+            )
+            f_blocks = scan_delimited_blocks(
+                invoke_content, self.FIELD_ONLY_OPEN_PATTERN, "</field>"
+            )
+            combined = sorted(p_blocks + f_blocks, key=lambda item: item[0])
+            params = [(m.group(1), val) for _, _, m, val in combined]
+            if not params:
+                params = self.PARAM_PATTERN.findall(invoke_content)
         if params:
             arguments: dict[str, Any] = {}
             properties = self._argument_properties(request, func_name)
@@ -288,7 +313,7 @@ class MiniMaxToolParser(ToolParser):
             return {
                 "id": generate_tool_id(),
                 "name": func_name,
-                "arguments": json.dumps(arguments, ensure_ascii=False),
+                "arguments": dumps_strict_json(arguments),
             }
 
         direct_arguments = self._direct_schema_arguments(
@@ -307,15 +332,14 @@ class MiniMaxToolParser(ToolParser):
         if raw_content:
             if lenient and ("<parameter" in raw_content or "<field" in raw_content):
                 return None
-            try:
-                json.loads(raw_content)
-                return {
-                    "id": generate_tool_id(),
-                    "name": func_name,
-                    "arguments": raw_content,
-                }
-            except json.JSONDecodeError:
+            args_json = coerce_strict_json_arguments(raw_content)
+            if args_json is None:
                 return None
+            return {
+                "id": generate_tool_id(),
+                "name": func_name,
+                "arguments": args_json,
+            }
 
         if lenient:
             return None
@@ -410,30 +434,26 @@ class MiniMaxToolParser(ToolParser):
             func_name = xml_match.group(1)
             content = xml_match.group(2).strip()
             if content:
-                try:
-                    json.loads(content)
-                    return {
-                        "id": generate_tool_id(),
-                        "name": func_name,
-                        "arguments": content,
-                    }
-                except json.JSONDecodeError:
+                args_json = coerce_strict_json_arguments(content)
+                if args_json is None:
                     return None
-
-        # 2. func_name\n{...}
-        func_json_match = self.FUNC_JSON_PATTERN.search(block_content)
-        if func_json_match:
-            func_name = func_json_match.group(1)
-            args_json = func_json_match.group(2).strip()
-            try:
-                json.loads(args_json)
                 return {
                     "id": generate_tool_id(),
                     "name": func_name,
                     "arguments": args_json,
                 }
-            except json.JSONDecodeError:
-                pass
+
+        # 2. func_name\n{...}
+        func_json_match = self.FUNC_JSON_PATTERN.search(block_content)
+        if func_json_match:
+            func_name = func_json_match.group(1)
+            args_json = coerce_strict_json_arguments(func_json_match.group(2).strip())
+            if args_json is not None:
+                return {
+                    "id": generate_tool_id(),
+                    "name": func_name,
+                    "arguments": args_json,
+                }
 
         # 3. func_name key="value" key=value (shell-style)
         kv_match = self.FUNC_KV_PATTERN.search(block_content)
@@ -454,16 +474,17 @@ class MiniMaxToolParser(ToolParser):
 
         # 4. Raw JSON object with name/arguments structure
         try:
-            obj = json.loads(block_content)
+            obj = loads_strict_json(block_content)
             if isinstance(obj, dict):
                 if "name" in obj:
                     args = obj.get("arguments", obj.get("parameters", {}))
+                    args_json = coerce_strict_json_arguments(args)
+                    if args_json is None:
+                        return None
                     return {
                         "id": generate_tool_id(),
                         "name": obj["name"],
-                        "arguments": json.dumps(args, ensure_ascii=False)
-                        if isinstance(args, dict)
-                        else str(args),
+                        "arguments": args_json,
                     }
                 # JSON with just the arguments (no function name) — can't parse
         except (json.JSONDecodeError, ValueError):

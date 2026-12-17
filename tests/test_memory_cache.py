@@ -628,11 +628,17 @@ class TestLargeContextCacheReuse:
         kv_ok = [MockKVCache(460 * 1024 * 1024, 460 * 1024 * 1024)]  # 920MB
         assert cache.store(tokens_ok, kv_ok) is True
 
-        # Entry at 98% of limit should be rejected (> 95% threshold)
+        # Entry at 98% of explicit cap fits after evicting older entries (post-tool-call tip),
+        # while an entry exceeding 100% of the explicit cap MUST be rejected.
         cache.clear()
-        tokens_big = list(range(2000, 3000))
-        kv_big = [MockKVCache(502 * 1024 * 1024, 502 * 1024 * 1024)]  # 1004MB > 972MB
-        assert cache.store(tokens_big, kv_big) is False
+        tokens_98 = list(range(2000, 3000))
+        kv_98 = [MockKVCache(502 * 1024 * 1024, 502 * 1024 * 1024)]  # 1004MB <= 1024MB
+        assert cache.store(tokens_98, kv_98) is True
+
+        cache.clear()
+        tokens_over = list(range(3000, 4000))
+        kv_over = [MockKVCache(520 * 1024 * 1024, 520 * 1024 * 1024)]  # 1040MB > 1024MB
+        assert cache.store(tokens_over, kv_over) is False
 
     def test_memory_tracking_accuracy(self, large_cache):
         """Verify memory tracking stays accurate through store/evict cycles."""

@@ -20,6 +20,8 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    loads_strict_json,
 )
 
 ALPHANUMERIC = ascii_letters + digits
@@ -71,13 +73,13 @@ class MistralToolParser(ToolParser):
         Returns:
             ExtractedToolCallInformation with parsed tool calls
         """
-        # If the tool call token is not present, return as text response
-        if self.BOT_TOKEN not in model_output:
+        cleaned_output = self.strip_think_tags(model_output)
+        if self.BOT_TOKEN not in cleaned_output:
             return ExtractedToolCallInformation(
                 tools_called=False, tool_calls=[], content=model_output
             )
 
-        content_and_raw_tool_calls = model_output.split(self.BOT_TOKEN)
+        content_and_raw_tool_calls = cleaned_output.split(self.BOT_TOKEN)
         content = content_and_raw_tool_calls[0].strip()
         raw_tool_calls = content_and_raw_tool_calls[1:]
 
@@ -98,63 +100,57 @@ class MistralToolParser(ToolParser):
                 args_str = raw_tool_call[end_name:]
 
                 if tool_name:
-                    # Validate JSON before accepting
-                    try:
-                        json.loads(args_str)
-                    except json.JSONDecodeError:
+                    args_json = coerce_strict_json_arguments(args_str)
+                    if args_json is None:
                         continue
                     tool_calls.append(
                         {
                             "id": generate_mistral_tool_id(),
                             "name": tool_name,
-                            "arguments": args_str,
+                            "arguments": args_json,
                         }
                     )
                 continue
 
             # Try old format: [{"name": "func", "arguments": {...}}]
             try:
-                parsed = json.loads(raw_tool_call)
+                parsed = loads_strict_json(raw_tool_call)
                 if isinstance(parsed, list):
                     for item in parsed:
                         if isinstance(item, dict) and "name" in item:
-                            args = item.get("arguments", {})
+                            args_json = coerce_strict_json_arguments(item.get("arguments", {}))
+                            if args_json is None:
+                                continue
                             tool_calls.append(
                                 {
                                     "id": generate_mistral_tool_id(),
                                     "name": item["name"],
-                                    "arguments": (
-                                        json.dumps(args, ensure_ascii=False)
-                                        if isinstance(args, dict)
-                                        else str(args)
-                                    ),
+                                    "arguments": args_json,
                                 }
                             )
                 continue
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 pass
 
             # Fallback: try regex to extract JSON array
             try:
                 match = self.TOOL_CALL_REGEX.search(raw_tool_call)
                 if match:
-                    parsed = json.loads(match.group(0))
+                    parsed = loads_strict_json(match.group(0))
                     if isinstance(parsed, list):
                         for item in parsed:
                             if isinstance(item, dict) and "name" in item:
-                                args = item.get("arguments", {})
+                                args_json = coerce_strict_json_arguments(item.get("arguments", {}))
+                                if args_json is None:
+                                    continue
                                 tool_calls.append(
                                     {
                                         "id": generate_mistral_tool_id(),
                                         "name": item["name"],
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
+                                        "arguments": args_json,
                                     }
                                 )
-            except (json.JSONDecodeError, AttributeError):
+            except (json.JSONDecodeError, ValueError, AttributeError):
                 # If all parsing fails, treat as content
                 if raw_tool_call:
                     content = (

@@ -15,7 +15,10 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -68,22 +71,20 @@ class HermesToolParser(ToolParser):
         matches = self.TOOL_CALL_PATTERN.findall(cleaned_text)
         for match in matches:
             try:
-                data = json.loads(match)
+                data = loads_strict_json(match)
+                if not isinstance(data, dict):
+                    continue
                 name = data.get("name", "")
-                arguments = data.get("arguments", {})
-                if is_valid_tool_name(name):
+                args_json = coerce_strict_json_arguments(data.get("arguments", {}))
+                if is_valid_tool_name(name) and args_json is not None:
                     tool_calls.append(
                         {
                             "id": generate_tool_id(),
                             "name": name,
-                            "arguments": (
-                                json.dumps(arguments, ensure_ascii=False)
-                                if isinstance(arguments, dict)
-                                else str(arguments)
-                            ),
+                            "arguments": args_json,
                         }
                     )
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 continue
 
         if matches:
@@ -94,25 +95,23 @@ class HermesToolParser(ToolParser):
             lenient_matches = self.TOOL_CALL_LENIENT_PATTERN.findall(cleaned_text)
             for match in lenient_matches[:1]:  # Only first to avoid hallucinations
                 try:
-                    data = json.loads(match)
+                    data = loads_strict_json(match)
+                    if not isinstance(data, dict):
+                        continue
                     name = data.get("name", "")
-                    arguments = data.get("arguments", {})
-                    if is_valid_tool_name(name):
+                    args_json = coerce_strict_json_arguments(data.get("arguments", {}))
+                    if is_valid_tool_name(name) and args_json is not None:
                         tool_calls.append(
                             {
                                 "id": generate_tool_id(),
                                 "name": name,
-                                "arguments": (
-                                    json.dumps(arguments, ensure_ascii=False)
-                                    if isinstance(arguments, dict)
-                                    else str(arguments)
-                                ),
+                                "arguments": args_json,
                             }
                         )
                         cleaned_text = self.TOOL_CALL_LENIENT_PATTERN.sub(
                             "", cleaned_text, count=1
                         ).strip()
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError):
                     continue
 
         # Fallback 2: try raw JSON format if no tagged tool calls found
@@ -125,7 +124,7 @@ class HermesToolParser(ToolParser):
                 data = None
                 json_end = json_start
                 try:
-                    decoder = json.JSONDecoder()
+                    decoder = json.JSONDecoder(parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
                     data, consumed = decoder.raw_decode(cleaned_text, json_start)
                     json_end = json_start + consumed
                 except (json.JSONDecodeError, ValueError):
@@ -143,16 +142,13 @@ class HermesToolParser(ToolParser):
                         ]
                         valid_tool = name in tool_names
 
-                    if valid_tool and name:
+                    args_json = coerce_strict_json_arguments(arguments)
+                    if valid_tool and name and args_json is not None:
                         tool_calls.append(
                             {
                                 "id": generate_tool_id(),
                                 "name": name,
-                                "arguments": (
-                                    json.dumps(arguments, ensure_ascii=False)
-                                    if isinstance(arguments, dict)
-                                    else str(arguments)
-                                ),
+                                "arguments": args_json,
                             }
                         )
                         cleaned_text = (

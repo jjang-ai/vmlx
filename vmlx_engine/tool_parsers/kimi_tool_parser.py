@@ -16,6 +16,7 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
 )
 
@@ -66,9 +67,10 @@ class KimiToolParser(ToolParser):
         """
         Extract tool calls from Kimi model output.
         """
-        if not self._has_tool_section(model_output):
+        cleaned_output = self.strip_think_tags(model_output)
+        if not self._has_tool_section(cleaned_output):
             return ExtractedToolCallInformation(
-                tools_called=False, tool_calls=[], content=model_output
+                tools_called=False, tool_calls=[], content=cleaned_output
             )
 
         tool_calls = []
@@ -76,13 +78,13 @@ class KimiToolParser(ToolParser):
         # Extract content before tool calls
         content = None
         for marker in [self.TOOL_CALLS_START, self.TOOL_CALLS_START_ALT]:
-            if marker in model_output:
-                idx = model_output.find(marker)
-                content = model_output[:idx].strip() if idx > 0 else None
+            if marker in cleaned_output:
+                idx = cleaned_output.find(marker)
+                content = cleaned_output[:idx].strip() if idx > 0 else None
                 break
 
         # Find all tool calls
-        matches = self.TOOL_CALL_PATTERN.findall(model_output)
+        matches = self.TOOL_CALL_PATTERN.findall(cleaned_output)
         for match in matches:
             func_id, func_args = match
             # func_id format: functions.get_weather:0 or get_weather:0
@@ -90,24 +92,16 @@ class KimiToolParser(ToolParser):
             func_name = func_id.rsplit(":", 1)[0] if ":" in func_id else func_id
             func_name = func_name.split(".")[-1]
 
-            try:
-                # Validate JSON
-                json.loads(func_args)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": func_args.strip(),
-                    }
-                )
-            except json.JSONDecodeError:
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": func_name.strip(),
-                        "arguments": func_args.strip(),
-                    }
-                )
+            args_json = coerce_strict_json_arguments(func_args)
+            if args_json is None:
+                continue
+            tool_calls.append(
+                {
+                    "id": generate_tool_id(),
+                    "name": func_name.strip(),
+                    "arguments": args_json,
+                }
+            )
 
         if tool_calls:
             return ExtractedToolCallInformation(

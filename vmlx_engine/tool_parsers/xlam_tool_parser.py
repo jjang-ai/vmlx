@@ -17,7 +17,9 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -48,6 +50,21 @@ class xLAMToolParser(ToolParser):
         Returns:
             Tuple of (content, tool_calls_list)
         """
+        # Try after </think> tag first so reasoning-block examples are never extracted
+        thinking_match = self.THINKING_PATTERN.search(text)
+        if thinking_match:
+            after_think = thinking_match.group(1).strip()
+            try:
+                parsed = loads_strict_json(after_think)
+                if isinstance(parsed, list):
+                    content = text[: thinking_match.start() + len("</think>")].strip()
+                    return content if content else None, parsed
+            except (json.JSONDecodeError, ValueError):
+                pass
+            text = after_think
+        else:
+            text = self.strip_think_tags(text)
+
         # Try markdown code blocks
         for pattern in [
             self.CODE_BLOCK_PATTERN,
@@ -56,33 +73,21 @@ class xLAMToolParser(ToolParser):
             matches = pattern.findall(text)
             for match in matches:
                 try:
-                    parsed = json.loads(match.strip())
+                    parsed = loads_strict_json(match.strip())
                     if isinstance(parsed, list):
                         content = pattern.sub("", text).strip()
                         return content if content else None, parsed
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, ValueError):
                     continue
-
-        # Try after </think> tag
-        thinking_match = self.THINKING_PATTERN.search(text)
-        if thinking_match:
-            after_think = thinking_match.group(1).strip()
-            try:
-                parsed = json.loads(after_think)
-                if isinstance(parsed, list):
-                    content = text[: thinking_match.start() + len("</think>")].strip()
-                    return content if content else None, parsed
-            except json.JSONDecodeError:
-                pass
 
         # Try entire text as JSON array
         text = text.strip()
         if text.startswith("["):
             try:
-                parsed = json.loads(text)
+                parsed = loads_strict_json(text)
                 if isinstance(parsed, list):
                     return None, parsed
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 pass
 
         return text, None
@@ -104,15 +109,14 @@ class xLAMToolParser(ToolParser):
         for call in tool_calls_data:
             if isinstance(call, dict) and "name" in call:
                 args = call.get("arguments", call.get("parameters", {}))
+                args_json = coerce_strict_json_arguments(args)
+                if args_json is None:
+                    continue
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": call["name"],
-                        "arguments": (
-                            json.dumps(args, ensure_ascii=False)
-                            if isinstance(args, dict)
-                            else str(args)
-                        ),
+                        "arguments": args_json,
                     }
                 )
 

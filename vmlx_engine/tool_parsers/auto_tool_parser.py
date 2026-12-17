@@ -15,7 +15,10 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    coerce_strict_json_arguments,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
 )
 
 
@@ -57,6 +60,7 @@ class AutoToolParser(ToolParser):
         Extract tool calls by trying all known formats.
         """
         tool_calls: list[dict[str, Any]] = []
+        model_output = self.strip_think_tags(model_output)
         cleaned_text = model_output
 
         # 1. Try Mistral format
@@ -83,23 +87,20 @@ class AutoToolParser(ToolParser):
 
                 # Old Mistral format: [{"name": "...", "arguments": {...}}]
                 try:
-                    parsed = json.loads(raw)
+                    parsed = loads_strict_json(raw)
                     if isinstance(parsed, list):
                         for item in parsed:
                             if isinstance(item, dict) and "name" in item:
-                                args = item.get("arguments", {})
-                                tool_calls.append(
-                                    {
-                                        "id": generate_tool_id(),
-                                        "name": item["name"],
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
-                                    }
-                                )
-                except json.JSONDecodeError:
+                                args_json = coerce_strict_json_arguments(item.get("arguments", {}))
+                                if args_json is not None:
+                                    tool_calls.append(
+                                        {
+                                            "id": generate_tool_id(),
+                                            "name": item["name"],
+                                            "arguments": args_json,
+                                        }
+                                    )
+                except (json.JSONDecodeError, ValueError):
                     pass
 
             if tool_calls:
@@ -112,25 +113,13 @@ class AutoToolParser(ToolParser):
         # 2. Try Qwen bracket pattern
         bracket_matches = self.QWEN_BRACKET_PATTERN.findall(model_output)
         for name, args_str in bracket_matches:
-            try:
-                arguments = json.loads(args_str)
+            args_json = coerce_strict_json_arguments(args_str)
+            if args_json is not None:
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
                         "name": name.strip(),
-                        "arguments": (
-                            json.dumps(arguments, ensure_ascii=False)
-                            if isinstance(arguments, dict)
-                            else str(arguments)
-                        ),
-                    }
-                )
-            except json.JSONDecodeError:
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name.strip(),
-                        "arguments": args_str,
+                        "arguments": args_json,
                     }
                 )
 
@@ -143,20 +132,26 @@ class AutoToolParser(ToolParser):
         xml_matches = self.QWEN_XML_PATTERN.findall(cleaned_text)
         for match in xml_matches:
             try:
-                data = json.loads(match)
+                data = loads_strict_json(match)
+                if not isinstance(data, dict):
+                    continue
                 name = data.get("name", "")
                 arguments = data.get("arguments", {})
                 if is_valid_tool_name(name):
+                    serialized = self._serialize_tool_arguments(
+                        name, arguments, request
+                    )
+                    args_json = coerce_strict_json_arguments(serialized)
+                    if args_json is None:
+                        continue
                     tool_calls.append(
                         {
                             "id": generate_tool_id(),
                             "name": name,
-                            "arguments": self._serialize_tool_arguments(
-                                name, arguments, request
-                            ),
+                            "arguments": args_json,
                         }
                     )
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 continue
 
         if xml_matches:
@@ -211,19 +206,17 @@ class AutoToolParser(ToolParser):
         llama_matches = self.LLAMA_PATTERN.findall(cleaned_text)
         for name, args_str in llama_matches:
             try:
-                arguments = json.loads(args_str)
-                tool_calls.append(
-                    {
-                        "id": generate_tool_id(),
-                        "name": name.strip(),
-                        "arguments": (
-                            json.dumps(arguments, ensure_ascii=False)
-                            if isinstance(arguments, dict)
-                            else str(arguments)
-                        ),
-                    }
-                )
-            except json.JSONDecodeError:
+                arguments = loads_strict_json(args_str)
+                args_json = coerce_strict_json_arguments(arguments)
+                if args_json is not None:
+                    tool_calls.append(
+                        {
+                            "id": generate_tool_id(),
+                            "name": name.strip(),
+                            "arguments": args_json,
+                        }
+                    )
+            except (json.JSONDecodeError, ValueError):
                 tool_calls.append(
                     {
                         "id": generate_tool_id(),
@@ -291,27 +284,25 @@ class AutoToolParser(ToolParser):
         # Try JSON array first
         if text.startswith("["):
             try:
-                parsed = json.loads(text)
+                parsed = loads_strict_json(text)
                 if isinstance(parsed, list):
                     for item in parsed:
                         if _is_explicit_raw_json_tool_call(item, allow_type_name=True):
-                            # Support "name" and "type" fields (Granite)
                             func_name = item.get("name") or item.get("type")
                             if func_name:
-                                args = item.get("arguments", item.get("parameters", {}))
-                                tool_calls.append(
-                                    {
-                                        "id": generate_tool_id(),
-                                        "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
-                                    }
+                                args_json = coerce_strict_json_arguments(
+                                    item.get("arguments", item.get("parameters", {}))
                                 )
+                                if args_json is not None:
+                                    tool_calls.append(
+                                        {
+                                            "id": generate_tool_id(),
+                                            "name": func_name,
+                                            "arguments": args_json,
+                                        }
+                                    )
                     return tool_calls
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError):
                 pass
 
         # Find JSON objects with balanced braces (string-aware)
@@ -346,24 +337,22 @@ class AutoToolParser(ToolParser):
                 if depth == 0 and start is not None:
                     json_str = text[start : i + 1]
                     try:
-                        obj = json.loads(json_str)
+                        obj = loads_strict_json(json_str)
                         if _is_explicit_raw_json_tool_call(obj, allow_type_name=True):
-                            # Support both "name" and "type" fields
                             func_name = obj.get("name") or obj.get("type")
                             if func_name:
-                                args = obj.get("arguments", obj.get("parameters", {}))
-                                tool_calls.append(
-                                    {
-                                        "id": generate_tool_id(),
-                                        "name": func_name,
-                                        "arguments": (
-                                            json.dumps(args, ensure_ascii=False)
-                                            if isinstance(args, dict)
-                                            else str(args)
-                                        ),
-                                    }
+                                args_json = coerce_strict_json_arguments(
+                                    obj.get("arguments", obj.get("parameters", {}))
                                 )
-                    except json.JSONDecodeError:
+                                if args_json is not None:
+                                    tool_calls.append(
+                                        {
+                                            "id": generate_tool_id(),
+                                            "name": func_name,
+                                            "arguments": args_json,
+                                        }
+                                    )
+                    except (json.JSONDecodeError, ValueError):
                         pass
                     start = None
 

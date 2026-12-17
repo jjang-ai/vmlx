@@ -7,7 +7,7 @@ describe('Download System', () => {
   describe('Image Model Registry', () => {
     it('all models have required fields', async () => {
       const { IMAGE_MODELS } = await import('../src/shared/imageModels')
-      const localNativeAdapterIds = new Set(['fibo', 'seedvr2-3b', 'klein-4b-edit', 'klein-9b-edit'])
+      const localNativeAdapterIds = new Set(['fibo', 'seedvr2-3b', 'seedvr2-7b', 'klein-4b-edit', 'klein-9b-edit', 'flux3-image-klein-edit', 'fibo2', 'fibo2-edit-turbo', 'ernie-image-turbo', 'iris-3b'])
       for (const m of IMAGE_MODELS) {
         expect(m.id).toBeTruthy()
         expect(m.name).toBeTruthy()
@@ -28,7 +28,7 @@ describe('Download System', () => {
       const klein = IMAGE_MODELS.filter(m => m.id.includes('klein'))
       expect(klein.length).toBeGreaterThan(0)
       for (const m of klein) {
-        expect(['Flux2Klein', 'Flux2KleinEdit']).toContain(m.mfluxClass)
+        expect(['Flux2Klein', 'Flux2KleinEdit', 'Flux3Klein', 'Flux3KleinEdit']).toContain(m.mfluxClass)
       }
     })
 

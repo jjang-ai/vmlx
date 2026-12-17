@@ -9,7 +9,8 @@ import json
 import re
 
 from .abstract_tool_parser import (
-    ExtractedToolCallInformation, ToolParser, ToolParserManager, generate_tool_id,
+    ExtractedToolCallInformation, ToolParser, ToolParserManager,
+    dumps_strict_json, generate_tool_id, loads_strict_json,
 )
 
 
@@ -32,7 +33,7 @@ class Spark25ToolParser(ToolParser):
         if "string" in kinds:
             return value
         try:
-            return json.loads(value)
+            return loads_strict_json(value)
         except (ValueError, TypeError):
             return value
 
@@ -62,7 +63,7 @@ class Spark25ToolParser(ToolParser):
             if arguments_text[cursor:].strip():
                 raise ValueError("Incomplete Spark argument envelope")
             calls.append({"id": generate_tool_id(), "name": name,
-                          "arguments": json.dumps(arguments, ensure_ascii=False)})
+                          "arguments": dumps_strict_json(arguments)})
             spans.append(match.span())
         remaining = text
         for start, end in reversed(spans):

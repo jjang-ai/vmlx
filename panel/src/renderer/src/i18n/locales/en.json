@@ -1837,7 +1837,21 @@
       "descKontext": "Subject-consistent editing (24 steps)",
       "descFill": "Inpainting with mask (20 steps)",
       "keepCurrent": "Keep {model}",
-      "classFlux2KleinEdit": "Flux2KleinEdit (Klein edit)"
+      "classFlux2KleinEdit": "Flux2KleinEdit (Klein edit)",
+      "classMiniMaxH3Image": "MiniMax H3 Image / Turbo",
+      "classFlux3Klein": "FLUX 3 Image Klein",
+      "classFlux3KleinEdit": "FLUX 3 Image Klein Edit",
+      "classFibo2": "FIBO 2",
+      "classFibo2Edit": "FIBO 2 Edit",
+      "classFiboEdit": "FIBO Edit",
+      "classKrea2": "Krea 2",
+      "classErnieImage": "ERNIE Image",
+      "classAnima": "Anima",
+      "classMoss": "MOSS",
+      "classIris": "Iris",
+      "classMing": "Ming",
+      "classBoogu": "Boogu",
+      "classLens": "Lens"
     },
     "prompt": {
       "upscale": "Upscale",

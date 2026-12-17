@@ -1837,7 +1837,21 @@
       "descKontext": "피사체 일관성 편집 (24스텝)",
       "descFill": "마스크 인페인팅 (20스텝)",
       "keepCurrent": "{model} 유지",
-      "classFlux2KleinEdit": "Flux2KleinEdit (Klein 편집)"
+      "classFlux2KleinEdit": "Flux2KleinEdit (Klein 편집)",
+      "classMiniMaxH3Image": "MiniMax H3 Image / Turbo",
+      "classFlux3Klein": "FLUX 3 Image Klein",
+      "classFlux3KleinEdit": "FLUX 3 Image Klein Edit",
+      "classFibo2": "FIBO 2",
+      "classFibo2Edit": "FIBO 2 Edit",
+      "classFiboEdit": "FIBO Edit",
+      "classKrea2": "Krea 2",
+      "classErnieImage": "ERNIE Image",
+      "classAnima": "Anima",
+      "classMoss": "MOSS",
+      "classIris": "Iris",
+      "classMing": "Ming",
+      "classBoogu": "Boogu",
+      "classLens": "Lens"
     },
     "prompt": {
       "upscale": "확대",
