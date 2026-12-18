@@ -6,7 +6,28 @@
 vmlx-engine-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --max-tokens 256
 ```
 
-## Results (M4 Max, 128GB)
+## Frontier & Long-Context Results (`v1.6.99`)
+
+### 128 GB MacBook Pro (Apple M5 Max, 614 GB/s)
+
+| Model & Quantization | Context | Prefill | Decode / Speculative | Memory & Cache |
+|---|---|---|---|---|
+| **DeepSeek-V4.1-Flash-1214** (`JANGHT1.4`) | `4K → 32K → 207K` | **2,113 pp/s** (`32K`) · `2,008` (`8K`) · `1,888` (`4K`) | **105.3 tok/s** steady code (Adaptive DSpark) · **53.8 tok/s** prose · **86.4 tok/s** @ `207K` | `~1.0 GB` KV @ 1M (`34.7 MB` @ 32K) · `1.17 s` RAM / `1.22 s` SSD TTFT @ `207K` (`19/19` hits) |
+| **Qwen4-35B-A3B** (`JANG_4M`, NAX) | `4K / 8K` | **5,852 pp/s** (`8K`) · `5,701 pp/s` (`4K`) | **200.0 tok/s** code (`+12.5%`) · **146.3 tok/s** prose (Adaptive DFlash2) | K-amortized INT8 NAX + fused GDN |
+| **Gemma 4 26B-A4B-it-qat** (`JANG_4M`) | `1K / 4K` | **7,221 pp/s** (`4K`) · `5,648 pp/s` (`1K`) | **93.6 tok/s** (`270 tok/s eq` @ `S=4`) | Fused Metal GeGLU MoE (`3.89×` faster) |
+| **Nemotron-3.5-Lightning 30B-A3B** (`JANG_6M`) | `4K` | **5,649 pp/s** | **121.8 tok/s** | Hybrid Mamba-2 SSM + NAX SwitchMLP |
+| **Qwen3.8-Flash-Next / 27B** (`JANGH4 / H2`) | `1K / 4K` | **2,621 / 1,227 pp/s** (`4K`) | `+43.7%` @ `1K` dense | INT8×INT8 NAX Dual-Z (`cos = 0.999986`) |
+
+### 256 GB Mac Studio (Apple M5 Ultra)
+
+| Model & Quantization | Context | Prefill | Decode / Speculative | Memory & Cache |
+|---|---|---|---|---|
+| **Qwen4-35B-A3B** (`JANG_4M`, NAX) | `4K → 8K → 110K` | **10,653 pp/s** (`8K`) · **9,959 pp/s** (`4K`, `1.82×` Max) | **276.2 tok/s** code · **219.7 tok/s** prose · **284–404 tok/s** @ `110K` (peak **461.1**) | `439 ms` RAM / `499 ms` Pure-SSD TTFT @ `110K` · `9.9K–12.4K new pp/s` |
+| **Qwen4-35B-A3B** (`JANG_6M`, NAX) | `4K / 8K` | **10,210 pp/s** (`8K`) · **9,601 pp/s` (`4K`) | **223.3 tok/s** code · **203.8 tok/s** prose (`+16–29%`) | Near-lossless 6-bit + PLE/Engram read-ahead |
+| **Qwen4-35B-A3B** (`JANG_4M`, Metal 3 `NO_NAX=1`) | `4K / 8K` | **5,364 pp/s** (`4K`, `+7.2%`) · `5,367 pp/s` (`8K`) | **257.4 tok/s** code · **183.1 tok/s** prose | First-class M1–M4 Metal 3 kernel path |
+| **Bonsai-2.5-27B** (`Ternary-JANG`, Default Q8 KV) | `4K → 32K → 57K` | **2,537 pp/s** (`4K`, `+30.2%` vs BF16) · **2,175 pp/s** (`32K`) | **58.0 / 48.6 tok/s** (`4K / 32K`, beats BF16) · `70.6 → 49.5` Native MTP | `2.96×` smaller KV+GDN RAM (`1,865 vs 5,525 MB`) · `1.11 s` RAM / `1.22 s` SSD TTFT @ `57K` (beats BF16 SSD `1.28 s`) |
+
+## Baseline Results (M4 Max, 128GB)
 
 | Model | Gen Speed | TTFT* | Memory |
 |-------|-----------|-------|--------|
