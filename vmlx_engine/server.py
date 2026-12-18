@@ -4719,6 +4719,14 @@ def _responses_input_multimodal_summary(input_data) -> dict:
             if child.get("total"):
                 summary["items"] += 1
                 _merge_multimodal_summaries(summary, child)
+        if item_type == "function_call_output":
+            output_parts = item.get("output")
+            if isinstance(output_parts, list):
+                summary["content_arrays"] += 1
+                child = _content_multimodal_summary(output_parts)
+                if child.get("total"):
+                    summary["items"] += 1
+                    _merge_multimodal_summaries(summary, child)
     return summary
 
 
@@ -4735,6 +4743,10 @@ def _responses_input_has_multimodal(input_data) -> bool:
         if item.get("type") in _MULTIMODAL_CONTENT_TYPES:
             return True
         if _content_has_multimodal(item.get("content")):
+            return True
+        if item.get("type") == "function_call_output" and _content_has_multimodal(
+            item.get("output")
+        ):
             return True
     return False
 
@@ -23352,9 +23364,7 @@ async def create_chat_completion(
         if request.tools:
             # If tool_choice is a specific tool dict, filter to only that tool
             if isinstance(_tool_choice, dict) and not _qwen4_stable_tool_catalog:
-                target_name = _tool_choice.get("function", {}).get(
-                    "name"
-                ) or _tool_choice.get("name")
+                target_name = _specific_tool_choice_name(_tool_choice)
                 if target_name:
                     # request.tools are ToolDefinition Pydantic models (type + function dict)
                     filtered = [
@@ -24288,7 +24298,10 @@ def _responses_reasoning_texts(item) -> list[str]:
     if direct:
         texts.append(direct)
     for key in ("content", "summary"):
-        for part in _responses_field(item, key, []) or []:
+        raw_parts = _responses_field(item, key, [])
+        if not isinstance(raw_parts, list):
+            continue
+        for part in raw_parts:
             text = _responses_part_text(part)
             if text:
                 texts.append(text)
@@ -24345,6 +24358,10 @@ def _stable_replayed_call_id(name: Any, arguments: Any, ordinal: int) -> str:
     return f"call_{hashlib.sha256(payload.encode('utf-8', 'replace')).hexdigest()[:8]}"
 
 
+def _reject_nonfinite_responses_json_constant(value: str):
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
 def _responses_tool_arguments_for_history(arguments: Any) -> dict:
     """Normalize Responses function arguments for native chat templates.
 
@@ -24357,10 +24374,19 @@ def _responses_tool_arguments_for_history(arguments: Any) -> dict:
     """
     if isinstance(arguments, str):
         try:
-            arguments = json.loads(arguments)
-        except (json.JSONDecodeError, TypeError):
+            arguments = json.loads(
+                arguments,
+                parse_constant=_reject_nonfinite_responses_json_constant,
+            )
+        except (json.JSONDecodeError, TypeError, ValueError):
             return {}
-    return arguments if isinstance(arguments, dict) else {}
+    if not isinstance(arguments, dict):
+        return {}
+    try:
+        json.dumps(arguments, allow_nan=False)
+    except (TypeError, ValueError):
+        return {}
+    return arguments
 
 
 def _responses_output_to_assistant_messages(output_items: list, *, reasoning_closed_by_eos: bool = False) -> list[dict]:
@@ -24376,13 +24402,21 @@ def _responses_output_to_assistant_messages(output_items: list, *, reasoning_clo
             reasoning_parts.extend(_responses_reasoning_texts(item))
             continue
         if item_type == "function_call":
-            name = _responses_field(item, "name", "")
+            raw_name = _responses_field(item, "name")
+            name = (
+                raw_name
+                if isinstance(raw_name, str)
+                else ("" if raw_name is None else str(raw_name))
+            )
             arguments = _responses_tool_arguments_for_history(
                 _responses_field(item, "arguments", "{}")
             )
-            call_id = _responses_field(item, "call_id") or _stable_replayed_call_id(
-                name, arguments, len(tool_calls)
-            )
+            raw_call_id = _responses_field(item, "call_id")
+            call_id = (
+                raw_call_id
+                if isinstance(raw_call_id, str) and raw_call_id
+                else None
+            ) or _stable_replayed_call_id(name, arguments, len(tool_calls))
             tool_calls.append(
                 {
                     "id": call_id,
@@ -24391,7 +24425,13 @@ def _responses_output_to_assistant_messages(output_items: list, *, reasoning_clo
                 }
             )
             continue
-        content = _responses_field(item, "content") or []
+        content = _responses_field(item, "content")
+        if isinstance(content, str):
+            if content:
+                content_parts.append(content)
+            continue
+        if not isinstance(content, list):
+            continue
         for part in content:
             ptype = _responses_field(part, "type")
             text = _responses_part_text(part)
@@ -25107,18 +25147,61 @@ def _responses_should_scrub_multimodal_history_for_followup(
 
 def _extract_text_from_content(content) -> str:
     """Extract plain text from a content field that may be a string or list of parts."""
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         # Content parts: [{"type": "input_text", "text": "..."}, ...]
-        parts = []
+        parts: list[str] = []
         for part in content:
+            if isinstance(part, str):
+                if part:
+                    parts.append(part)
+                continue
             if isinstance(part, dict):
-                parts.append(part.get("text", part.get("content", "")))
-            elif isinstance(part, str):
-                parts.append(part)
-        return "\n".join(p for p in parts if p)
-    return str(content) if content else ""
+                val = part.get("text")
+                if val is None:
+                    val = part.get("content")
+            elif hasattr(part, "text") or hasattr(part, "content"):
+                val = getattr(part, "text", None)
+                if val is None:
+                    val = getattr(part, "content", None)
+            else:
+                val = None
+            if val is None:
+                continue
+            if isinstance(val, str):
+                if val:
+                    parts.append(val)
+            elif isinstance(val, list):
+                nested = _extract_text_from_content(val)
+                if nested:
+                    parts.append(nested)
+            elif isinstance(val, dict):
+                if val:
+                    try:
+                        dumped = json.dumps(val, ensure_ascii=False, allow_nan=False)
+                    except (TypeError, ValueError):
+                        dumped = str(val)
+                    if dumped:
+                        parts.append(dumped)
+            else:
+                parts.append(str(val))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        if not content:
+            return ""
+        val = content.get("text")
+        if val is None:
+            val = content.get("content")
+        if isinstance(val, str):
+            return val
+        try:
+            return json.dumps(content, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return str(content)
+    return str(content)
 
 
 def _normalize_leading_system_messages(
@@ -25311,9 +25394,32 @@ def _responses_input_to_messages(
     # (many models only support single tool-calls per message)
     # function_call_output becomes a tool message
 
-    def _normalize_role(role: str) -> str:
+    def _normalize_role(role: Any) -> str:
         """Preserve native roles only for explicitly selected bundle contracts."""
-        return "system" if role == "developer" and not preserve_native_roles else role
+        resolved = role if isinstance(role, str) and role else "user"
+        return "system" if resolved == "developer" and not preserve_native_roles else resolved
+
+    def _normalize_str_field(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        return "" if value is None else str(value)
+
+    def _split_assistant_inline_reasoning(raw_content: Any) -> tuple[Any, list[str]]:
+        """Separate reasoning content parts from visible parts on assistant messages."""
+        if not isinstance(raw_content, list):
+            return raw_content, []
+        inline_reasoning: list[str] = []
+        visible_parts: list[Any] = []
+        for part in raw_content:
+            if _responses_field(part, "type") in _RESPONSES_REASONING_PART_TYPES:
+                rtext = _responses_part_text(part)
+                if rtext:
+                    inline_reasoning.append(rtext)
+            else:
+                visible_parts.append(part)
+        if not inline_reasoning:
+            return raw_content, []
+        return visible_parts, inline_reasoning
 
     pending_reasoning_parts: list[str] = []
     pending_visible_assistant: dict | None = None
@@ -25322,6 +25428,20 @@ def _responses_input_to_messages(
         text = "\n".join(pending_reasoning_parts)
         pending_reasoning_parts.clear()
         return text
+
+    def _combine_assistant_reasoning(
+        explicit_reasoning: Any,
+        inline_reasoning: list[str] | None = None,
+    ) -> str:
+        pending = _take_pending_reasoning()
+        chunks: list[str] = []
+        if isinstance(explicit_reasoning, str) and explicit_reasoning:
+            chunks.append(explicit_reasoning)
+        elif pending:
+            chunks.append(pending)
+        if inline_reasoning:
+            chunks.extend(inline_reasoning)
+        return "\n".join(chunks)
 
     def _flush_pending_visible_assistant() -> None:
         nonlocal pending_visible_assistant
@@ -25336,15 +25456,24 @@ def _responses_input_to_messages(
     for item in input_data:
         if not isinstance(item, dict):
             if hasattr(item, "role"):
+                _flush_pending_visible_assistant()
                 role = _normalize_role(item.role)
                 raw = item.content if hasattr(item, "content") else ""
+                inline_reasoning: list[str] = []
+                if role == "assistant":
+                    raw, inline_reasoning = _split_assistant_inline_reasoning(raw)
                 msg: dict = {"role": role, "content": _resolve_content(raw)}
-                reasoning = getattr(item, "reasoning_content", None) or getattr(
-                    item, "reasoning", None
-                )
-                if role == "assistant" and reasoning:
-                    msg["reasoning_content"] = reasoning
-                if hasattr(item, "tool_calls") and item.tool_calls:
+                if role == "assistant":
+                    explicit_reasoning = getattr(
+                        item, "reasoning_content", None
+                    ) or getattr(item, "reasoning", None)
+                    reasoning = _combine_assistant_reasoning(
+                        explicit_reasoning, inline_reasoning
+                    )
+                    if reasoning:
+                        msg["reasoning_content"] = reasoning
+                has_tool_calls = bool(hasattr(item, "tool_calls") and item.tool_calls)
+                if has_tool_calls:
                     msg["tool_calls"] = (
                         item.tool_calls
                         if isinstance(item.tool_calls, list)
@@ -25353,8 +25482,11 @@ def _responses_input_to_messages(
                     if msg.get("content") is None:
                         msg["content"] = ""
                 if hasattr(item, "tool_call_id") and item.tool_call_id:
-                    msg["tool_call_id"] = item.tool_call_id
-                messages.append(msg)
+                    msg["tool_call_id"] = _normalize_str_field(item.tool_call_id)
+                if role == "assistant" and not has_tool_calls:
+                    pending_visible_assistant = msg
+                else:
+                    messages.append(msg)
             continue
 
         item_type = item.get("type", "")
@@ -25373,8 +25505,14 @@ def _responses_input_to_messages(
 
         # function_call → assistant message with single tool_call
         if item_type == "function_call":
-            call_id = item.get("call_id") or _stable_replayed_call_id(
-                item.get("name", ""), item.get("arguments", "{}"), _replayed_call_ordinal[0]
+            call_name = _normalize_str_field(item.get("name"))
+            raw_call_id = item.get("call_id")
+            call_id = (
+                raw_call_id
+                if isinstance(raw_call_id, str) and raw_call_id
+                else None
+            ) or _stable_replayed_call_id(
+                call_name, item.get("arguments", "{}"), _replayed_call_ordinal[0]
             )
             _replayed_call_ordinal[0] += 1
             # Parse arguments to dict — chat templates (Qwen3, Llama, etc.)
@@ -25386,28 +25524,23 @@ def _responses_input_to_messages(
                     args_parsed = _object_arguments(args_raw)
                 except (TypeError, ValueError) as error:
                     raise HTTPException(400, f"Invalid native tool history arguments: {error}") from error
-            elif isinstance(args_raw, str):
-                try:
-                    args_parsed = json.loads(args_raw)
-                except (json.JSONDecodeError, TypeError):
-                    args_parsed = {}
             else:
-                args_parsed = args_raw if args_raw else {}
+                args_parsed = _responses_tool_arguments_for_history(args_raw)
             tool_call = {
                 "id": call_id,
                 "type": "function",
                 "function": {
-                    "name": item.get("name", ""),
+                    "name": call_name,
                     "arguments": args_parsed,
                 },
             }
             if pending_visible_assistant is not None:
                 # Responses permits one assistant generation to contain both
-                # output_text and function_call items. Electron emits those as
-                # reasoning -> output_text -> function_call. Keep all three on
-                # the same native assistant turn; splitting them creates an
-                # empty <think></think> tool-call exemplar in templates such as
-                # Laguna/Poolside and breaks tool-result adjacency.
+                # visible text (output_text or message) and function_call items.
+                # Keep reasoning -> visible text -> function_call on the same
+                # native assistant turn so explicit replay matches chain replay
+                # (_responses_output_to_assistant_messages / dialect F3), avoids
+                # empty <think></think> exemplars, and preserves tool adjacency.
                 message = pending_visible_assistant
                 pending_visible_assistant = None
                 message["tool_calls"] = [tool_call]
@@ -25448,11 +25581,27 @@ def _responses_input_to_messages(
         # function_call_output → tool message with result
         if item_type == "function_call_output":
             _flush_pending_visible_assistant()
+            raw_output = item.get("output")
+            if raw_output is None:
+                tool_content: Any = ""
+            elif isinstance(raw_output, str):
+                tool_content = raw_output
+            elif isinstance(raw_output, list):
+                tool_content = _resolve_content(raw_output)
+            elif isinstance(raw_output, dict):
+                try:
+                    tool_content = json.dumps(
+                        raw_output, ensure_ascii=False, allow_nan=False
+                    )
+                except (TypeError, ValueError):
+                    tool_content = str(raw_output)
+            else:
+                tool_content = str(raw_output)
             messages.append(
                 {
                     "role": "tool",
-                    "tool_call_id": item.get("call_id", ""),
-                    "content": item.get("output", ""),
+                    "tool_call_id": _normalize_str_field(item.get("call_id")),
+                    "content": tool_content,
                 }
             )
             continue
@@ -25463,7 +25612,12 @@ def _responses_input_to_messages(
         # history; skipping it makes continuation forget the model's previous
         # answer/context after a tool round.
         if item_type == "output_text":
-            text = item.get("text", "")
+            raw_text = item.get("text")
+            text = (
+                raw_text
+                if isinstance(raw_text, str)
+                else ("" if raw_text is None else _extract_text_from_content(raw_text))
+            )
             reasoning = _take_pending_reasoning()
             if text or reasoning:
                 message = {"role": "assistant", "content": text}
@@ -25478,61 +25632,87 @@ def _responses_input_to_messages(
         # message type with content parts
         if item_type == "message":
             _flush_pending_visible_assistant()
-            role = _normalize_role(item.get("role", "user"))
-            content = _resolve_content(item.get("content", ""))
+            role = _normalize_role(item.get("role"))
+            raw_content = item.get("content", "")
+            inline_reasoning = []
+            if role == "assistant":
+                raw_content, inline_reasoning = _split_assistant_inline_reasoning(
+                    raw_content
+                )
+            content = _resolve_content(raw_content)
             message = {"role": role, "content": content}
             if role == "assistant":
-                reasoning = (
-                    item.get("reasoning_content")
-                    or item.get("reasoning")
-                    or _take_pending_reasoning()
+                reasoning = _combine_assistant_reasoning(
+                    item.get("reasoning_content") or item.get("reasoning"),
+                    inline_reasoning,
                 )
                 if reasoning:
                     message["reasoning_content"] = reasoning
-            messages.append(message)
+                # Delay emission by one item so a following function_call from
+                # the same Responses generation attaches to this assistant turn
+                # (matching _responses_output_to_assistant_messages / dialect F3).
+                pending_visible_assistant = message
+            else:
+                messages.append(message)
         # Standard role-based message (no type field, or type is not a special one)
         elif "role" in item:
             _flush_pending_visible_assistant()
-            role = _normalize_role(item.get("role", "user"))
+            role = _normalize_role(item.get("role"))
             # Preserve tool messages with tool_call_id (Chat Completions format)
             if role == "tool" and "tool_call_id" in item:
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": item["tool_call_id"],
-                        "content": _extract_text_from_content(item.get("content", "")),
+                        "tool_call_id": _normalize_str_field(item.get("tool_call_id")),
+                        "content": _resolve_content(item.get("content", "")),
                     }
                 )
             # Preserve assistant messages with tool_calls (Chat Completions format)
-            elif role == "assistant" and "tool_calls" in item:
-                _assistant_content = item.get("content")
-                if _assistant_content is None:
-                    _assistant_content = ""
+            elif (
+                role == "assistant"
+                and isinstance(item.get("tool_calls"), list)
+                and item["tool_calls"]
+            ):
+                raw_assistant_content = item.get("content")
+                inline_reasoning = []
+                if raw_assistant_content is None:
+                    _assistant_content: Any = ""
+                else:
+                    raw_assistant_content, inline_reasoning = (
+                        _split_assistant_inline_reasoning(raw_assistant_content)
+                    )
+                    _assistant_content = _resolve_content(raw_assistant_content)
                 message = {
                     "role": "assistant",
                     "content": _assistant_content,
                     "tool_calls": item["tool_calls"],
                 }
-                reasoning = (
-                    item.get("reasoning_content")
-                    or item.get("reasoning")
-                    or _take_pending_reasoning()
+                reasoning = _combine_assistant_reasoning(
+                    item.get("reasoning_content") or item.get("reasoning"),
+                    inline_reasoning,
                 )
                 if reasoning:
                     message["reasoning_content"] = reasoning
                 messages.append(message)
             else:
-                content = _resolve_content(item.get("content", ""))
+                raw_content = item.get("content", "")
+                inline_reasoning = []
+                if role == "assistant":
+                    raw_content, inline_reasoning = _split_assistant_inline_reasoning(
+                        raw_content
+                    )
+                content = _resolve_content(raw_content)
                 message = {"role": role, "content": content}
                 if role == "assistant":
-                    reasoning = (
-                        item.get("reasoning_content")
-                        or item.get("reasoning")
-                        or _take_pending_reasoning()
+                    reasoning = _combine_assistant_reasoning(
+                        item.get("reasoning_content") or item.get("reasoning"),
+                        inline_reasoning,
                     )
                     if reasoning:
                         message["reasoning_content"] = reasoning
-                messages.append(message)
+                    pending_visible_assistant = message
+                else:
+                    messages.append(message)
         # Skip unknown item types (e.g. reasoning, web_search_call, etc.)
 
     _flush_pending_visible_assistant()
@@ -26935,25 +27115,33 @@ async def create_response(
         # Add user-provided tools — convert from Responses API flat format to Chat Completions nested format
         if request.tools:
             # If tool_choice is a specific tool dict, filter to only that tool
-            if isinstance(_tool_choice, dict):
-                target_name = _tool_choice.get("function", {}).get(
-                    "name"
-                ) or _tool_choice.get("name")
-            else:
-                target_name = None
+            target_name = _specific_tool_choice_name(_tool_choice)
 
             for tool in request.tools:
-                tool_type = tool.get("type", "")
-                # Skip built-in Responses API tools (web_search, code_interpreter, file_search, etc.)
-                if (
-                    tool_type != "function"
-                    and "function" not in tool
-                    and "name" not in tool
-                ):
+                if not isinstance(tool, dict):
+                    continue
+                tool_type = tool.get("type")
+                # Skip built-in / non-function Responses API tools (web_search,
+                # code_interpreter, file_search, custom, mcp, etc.) even when
+                # they carry a `name` key.
+                if tool_type not in (None, "", "function"):
+                    continue
+                if tool_type != "function" and "function" not in tool and "name" not in tool:
                     continue
                 # Chat Completions nested format: {"type": "function", "function": {...}}
                 if "function" in tool:
-                    td = ToolDefinition(**tool)
+                    if not isinstance(tool.get("function"), dict):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Function tool definition must include a 'function' object",
+                        )
+                    try:
+                        td = ToolDefinition(**tool)
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Invalid function tool definition: {exc}",
+                        ) from exc
                     # Filter to specific tool if tool_choice is a dict
                     if (
                         target_name
@@ -26964,14 +27152,26 @@ async def create_response(
                     all_tools.append(td)
                 # Responses API flat format: {"type": "function", "name": "...", "parameters": {...}}
                 elif "name" in tool:
+                    tool_name = tool.get("name")
+                    if not isinstance(tool_name, str) or not tool_name.strip():
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Function tool definition must include a non-empty string 'name'",
+                        )
                     # Filter to specific tool if tool_choice is a dict
                     if (
                         target_name
                         and not _qwen4_stable_tool_catalog
-                        and tool.get("name") != target_name
+                        and tool_name != target_name
                     ):
                         continue
-                    flat = ResponsesToolDefinition(**tool)
+                    try:
+                        flat = ResponsesToolDefinition(**tool)
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Invalid function tool definition: {exc}",
+                        ) from exc
                     all_tools.append(
                         ToolDefinition(**flat.to_chat_completions_format())
                     )
