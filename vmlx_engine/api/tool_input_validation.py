@@ -77,7 +77,12 @@ def validate_tool_history(items):
             continue
         if item.get("type") == "function_call":
             _validate_arguments(item.get("arguments"), f"input[{index}].arguments")
-        for call_index, call in enumerate(item.get("tool_calls") or []):
+        raw_tool_calls = item.get("tool_calls")
+        if raw_tool_calls is None:
+            continue
+        if not isinstance(raw_tool_calls, list):
+            raise ValueError(f"messages[{index}].tool_calls must be a list or null")
+        for call_index, call in enumerate(raw_tool_calls):
             if not isinstance(call, dict) or call.get("type", "function") != "function":
                 continue
             function = call.get("function")

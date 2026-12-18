@@ -569,3 +569,158 @@ def test_chat_route_handles_null_tool_choice_function(monkeypatch):
     body = resp.json()
     tool_calls = body["choices"][0]["message"]["tool_calls"]
     assert len(tool_calls) == 1 and tool_calls[0]["function"]["name"] == "get_weather"
+
+
+# ---------------------------------------------------------------------------
+# 6. Post-merge audit hardening: MCP collision, nested/bare function tools,
+#    missing call_id parity, recursion depth cap, Chat-style tool_calls,
+#    non-list tool_calls, and cross-turn reasoning isolation.
+# ---------------------------------------------------------------------------
+
+
+def test_non_function_and_unhashable_tools_do_not_shadow_or_crash_mcp():
+    mcp_tools = [
+        {"type": "function", "function": {"name": "read_file"}},
+        {"type": "function", "function": {"name": "grep"}},
+    ]
+    request_tools = [
+        {"type": "custom", "name": "read_file"},
+        {"type": "mcp", "name": "grep"},
+        {"type": "function", "name": ["unhashable"]},
+        {"type": "function", "function": {"name": {"unhashable": True}}},
+    ]
+    assert server._tool_definition_name(request_tools[0]) is None
+    assert server._tool_definition_name(request_tools[2]) is None
+    assert server._tool_definition_name(request_tools[3]) is None
+    merged = server._drop_colliding_mcp_tools(mcp_tools, request_tools)
+    assert [t["function"]["name"] for t in merged] == ["read_file", "grep"]
+
+
+def test_responses_route_rejects_malformed_nested_and_bare_function_tools(monkeypatch):
+    captured = {}
+    engine = _make_fake_engine(captured)
+    _patch_server(monkeypatch, engine)
+    client = TestClient(server.app)
+
+    for bad_tool in (
+        {"type": "function"},
+        {"type": "function", "function": {}},
+        {"type": "function", "function": {"name": None}},
+        {"type": "function", "function": {"name": "   "}},
+        {"type": "function", "function": {"name": 123}},
+        {"type": "function", "function": None},
+    ):
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "responses-hardening-unit",
+                "input": "hello",
+                "tools": [bad_tool],
+            },
+        )
+        assert resp.status_code in (400, 422), (bad_tool, resp.status_code, resp.text)
+
+
+def test_tool_choice_helpers_stay_consistent_on_non_string_name():
+    tools = [
+        {"type": "function", "function": {"name": "get_weather"}},
+        {"type": "function", "function": {"name": "get_time"}},
+    ]
+    for bad_choice in (
+        {"type": "function", "name": 123},
+        {"type": "function", "function": {"name": 123}},
+        {"name": 123},
+    ):
+        assert server._specific_tool_choice_name(bad_choice) is None
+        assert server._filter_tools_for_specific_choice(tools, bad_choice) == tools
+        assert "123" not in server._describe_required_tool_choice(bad_choice) or "tool_choice=" in server._describe_required_tool_choice(bad_choice)
+    assert server._is_required_tool_choice({"name": 123}) is False
+
+
+def test_explicit_and_chain_replay_mint_identical_fallback_call_ids():
+    output_items = [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Checking."}],
+        },
+        {
+            "type": "function_call",
+            "call_id": None,
+            "name": "read_file",
+            "arguments": '{"path": "README.md"}',
+        },
+    ]
+    chain = server._responses_output_to_assistant_messages(output_items)
+    explicit = server._responses_input_to_messages(
+        [{"type": "message", "role": "user", "content": "Inspect."}] + output_items
+    )
+    explicit_assistants = [m for m in explicit if m.get("role") == "assistant"]
+    assert explicit_assistants == chain
+
+
+def test_deeply_nested_content_does_not_raise_recursion_error():
+    nested: object = "leaf"
+    for _ in range(120):
+        nested = [{"type": "input_text", "text": nested}]
+    assert isinstance(server._extract_text_from_content(nested), str)
+    msgs = server._responses_input_to_messages(
+        [{"type": "message", "role": "user", "content": nested}],
+        preserve_multimodal=True,
+    )
+    assert len(msgs) == 1 and msgs[0]["role"] == "user"
+
+
+def test_non_list_tool_calls_rejected_with_422_instead_of_500(monkeypatch):
+    captured = {}
+    engine = _make_fake_engine(captured)
+    _patch_server(monkeypatch, engine)
+    client = TestClient(server.app)
+
+    resp = client.post(
+        "/v1/responses",
+        json={
+            "model": "responses-hardening-unit",
+            "input": [{"role": "assistant", "tool_calls": 123, "content": "hi"}],
+        },
+    )
+    assert resp.status_code == 422, resp.text
+
+
+def test_chat_style_tool_calls_normalized_and_orphaned_reasoning_isolated():
+    msgs = server._responses_input_to_messages(
+        [
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "turn 1 thought"}]},
+            {"type": "message", "role": "user", "content": "turn 2 question"},
+            {"type": "message", "role": "assistant", "content": "turn 2 answer"},
+            {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [
+                    None,
+                    "bad",
+                    {
+                        "id": None,
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": '{"q": "vmlx"}'},
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "only garbage calls",
+                "tool_calls": [None, "bad"],
+            },
+        ]
+    )
+    turn2 = next(m for m in msgs if m.get("content") == "turn 2 answer")
+    assert "reasoning_content" not in turn2
+
+    calling = next(m for m in msgs if m.get("content") == "calling")
+    assert len(calling["tool_calls"]) == 1
+    assert calling["tool_calls"][0]["function"] == {"name": "lookup", "arguments": {"q": "vmlx"}}
+    assert isinstance(calling["tool_calls"][0]["id"], str) and calling["tool_calls"][0]["id"]
+
+    garbage = next(m for m in msgs if m.get("content") == "only garbage calls")
+    assert "tool_calls" not in garbage
+

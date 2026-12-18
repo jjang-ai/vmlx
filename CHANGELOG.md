@@ -4,6 +4,19 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
+## [1.6.100] - 2026-12-17
+
+- **OpenAI `/v1/responses` Replay Parity & Security/Input Hardening (`PR #435` by `@Pybsama`, plus post-merge audit hardening in `vmlx_engine/server.py`, `vmlx_engine/api/tool_input_validation.py`, `tests/test_responses_input_hardening.py`)**:
+  - Merge `@Pybsama`'s PR `#435` closing explicit-vs-chain replay parity (`dialect F3`) for `message` + `function_call` turns, normalizing structured `function_call_output` arrays/dicts/falsy scalars and multimodal tool-result detection, hardening `_extract_text_from_content` and RFC 8259 non-finite/non-object tool argument handling, guarding null `tool_choice.function` on `/v1/responses` and `/v1/chat/completions`, skipping non-function built-in Responses tools carrying `name`, and converting malformed flat function tools to HTTP 400.
+  - Post-merge security & cross-usage hardening:
+    - Prevent skipped non-function tools (`type: "custom"`, `"mcp"`, etc.) and unhashable malformed tool names from silently shadowing MCP tools or raising HTTP 500 `TypeError` in `_tool_definition_name` / `_drop_colliding_mcp_tools`.
+    - Validate nested `{"type": "function", "function": {"name": ...}}` and bare `{"type": "function"}` tool definitions with HTTP 400 on `/v1/responses` (matching flat format validation).
+    - Reuse `_specific_tool_choice_name` across `_filter_tools_for_specific_choice`, `_is_required_tool_choice`, and `_describe_required_tool_choice` for consistent handling of non-string `tool_choice` names.
+    - Parse `arguments` before hashing `_stable_replayed_call_id` in `_responses_input_to_messages` so missing-`call_id` explicit replay mints the exact same deterministic ID as chain replay (`_responses_output_to_assistant_messages`).
+    - Bound recursion depth (`_MAX_RESPONSES_CONTENT_DEPTH = 32`) in `_extract_text_from_content` and `_drop_none_fields` to prevent stack-exhaustion `RecursionError` (HTTP 500) on deeply nested JSON payloads, reject non-list truthy `tool_calls` cleanly with HTTP 422 in `validate_tool_history`, normalize Chat-Completions-style `tool_calls` in Responses `input`, and flush orphaned `pending_reasoning_parts` before non-assistant turns so reasoning never leaks across turns.
+- **Documentation & Benchmarks (`README.md`, `docs/mlxstudio-releases-readme.md`, `docs/benchmarks/llm.md`)**:
+  - Update advertised real-hardware benchmarks across M5 Max (128 GB) and M5 Ultra (256 GB) with verified `v1.6.99` throughput, long-agentic multi-turn (57K–207K), and default live INT8 (Q8) KV results.
+
 ## [1.6.99] - 2026-12-17
 
 - **Default Live INT8 (Q8) KV Cache, Fused 1-Launch `q8_kv_append`, Shared-KV Multi-Row `QuantizedFlashDecodeAttention` & 16-Block Q8 SSD Group Files (`vmlx_engine/metal/q8_kv_append.py`, `vmlx_engine/metal/quantized_flash_decode.py`, `vmlx_engine/cache/q8_kv_cache.py`, `vmlx_engine/cache/kv_growth_patch.py`, `vmlx_engine/block_disk_store.py`, `vmlx_engine/prefix_cache.py`, `vmlx_engine/scheduler.py`, `vmlx_engine/mllm_scheduler.py`, `vmlx_engine/mllm_batch_generator.py`)**:
