@@ -9,6 +9,7 @@ These models define the request and response schemas for:
 - MCP (Model Context Protocol) integration
 """
 
+import math
 import time
 import uuid
 from typing import Any, Literal
@@ -57,6 +58,36 @@ def _validate_openai_penalty(value: float | None, field_name: str) -> float | No
     if value is not None and not (-2.0 <= value <= 2.0):
         raise ValueError(f"{field_name} must be between -2 and 2")
     return value
+
+
+def _validate_temperature(v: float | None) -> float | None:
+    if v is not None and (not math.isfinite(v) or v < 0 or v > 2):
+        raise ValueError("temperature must be between 0 and 2")
+    return v
+
+
+def _validate_top_p(v: float | None) -> float | None:
+    if v is not None and (not math.isfinite(v) or v <= 0 or v > 1):
+        raise ValueError("top_p must be between 0 (exclusive) and 1")
+    return v
+
+
+def _validate_min_p(v: float | None) -> float | None:
+    if v is not None and (not math.isfinite(v) or v < 0 or v > 1):
+        raise ValueError("min_p must be between 0 and 1")
+    return v
+
+
+def _validate_repetition_penalty(v: float | None) -> float | None:
+    if v is not None and (not math.isfinite(v) or v <= 0):
+        raise ValueError("repetition_penalty must be > 0 and finite")
+    return v
+
+
+def _validate_timeout(v: float | None) -> float | None:
+    if v is not None and (not math.isfinite(v) or v <= 0):
+        raise ValueError("timeout must be > 0 and finite")
+    return v
 
 
 def _validate_logit_bias(value):
@@ -531,16 +562,12 @@ class ChatCompletionRequest(BaseModel):
     @field_validator("temperature")
     @classmethod
     def validate_temperature(cls, v):
-        if v is not None and (v < 0 or v > 2):
-            raise ValueError("temperature must be between 0 and 2")
-        return v
+        return _validate_temperature(v)
 
     @field_validator("top_p")
     @classmethod
     def validate_top_p(cls, v):
-        if v is not None and (v <= 0 or v > 1):
-            raise ValueError("top_p must be between 0 (exclusive) and 1")
-        return v
+        return _validate_top_p(v)
 
     @field_validator("max_tokens", "max_completion_tokens")
     @classmethod
@@ -594,16 +621,17 @@ class ChatCompletionRequest(BaseModel):
     @field_validator("min_p")
     @classmethod
     def validate_min_p(cls, v):
-        if v is not None and (v < 0 or v > 1):
-            raise ValueError("min_p must be between 0 and 1")
-        return v
+        return _validate_min_p(v)
 
     @field_validator("repetition_penalty")
     @classmethod
     def validate_repetition_penalty(cls, v):
-        if v is not None and v <= 0:
-            raise ValueError("repetition_penalty must be > 0")
-        return v
+        return _validate_repetition_penalty(v)
+
+    @field_validator("timeout")
+    @classmethod
+    def validate_timeout(cls, v):
+        return _validate_timeout(v)
 
     @field_validator("frequency_penalty")
     @classmethod
@@ -768,16 +796,12 @@ class CompletionRequest(BaseModel):
     @field_validator("temperature")
     @classmethod
     def validate_temperature(cls, v):
-        if v is not None and (v < 0 or v > 2):
-            raise ValueError("temperature must be between 0 and 2")
-        return v
+        return _validate_temperature(v)
 
     @field_validator("top_p")
     @classmethod
     def validate_top_p(cls, v):
-        if v is not None and (v <= 0 or v > 1):
-            raise ValueError("top_p must be between 0 (exclusive) and 1")
-        return v
+        return _validate_top_p(v)
 
     @field_validator("max_tokens")
     @classmethod
@@ -801,16 +825,17 @@ class CompletionRequest(BaseModel):
     @field_validator("min_p")
     @classmethod
     def validate_min_p(cls, v):
-        if v is not None and (v < 0 or v > 1):
-            raise ValueError("min_p must be between 0 and 1")
-        return v
+        return _validate_min_p(v)
 
     @field_validator("repetition_penalty")
     @classmethod
     def validate_repetition_penalty(cls, v):
-        if v is not None and v <= 0:
-            raise ValueError("repetition_penalty must be > 0")
-        return v
+        return _validate_repetition_penalty(v)
+
+    @field_validator("timeout")
+    @classmethod
+    def validate_timeout(cls, v):
+        return _validate_timeout(v)
 
     @field_validator("frequency_penalty")
     @classmethod
@@ -967,7 +992,7 @@ class AudioSpeechRequest(BaseModel):
     @field_validator("speed")
     @classmethod
     def validate_speed(cls, v):
-        if v <= 0 or v > 4.0:
+        if not math.isfinite(v) or v <= 0 or v > 4.0:
             raise ValueError("speed must be between 0 (exclusive) and 4.0")
         return v
 
@@ -1304,16 +1329,12 @@ class ResponsesRequest(BaseModel):
     @field_validator("temperature")
     @classmethod
     def validate_temperature(cls, v):
-        if v is not None and (v < 0 or v > 2):
-            raise ValueError("temperature must be between 0 and 2")
-        return v
+        return _validate_temperature(v)
 
     @field_validator("top_p")
     @classmethod
     def validate_top_p(cls, v):
-        if v is not None and (v <= 0 or v > 1):
-            raise ValueError("top_p must be between 0 (exclusive) and 1")
-        return v
+        return _validate_top_p(v)
 
     @field_validator("max_output_tokens")
     @classmethod
@@ -1339,16 +1360,17 @@ class ResponsesRequest(BaseModel):
     @field_validator("min_p")
     @classmethod
     def validate_min_p(cls, v):
-        if v is not None and (v < 0 or v > 1):
-            raise ValueError("min_p must be between 0 and 1")
-        return v
+        return _validate_min_p(v)
 
     @field_validator("repetition_penalty")
     @classmethod
     def validate_repetition_penalty(cls, v):
-        if v is not None and v <= 0:
-            raise ValueError("repetition_penalty must be > 0")
-        return v
+        return _validate_repetition_penalty(v)
+
+    @field_validator("timeout")
+    @classmethod
+    def validate_timeout(cls, v):
+        return _validate_timeout(v)
 
     @field_validator("frequency_penalty")
     @classmethod
