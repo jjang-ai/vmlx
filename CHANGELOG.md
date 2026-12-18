@@ -18,8 +18,10 @@ All notable changes to vMLX Engine will be documented in this file.
 - **Omnimodal Input & Image Parameter Parity (`panel/src/renderer/src/components/chat/InputBox.tsx`, `panel/src/renderer/src/components/image/ImageSettings.tsx`)**:
   - Add dedicated omnimodal quick-attach selectors (`Image` / `Audio` / `Video`) driven by the running session's advertised modalities, expand modality alias matching (`audio_input`, `video_input`, `omni`), and add macOS file-extension fallbacks for audio/video/image drag-and-drop when MIME types are empty.
   - Add custom `Width` / `Height` inputs (`256..2048`) alongside resolution presets in `ImageSettings`.
-- **Anthropic Messages API Tool-Call Streaming & Non-Streaming Fixes (`PR #432` by `@Pybsama` + Post-Merge Hardening, `vmlx_engine/api/anthropic_adapter.py`)**:
+- **Anthropic & Ollama Adapter Hardening + OpenCode/Cline Streaming Tool-Call Fix (`PR #432`, `PR #433` by `@Pybsama`, fixes `vmlx#434`, `vmlx_engine/api/anthropic_adapter.py`, `vmlx_engine/api/ollama_adapter.py`, `vmlx_engine/server.py`)**:
   - Merge `@Pybsama`'s PR `#432` fixing Anthropic streaming tool-call merging and non-streaming tool ID/name coalescing, plus post-merge hardening guarding `None`/bool tool indices, `dict` streaming arguments, and non-finite `NaN`/`Infinity` JSON tool inputs.
+  - Merge `@Pybsama`'s PR `#433` hardening `/api/chat`, `/api/generate`, and `ollama_adapter.py` against null/malformed payloads, non-object or non-finite (`NaN`/`Infinity`) tool arguments, null nested response/stream fields, and dropped streaming tool calls on `[DONE]`, plus post-merge hardening for `/api/embed` / `/api/embeddings` validation (`HTTP 400` on malformed/null bodies), EOF tool-call flushing without `[DONE]`, `data:[DONE]` without space, and strict `allow_nan=False` streaming serialization.
+  - Fix streaming `/v1/chat/completions` emitting a placeholder opening `delta.tool_calls` chunk with `"function": {"name": "", "arguments": ""}` before the resolved tool call (fixes `vmlx#434`), ensuring the very first `delta.tool_calls` chunk per index always carries the resolved `id`, `type: "function"`, non-empty `function.name`, and `arguments` for OpenCode, Cline, and Vercel AI SDK `@ai-sdk/openai-compatible` clients.
 
 ## [1.6.98] - 2026-12-17
 

@@ -20490,7 +20490,8 @@ async def ollama_chat(fastapi_request: Request):
             # message content. Chat streaming may produce a provisional
             # first-pass length terminal before the bounded answer pass. Hold
             # every terminal until upstream [DONE], merging usage/tool fields.
-            if sse_line.strip() == "data: [DONE]":
+            _stripped_sse = sse_line.strip()
+            if _stripped_sse.startswith("data:") and _stripped_sse[5:].strip() == "[DONE]":
                 if pending_done is None:
                     pending_done = {
                         "model": model_name,
@@ -20592,7 +20593,7 @@ async def ollama_chat(fastapi_request: Request):
                         _payload_obj.pop("prompt_eval_count", None)
                         if _t_first is None:
                             _t_first = time.perf_counter_ns()
-                        yield json.dumps(_payload_obj) + "\n"
+                        yield json.dumps(_payload_obj, allow_nan=False) + "\n"
                         _terminal_message["content"] = ""
                         _terminal_message.pop("thinking", None)
                         _ndjson_done_obj["message"] = _terminal_message
@@ -20608,8 +20609,25 @@ async def ollama_chat(fastapi_request: Request):
             if _t_first is None:
                 _t_first = time.perf_counter_ns()
             yield ndjson
-        if pending_done is not None and not stream_errored:
-            yield json.dumps(_with_timings(pending_done)) + "\n"
+        if (pending_done is not None or buffered_tcs) and not stream_errored:
+            if pending_done is None:
+                pending_done = {
+                    "model": model_name,
+                    "created_at": _now_iso(),
+                    "message": {"role": "assistant", "content": ""},
+                    "done": True,
+                    "done_reason": "stop",
+                }
+            if buffered_tcs:
+                _msg = pending_done.setdefault(
+                    "message", {"role": "assistant", "content": ""}
+                )
+                _existing = _msg.get("tool_calls") or []
+                _msg["tool_calls"] = [*_existing, *buffered_tcs]
+                if pending_done.get("done_reason") != "length":
+                    pending_done["done_reason"] = "tool_calls"
+                buffered_tcs = []
+            yield json.dumps(_with_timings(pending_done), allow_nan=False) + "\n"
 
     return _SR(ndjson_stream(), media_type="application/x-ndjson")
 
@@ -20707,7 +20725,8 @@ async def ollama_generate(fastapi_request: Request):
                     sse_line = sse_line.decode("utf-8", "replace")
                 if stream_errored:
                     continue
-                if sse_line.strip() == "data: [DONE]":
+                _stripped_gen = sse_line.strip()
+                if _stripped_gen.startswith("data:") and _stripped_gen[5:].strip() == "[DONE]":
                     if pending_done is None:
                         pending_done = {
                             "model": model_name,
@@ -20719,7 +20738,7 @@ async def ollama_generate(fastapi_request: Request):
                             "done": True,
                             "done_reason": "stop",
                         }
-                    yield json.dumps(_with_timings(pending_done)) + "\n"
+                    yield json.dumps(_with_timings(pending_done), allow_nan=False) + "\n"
                     pending_done = None
                     continue
                 ndjson = openai_chat_chunk_to_ollama_generate_ndjson(
@@ -20742,7 +20761,7 @@ async def ollama_generate(fastapi_request: Request):
                                 _payload_obj.pop("prompt_eval_count", None)
                                 if _t_first is None:
                                     _t_first = time.perf_counter_ns()
-                                yield json.dumps(_payload_obj) + "\n"
+                                yield json.dumps(_payload_obj, allow_nan=False) + "\n"
                                 _ndjson_obj["response"] = ""
                                 _ndjson_obj.pop("thinking", None)
                             pending_done = merge_ollama_generate_stream_terminal(
@@ -20756,7 +20775,7 @@ async def ollama_generate(fastapi_request: Request):
                         _t_first = time.perf_counter_ns()
                     yield ndjson
             if pending_done is not None and not stream_errored:
-                yield json.dumps(_with_timings(pending_done)) + "\n"
+                yield json.dumps(_with_timings(pending_done), allow_nan=False) + "\n"
 
         return _SR(templated_ndjson_stream(), media_type="application/x-ndjson")
 
@@ -20848,7 +20867,7 @@ async def ollama_generate(fastapi_request: Request):
                                 _t0_raw, _t_first_raw, time.perf_counter_ns(), _ollama_gen_wake_ns
                             )
                         )
-                        ndjson = json.dumps(_ndjson_obj) + "\n"
+                        ndjson = json.dumps(_ndjson_obj, allow_nan=False) + "\n"
                 except (json.JSONDecodeError, TypeError):
                     pass
                 yield ndjson
@@ -20874,13 +20893,29 @@ async def ollama_generate(fastapi_request: Request):
 )
 async def ollama_embed(fastapi_request: Request):
     """Ollama-compatible embeddings."""
-    body = await fastapi_request.json()
-    # Forward to OpenAI embeddings endpoint
     from .api.models import EmbeddingRequest
+    from .api.ollama_adapter import ensure_ollama_request_dict
 
-    openai_req = EmbeddingRequest(
-        model=(body.get("model") or _resolve_model_name()),
-        input=body.get("input") or body.get("prompt", ""),
+    try:
+        raw_body = await fastapi_request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: request body must be valid JSON"
+        ) from exc
+    body = ensure_ollama_request_dict(raw_body)
+    raw_model = body.get("model")
+    model_name = _resolve_model_name() if raw_model is None else raw_model
+    raw_input = body.get("input")
+    if raw_input is None:
+        raw_input = body.get("prompt")
+    if raw_input is None:
+        raw_input = ""
+    openai_req = validate_ollama_request(
+        EmbeddingRequest,
+        {
+            "model": model_name,
+            "input": raw_input,
+        },
     )
     result = await create_embeddings(openai_req)
     if hasattr(result, "model_dump"):
@@ -20888,7 +20923,7 @@ async def ollama_embed(fastapi_request: Request):
     else:
         result_dict = dict(result)
     embeddings = [d["embedding"] for d in result_dict.get("data", [])]
-    return {"model": body.get("model", ""), "embeddings": embeddings}
+    return {"model": openai_req.model, "embeddings": embeddings}
 
 
 # Ollama no-op endpoints (prevent client errors)
@@ -28951,16 +28986,11 @@ async def stream_chat_completion(
 
     # Tool call buffering: when we detect a tool call marker in the stream,
     # we stop emitting content and buffer the rest. At end of stream, we parse
-    # the buffer for tool calls and emit them as proper tool_calls chunks.
+    # the buffer for tool calls and emit each resolved call with its real id,
+    # type, non-empty function.name, and arguments in one OpenAI-spec delta
+    # followed by finish_reason="tool_calls" (vmlx#434).
     tool_call_buffering = False  # Are we currently buffering for tool calls?
-    tool_call_buffering_notified = False  # Have we sent the buffering signal?
     tool_calls_emitted = False  # Were actual tool calls parsed and emitted?
-    # #219 follow-up: the START tool_calls delta emitted at first buffer tick
-    # generates its own random id. Cache it here so the final arguments delta
-    # can continue index 0 without emitting a second id fragment. OpenAI SDKs
-    # concatenate string fields across deltas; repeating the full id would
-    # reconstruct ``call_abccall_abc`` instead of one call identifier.
-    _stream_tool_call_start_id: str | None = None
     _suppress_tools = getattr(request, "tool_choice", None) == "none"
     # Auto-enable tool call detection when client sends tools in request (#46),
     # even if server wasn't started with --enable-auto-tool-choice
@@ -28982,7 +29012,6 @@ async def stream_chat_completion(
     # Tool availability/cardinality does not mean the model is generating a
     # call. Preserve native prose/reasoning and buffer only after an actual
     # marker or a recognized structured-call prefix appears below.
-    _stream_speculative_tool_start_allowed = False
     tool_call_buffering = False
     # Early-stop after a complete tool-call turn (opt-in per tool parser via
     # STREAM_STOPS_AFTER_COMPLETE_CALL). Live-proven need: degraded 2-bit
@@ -29477,48 +29506,12 @@ async def stream_chat_completion(
                             )
                             yield f"data: {_dump_chat_chunk(native_chunk)}\n\n"
                     # Buffering is speculative until the final parser returns a
-                    # schema-valid function call. Do not advertise an OpenAI
-                    # tool_calls START delta here: malformed required-tool
-                    # output and optional/post-tool native marker residue can
-                    # false-trigger buffering, and strict coding harnesses will
-                    # treat the empty delta as a real call. Valid calls still
-                    # receive a START delta immediately before the final
-                    # schema-valid call deltas are emitted below.
-                    if (
-                        not tool_call_buffering_notified
-                        and _stream_speculative_tool_start_allowed
-                    ):
-                        tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {_dump_chat_chunk(start_chunk)}\n\n"
-                    elif not tool_call_buffering_notified:
-                        tool_call_buffering_notified = True
-                    # Subsequent ticks: spec-clean empty delta.
-                    # No `tool_call_generating` field and no non-terminal usage.
+                    # schema-valid function call, and OpenAI / Vercel AI SDK
+                    # clients require the very first tool_calls delta per index
+                    # to carry the resolved non-empty function.name (vmlx#434).
+                    # Emit only spec-clean empty keep-alive deltas while
+                    # buffering; no empty-name tool_calls opener and no
+                    # non-standard fields.
                     buf_chunk = ChatCompletionChunk(
                         id=response_id,
                         created=_created_ts,
@@ -29710,42 +29703,9 @@ async def stream_chat_completion(
                     )
 
                 if tool_call_buffering:
-                    # Same contract as the reasoning-parser branch: buffering
-                    # emits only neutral heartbeats until a schema-valid tool
-                    # call exists. Valid calls still get a START delta below.
-                    if (
-                        not tool_call_buffering_notified
-                        and _stream_speculative_tool_start_allowed
-                    ):
-                        tool_call_buffering_notified = True
-                        if _stream_tool_call_start_id is None:
-                            _stream_tool_call_start_id = generate_tool_id()
-                        start_chunk = {
-                            "id": response_id,
-                            "object": "chat.completion.chunk",
-                            "created": _created_ts,
-                            "model": request.model,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {
-                                        "role": "assistant",
-                                        "tool_calls": [
-                                            {
-                                                "index": 0,
-                                                "id": _stream_tool_call_start_id,
-                                                "type": "function",
-                                                "function": {"name": "", "arguments": ""},
-                                            }
-                                        ],
-                                    },
-                                    "finish_reason": None,
-                                }
-                            ],
-                        }
-                        yield f"data: {_dump_chat_chunk(start_chunk)}\n\n"
-                    elif not tool_call_buffering_notified:
-                        tool_call_buffering_notified = True
+                    # Same contract as the reasoning-parser branch (vmlx#434):
+                    # emit only neutral keep-alives while buffering until the
+                    # complete resolved tool calls are emitted below.
                     buf_chunk = ChatCompletionChunk(
                         id=response_id,
                         created=_created_ts,
@@ -30108,56 +30068,26 @@ async def stream_chat_completion(
                 )
                 yield f"data: {_dump_chat_chunk(content_chunk)}\n\n"
 
-            # Emit tool calls in OpenAI-compatible streaming format (#46):
-            # Chunk 1: tool_calls data with finish_reason=null
-            # Chunk 2: empty delta with finish_reason="tool_calls"
-            # This split is required for CLI clients (Claude Code, OpenCode, etc.)
-            #
-            # #219 follow-up: when a START delta already introduced index 0's
-            # id/type, the final data delta must omit those string fields and
-            # carry only the remaining function name/arguments fragments.
-            # Official SDK accumulation appends string deltas; repeating the
-            # same full id corrupts it. Subsequent calls did not receive an
-            # early START, so they still introduce their parser id/type here.
-            if _stream_tool_call_start_id is None:
-                _stream_tool_call_start_id = generate_tool_id()
-                start_chunk = {
-                    "id": response_id,
-                    "object": "chat.completion.chunk",
-                    "created": _created_ts,
-                    "model": request.model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "role": "assistant",
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": _stream_tool_call_start_id,
-                                        "type": "function",
-                                        "function": {"name": "", "arguments": ""},
-                                    }
-                                ],
-                            },
-                            "finish_reason": None,
-                        }
-                    ],
-                }
-                yield f"data: {_dump_chat_chunk(start_chunk)}\n\n"
+            # Emit tool calls in OpenAI-compatible streaming format (#46, #434):
+            # Chunk 1: complete resolved tool_calls delta with role="assistant",
+            # id, type="function", non-empty function.name, and arguments
+            # (finish_reason=null). Never emit a placeholder empty-name opener
+            # delta: @ai-sdk/openai-compatible clients (OpenCode, Cline) latch
+            # function.name from the first delta per index and reject "".
+            # Chunk 2: empty delta with finish_reason="tool_calls" (or "length").
             tc_deltas = []
             for i, tc in enumerate(tool_calls):
-                tc_delta = {
-                    "index": i,
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                if not (i == 0 and _stream_tool_call_start_id is not None):
-                    tc_delta["id"] = tc.id
-                    tc_delta["type"] = "function"
-                tc_deltas.append(tc_delta)
+                tc_deltas.append(
+                    {
+                        "index": i,
+                        "id": tc.id or generate_tool_id(),
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                )
             # Build tool_calls chunk matching OpenAI's exact format (#46):
             # - role: "assistant" required for SDK message assembly
             # - content omitted (not null) — OpenAI omits it in tool_calls deltas
@@ -30169,11 +30099,10 @@ async def stream_chat_completion(
                 "choices": [
                     {
                         "index": 0,
-                        "delta": (
-                            {"tool_calls": tc_deltas}
-                            if _stream_tool_call_start_id is not None
-                            else {"role": "assistant", "tool_calls": tc_deltas}
-                        ),
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": tc_deltas,
+                        },
                         "finish_reason": None,
                     }
                 ],

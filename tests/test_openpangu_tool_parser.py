@@ -607,29 +607,25 @@ class TestOpenPanguStreamEarlyStop:
             if c.get("choices")
             and c["choices"][0].get("delta", {}).get("tool_calls")
         ]
-        assert tc_chunks, "tool_calls delta must be emitted"
-        data_chunk = tc_chunks[-1]
+        assert len(tc_chunks) == 1, f"expected 1 resolved tool_calls chunk, got {len(tc_chunks)}"
+        data_chunk = tc_chunks[0]
         tc = data_chunk["choices"][0]["delta"]["tool_calls"][0]
+        assert tc["id"].startswith("call_")
+        assert tc["type"] == "function"
         assert tc["function"]["name"] == "get_weather"
         assert json.loads(tc["function"]["arguments"]) == {"location": "Paris"}
+        assert data_chunk["choices"][0]["delta"].get("role") == "assistant"
         assert data_chunk["choices"][0]["finish_reason"] is None
-        # #219: START introduces the id exactly once. The following function
-        # delta continues index 0 without repeating the full string, because
-        # OpenAI SDK accumulation concatenates string-valued delta fields.
-        start_chunk = tc_chunks[0]
-        start_tc = start_chunk["choices"][0]["delta"]["tool_calls"][0]
-        assert start_tc["id"].startswith("call_")
-        assert "id" not in tc
-        assert "type" not in tc
-        assert "role" not in data_chunk["choices"][0]["delta"]
 
         # Simulate the official SDK's string-fragment accumulator. The final
-        # reconstructed call id stays equal to the single START id.
+        # reconstructed call id stays equal to the single call id, and the
+        # first delta for index 0 carries the non-empty resolved tool name.
         reconstructed_id = ""
         for chunk in tc_chunks:
             delta_tc = chunk["choices"][0]["delta"]["tool_calls"][0]
+            assert delta_tc["function"]["name"], "empty function.name breaks AI SDK clients (vmlx#434)"
             reconstructed_id += delta_tc.get("id") or ""
-        assert reconstructed_id == start_tc["id"]
+        assert reconstructed_id == tc["id"]
 
         finish_reasons = [
             c["choices"][0].get("finish_reason")

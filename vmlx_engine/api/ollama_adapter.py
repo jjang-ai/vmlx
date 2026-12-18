@@ -688,8 +688,8 @@ def openai_chat_response_to_ollama(
         "done": True,
         "done_reason": finish_reason,
         "total_duration": 0,
-        "eval_count": usage.get("completion_tokens", 0),
-        "prompt_eval_count": usage.get("prompt_tokens", 0),
+        "eval_count": usage.get("completion_tokens") or 0,
+        "prompt_eval_count": usage.get("prompt_tokens") or 0,
     }
     # No first-token timestamp exists on the non-streaming path, so only the
     # total is reported; the prefill/decode split is omitted rather than
@@ -722,8 +722,8 @@ def openai_chat_response_to_ollama_generate(
         "done": True,
         "done_reason": finish_reason,
         "total_duration": 0,
-        "eval_count": usage.get("completion_tokens", 0),
-        "prompt_eval_count": usage.get("prompt_tokens", 0),
+        "eval_count": usage.get("completion_tokens") or 0,
+        "prompt_eval_count": usage.get("prompt_tokens") or 0,
     }
     result.update(
         ollama_duration_fields(started_ns, None, time.perf_counter_ns(), load_ns)
@@ -795,8 +795,8 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
             "done": True, "done_reason": "stop",
         }, allow_nan=False) + "\n"
     try:
-        chunk = json.loads(payload)
-    except json.JSONDecodeError:
+        chunk = json.loads(payload, parse_constant=_reject_non_finite)
+    except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(chunk, dict):
         return None
@@ -837,8 +837,8 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
             "model": model, "created_at": _now_iso(),
             "message": {"role": "assistant", "content": ""},
             "done": True, "done_reason": "stop",
-            "eval_count": usage.get("completion_tokens", 0),
-            "prompt_eval_count": usage.get("prompt_tokens", 0),
+            "eval_count": usage.get("completion_tokens") or 0,
+            "prompt_eval_count": usage.get("prompt_tokens") or 0,
         }, allow_nan=False) + "\n"
 
     tool_calls_data = None
@@ -890,8 +890,8 @@ def openai_chat_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str | None:
         # tool execution on this. Prior code collapsed it to "stop".
         result["done_reason"] = done_reason or "stop"
         if usage:
-            result["eval_count"] = usage.get("completion_tokens", 0)
-            result["prompt_eval_count"] = usage.get("prompt_tokens", 0)
+            result["eval_count"] = usage.get("completion_tokens") or 0
+            result["prompt_eval_count"] = usage.get("prompt_tokens") or 0
     return json.dumps(result, allow_nan=False) + "\n"
 
 
@@ -1061,8 +1061,8 @@ def openai_completion_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str |
             "response": "", "done": True, "done_reason": "stop",
         }, allow_nan=False) + "\n"
     try:
-        chunk = json.loads(payload)
-    except json.JSONDecodeError:
+        chunk = json.loads(payload, parse_constant=_reject_non_finite)
+    except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(chunk, dict):
         return None
@@ -1081,8 +1081,8 @@ def openai_completion_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str |
         return json.dumps({
             "model": model, "created_at": _now_iso(),
             "response": "", "done": True, "done_reason": "stop",
-            "eval_count": usage.get("completion_tokens", 0),
-            "prompt_eval_count": usage.get("prompt_tokens", 0),
+            "eval_count": usage.get("completion_tokens") or 0,
+            "prompt_eval_count": usage.get("prompt_tokens") or 0,
         }, allow_nan=False) + "\n"
 
     text = ""
@@ -1109,8 +1109,8 @@ def openai_completion_chunk_to_ollama_ndjson(sse_line: str, model: str) -> str |
     if done:
         result["done_reason"] = done_reason or "stop"
         if usage:
-            result["eval_count"] = usage.get("completion_tokens", 0)
-            result["prompt_eval_count"] = usage.get("prompt_tokens", 0)
+            result["eval_count"] = usage.get("completion_tokens") or 0
+            result["prompt_eval_count"] = usage.get("prompt_tokens") or 0
     return json.dumps(result, allow_nan=False) + "\n"
 
 

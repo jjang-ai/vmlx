@@ -352,3 +352,71 @@ def test_streaming_chat_route_normalizes_buffered_tool_args_and_flushes_on_done(
         {'function': {'name': 'a', 'arguments': {'_raw': '[1, 2]'}}},
         {'function': {'name': 'b', 'arguments': {'_raw': '{"x": NaN}'}}},
     ]
+
+
+@pytest.mark.parametrize('path', ['/api/embed', '/api/embeddings'])
+@pytest.mark.parametrize('raw_body', [b'[]', b'"hello"', b'null', b'{bad json'])
+def test_ollama_embed_non_object_or_malformed_json_returns_400_not_500(monkeypatch, path, raw_body):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    emb = Mock(side_effect=AssertionError('invalid embed body reached inference'))
+    monkeypatch.setattr(server, 'create_embeddings', emb)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        result = client.post(path, content=raw_body, headers={'content-type': 'application/json'})
+    assert result.status_code == 400, result.text
+    assert result.json()['code'] == 'invalid_request_error'
+    emb.assert_not_called()
+
+
+def test_ollama_embed_null_model_and_eof_tool_flush_without_done(monkeypatch):
+    from vmlx_engine import server
+
+    # 1. /api/embed with model=null falls back to resolved model name cleanly
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    monkeypatch.setattr(server, '_model_name', 'embed-model')
+    monkeypatch.setattr(
+        server,
+        'create_embeddings',
+        AsyncMock(return_value={'data': [{'embedding': [0.1, 0.2]}]}),
+    )
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        res = client.post('/api/embed', json={'model': None, 'input': 'hello'})
+    assert res.status_code == 200, res.text
+    assert res.json() == {'model': 'embed-model', 'embeddings': [[0.1, 0.2]]}
+
+    # 2. /api/chat streaming flushes buffered tool_calls even if upstream ends without [DONE]
+    async def fake_stream_no_done(*args, **kwargs):
+        yield "data:" + json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c1", "function": {"name": "ping", "arguments": '{"ok": true}'}}
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }) + "\n\n"
+
+    monkeypatch.setattr(
+        server,
+        '_engine',
+        SimpleNamespace(is_mllm=False, preserve_native_tool_format=False, stop=AsyncMock()),
+    )
+    monkeypatch.setattr(server, 'stream_chat_completion', fake_stream_no_done)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        chat_res = client.post(
+            '/api/chat',
+            json={'model': 'embed-model', 'stream': True, 'messages': [{'role': 'user', 'content': 'hi'}]},
+        )
+    assert chat_res.status_code == 200, chat_res.text
+    rows = [json.loads(line) for line in chat_res.text.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]['done'] is True
+    assert rows[0]['done_reason'] == 'tool_calls'
+    assert rows[0]['message']['tool_calls'] == [{'function': {'name': 'ping', 'arguments': {'ok': True}}}]
+

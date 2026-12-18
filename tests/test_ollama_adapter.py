@@ -1295,3 +1295,34 @@ def test_ollama_terminal_merge_accumulates_tool_calls_and_ignores_none_counts():
         {"model": "m", "response": "", "done": True, "done_reason": "stop", "eval_count": None},
     )
     assert gen_merged["eval_count"] == 7
+
+
+def test_ollama_stream_converters_reject_non_finite_json_and_handle_null_usage_counts():
+    from vmlx_engine.api.ollama_adapter import (
+        openai_chat_chunk_to_ollama_ndjson,
+        openai_chat_response_to_ollama,
+        openai_completion_chunk_to_ollama_ndjson,
+    )
+
+    # Non-finite upstream SSE chunks must be ignored cleanly rather than crashing allow_nan=False.
+    assert openai_chat_chunk_to_ollama_ndjson('data: {"choices": [], "usage": {"prompt_tokens": NaN}}', "m") is None
+    assert openai_completion_chunk_to_ollama_ndjson('data: {"choices": [], "usage": {"completion_tokens": Infinity}}', "m") is None
+
+    # Explicit null usage counts must coerce to 0 rather than None.
+    out = openai_chat_response_to_ollama(
+        {"choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+         "usage": {"prompt_tokens": None, "completion_tokens": None}},
+        "m",
+    )
+    assert out["prompt_eval_count"] == 0
+    assert out["eval_count"] == 0
+
+    usage_ndjson = openai_chat_chunk_to_ollama_ndjson(
+        'data: {"choices": [], "usage": {"prompt_tokens": null, "completion_tokens": null}}',
+        "m",
+    )
+    assert usage_ndjson is not None
+    parsed = json.loads(usage_ndjson)
+    assert parsed["prompt_eval_count"] == 0
+    assert parsed["eval_count"] == 0
+
