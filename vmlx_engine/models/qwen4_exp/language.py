@@ -37,6 +37,7 @@ from vmlx_engine.metal.qwen4_hc_combine import (
     exact_hc_combine_requested,
 )
 from vmlx_engine.metal.qwen4_hc_mix_fused import (
+    hc_down_up_fused,
     hc_fused_mix_requested,
     hc_mix_fused,
     hc_mix_fused_quantized,
@@ -822,6 +823,33 @@ class GatedResidual(nn.Module):
             mix = nn.silu(mix / self.hc_count)
             inject_w_pre = None
         else:
+            if (
+                self._fused_mix
+                and self.use_combine
+                and not view_split
+                and type(input_inject_weight) is nn.Linear
+                and "bias" not in input_inject_weight
+                and type(self.input_mix_weight_up) is nn.Linear
+                and "bias" not in self.input_mix_weight_up
+                and 1 <= hyper_input.shape[-2] <= 16
+                and not row_exact_scope_active()
+            ):
+                fused_du = hc_down_up_fused(
+                    normed,
+                    input_inject_weight.weight,
+                    self.input_mix_weight_up.weight,
+                    hc_count=self.hc_count,
+                    lowrank=self.hc_lowrank,
+                    hidden=self.hidden_size,
+                    use_combine=True,
+                )
+                if fused_du is not None:
+                    mixed, inject_w = fused_du
+                    return (
+                        mixed.astype(hyper_input.dtype),
+                        hyper_input,
+                        inject_w.astype(hyper_input.dtype),
+                    )
             from vmlx_engine.metal.narrow_matmul_fix import narrow_linear
 
             combined = narrow_linear(input_inject_weight, normed)
@@ -3380,11 +3408,12 @@ class SharedExpertMLP(nn.Module):
 
                 _rows_sh = int(x.size) // int(x.shape[-1])
                 _has_nax = get_chip_caps().has_nax
-                # On M1-M4 Metal 3 (!has_nax), fused Q8 gate+up+SwiGLU wins across M=2..8;
-                # on M5 NAX, it also beats 2-dispatch Q8+SwiGLU on narrow shared-expert shapes
-                # (N <= 1024) at M in 6..8 by removing 40 serial dispatches per pass.
-                _use_q8_gu = (not _has_nax and 2 <= _rows_sh <= 8) or (
-                    _has_nax and int(g.split_indices[0]) <= 1024 and 6 <= _rows_sh <= 8
+                # On M1-M4 Metal 3 (!has_nax) or float16 models, fused Q8 gate+up+SwiGLU wins
+                # across M=2..8; on M5 NAX bf16, it also beats 2-dispatch Q8+SwiGLU on narrow
+                # shared-expert shapes (N <= 1024) at M in 6..8 by removing 40 serial dispatches.
+                _use_q8_gu = (
+                    ((not _has_nax or x.dtype == mx.float16) and 2 <= _rows_sh <= 8)
+                    or (_has_nax and int(g.split_indices[0]) <= 1024 and 6 <= _rows_sh <= 8)
                 )
                 if _use_q8_gu:
                     from vmlx_engine.metal.q8_multirow_gemv import q8_multirow_gate_up_swiglu_tensors

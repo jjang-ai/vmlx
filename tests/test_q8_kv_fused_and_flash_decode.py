@@ -230,3 +230,184 @@ def test_sqlite_truncate_and_shm_cleanup(tmp_path):
     finally:
         conn.close()
 
+
+def test_truncate_hybrid_cache_handles_quantized_kv_cache():
+    """Both Scheduler and MLLMScheduler must truncate QuantizedKVCache tuple layers cleanly."""
+    from mlx_lm.models.cache import ArraysCache, QuantizedKVCache
+    from vmlx_engine.cache.kv_growth_patch import install_kv_growth_patch
+    from vmlx_engine.mllm_scheduler import MLLMScheduler
+    from vmlx_engine.scheduler import Scheduler
+
+    install_kv_growth_patch()
+    ssm = ArraysCache(size=2)
+    ssm.state = [mx.zeros((1, 4, 8), dtype=mx.float32), mx.zeros((1, 4, 8, 8), dtype=mx.float32)]
+    qkv = QuantizedKVCache(group_size=64, bits=8)
+    k = (mx.random.normal((1, 2, 128, 128)) * 0.5).astype(mx.bfloat16)
+    v = (mx.random.normal((1, 2, 128, 128)) * 0.5).astype(mx.bfloat16)
+    qkv.update_and_fetch(k, v)
+    mx.eval(*qkv.keys, *qkv.values)
+    assert qkv.offset == 128
+
+    for cls, meth in ((Scheduler, "_truncate_cache_to_prompt_length"), (MLLMScheduler, "_truncate_hybrid_cache")):
+        sched = object.__new__(cls)
+        out = getattr(sched, meth)([ssm, qkv], prompt_len=65)
+        assert out is not None and len(out) == 2
+        trunc_qkv = out[1]
+        assert type(trunc_qkv).__name__ == "QuantizedKVCache"
+        assert trunc_qkv.offset == 64, f"{cls.__name__}.{meth} failed to truncate QuantizedKVCache: offset={trunc_qkv.offset}"
+        assert int(trunc_qkv.keys[0].shape[-2]) == 64
+        assert int(trunc_qkv.values[0].shape[-2]) == 64
+
+
+def test_live_q8_kv_restore_preserves_quantized_kv_cache():
+    """Restoring a cached Q8 prefix for a live-Q8 model must keep QuantizedKVCache (no BF16 demotion)."""
+    import numpy as np
+    from mlx_lm.models.cache import QuantizedKVCache
+    from vmlx_engine.mllm_batch_generator import _ensure_mlx_quantized_cache
+    from vmlx_engine.scheduler import Scheduler, SchedulerConfig
+
+    qkv = QuantizedKVCache(group_size=64, bits=8)
+    qkv.keys = (
+        np.zeros((1, 2, 32, 32), dtype=np.uint32),
+        np.ones((1, 2, 32, 2), dtype=np.float16),
+        np.zeros((1, 2, 32, 2), dtype=np.float16),
+    )
+    qkv.values = (
+        np.zeros((1, 2, 32, 32), dtype=np.uint32),
+        np.ones((1, 2, 32, 2), dtype=np.float16),
+        np.zeros((1, 2, 32, 2), dtype=np.float16),
+    )
+    qkv.offset = 32
+
+    kept_mllm = _ensure_mlx_quantized_cache([qkv])
+    assert kept_mllm is not None and type(kept_mllm[0]).__name__ == "QuantizedKVCache"
+    assert all(isinstance(a, mx.array) for a in kept_mllm[0].keys)
+    assert kept_mllm[0].offset == 32
+
+    sched = object.__new__(Scheduler)
+    sched._q8_kv_active = True
+    sched._is_hybrid = True
+    sched.config = SchedulerConfig(max_num_seqs=1)
+    sched.batch_generator = None
+    kept_sched = sched._dequantize_cache_for_use([qkv])
+    assert kept_sched is not None and type(kept_sched[0]).__name__ == "QuantizedKVCache"
+    assert all(isinstance(a, mx.array) for a in kept_sched[0].keys)
+
+
+def test_quantized_kv_paged_blocks_are_independent_and_evict_under_budget():
+    """Paged RAM QuantizedKVCache blocks must not retain parent buffers and must enforce max_resident_bytes."""
+    import gc
+    from mlx_lm.models.cache import QuantizedKVCache
+    from vmlx_engine.cache.kv_growth_patch import install_kv_growth_patch
+    from vmlx_engine.paged_cache import PagedCacheManager
+    from vmlx_engine.prefix_cache import BlockAwarePrefixCache
+    from vmlx_engine.scheduler import Scheduler
+
+    install_kv_growth_patch()
+    mx.random.seed(71)
+    # 16 layers x 4 heads x 512 tokens x 256 head_dim Q8 ~= 17 MB per prompt
+    def _make_payload(seed_offset: int, n_tokens: int = 512):
+        caches = [QuantizedKVCache(group_size=64, bits=8) for _ in range(16)]
+        for li, c in enumerate(caches):
+            mx.random.seed(seed_offset * 100 + li)
+            k = mx.random.normal((1, 4, n_tokens, 256)).astype(mx.bfloat16)
+            v = mx.random.normal((1, 4, n_tokens, 256)).astype(mx.bfloat16)
+            c.update_and_fetch(k, v)
+        mx.eval([a for c in caches for tup in c.state for a in tup])
+        return Scheduler.__new__(Scheduler)._extract_cache_states(caches)
+
+    budget_bytes = 24 * 1024 * 1024  # holds ~1 prompt (17 MB), forces eviction on 2nd/3rd
+    mgr = PagedCacheManager(block_size=64, max_blocks=256, max_resident_bytes=budget_bytes)
+    cache = BlockAwarePrefixCache(model=None, paged_cache_manager=mgr)
+
+    for turn in range(3):
+        payload = _make_payload(turn + 1, n_tokens=512)
+        toks = [turn * 10000 + i for i in range(512)]
+        cache.store_cache(f"req-{turn}", toks, payload)
+        cache.release_cache(f"req-{turn}")
+        del payload
+        gc.collect()
+        mx.clear_cache()
+
+    assert mgr.resident_bytes <= budget_bytes, (
+        f"Paged Q8 RAM exceeded budget: resident={mgr.resident_bytes} > budget={budget_bytes}"
+    )
+    # Verify MLX active memory did NOT retain 3x parent buffers (should stay near <= 2x budget)
+    active = mx.get_active_memory()
+    assert active < budget_bytes * 2.5, (
+        f"MLX active memory {active / (1024**2):.1f}MB suggests parent-buffer retention "
+        f"(budget={budget_bytes / (1024**2):.1f}MB)"
+    )
+
+
+def test_quantized_kv_terminal_wait_generation_end_payload():
+    """Both MLLMScheduler and Scheduler must support terminal-wait gen-end caching for live Q8 KV."""
+    from types import SimpleNamespace
+    from mlx_lm.models.cache import ArraysCache, QuantizedKVCache
+    from vmlx_engine.cache.kv_growth_patch import install_kv_growth_patch
+    from vmlx_engine.mllm_scheduler import MLLMScheduler
+    from vmlx_engine.scheduler import Scheduler, SchedulerConfig
+
+    install_kv_growth_patch()
+    ssm = ArraysCache(size=2)
+    ssm.state = [mx.zeros((1, 4, 8), dtype=mx.float32), mx.zeros((1, 4, 8, 8), dtype=mx.float32)]
+    qkv = QuantizedKVCache(group_size=64, bits=8)
+    k = mx.random.normal((1, 2, 96, 128)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 96, 128)).astype(mx.bfloat16)
+    qkv.update_and_fetch(k, v)
+    mx.eval(*qkv.keys, *qkv.values)
+
+    # 1. MLLMScheduler hybrid (ArraysCache + QuantizedKVCache)
+    mllm = object.__new__(MLLMScheduler)
+    mllm.block_aware_cache = object()
+    mllm._kv_cache_bits = 8
+    mllm._q8_kv_active = True
+    mllm._is_hybrid = True
+    mllm.batch_generator = SimpleNamespace(_hybrid_kv_positions={1})
+    req = SimpleNamespace(
+        _bypass_prefix_cache=False,
+        _string_stop_truncated=False,
+        _generation_end_cache=[ssm, qkv],
+        _generation_end_tokens=list(range(100)),
+        _last_block_aligned_ssm=None,
+    )
+    payload = mllm._prepare_terminal_wait_generation_end_payload(
+        "req-q8-test",
+        req,
+        truncated_len=64,
+        media_context=False,
+        media_cache_allowed=True,
+        uses_zaya_cache=False,
+        uses_mixed_attention_cache=False,
+    )
+    assert payload is not None
+    assert payload["pos"] == 96
+    assert len(payload["key_tokens"]) == 96
+    assert type(payload["gen_views"][1]).__name__ == "QuantizedKVCache"
+    assert payload["gen_views"][1].offset == 96
+    assert len(payload["ssm_layers"]) == 1
+
+    # 2. Text Scheduler (QuantizedKVCache)
+    sched = object.__new__(Scheduler)
+    sched.block_aware_cache = object()
+    sched.config = SchedulerConfig(enable_block_disk_cache=True)
+    sched._is_hybrid = False
+    sched._mixed_attention_cache_model = False
+    sched._uses_zaya_cache = False
+    sched._kv_cache_bits = 8
+    sched._q8_kv_active = True
+    t_req = SimpleNamespace(
+        prompt_token_ids=list(range(64)),
+        output_token_ids=list(range(64, 100)),
+    )
+    t_resp = SimpleNamespace(prompt_cache=[qkv])
+    gen_entry = sched._dsv41_generation_end_entry(t_req, t_resp)
+    assert gen_entry is not None
+    key_toks, views = gen_entry
+    assert len(key_toks) == 96
+    assert len(views) == 1 and type(views[0]).__name__ == "QuantizedKVCache"
+    assert views[0].offset == 96
+
+
+
+

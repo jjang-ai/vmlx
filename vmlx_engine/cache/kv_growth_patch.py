@@ -143,6 +143,11 @@ def install_kv_growth_patch() -> bool:
         KVCache.compact_tree_path = _kv_compact_tree_path  # type: ignore[attr-defined]
 
     if not getattr(QuantizedKVCache.update_and_fetch, "_vmlx_geometric_patched", False):
+        from ..metal.q8_kv_append import (
+            q8_kv_quantize_pair,
+            supports_q8_kv_quantize_pair,
+        )
+
         def _qkv_reserve_rows(self, total_rows: int) -> None:
             want = int(total_rows or 0)
             cur = int(getattr(self, "_vmlx_reserved_rows", 0) or 0)
@@ -189,11 +194,6 @@ def install_kv_growth_patch() -> bool:
                     self.values = init_quant(v_head_dim, init_cap)
 
             self.offset = need
-            from ..metal.q8_kv_append import (
-                q8_kv_quantize_pair,
-                supports_q8_kv_quantize_pair,
-            )
-
             if supports_q8_kv_quantize_pair(keys, values, self.group_size, self.bits):
                 keys, values = q8_kv_quantize_pair(
                     keys, values, group_size=self.group_size
@@ -201,11 +201,16 @@ def install_kv_growth_patch() -> bool:
             else:
                 keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
                 values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
-            for i in range(len(self.keys)):
-                self.keys[i][..., prev : self.offset, :] = keys[i]
-                self.values[i][..., prev : self.offset, :] = values[i]
+            ks_buf, vs_buf = self.keys, self.values
+            ks_buf[0][..., prev:need, :] = keys[0]
+            ks_buf[1][..., prev:need, :] = keys[1]
+            ks_buf[2][..., prev:need, :] = keys[2]
+            vs_buf[0][..., prev:need, :] = values[0]
+            vs_buf[1][..., prev:need, :] = values[1]
+            vs_buf[2][..., prev:need, :] = values[2]
 
-            k_out, v_out = tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
+            k_out = (ks_buf[0][..., :need, :], ks_buf[1][..., :need, :], ks_buf[2][..., :need, :])
+            v_out = (vs_buf[0][..., :need, :], vs_buf[1][..., :need, :], vs_buf[2][..., :need, :])
             return (
                 _QuantizedKVView(k_out, k_head_dim),
                 _QuantizedKVView(v_out, v_head_dim),

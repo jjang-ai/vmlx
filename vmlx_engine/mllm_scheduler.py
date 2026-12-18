@@ -2265,13 +2265,11 @@ class MLLMScheduler:
                 try:
                     k = layer_cache.keys
                     v = layer_cache.values
-                    # Guard: k must be a tensor with .ndim (not a method or other object)
-                    if not hasattr(k, 'ndim'):
-                        truncated.append(layer_cache)
-                        continue
-
                     if isinstance(k, tuple):
-                        # QuantizedKVCache
+                        # QuantizedKVCache: keys/values are 3-tuples (data_uint32, scales, biases)
+                        if len(k) < 1 or not hasattr(k[0], "ndim") or not isinstance(v, tuple):
+                            truncated.append(layer_cache)
+                            continue
                         try:
                             from mlx_lm.models.cache import QuantizedKVCache
                         except ImportError:
@@ -2283,11 +2281,15 @@ class MLLMScheduler:
                             group_size=layer_cache.group_size,
                             bits=layer_cache.bits,
                         )
-                        new_cache.keys = tuple(t[..., :safe_target, :] for t in k)
-                        new_cache.values = tuple(t[..., :safe_target, :] for t in v)
+                        new_cache.keys = tuple(mx.contiguous(t[..., :safe_target, :]) for t in k)
+                        new_cache.values = tuple(mx.contiguous(t[..., :safe_target, :]) for t in v)
                         new_cache.offset = safe_target
                         truncated.append(new_cache)
                     else:
+                        # Guard: k must be a tensor with .ndim (not a method or other object)
+                        if not hasattr(k, 'ndim'):
+                            truncated.append(layer_cache)
+                            continue
                         # Standard KVCache / RotatingKVCache.
                         # CRITICAL: preserve the original class for sliding-
                         # window layers (e.g. Gemma 4's 25 sliding_attention
@@ -4228,7 +4230,10 @@ class MLLMScheduler:
             or uses_zaya_cache
             or uses_mixed_attention_cache
             or (media_context and not media_cache_allowed)
-            or int(getattr(self, "_kv_cache_bits", 0) or 0) > 0
+            or (
+                int(getattr(self, "_kv_cache_bits", 0) or 0) > 0
+                and not getattr(self, "_q8_kv_active", False)
+            )
         ):
             return None
         gen_raw = getattr(request, "_generation_end_cache", None)
@@ -4261,7 +4266,7 @@ class MLLMScheduler:
         for idx, layer in enumerate(gen_raw):
             if idx in kv_positions:
                 cls_name = type(layer).__name__
-                if cls_name not in ("KVCache", "Fp8KVCache", "MiniMaxM3SparseCache"):
+                if cls_name not in ("KVCache", "Fp8KVCache", "QuantizedKVCache", "MiniMaxM3SparseCache"):
                     return None
                 offsets.add(int(getattr(layer, "offset", -1)))
         if len(offsets) != 1:
@@ -4278,9 +4283,29 @@ class MLLMScheduler:
                 cls_name = type(layer).__name__
                 keys = getattr(layer, "keys", None)
                 values = getattr(layer, "values", None)
-                if keys is None or values is None or int(keys.shape[2]) < pos:
+                if cls_name == "QuantizedKVCache":
+                    if (
+                        not isinstance(keys, tuple)
+                        or not isinstance(values, tuple)
+                        or len(keys) < 1
+                        or int(keys[0].shape[-2]) < pos
+                    ):
+                        return None
+                    try:
+                        from mlx_lm.models.cache import QuantizedKVCache
+                    except ImportError:
+                        return None
+                    view = QuantizedKVCache(
+                        group_size=getattr(layer, "group_size", 64),
+                        bits=getattr(layer, "bits", 8),
+                    )
+                    view.keys = tuple(t[..., :pos, :] for t in keys)
+                    view.values = tuple(t[..., :pos, :] for t in values)
+                    view.offset = pos
+                    gen_views.append(view)
+                elif keys is None or values is None or int(keys.shape[2]) < pos:
                     return None
-                if type(layer) is KVCache:
+                elif type(layer) is KVCache:
                     view = KVCache()
                     view.keys = keys[..., :pos, :]
                     view.values = values[..., :pos, :]

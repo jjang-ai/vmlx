@@ -1614,8 +1614,9 @@ def _prefill_qwen4(
                     eval_prefill_cache_in_place(cache, extra_arrays=[hidden_chunks[-1]])
                 else:
                     eval_prefill_cache_in_place(cache)
-                if end >= 8192:
-                    mx.clear_cache()
+                if end >= 8192 and hasattr(mx, "get_cache_memory"):
+                    if mx.get_cache_memory() > 2_147_483_648:
+                        mx.clear_cache()
             start = end
     finally:
         if callable(_clear_prefetch_fn):

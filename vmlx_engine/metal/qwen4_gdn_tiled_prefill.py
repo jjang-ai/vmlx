@@ -261,7 +261,8 @@ def qwen4_gated_delta_prefill(
             from ..chip_caps import get_chip_caps
             from .row_exact_qmv import row_exact_scope_active
 
-            _auto_tiled_m3 = (not get_chip_caps().has_nax) and (not row_exact_scope_active())
+            caps = get_chip_caps()
+            _auto_tiled_m3 = (not caps.has_nax) and (caps.gpu_cores >= 60) and (not row_exact_scope_active())
         if (tiled_prefill_requested() or _auto_tiled_m3) and q.shape[1] >= MIN_TOKENS:
             g = compute_g(A_log, a, dt_bias)
             state_shape = (q.shape[0], v.shape[2], v.shape[3], q.shape[3])

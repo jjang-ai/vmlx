@@ -715,18 +715,45 @@ def _one_row_enabled(model) -> bool:
     return getattr(model, "model_type", None) in ONE_ROW_FAMILIES
 
 
+def _model_uses_float16_activations(model) -> bool:
+    """True when the model's embeddings/norms are strictly float16 (so runtime x is float16).
+
+    ``lane_matmul`` only executes for ``x.dtype == mx.bfloat16``. Tiling weights on a
+    float16-activation model (e.g. Qwen4-35B-A3B JANG_4M/6M, Bonsai-2.5-27B) would force
+    ``untile_weight()`` on every layer of every prefill chunk and decode/verify step and
+    block zero-copy ``q8_multirow_matmul`` + ``Metal3QuantizedLinear``.
+    """
+    has_f16 = False
+    has_bf16 = False
+    for _name, mod in model.named_modules():
+        if isinstance(mod, nn.Embedding):
+            dt = getattr(mod.weight, "dtype", None)
+        elif isinstance(mod, nn.QuantizedEmbedding):
+            dt = getattr(getattr(mod, "scales", None), "dtype", None)
+        elif isinstance(mod, (nn.RMSNorm, nn.LayerNorm)) and hasattr(mod, "weight") and mod.weight is not None:
+            dt = getattr(mod.weight, "dtype", None)
+        else:
+            continue
+        if dt == mx.float16:
+            has_f16 = True
+        elif dt == mx.bfloat16:
+            has_bf16 = True
+    return has_f16 and not has_bf16
+
+
 def install(model, *, tile: bool = True) -> dict:
     """Route ``model``'s plain affine QuantizedLinear layers through the lane matmul.
 
     Returns counts {"lane": n, "tiled": n, "skipped": {kind: n}} for the load log.
     """
-    if not available():
+    if not available() or _model_uses_float16_activations(model):
         from . import metal3_lane_qmm
 
         m3 = metal3_lane_qmm.install(model)
         if m3.get("metal3", 0) > 0:
             return m3
-        return {"lane": 0, "tiled": 0, "skipped": {"no Metal 4 tensor ops": 1}}
+        reason = "float16-activation model (kept native)" if available() else "no Metal 4 tensor ops"
+        return {"lane": 0, "tiled": 0, "skipped": {reason: 1}}
     counts = {"lane": 0, "tiled": 0, "skipped": {}}
     keep_vocab = os.environ.get("VMLX_LANE_VOCAB_HEAD", "0") == "1"
     keep_scales = os.environ.get("VMLX_LANE_KEEP_SCALES", "0") == "1"

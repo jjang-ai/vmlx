@@ -601,9 +601,32 @@ def _apportioned_size(file_stat) -> int:
     return max(0, int(file_stat.st_size)) // max(1, int(getattr(file_stat, "st_nlink", 1) or 1))
 
 
+_GROUP_QUANTIZED_KV_SUFFIXES = (
+    "_keys_data",
+    "_keys_scales",
+    "_keys_zeros",
+    "_values_data",
+    "_values_scales",
+    "_values_zeros",
+)
+
+
+def _is_group_eligible_quantized_kv_tensor(
+    name: str, arr: Any, layer_types: Dict[str, Any]
+) -> bool:
+    """Allow 4-D QuantizedKVCache tensors (B, H, seq, D_or_G) when their layer tag is ``quantized_kv``."""
+    if not name.startswith("layer_") or getattr(arr, "ndim", 0) != 4:
+        return False
+    for suffix in _GROUP_QUANTIZED_KV_SUFFIXES:
+        if name.endswith(suffix):
+            layer_key = name[len("layer_") : -len(suffix)]
+            return str(layer_types.get(layer_key, "")) == "quantized_kv"
+    return False
+
+
 def _numpy_block_group_eligible(tensors: Dict[str, Any]) -> bool:
-    """A frozen NumPy block payload that a group file can hold losslessly: only plain/CacheList KV and pending
-    rotating markers (no rotating windows, cumulative/SSM state, quantized or TQ entries, DSV4/ZAYA/M3)."""
+    """A frozen NumPy block payload that a group file can hold losslessly: plain/CacheList KV,
+    4-D QuantizedKVCache layers, MiniMax-M3 sparse KV, and pending rotating markers."""
     meta_arr = tensors.get(_BLOCK_META_KEY)
     if meta_arr is None or _GROUP_META_KEY in tensors:
         return False
@@ -618,8 +641,10 @@ def _numpy_block_group_eligible(tensors: Dict[str, Any]) -> bool:
         return False
     if any(str(tag) not in _GROUP_ELIGIBLE_TAGS for tag in layer_types.values()):
         return False
-    for name in tensors:
+    for name, arr in tensors.items():
         if name == _BLOCK_META_KEY:
+            continue
+        if _is_group_eligible_quantized_kv_tensor(name, arr, layer_types):
             continue
         if any(part in name for part in _GROUP_EXCLUDED_KEY_PARTS):
             return False

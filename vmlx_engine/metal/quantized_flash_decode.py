@@ -27,6 +27,8 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from ..chip_caps import get_chip_caps as _get_chip_caps
+
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_HEAD_DIMS = frozenset({64, 128, 256})
@@ -83,18 +85,17 @@ def _k_dot_raw_code(u: int, d_dim: int, bits: int) -> str:
                 f"      float raw{u} = q_reg[0]*float(kw{u}&0xFFu) + q_reg[1]*float((kw{u}>>8u)&0xFFu);"
             )
         elif e == 4:
-            lines.append(f"      const uint kw{u} = kw_p{u}[lane];")
+            lines.append(f"      const uchar4 kb{u}_0 = as_type<uchar4>(kw_p{u}[lane]);")
             lines.append(
-                f"      float raw{u} = q_reg[0]*float(kw{u}&0xFFu) + q_reg[1]*float((kw{u}>>8u)&0xFFu)"
-                f" + q_reg[2]*float((kw{u}>>16u)&0xFFu) + q_reg[3]*float((kw{u}>>24u)&0xFFu);"
+                f"      float raw{u} = dot(float4(q_reg[0], q_reg[1], q_reg[2], q_reg[3]), float4(kb{u}_0));"
             )
         else:
             lines.append(f"      const uint2 kw{u} = ((const device uint2*)kw_p{u})[lane];")
+            lines.append(f"      const uchar4 kb{u}_0 = as_type<uchar4>(kw{u}.x);")
+            lines.append(f"      const uchar4 kb{u}_1 = as_type<uchar4>(kw{u}.y);")
             lines.append(
-                f"      float raw{u} = q_reg[0]*float(kw{u}.x&0xFFu) + q_reg[1]*float((kw{u}.x>>8u)&0xFFu)"
-                f" + q_reg[2]*float((kw{u}.x>>16u)&0xFFu) + q_reg[3]*float((kw{u}.x>>24u)&0xFFu)"
-                f" + q_reg[4]*float(kw{u}.y&0xFFu) + q_reg[5]*float((kw{u}.y>>8u)&0xFFu)"
-                f" + q_reg[6]*float((kw{u}.y>>16u)&0xFFu) + q_reg[7]*float((kw{u}.y>>24u)&0xFFu);"
+                f"      float raw{u} = dot(float4(q_reg[0], q_reg[1], q_reg[2], q_reg[3]), float4(kb{u}_0))"
+                f" + dot(float4(q_reg[4], q_reg[5], q_reg[6], q_reg[7]), float4(kb{u}_1));"
             )
     lines.append(
         f"      float d{u} = metal::fma(raw{u}, float(ks_p{u}[g_idx]), q_sum_lane * float(kb_p{u}[g_idx]));"
@@ -135,21 +136,23 @@ def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
             lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}&0xFFu), acc[0]);")
             lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}>>8u)&0xFFu), acc[1]);")
         elif e == 4:
-            lines.append(f"      const uint vw{u} = vw_p{u}[lane];")
-            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}&0xFFu), acc[0]);")
-            lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}>>8u)&0xFFu), acc[1]);")
-            lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}>>16u)&0xFFu), acc[2]);")
-            lines.append(f"      acc[3] = metal::fma(ps{u}, float((vw{u}>>24u)&0xFFu), acc[3]);")
+            lines.append(f"      const uchar4 vb{u}_0 = as_type<uchar4>(vw_p{u}[lane]);")
+            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vb{u}_0.x), acc[0]);")
+            lines.append(f"      acc[1] = metal::fma(ps{u}, float(vb{u}_0.y), acc[1]);")
+            lines.append(f"      acc[2] = metal::fma(ps{u}, float(vb{u}_0.z), acc[2]);")
+            lines.append(f"      acc[3] = metal::fma(ps{u}, float(vb{u}_0.w), acc[3]);")
         else:
             lines.append(f"      const uint2 vw{u} = ((const device uint2*)vw_p{u})[lane];")
-            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vw{u}.x&0xFFu), acc[0]);")
-            lines.append(f"      acc[1] = metal::fma(ps{u}, float((vw{u}.x>>8u)&0xFFu), acc[1]);")
-            lines.append(f"      acc[2] = metal::fma(ps{u}, float((vw{u}.x>>16u)&0xFFu), acc[2]);")
-            lines.append(f"      acc[3] = metal::fma(ps{u}, float((vw{u}.x>>24u)&0xFFu), acc[3]);")
-            lines.append(f"      acc[4] = metal::fma(ps{u}, float(vw{u}.y&0xFFu), acc[4]);")
-            lines.append(f"      acc[5] = metal::fma(ps{u}, float((vw{u}.y>>8u)&0xFFu), acc[5]);")
-            lines.append(f"      acc[6] = metal::fma(ps{u}, float((vw{u}.y>>16u)&0xFFu), acc[6]);")
-            lines.append(f"      acc[7] = metal::fma(ps{u}, float((vw{u}.y>>24u)&0xFFu), acc[7]);")
+            lines.append(f"      const uchar4 vb{u}_0 = as_type<uchar4>(vw{u}.x);")
+            lines.append(f"      const uchar4 vb{u}_1 = as_type<uchar4>(vw{u}.y);")
+            lines.append(f"      acc[0] = metal::fma(ps{u}, float(vb{u}_0.x), acc[0]);")
+            lines.append(f"      acc[1] = metal::fma(ps{u}, float(vb{u}_0.y), acc[1]);")
+            lines.append(f"      acc[2] = metal::fma(ps{u}, float(vb{u}_0.z), acc[2]);")
+            lines.append(f"      acc[3] = metal::fma(ps{u}, float(vb{u}_0.w), acc[3]);")
+            lines.append(f"      acc[4] = metal::fma(ps{u}, float(vb{u}_1.x), acc[4]);")
+            lines.append(f"      acc[5] = metal::fma(ps{u}, float(vb{u}_1.y), acc[5]);")
+            lines.append(f"      acc[6] = metal::fma(ps{u}, float(vb{u}_1.z), acc[6]);")
+            lines.append(f"      acc[7] = metal::fma(ps{u}, float(vb{u}_1.w), acc[7]);")
     return "\n".join(lines)
 
 
@@ -782,9 +785,7 @@ def quantized_flash_decode(
                 queries, dk, dv, scale=scale, mask=mask
             )
 
-    from vmlx_engine.chip_caps import get_chip_caps
-
-    caps = get_chip_caps()
+    caps = _get_chip_caps()
     max_by_t = max(1, (T + 63) // 64)
 
     # Shared-KV Multi-Row path:
@@ -927,10 +928,21 @@ def quantized_flash_prefill(
     elem_bytes = 2 if queries.dtype in (mx.float16, mx.bfloat16) else 4
     dequant_bytes = 2 * B * H_kv * N * D * elem_bytes
 
-    # Tier A: compact GQA dequant + fused FlashAttention-2
+    # Tier A: compact GQA dequant + fused FlashAttention-2 (NAX D=256 BDV when eligible -> 5.2x faster!)
     if dequant_bytes <= max_dequant_mb * 1024 * 1024 and (N >= 2048 or (N >= 1024 and gqa * L >= D)):
         k_deq = mx.dequantize(kw, ks, kb, group_size=group_size, bits=bits, dtype=queries.dtype)
         v_deq = mx.dequantize(vw, vs, vb, group_size=group_size, bits=bits, dtype=queries.dtype)
+        if D == 256 and mask == "causal":
+            try:
+                from .nax_attention_bdv import nax_attention_bdv
+
+                nax_out = nax_attention_bdv(
+                    queries, k_deq, v_deq, scale=scale, mask=mask, sinks=sinks
+                )
+                if nax_out is not None:
+                    return nax_out
+            except Exception:
+                pass
         sdpa_kw: dict[str, Any] = {"scale": scale, "mask": mask}
         if sinks is not None:
             sdpa_kw["sinks"] = sinks

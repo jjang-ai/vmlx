@@ -46,7 +46,7 @@ vmlx-engine serve <model> [options]
 | `--embedding-model` | Pre-load an embedding model at startup | None |
 | `--enable-auto-tool-choice` | Enable automatic tool calling | False |
 | `--tool-call-parser` | Tool call parser (`auto`, `none`, `mistral`, `qwen`, `llama`, `hermes`, `deepseek`, `kimi`, `granite`, `nemotron`, `minimax`, `xlam`, `functionary`, `glm47`, `step3p5`, `gemma3`, `gemma3n`, `dsml`, `deepseek_v4`, `zaya_xml`, `hunyuan`, `generic`, `qwen3`, `llama3`, `llama4`, `nous`, `deepseek_v3`, `deepseek_r1`, `kimi_k2`, `moonshot`, `granite3`, `nemotron3`, `minimax_m2`, `meetkai`, `stepfun`, `glm4`, `gemma4`, `hy_v3`, `tencent`) | None |
-| `--kv-cache-quantization` | Quantize KV cache in prefix storage (`none`, `q4`, `q8`) | none |
+| `--kv-cache-quantization` | Live/prefix KV cache quantization (`none`, `q4`, `q8`, `fp8`; qualifying GQA/hybrid models default to live `q8` unless explicitly overridden, while DeepSeek MLA stays uncompressed) | auto (`q8` on qualifying models) |
 | `--kv-cache-group-size` | Group size for KV cache quantization | 64 |
 
 ### Examples

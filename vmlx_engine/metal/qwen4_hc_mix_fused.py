@@ -53,6 +53,151 @@ def hc_fused_mix_requested() -> bool:
     return os.environ.get("VMLX_QWEN4_HC_FUSED_MIX", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def hc_fused_down_act_requested() -> bool:
+    # Default OFF: end-to-end 40L Qwen4-35B-A3B verify profiling (340 MB cold w_down across
+    # 80 GatedResidual calls) showed stock mx.matmul + hc_mix_fused is 8.16 ms faster at R=8
+    # (11.74 ms vs 19.90 ms) than scalar 2-SG down_act. Opt-in via VMLX_QWEN4_HC_FUSED_DOWN_ACT=1.
+    return os.environ.get("VMLX_QWEN4_HC_FUSED_DOWN_ACT", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Wave 21 pure Metal 3 (M1-M5 universal): fuses `down_w @ normed -> split -> silu(/C), 2*sigmoid(/C)`
+# across S = 1..16 rows in ONE launch (2 SGs = 64 threads/TG, K_TILE = 256), reading `down_w` ONCE
+# across all S rows with coalesced `vec<T, 4>` loads. Only evaluates the `R + C` active output rows
+# (skipping any 64-aligned padding rows appended for prefill NAX). 100% row-invariant across S=1..16.
+_DOWN_ACT_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = sg * 32u + lane;
+    const uint n = threadgroup_position_in_grid.x * 2u + sg;
+    const bool valid_n = (n < uint(N_OUT));
+    const device T* w_row = valid_n ? (down_w + (size_t)n * uint(FULL_W)) : down_w;
+
+    threadgroup T x_sh[ROWS * 256];
+    float dot_acc[ROWS];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < uint(ROWS); ++r) dot_acc[r] = 0.0f;
+
+    constexpr uint TOTAL_VEC4 = uint(ROWS) * 64u;
+    for (uint k_base = 0u; k_base < uint(FULL_W); k_base += 256u) {
+        for (uint v = tid; v < TOTAL_VEC4; v += 64u) {
+            const uint r = v >> 6u;
+            const uint c4 = (v & 63u) << 2u;
+            *(threadgroup vec<T, 4>*)(x_sh + r * 256u + c4) =
+                *(const device vec<T, 4>*)(normed + (size_t)r * uint(FULL_W) + k_base + c4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid_n) {
+            #pragma clang loop unroll(full)
+            for (uint sub = 0u; sub < 2u; ++sub) {
+                const uint k_off = sub * 128u + lane * 4u;
+                const vec<T, 4> w4 = *(const device vec<T, 4>*)(w_row + k_base + k_off);
+                const float wx = float(w4.x), wy = float(w4.y), wz = float(w4.z), ww = float(w4.w);
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < uint(ROWS); ++r) {
+                    const vec<T, 4> x4 =
+                        *(const threadgroup vec<T, 4>*)(x_sh + r * 256u + k_off);
+                    dot_acc[r] = fma(wx, float(x4.x),
+                                 fma(wy, float(x4.y),
+                                 fma(wz, float(x4.z),
+                                 fma(ww, float(x4.w), dot_acc[r]))));
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_n) {
+        const float inv_hc = 1.0f / float(C);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < uint(ROWS); ++r) {
+            const float proj = simd_sum(dot_acc[r]);
+            if (lane == 0u) {
+                const T s_t = T(float(T(proj)) * inv_hc);
+                const float sf = float(s_t);
+                const T sig = T(1.0f / (1.0f + metal::precise::exp(-sf)));
+                if (n < uint(R)) {
+                    activated[(size_t)r * uint(R) + n] = T(s_t * sig);
+                } else if (HAS_INJ) {
+                    inject[(size_t)r * uint(C) + (n - uint(R))] = T(T(2.0f) * sig);
+                }
+            }
+        }
+    }
+"""
+
+# Paired up-mix consuming pre-activated `activated[ROWS, R]` (zero redundant silu / inject work!).
+_UP_MIX_PREACT_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint d = thread_position_in_grid.x / 32u;
+    constexpr uint PER_LANE = R / 32u;
+
+    threadgroup T s_tg[ROWS * R];
+    const uint total_s = (uint)ROWS * (uint)R;
+    for (uint idx = lid; idx < total_s; idx += 256u) {
+        s_tg[idx] = activated[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= H) return;
+
+    float acc[ROWS];
+    for (uint r = 0u; r < (uint)ROWS; ++r) acc[r] = 0.0f;
+
+    for (uint g = 0u; g < C; ++g) {
+        if constexpr ((R % 128) == 0) {
+            constexpr uint R_V4 = (uint)R / 4u;
+            constexpr uint V4_PER_LANE = R_V4 / 32u;
+            const device vec<T, 4>* wup4 = reinterpret_cast<const device vec<T, 4>*>(w_up);
+            const device vec<T, 4>* wr = wup4 + ((size_t)g * H + d) * R_V4;
+            const threadgroup vec<T, 4>* st4 = reinterpret_cast<const threadgroup vec<T, 4>*>(s_tg);
+            float4 wv4[V4_PER_LANE];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < V4_PER_LANE; ++j) {
+                wv4[j] = float4(wr[lane * V4_PER_LANE + j]);
+            }
+            for (uint r = 0u; r < (uint)ROWS; ++r) {
+                const threadgroup vec<T, 4>* sr = st4 + r * R_V4;
+                float dotv = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < V4_PER_LANE; ++j) {
+                    dotv += dot(wv4[j], float4(sr[lane * V4_PER_LANE + j]));
+                }
+                dotv = simd_sum(dotv);
+                T up = T(dotv);
+                T sg = T(1.0f / (1.0f + metal::precise::exp(-float(up))));
+                const device T* nr = normed + (size_t)r * (C * H);
+                T prod = T(sg * nr[(size_t)g * H + d]);
+                acc[r] += float(prod);
+            }
+        } else {
+            const device T* wrow = w_up + ((size_t)g * H + d) * R;
+            float wv[PER_LANE];
+            for (uint j = 0u; j < PER_LANE; ++j) {
+                wv[j] = float(wrow[lane + 32u * j]);
+            }
+            for (uint r = 0u; r < (uint)ROWS; ++r) {
+                const threadgroup T* sr = s_tg + r * (uint)R;
+                float dotv = 0.0f;
+                for (uint j = 0u; j < PER_LANE; ++j) {
+                    dotv = fma(wv[j], float(sr[lane + 32u * j]), dotv);
+                }
+                dotv = simd_sum(dotv);
+                T up = T(dotv);
+                T sg = T(1.0f / (1.0f + metal::precise::exp(-float(up))));
+                const device T* nr = normed + (size_t)r * (C * H);
+                T prod = T(sg * nr[(size_t)g * H + d]);
+                acc[r] += float(prod);
+            }
+        }
+    }
+    if (lane == 0u) {
+        for (uint r = 0u; r < (uint)ROWS; ++r) {
+            mixed[(size_t)r * H + d] = T(acc[r] / float(C));
+        }
+    }
+"""
+
+
 _SOURCE = r"""
     // threadgroup = (256, 1, 1) = 8 simdgroups handling 8 output columns d.
     // Cooperatively compute s_tg[ROWS][R] ONCE per threadgroup in TG SRAM
@@ -612,5 +757,134 @@ def hc_mix_fused_quantized(
     )
 
 
+@lru_cache(maxsize=4)
+def _down_act_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_down_act_v1",
+        input_names=["normed", "down_w"],
+        output_names=["activated", "inject"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_DOWN_ACT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@lru_cache(maxsize=4)
+def _up_mix_preact_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_qwen4_hc_up_mix_preact_v1",
+        input_names=["activated", "normed", "w_up"],
+        output_names=["mixed"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_UP_MIX_PREACT_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def hc_down_up_fused(
+    normed,
+    w_down,
+    w_up,
+    *,
+    hc_count: int,
+    lowrank: int,
+    hidden: int,
+    use_combine: bool = True,
+):
+    """Two-launch Wave 21 M1-M5 fused HC forward for S=1..16 dense w_down & w_up:
+    1) `vmlx_qwen4_hc_down_act_v1`: `w_down @ normed -> silu(/C), 2*sigmoid(/C)` reading w_down once;
+    2) `vmlx_qwen4_hc_up_mix_preact_v1`: `sigmoid(w_up @ activated) * normed -> mean(C)` (or matmul+epilogue).
+    Returns `(mixed, inject_w)` or `None` when ineligible.
+    """
+    if not hc_fused_down_act_requested() or not hc_fused_mix_requested():
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    full_w = hc_count * hidden
+    if hc_count != 4 or (lowrank % 32) != 0 or (full_w % 256) != 0:
+        return None
+    if normed.dtype not in (mx.float16, mx.bfloat16) or w_down.dtype != normed.dtype or w_up.dtype != normed.dtype:
+        return None
+    n_active = lowrank + hc_count if use_combine else lowrank
+    if int(w_down.ndim) != 2 or int(w_down.shape[1]) != full_w or int(w_down.shape[0]) < n_active:
+        return None
+    if tuple(w_up.shape) != (full_w, lowrank) or int(normed.shape[-1]) != full_w:
+        return None
+    lead = normed.shape[:-1]
+    rows = 1
+    for dim in lead:
+        rows *= int(dim)
+    from ..chip_caps import has_nax
+
+    if has_nax():
+        # Measured on Qwen4-35B-A3B fp16 (80 layers, M5 Ultra):
+        # S=1..12 wins (-0.12..-0.87 ms, up to 1.30x) by avoiding MPP switch overhead;
+        # S=16 hits an exact 16-row NAX tile in mx.matmul (2.67 ms vs 4.77 ms).
+        if not (1 <= rows <= 12):
+            return None
+    else:
+        # On M1-M4 Metal 3, stock mx.matmul + hc_mix_fused beats scalar down_act at S=1..8 & S=16;
+        # only S=9..12 (non-tile verify widths) win (-0.76 ms at S=12).
+        if not (9 <= rows <= 12):
+            return None
+
+    n2d = normed.reshape(rows, full_w)
+    grid_x = ((n_active + 1) // 2) * 64
+    activated, inject = _down_act_kernel()(
+        inputs=[n2d, w_down],
+        template=[
+            ("T", normed.dtype),
+            ("ROWS", rows),
+            ("C", hc_count),
+            ("FULL_W", full_w),
+            ("R", lowrank),
+            ("N_OUT", n_active),
+            ("HAS_INJ", 1 if use_combine else 0),
+        ],
+        grid=(grid_x, 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(rows, lowrank), (rows, hc_count)],
+        output_dtypes=[normed.dtype, normed.dtype],
+    )
+    _nax_cut = _hc_nax_row_cut(lowrank)
+    if rows >= _nax_cut and (hidden % 4) == 0:
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            up = mx.matmul(activated, w_up.T)
+            mixed = _epilogue_kernel()(
+                inputs=[up, n2d],
+                template=[("T", normed.dtype), ("H", hidden), ("C", hc_count)],
+                grid=(hidden // 4, rows, 1),
+                threadgroup=(min(256, hidden // 4), 1, 1),
+                output_shapes=[(rows, hidden)],
+                output_dtypes=[normed.dtype],
+            )[0]
+            _STATUS["calls"] += 1
+            return (
+                mixed.reshape(*lead, hidden),
+                inject.reshape(*lead, hc_count) if use_combine else None,
+            )
+    mixed = _up_mix_preact_kernel()(
+        inputs=[activated, n2d, w_up],
+        template=[
+            ("T", normed.dtype),
+            ("H", hidden),
+            ("R", lowrank),
+            ("C", hc_count),
+            ("ROWS", rows),
+        ],
+        grid=(32 * hidden, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[normed.dtype],
+    )[0]
+    _STATUS["calls"] += 1
+    return (
+        mixed.reshape(*lead, hidden),
+        inject.reshape(*lead, hc_count) if use_combine else None,
+    )
+
+
 def hc_mix_fused_status() -> dict:
-    return {"requested": hc_fused_mix_requested(), **_STATUS}
+    return {"requested": hc_fused_mix_requested(), "down_act_requested": hc_fused_down_act_requested(), **_STATUS}

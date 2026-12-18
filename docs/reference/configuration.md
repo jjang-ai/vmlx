@@ -75,7 +75,7 @@
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--kv-cache-quantization` | KV cache quantization level (`none`, `q4`, `q8`) | `none` |
+| `--kv-cache-quantization` | Live/prefix KV cache quantization level (`none`, `q4`, `q8`, `fp8`; qualifying GQA/hybrid models default to live `q8`, DeepSeek MLA remains uncompressed) | auto (`q8` on qualifying models) |
 | `--kv-cache-group-size` | Group size for quantization | `64` |
 
 > **Note:** Requires `--continuous-batching`. Reduces KV cache memory usage at slight quality cost.

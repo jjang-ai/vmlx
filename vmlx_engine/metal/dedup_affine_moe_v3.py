@@ -1131,11 +1131,16 @@ def direct_moe_dedup_slots(
     x: mx.array,
     indices: mx.array,
 ) -> mx.array | None:
-    """Direct zero-sort deduplicated Q4 MoE returning ``[rows, routes, input_dim]`` in original order.
+    """Direct zero-sort deduplicated Affine MoE returning ``[rows, routes, input_dim]`` in original order.
 
     Eligible for ``2 <= rows``, ``2 <= n_tok <= 256``, ``E <= 512``,
-    ``input_dim % 512 == 0``, ``expert_dim % 512 == 0``, ``bits == 4``,
+    ``input_dim % 256 == 0``, ``expert_dim % 256 == 0``, ``bits in {2, 3, 4, 6, 8}``,
     ``group_size in {64, 128}``, ``x.dtype in {float16, bfloat16}``.
+
+    Routes:
+      - ``8 <= rows <= 16`` & 4/8-bit on M5+ NAX: Wave 21 zero-TG-staging grouped NAX MMA.
+      - 4-bit (512-aligned): fast uint2 Q4 dedup kernel (M1-M5).
+      - 2/3/6/8-bit (or mixed bitwidths, e.g. Qwen4-35B-A3B-JANG_6M): multi-bit dedup kernel (M1-M5).
     """
     if not direct_dedup_enabled() or not _gpu_ready():
         return None
@@ -1146,11 +1151,26 @@ def direct_moe_dedup_slots(
     act_ok, lim = _swiglu_spec(switch)
     if not act_ok:
         return None
-    projs = _q4_projections_ok(switch)
-    if projs is None:
+    gate = getattr(switch, "gate_proj", None)
+    up = getattr(switch, "up_proj", None)
+    down = getattr(switch, "down_proj", None)
+    gi = _mb_proj_info(gate)
+    ui = _mb_proj_info(up)
+    di = _mb_proj_info(down)
+    if gi is None or ui is None or di is None:
         return None
-    gate, up, down, input_dim, expert_dim, num_experts = projs
-    if int(x.shape[-1]) != input_dim:
+    g_bits, g_gs, input_dim, expert_dim, num_experts = gi
+    u_bits, u_gs, u_in, u_out, u_e = ui
+    d_bits, d_gs, d_in, d_out, d_e = di
+    if (
+        u_in != input_dim or u_out != expert_dim or u_e != num_experts
+        or d_in != expert_dim or d_out != input_dim or d_e != num_experts
+        or int(x.shape[-1]) != input_dim
+    ):
+        return None
+    if input_dim % 256 != 0 or expert_dim % 256 != 0 or num_experts <= 0 or num_experts > 512:
+        return None
+    if gate.scales.dtype != x.dtype or up.scales.dtype != x.dtype or down.scales.dtype != x.dtype:
         return None
     routes = int(indices.shape[-1])
     rows = int(x.size) // input_dim
@@ -1159,7 +1179,7 @@ def direct_moe_dedup_slots(
         return None
 
     x2 = x.reshape(rows, input_dim)
-    inds_flat = indices.reshape(n_tok)
+    inds_flat = indices.reshape(n_tok).astype(mx.uint32)
     e_max = 256 if num_experts <= 256 else 512
     t_expert, t_start, t_count, t_total, s_slots = _direct_plan_kernel()(
         inputs=[inds_flat],
@@ -1169,11 +1189,67 @@ def direct_moe_dedup_slots(
         output_shapes=[(n_tok,), (n_tok,), (n_tok,), (1,), (n_tok,)],
         output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32, mx.uint32],
     )
-
     lim_arr = _lim_buf(0.0 if lim is None else lim)
+
+    # Wave 21 M5+ NAX zero-TG-staging 4/8-bit grouped MoE for wide verify windows (R=10..16):
+    # Measured on Qwen4-35B-A3B-4M (40L, fp16): R=8 dedup_m3=6.41ms wins, while R=12 (7.01 vs 7.41ms)
+    # and R=16 (7.82 vs 9.76ms, -22% vs stock 10.06ms) win decisively on grouped NAX.
+    if 10 <= rows <= 16 and g_bits == u_bits and g_bits in (4, 8) and d_bits in (4, 8):
+        from .qwen4_grouped_affine_moe_nax import grouped_nax_moe_slots
+
+        nax_slots = grouped_nax_moe_slots(
+            gate, up, down, x2,
+            t_expert, t_start, t_count, t_total, s_slots,
+            rows=rows, routes=routes, input_dim=input_dim, expert_dim=expert_dim,
+            num_experts=num_experts, lim=lim, lim_arr=lim_arr, min_rows=10,
+        )
+        if nax_slots is not None:
+            return nax_slots
+
     grid_y = min(n_tok, num_experts)
-    pair_grid_x = ((expert_dim + 15) // 16) * 256
-    act = _dedup_pair_kernel()(
+    if g_bits == 4 and u_bits == 4 and d_bits == 4 and g_gs == u_gs and input_dim % 512 == 0 and expert_dim % 512 == 0:
+        pair_grid_x = ((expert_dim + 15) // 16) * 256
+        act = _dedup_pair_kernel()(
+            inputs=[
+                x2, gate.weight, gate.scales, gate.biases,
+                up.weight, up.scales, up.biases,
+                t_expert, t_start, t_count, t_total, s_slots, lim_arr,
+            ],
+            template=[
+                ("T", x.dtype),
+                ("K", input_dim),
+                ("N", expert_dim),
+                ("GS", g_gs),
+                ("ROUTES", routes),
+                ("CLAMP", 1 if lim is not None else 0),
+            ],
+            grid=(pair_grid_x, grid_y, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_tok, expert_dim)],
+            output_dtypes=[x.dtype],
+        )[0]
+
+        down_grid_x = ((input_dim + 31) // 32) * 256
+        down_slots = _dedup_down_kernel()(
+            inputs=[
+                act, down.weight, down.scales, down.biases,
+                t_expert, t_start, t_count, t_total, s_slots,
+            ],
+            template=[
+                ("T", x.dtype),
+                ("K", expert_dim),
+                ("N", input_dim),
+                ("GS", d_gs),
+            ],
+            grid=(down_grid_x, grid_y, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_tok, input_dim)],
+            output_dtypes=[x.dtype],
+        )[0]
+        return down_slots.reshape(rows, routes, input_dim)
+
+    pair_grid_x = ((expert_dim + 7) // 8) * 128
+    act = _dedup_pair_mb_kernel()(
         inputs=[
             x2, gate.weight, gate.scales, gate.biases,
             up.weight, up.scales, up.biases,
@@ -1183,18 +1259,21 @@ def direct_moe_dedup_slots(
             ("T", x.dtype),
             ("K", input_dim),
             ("N", expert_dim),
-            ("GS", int(gate.group_size)),
+            ("G_BITS", g_bits),
+            ("U_BITS", u_bits),
+            ("G_GS", g_gs),
+            ("U_GS", u_gs),
             ("ROUTES", routes),
             ("CLAMP", 1 if lim is not None else 0),
         ],
         grid=(pair_grid_x, grid_y, 1),
-        threadgroup=(256, 1, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(n_tok, expert_dim)],
         output_dtypes=[x.dtype],
     )[0]
 
-    down_grid_x = ((input_dim + 31) // 32) * 256
-    down_slots = _dedup_down_kernel()(
+    down_grid_x = ((input_dim + 15) // 16) * 128
+    down_slots = _dedup_down_mb_kernel()(
         inputs=[
             act, down.weight, down.scales, down.biases,
             t_expert, t_start, t_count, t_total, s_slots,
@@ -1203,10 +1282,11 @@ def direct_moe_dedup_slots(
             ("T", x.dtype),
             ("K", expert_dim),
             ("N", input_dim),
-            ("GS", int(down.group_size)),
+            ("D_BITS", d_bits),
+            ("D_GS", d_gs),
         ],
         grid=(down_grid_x, grid_y, 1),
-        threadgroup=(256, 1, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(n_tok, input_dim)],
         output_dtypes=[x.dtype],
     )[0]

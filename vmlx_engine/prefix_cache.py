@@ -2568,6 +2568,28 @@ def _numpy_block_slice(
             block_slices.append(("minimax_m3", ks, vs, idxs))
             continue
 
+        qsrc = np_sources.get(idx) if isinstance(np_sources, dict) else None
+        if isinstance(qsrc, dict) and qsrc.get("type") == "quantized_kv":
+            k_parts = qsrc["k"]
+            v_parts = qsrc["v"]
+            seq_len = k_parts[0][0].shape[-2]
+            actual_end = min(end_idx, seq_len)
+            if start_idx >= actual_end:
+                block_slices.append(("skip",))
+                continue
+            keys_slice = tuple(
+                _mx_block_from_np_source(np_arr[..., start_idx:actual_end, :], dt, enc)
+                for np_arr, dt, enc in k_parts
+            )
+            values_slice = tuple(
+                _mx_block_from_np_source(np_arr[..., start_idx:actual_end, :], dt, enc)
+                for np_arr, dt, enc in v_parts
+            )
+            block_slices.append(
+                ("quantized_kv", keys_slice, values_slice, layer_state.get("meta_state", ()))
+            )
+            continue
+
         # CacheList (MoE): not yet supported in numpy path
         if cls == "CacheList":
             block_slices.append(("skip",))
@@ -6347,22 +6369,46 @@ class BlockAwarePrefixCache:
             # their BF16 bit views together so importing each layer into NumPy
             # does not submit a separate materialization/synchronization.
             bf16_views = {}
+            bf16_q_views = {}
             if not store_cumulative_state:
                 for idx, layer_state in enumerate(cache_data):
-                    if layer_state.get("class_name") not in ("KVCache", "RotatingKVCache"):
-                        continue
+                    cls_name = layer_state.get("class_name")
                     state = layer_state.get("state")
                     if not isinstance(state, (tuple, list)) or len(state) != 2:
                         continue
                     keys, values = state
-                    if isinstance(keys, (tuple, list)) or not all(
-                        hasattr(value, "dtype") for value in (keys, values)
+                    if cls_name in ("KVCache", "RotatingKVCache"):
+                        if isinstance(keys, (tuple, list)) or not all(
+                            hasattr(value, "dtype") for value in (keys, values)
+                        ):
+                            continue
+                        if keys.dtype == mx.bfloat16 and values.dtype == mx.bfloat16:
+                            bf16_views[idx] = (keys.view(mx.uint16), values.view(mx.uint16))
+                    elif (
+                        isinstance(keys, (tuple, list))
+                        and isinstance(values, (tuple, list))
+                        and len(keys) == 3
+                        and len(values) == 3
+                        and all(hasattr(t, "dtype") and hasattr(t, "shape") for t in (*keys, *values))
                     ):
-                        continue
-                    if keys.dtype == mx.bfloat16 and values.dtype == mx.bfloat16:
-                        bf16_views[idx] = (keys.view(mx.uint16), values.view(mx.uint16))
+                        q_k = tuple(
+                            t.view(mx.uint16) if t.dtype == mx.bfloat16 else t
+                            for t in keys
+                        )
+                        q_v = tuple(
+                            t.view(mx.uint16) if t.dtype == mx.bfloat16 else t
+                            for t in values
+                        )
+                        bf16_q_views[idx] = (q_k, q_v)
+                eval_batch = []
                 if bf16_views:
-                    mx.eval(list(bf16_views.values()))
+                    eval_batch.extend(bf16_views.values())
+                if bf16_q_views:
+                    for q_k, q_v in bf16_q_views.values():
+                        eval_batch.extend(q_k)
+                        eval_batch.extend(q_v)
+                if eval_batch:
+                    mx.eval(eval_batch)
             for idx, layer_state in enumerate(cache_data):
                 cls = layer_state.get("class_name", "")
                 if _is_zaya_cca_cache_list_state(layer_state):
@@ -6416,10 +6462,50 @@ class BlockAwarePrefixCache:
                     try:
                         keys, values = state
                         if isinstance(keys, (tuple, list)):
-                            # The typed extractor slices packed native KV below.
-                            # A dense NumPy mirror both expands q4/q8 storage and
-                            # loses the native cache class/quantization metadata
-                            # on restart. Do not dequantize or infer missing bits.
+                            # Mirror packed QuantizedKVCache (data, scales, zeros) as
+                            # zero-copy read-only NumPy views (BF16 scales/zeros via
+                            # raw uint16 bits) so per-block slices allocate independent
+                            # block-sized MLX arrays without ever pinning the full
+                            # context parent buffer in Metal memory.
+                            if (
+                                isinstance(values, (tuple, list))
+                                and len(keys) == 3
+                                and len(values) == 3
+                                and all(hasattr(t, "shape") and hasattr(t, "dtype") for t in (*keys, *values))
+                            ):
+                                if idx in bf16_q_views:
+                                    q_k_src, q_v_src = bf16_q_views[idx]
+                                else:
+                                    q_k_src = tuple(
+                                        t.view(mx.uint16) if t.dtype == mx.bfloat16 else t
+                                        for t in keys
+                                    )
+                                    q_v_src = tuple(
+                                        t.view(mx.uint16) if t.dtype == mx.bfloat16 else t
+                                        for t in values
+                                    )
+                                    mx.eval(*q_k_src, *q_v_src)
+                                k_parts = [
+                                    (
+                                        _readonly_numpy_buffer_view(src),
+                                        orig.dtype,
+                                        _BF16_BITS if orig.dtype == mx.bfloat16 else None,
+                                    )
+                                    for src, orig in zip(q_k_src, keys)
+                                ]
+                                v_parts = [
+                                    (
+                                        _readonly_numpy_buffer_view(src),
+                                        orig.dtype,
+                                        _BF16_BITS if orig.dtype == mx.bfloat16 else None,
+                                    )
+                                    for src, orig in zip(q_v_src, values)
+                                ]
+                                np_sources[idx] = {
+                                    "type": "quantized_kv",
+                                    "k": k_parts,
+                                    "v": v_parts,
+                                }
                             continue
                         if hasattr(keys, 'shape'):
                             k_np, v_np = keys, values
@@ -6450,6 +6536,7 @@ class BlockAwarePrefixCache:
                     except Exception as _npe:
                         logger.debug(f"np_sources skip layer {idx}: {_npe}")
             bf16_views.clear()  # the NumPy views now own their buffer references
+            bf16_q_views.clear()
 
         if disk_store is not None:
             logger.debug(
@@ -6484,7 +6571,7 @@ class BlockAwarePrefixCache:
                 and not layer_state.get("dsv4_block_records")
                 and (
                     (
-                        layer_state.get("class_name") in ("KVCache", "RotatingKVCache")
+                        layer_state.get("class_name") in ("KVCache", "RotatingKVCache", "QuantizedKVCache")
                         and idx in np_sources
                     )
                     or (
@@ -7527,11 +7614,12 @@ class BlockAwarePrefixCache:
                         actual_end = min(end_idx, seq_len)
                         if start_idx < actual_end:
                             keys_slice = tuple(
-                                t[..., start_idx:actual_end, :] for t in keys
+                                mx.contiguous(t[..., start_idx:actual_end, :]) for t in keys
                             )
                             values_slice = tuple(
-                                t[..., start_idx:actual_end, :] for t in values
+                                mx.contiguous(t[..., start_idx:actual_end, :]) for t in values
                             )
+                            mx.eval(*keys_slice, *values_slice)
                             kv_entry = (
                                 "quantized_kv",
                                 keys_slice,
@@ -7644,8 +7732,13 @@ class BlockAwarePrefixCache:
                                 if start_idx >= actual_end:
                                     sub_slices.append(("skip",))
                                     continue
-                                keys_slice = tuple(t[..., start_idx:actual_end, :] for t in keys)
-                                values_slice = tuple(t[..., start_idx:actual_end, :] for t in values)
+                                keys_slice = tuple(
+                                    mx.contiguous(t[..., start_idx:actual_end, :]) for t in keys
+                                )
+                                values_slice = tuple(
+                                    mx.contiguous(t[..., start_idx:actual_end, :]) for t in values
+                                )
+                                mx.eval(*keys_slice, *values_slice)
                                 meta = sub.get("meta_state", ())
                                 sub_slices.append(("quantized_kv", keys_slice, values_slice, meta))
                             else:
@@ -7725,20 +7818,39 @@ class BlockAwarePrefixCache:
 
                     # QuantizedKVCache: keys/values are tuples or lists of (data, scales, zeros)
                     if isinstance(keys, (tuple, list)):
-                        # Use first component to detect shape
-                        first_k = keys[0]
-                        seq_len = first_k.shape[-2]  # seq axis is always -2
-                        actual_end = min(end_idx, seq_len)
-                        if start_idx >= actual_end:
-                            block_slices.append(("skip",))
-                            continue
-
-                        keys_slice = tuple(
-                            t[..., start_idx:actual_end, :] for t in keys
-                        )
-                        values_slice = tuple(
-                            t[..., start_idx:actual_end, :] for t in values
-                        )
+                        qsrc = np_sources.get(layer_idx) if isinstance(np_sources, dict) else None
+                        if isinstance(qsrc, dict) and qsrc.get("type") == "quantized_kv":
+                            k_parts = qsrc["k"]
+                            v_parts = qsrc["v"]
+                            seq_len = k_parts[0][0].shape[-2]
+                            actual_end = min(end_idx, seq_len)
+                            if start_idx >= actual_end:
+                                block_slices.append(("skip",))
+                                continue
+                            keys_slice = tuple(
+                                _mx_block_from_np_source(np_arr[..., start_idx:actual_end, :], dt, enc)
+                                for np_arr, dt, enc in k_parts
+                            )
+                            values_slice = tuple(
+                                _mx_block_from_np_source(np_arr[..., start_idx:actual_end, :], dt, enc)
+                                for np_arr, dt, enc in v_parts
+                            )
+                        else:
+                            # Fallback without np_sources: materialize contiguous per-block
+                            # buffers so resident RAM blocks never pin the full-context parent.
+                            first_k = keys[0]
+                            seq_len = first_k.shape[-2]  # seq axis is always -2
+                            actual_end = min(end_idx, seq_len)
+                            if start_idx >= actual_end:
+                                block_slices.append(("skip",))
+                                continue
+                            keys_slice = tuple(
+                                mx.contiguous(t[..., start_idx:actual_end, :]) for t in keys
+                            )
+                            values_slice = tuple(
+                                mx.contiguous(t[..., start_idx:actual_end, :]) for t in values
+                            )
+                            mx.eval(*keys_slice, *values_slice)
                         meta = layer_state.get("meta_state", ())
                         block_slices.append(("quantized_kv", keys_slice, values_slice, meta))
                         continue

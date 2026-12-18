@@ -1661,6 +1661,7 @@ class Scheduler:
             and not self._uses_glm5_next_cache
             and not self._uses_ernie55_cache
             and not self._uses_hy4_cache
+            and (int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1 or self._is_hybrid)
         ):
             # Default live INT8 (Q8) KV cache for qualifying non-MLA / non-composite models:
             # 1.88x smaller RAM and SSD L2, ~3.5x lower relL2 than FP8, zero cold-vs-warm drift
@@ -3088,6 +3089,25 @@ class Scheduler:
         def _mlx_parts(parts):
             return tuple(x if isinstance(x, mx.array) else mx.array(x) for x in parts)
 
+        # When live INT8 (Q8) KV is active on a single-sequence/hybrid model, preserve
+        # QuantizedKVCache directly (zero dequantization, zero cold-vs-warm drift, and
+        # homogeneous quantized_kv pages across multi-turn extensions).
+        if getattr(self, "_q8_kv_active", False) and (
+            isinstance(getattr(self, "batch_generator", None), SingleBatchGenerator)
+            or int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1
+            or getattr(self, "_is_hybrid", False)
+        ):
+            for layer_cache in cache:
+                if _CacheList is not None and isinstance(layer_cache, _CacheList):
+                    for sc in layer_cache.caches:
+                        if isinstance(sc, QuantizedKVCache) and sc.keys is not None and sc.values is not None:
+                            sc.keys = _mlx_parts(sc.keys)
+                            sc.values = _mlx_parts(sc.values)
+                elif isinstance(layer_cache, QuantizedKVCache) and layer_cache.keys is not None and layer_cache.values is not None:
+                    layer_cache.keys = _mlx_parts(layer_cache.keys)
+                    layer_cache.values = _mlx_parts(layer_cache.values)
+            return cache
+
         for i, layer_cache in enumerate(cache):
             if _CacheList is not None and isinstance(layer_cache, _CacheList):
                 # MoE: recurse into each sub-cache
@@ -4145,7 +4165,10 @@ class Scheduler:
             and not getattr(self, "_is_hybrid", False)
             and not getattr(self, "_mixed_attention_cache_model", False)
             and not getattr(self, "_uses_zaya_cache", False)
-            and int(getattr(self, "_kv_cache_bits", 0) or 0) <= 0
+            and (
+                int(getattr(self, "_kv_cache_bits", 0) or 0) <= 0
+                or getattr(self, "_q8_kv_active", False)
+            )
         )
 
     def _dsv41_generation_end_entry(self, request, response):
@@ -4169,7 +4192,7 @@ class Scheduler:
         )
         is_plain_kv_ssd = (
             bool(kinds)
-            and kinds <= {"KVCache", "Fp8KVCache"}
+            and kinds <= {"KVCache", "Fp8KVCache", "QuantizedKVCache"}
             and self._terminal_wait_ssd_generation_end_enabled()
         )
         if not is_dsv41_or_m3 and not is_plain_kv_ssd:
@@ -4192,9 +4215,28 @@ class Scheduler:
             for c in raw:
                 keys = getattr(c, "keys", None)
                 values = getattr(c, "values", None)
-                if keys is None or values is None or int(keys.shape[2]) < pos:
+                if type(c).__name__ == "QuantizedKVCache":
+                    if (
+                        not isinstance(keys, tuple)
+                        or not isinstance(values, tuple)
+                        or len(keys) < 1
+                        or int(keys[0].shape[-2]) < pos
+                    ):
+                        return None
+                    try:
+                        from mlx_lm.models.cache import QuantizedKVCache
+                    except ImportError:
+                        return None
+                    v = QuantizedKVCache(
+                        group_size=getattr(c, "group_size", 64),
+                        bits=getattr(c, "bits", 8),
+                    )
+                    v.keys = tuple(t[..., :pos, :] for t in keys)
+                    v.values = tuple(t[..., :pos, :] for t in values)
+                    v.offset = pos
+                elif keys is None or values is None or int(keys.shape[2]) < pos:
                     return None
-                if type(c) is KVCache:
+                elif type(c) is KVCache:
                     v = KVCache()
                     v.keys = keys[..., :pos, :]
                     v.values = values[..., :pos, :]
@@ -6775,14 +6817,12 @@ class Scheduler:
                 try:
                     k = layer_cache.keys
                     v = layer_cache.values
-                    # Guard: k must be a tensor with .ndim (not a method or other object)
-                    if not hasattr(k, "ndim"):
-                        truncated.append(layer_cache)
-                        continue
-
                     if isinstance(k, tuple):
                         # QuantizedKVCache: keys/values are tuples of 3 arrays
                         # (data_uint32, scales, zeros) each with seq axis at dim -2
+                        if len(k) < 1 or not hasattr(k[0], "ndim") or not isinstance(v, tuple):
+                            truncated.append(layer_cache)
+                            continue
                         try:
                             from mlx_lm.models.cache import QuantizedKVCache
                         except ImportError:
@@ -6805,6 +6845,10 @@ class Scheduler:
                         new_cache.offset = safe_target
                         truncated.append(new_cache)
                     else:
+                        # Guard: k must be a tensor with .ndim (not a method or other object)
+                        if not hasattr(k, "ndim"):
+                            truncated.append(layer_cache)
+                            continue
                         # Standard KVCache / RotatingKVCache: keys/values are tensors
                         from mlx_lm.models.cache import KVCache
 

@@ -32,19 +32,86 @@ _ADMITTED: dict[tuple, bool] = {}
 STATS = {"calls": 0, "admitted_shapes": 0, "rejected_shapes": 0}
 
 _HEADER = r"""
-inline float e4m3_value(uint8_t b) {
-  // MLX fp8_e4m3::operator float16_t, then float: exact
+inline half e4m3_half(uint8_t b) {
+  // MLX fp8_e4m3::operator float16_t: 100% exact in FP16
   uint16_t v = b & 127;
   uint16_t sign_bit = ((uint16_t)((b >> 7) & 1)) << 15;
   uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
   half converted = as_type<half>(u);
-  return static_cast<float>(converted * 256.0);
+  return converted * half(256.0h);
+}
+inline float e4m3_value(uint8_t b) {
+  return static_cast<float>(e4m3_half(b));
 }
 inline float e8m0_value(uint8_t b) {
   // MLX fp8_e8m0::operator float
   uint32_t out = (b == 0 ? 0x400000 : (static_cast<uint16_t>(b) << 23));
   return as_type<float>(out);
 }
+"""
+
+# 0-barrier single-pass wide-QMV (`ROWS = 2..8`, `half4 w4[8]` = 16 regs -> zero spills through M=8,
+# `K_LANES = 8` when (K/32)%16 != 0 e.g. wq_b K=1280 -> 40 groups -> 0% idle lanes).
+# Eliminates MLX `fp_qmv_wide` `tile_cap=5` double weight read at M=6..8 and beats Metal 3 across M=2..8.
+_WIDE_QMV_SOURCE = r"""
+  constexpr int NSG = 2;
+  constexpr int ROWS_PER_SG = 32 / K_LANES;
+  const uint3 tgid = threadgroup_position_in_grid;
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const uint simd_lid = thread_index_in_simdgroup;
+  const uint k_lane = simd_lid % uint(K_LANES);
+  const uint sg_row = simd_lid / uint(K_LANES);
+  const uint b = tgid.z;
+  const int out_row = int(tgid.y) * (ROWS_PER_SG * NSG)
+                    + int(simd_gid) * ROWS_PER_SG + int(sg_row);
+  if (out_row >= N) return;
+
+  const device uint8_t* wrow = (const device uint8_t*)w
+      + (WBATCH ? (size_t)b * N * K : 0) + (size_t)out_row * K;
+  const device uint8_t* srow = scales
+      + (WBATCH ? (size_t)b * N * (K / 32) : 0) + (size_t)out_row * (K / 32);
+  const device T* x_base = x + (size_t)b * ROWS * K;
+
+  float result[ROWS];
+  #pragma clang loop unroll(full)
+  for (int v = 0; v < ROWS; v++) result[v] = 0.0f;
+
+  for (int g = int(k_lane); g < K / 32; g += K_LANES) {
+    const int k0 = g * 32;
+    const float s = e8m0_value(srow[g]);
+    const device uint8_t* wg = wrow + k0;
+    half4 w4[8];
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i++) {
+      w4[i] = half4(
+          e4m3_half(wg[4 * i]),
+          e4m3_half(wg[4 * i + 1]),
+          e4m3_half(wg[4 * i + 2]),
+          e4m3_half(wg[4 * i + 3]));
+    }
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < ROWS; v++) {
+      const device metal::vec<T, 4>* xv4 =
+          reinterpret_cast<const device metal::vec<T, 4>*>(x_base + (size_t)v * K + k0);
+      float acc = 0.0f;
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) {
+        acc += dot(float4(w4[j]), float4(xv4[j]));
+      }
+      result[v] = fma(s, acc, result[v]);
+    }
+  }
+
+  #pragma clang loop unroll(full)
+  for (int v = 0; v < ROWS; v++) {
+    if constexpr (K_LANES >= 16) result[v] += simd_shuffle_down(result[v], 8);
+    result[v] += simd_shuffle_down(result[v], 4);
+    result[v] += simd_shuffle_down(result[v], 2);
+    result[v] += simd_shuffle_down(result[v], 1);
+    if (k_lane == 0u) {
+      y[((size_t)b * ROWS + v) * N + out_row] = static_cast<T>(result[v]);
+    }
+  }
 """
 
 _SOURCE = r"""
@@ -166,6 +233,81 @@ def _self_check(x3, w, scales, wbatch: bool) -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def _wide_qmv_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_fp8_wide_qmv_v4",
+        input_names=["x", "w", "scales"],
+        output_names=["y"],
+        source=_WIDE_QMV_SOURCE,
+        header=_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fp8_wide_qmv_mode() -> str:
+    return os.environ.get("VMLX_FP8_WIDE_QMV", "auto").strip().lower()
+
+
+def fp8_wide_qmv(x, w, scales):
+    """0-barrier single-pass half4 MXFP8 wide-QMV (`M = 2..8`, batched or unbatched).
+
+    Eliminates MLX `fp_qmv_wide` `tile_cap=5` double weight read at `M=6..8` (wo_a / wq_b)
+    and beats Metal 3 across `M=2..8` on M1-M4 GPUs.
+    """
+    mode = fp8_wide_qmv_mode()
+    if mode in {"0", "false", "off", "no"} or not fp8_rows_requested() or x.ndim < 2:
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    lead = x.shape[:-2]
+    M, K = int(x.shape[-2]), int(x.shape[-1])
+    N = int(w.shape[-2])
+    if not (2 <= M <= MAX_ROWS) or K < 256 or (K % 32) != 0 or N < 4:
+        return None
+    wbatch = w.ndim == 3
+    if wbatch:
+        if x.ndim != 3 or x.shape[0] != w.shape[0] or scales.ndim != 3 or scales.shape[0] != w.shape[0]:
+            return None
+        x3 = x
+    else:
+        if w.ndim != 2 or scales.ndim != 2:
+            return None
+        x3 = x.reshape(-1, M, K) if lead else x[None]
+        if int(x3.shape[0]) != 1:
+            return None
+    if (
+        x3.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or w.dtype != mx.uint32
+        or scales.dtype != mx.uint8
+        or int(w.shape[-1]) * 4 != K
+        or int(scales.shape[-1]) * 32 != K
+        or int(scales.shape[-2]) != N
+    ):
+        return None
+    B = int(x3.shape[0])
+    k_lanes = 16 if ((K // 32) % 16 == 0) else 8
+    rows_per_tg = (32 // k_lanes) * 2
+    tg_y = (N + rows_per_tg - 1) // rows_per_tg
+    y = _wide_qmv_kernel()(
+        inputs=[x3, w, scales],
+        template=[
+            ("T", x3.dtype),
+            ("K", K),
+            ("N", N),
+            ("ROWS", M),
+            ("K_LANES", k_lanes),
+            ("WBATCH", wbatch),
+        ],
+        grid=(32, tg_y * 2, B),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(B, M, N)],
+        output_dtypes=[x3.dtype],
+    )[0]
+    STATS["calls"] += 1
+    return y if wbatch else (y.reshape(*lead, M, N) if lead else y[0])
+
+
 def fp8_rows_qmv(x, w, scales):
     """x [..., M, K] (M in 2..8) @ mxfp8 weight [N, K/4] (or [B, N, K/4] batched with x [B, M, K]) -> [..., M, N], or
     None when the shape is not admitted (the caller keeps mx.quantized_matmul)."""
@@ -181,8 +323,12 @@ def fp8_rows_qmv(x, w, scales):
         x3 = x.reshape(-1, M, K) if lead else x[None]
         if x3.shape[0] != 1:      # several shared-weight matrices of rows: fold them into rows when they fit
             return None
-    if not _admissible_shape(x3, w, scales) or CONFIG.get(M) is None:
-        return None
+    # For M=2 or M=8 (where legacy CONFIG is None) or K not divisible by 256 (e.g. K=1280 wq_b),
+    # use the 0-barrier half4 wide-QMV kernel directly!
+    if CONFIG.get(M) is None or (K % 256) != 0:
+        return fp8_wide_qmv(x, w, scales)
+    if not _admissible_shape(x3, w, scales):
+        return fp8_wide_qmv(x, w, scales)
     wbatch = w.ndim == 3
     key = (K, int(w.shape[-2]), M, str(x3.dtype), wbatch)
     ok = _ADMITTED.get(key)

@@ -4258,6 +4258,47 @@ def _dequantize_cache(cache: List[Any]) -> List[Any]:
     return result
 
 
+def _ensure_mlx_quantized_cache(cache: List[Any]) -> Optional[List[Any]]:
+    """Preserve live ``QuantizedKVCache`` layers while ensuring tuple elements are MLX arrays.
+
+    When live INT8 (Q8) KV is active on the model, restored paged/SSD/memory prefix
+    caches MUST stay ``QuantizedKVCache`` (never dequantized to BF16 ``KVCache``) so
+    both live inference and newly appended prefix pages keep the exact same Q8 codec
+    with zero cold-vs-warm drift and zero mixed-codec page rejection on Turn 2+.
+    """
+    if cache is None:
+        return None
+    try:
+        from mlx_lm.models.cache import QuantizedKVCache
+        try:
+            from mlx_lm.models.cache import CacheList as _CacheList
+        except ImportError:
+            _CacheList = None
+    except ImportError:
+        return cache
+
+    def _to_mlx_tuple(parts):
+        if not isinstance(parts, tuple):
+            return parts
+        if all(isinstance(x, mx.array) for x in parts):
+            return parts
+        return tuple(x if isinstance(x, mx.array) else mx.array(x) for x in parts)
+
+    def _fix_layer(lc):
+        if _CacheList is not None and isinstance(lc, _CacheList):
+            return _CacheList(*(_fix_layer(sc) for sc in lc.caches))
+        if isinstance(lc, QuantizedKVCache) and lc.keys is not None and lc.values is not None:
+            lc.keys = _to_mlx_tuple(lc.keys)
+            lc.values = _to_mlx_tuple(lc.values)
+        return lc
+
+    try:
+        return [_fix_layer(lc) for lc in cache]
+    except Exception as exc:
+        logger.warning("Live Q8 KV cache normalization failed: %s", exc)
+        return None
+
+
 def _validate_prompt_cache(cache: Any, *, source: str) -> bool:
     """Drop unsafe live prefix-cache objects before model forward."""
     try:
@@ -16278,7 +16319,10 @@ class MLLMBatchGenerator:
                                     continue
                                 if reconstructed is not None:
                                     _dequant_started = time.perf_counter()
-                                    reconstructed = _dequantize_cache(reconstructed)
+                                    if getattr(self.model, "_vmlx_q8_kv_active", False) or getattr(self.language_model, "_vmlx_q8_kv_active", False):
+                                        reconstructed = _ensure_mlx_quantized_cache(reconstructed)
+                                    else:
+                                        reconstructed = _dequantize_cache(reconstructed)
                                     _cache_execution["dequantization_seconds"] = round(
                                         max(0.0, time.perf_counter() - _dequant_started), 6
                                     )
@@ -16714,8 +16758,12 @@ class MLLMBatchGenerator:
                         if fetch_fn is not None:
                             cache, remaining = fetch_fn(token_list)
                             if cache:
-                                # Dequantize if KV cache quantization is active
-                                if self._kv_cache_bits:
+                                # Preserve live Q8 QuantizedKVCache; dequantize legacy storage-only quant
+                                if getattr(self.model, "_vmlx_q8_kv_active", False) or getattr(self.language_model, "_vmlx_q8_kv_active", False):
+                                    cache = _ensure_mlx_quantized_cache(cache)
+                                    if cache is None:
+                                        continue
+                                elif self._kv_cache_bits:
                                     cache = _dequantize_cache(cache)
                                     if cache is None:
                                         continue  # Dequantize failed, full prefill
@@ -16827,8 +16875,10 @@ class MLLMBatchGenerator:
                                         f"has images — full prefill"
                                     )
                                 else:
-                                    # Dequantize if KV cache quantization is active
-                                    if self._kv_cache_bits:
+                                    # Preserve live Q8 QuantizedKVCache; dequantize legacy storage-only quant
+                                    if getattr(self.model, "_vmlx_q8_kv_active", False) or getattr(self.language_model, "_vmlx_q8_kv_active", False):
+                                        disk_result = _ensure_mlx_quantized_cache(disk_result)
+                                    elif self._kv_cache_bits:
                                         disk_result = _dequantize_cache(disk_result)
                                     if disk_result is None:
                                         pass  # Dequantize failed, full prefill
@@ -16965,9 +17015,11 @@ class MLLMBatchGenerator:
                     pass
 
                 if req.prompt_cache is not None:
-                    # Dequantize before _fix_hybrid_cache (it checks KVCache,
-                    # not QuantizedKVCache which inherits from _BaseCache)
-                    if self._kv_cache_bits:
+                    # Preserve live Q8 QuantizedKVCache (supported directly by _fix_hybrid_cache
+                    # and _is_attention_cache_slot); only dequantize legacy storage-only quant.
+                    if getattr(self.model, "_vmlx_q8_kv_active", False) or getattr(self.language_model, "_vmlx_q8_kv_active", False):
+                        cache_for_fix = _ensure_mlx_quantized_cache(req.prompt_cache)
+                    elif self._kv_cache_bits:
                         cache_for_fix = _dequantize_cache(req.prompt_cache)
                         if cache_for_fix is None:
                             self._discard_request_cache_hit(

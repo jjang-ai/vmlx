@@ -236,3 +236,47 @@ def test_flash_next_qsa_blocks_group_and_reconstruct_bit_identical(tmp_path):
     finally:
         for s in stores:
             s.shutdown()
+
+
+def test_quantized_kv_blocks_group_and_reconstruct_bit_identical(tmp_path):
+    """Live Q8 QuantizedKVCache (4-D data/scales/zeros, token axis 2) must group into 16-block SSD files."""
+    from mlx_lm.models.cache import QuantizedKVCache
+    from vmlx_engine.cache.kv_growth_patch import install_kv_growth_patch
+    from vmlx_engine.scheduler import Scheduler
+
+    install_kv_growth_patch()
+    mx.random.seed(53)
+    T = 1500
+    caches = [QuantizedKVCache(group_size=64, bits=8) for _ in range(3)]
+    for start in range(0, T, 250):
+        n = min(250, T - start)
+        for c in caches:
+            k = mx.random.normal((1, 2, n, 128)).astype(mx.bfloat16)
+            v = mx.random.normal((1, 2, n, 128)).astype(mx.bfloat16)
+            c.update_and_fetch(k, v)
+    mx.eval([a for c in caches for tup in c.state for a in tup])
+    payload = Scheduler.__new__(Scheduler)._extract_cache_states(caches)
+    stores = []
+    try:
+        got = {}
+        for group in (0, 16):
+            store, cache = _store(tmp_path / f"q8g{group}", payload, T, group)
+            stores.append(store)
+            table, _ = cache.fetch_cache("w", list(range(T)) + [7])
+            restored = cache.reconstruct_cache(table)
+            assert restored is not None and len(restored) == 3
+            assert all(type(c).__name__ == "QuantizedKVCache" for c in restored)
+            assert all(c.bits == 8 and c.group_size == 64 and c.offset == T for c in restored)
+            got[group] = [a for c in restored for tup in c.state for a in tup]
+            cache.release_cache("w")
+            if group:
+                assert store.group_files_written > 0 and store.group_span_reads > 0
+        want = [a for c in caches for tup in c.state for a in tup]
+        for a, b, w in zip(got[0], got[16], want):
+            assert a.shape == b.shape == w.shape and a.dtype == b.dtype == w.dtype
+            assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+            assert mx.array_equal(b.view(mx.uint8), w.view(mx.uint8)).item()
+    finally:
+        for s in stores:
+            s.shutdown()
+

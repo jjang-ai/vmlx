@@ -61,7 +61,7 @@ vmlx-engine serve mlx-community/Llama-3.2-3B-Instruct-4bit --port 8000 --continu
 | `--embedding-model` | Pre-load an embedding model at startup | None |
 | `--enable-auto-tool-choice` | Enable automatic tool calling | False |
 | `--tool-call-parser` | Tool call parser (see [Tool Calling](tool-calling.md)) | None |
-| `--kv-cache-quantization` | Quantize KV cache in prefix storage (`none`, `q4`, `q8`) | none |
+| `--kv-cache-quantization` | Live/prefix KV cache quantization (`none`, `q4`, `q8`, `fp8`; qualifying GQA/hybrid models default to live `q8` unless explicitly overridden, while DeepSeek MLA stays uncompressed) | auto (`q8` on qualifying models) |
 | `--kv-cache-group-size` | Group size for KV cache quantization | 64 |
 
 ## API Endpoints
