@@ -944,3 +944,126 @@ class TestResponsesTextEnvelope:
     def test_invalid_envelope_is_not_silently_ignored(self, fmt):
         with pytest.raises(ValueError, match="text.format"):
             ResponsesRequest(model="unit", input="hi", text={"format": fmt})
+
+
+class TestNonFiniteFloatAndTimeoutValidation:
+    """Non-finite floats (NaN/Infinity) and non-positive timeouts must be rejected at the API edge."""
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    @pytest.mark.parametrize(
+        "field,match",
+        [
+            ("temperature", "temperature must be between 0 and 2"),
+            ("top_p", "top_p must be between 0"),
+            ("min_p", "min_p must be between 0 and 1"),
+            ("repetition_penalty", "repetition_penalty must be > 0"),
+            ("timeout", "timeout must be > 0"),
+        ],
+    )
+    def test_chat_completion_and_responses_reject_non_finite_floats(self, bad, field, match):
+        with pytest.raises(ValueError, match=match):
+            ChatCompletionRequest(
+                model="test",
+                messages=[Message(role="user", content="hi")],
+                **{field: bad},
+            )
+        with pytest.raises(ValueError, match=match):
+            CompletionRequest(model="test", prompt="hi", **{field: bad})
+        with pytest.raises(ValueError, match=match):
+            ResponsesRequest(model="test", input="hi", **{field: bad})
+
+    @pytest.mark.parametrize("bad_timeout", [0, 0.0, -0.5, -10])
+    def test_non_positive_timeout_rejected(self, bad_timeout):
+        with pytest.raises(ValueError, match="timeout must be > 0"):
+            ChatCompletionRequest(
+                model="test",
+                messages=[Message(role="user", content="hi")],
+                timeout=bad_timeout,
+            )
+        with pytest.raises(ValueError, match="timeout must be > 0"):
+            CompletionRequest(model="test", prompt="hi", timeout=bad_timeout)
+        with pytest.raises(ValueError, match="timeout must be > 0"):
+            ResponsesRequest(model="test", input="hi", timeout=bad_timeout)
+
+    def test_positive_finite_timeout_accepted(self):
+        assert (
+            ChatCompletionRequest(
+                model="test",
+                messages=[Message(role="user", content="hi")],
+                timeout=0.5,
+            ).timeout
+            == 0.5
+        )
+        assert CompletionRequest(model="test", prompt="hi", timeout=15).timeout == 15.0
+        assert ResponsesRequest(model="test", input="hi", timeout=30.0).timeout == 30.0
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_audio_speech_rejects_non_finite_speed(self, bad):
+        with pytest.raises(ValueError, match="speed must be between"):
+            AudioSpeechRequest(input="hello", speed=bad)
+
+    def test_http_routes_reject_non_finite_floats_and_invalid_timeout(self):
+        from fastapi.testclient import TestClient
+        from vmlx_engine import server
+
+        client = TestClient(server.app)
+        headers = {"Content-Type": "application/json"}
+
+        for path, raw_body in [
+            (
+                "/v1/chat/completions",
+                b'{"model":"test","messages":[{"role":"user","content":"hi"}],"temperature":NaN}',
+            ),
+            (
+                "/v1/chat/completions",
+                b'{"model":"test","messages":[{"role":"user","content":"hi"}],"repetition_penalty":Infinity}',
+            ),
+            (
+                "/v1/chat/completions",
+                b'{"model":"test","messages":[{"role":"user","content":"hi"}],"timeout":-1}',
+            ),
+            (
+                "/v1/completions",
+                b'{"model":"test","prompt":"hi","top_p":NaN}',
+            ),
+            (
+                "/v1/completions",
+                b'{"model":"test","prompt":"hi","timeout":0}',
+            ),
+            (
+                "/v1/responses",
+                b'{"model":"test","input":"hi","min_p":NaN}',
+            ),
+            (
+                "/v1/responses",
+                b'{"model":"test","input":"hi","timeout":Infinity}',
+            ),
+            (
+                "/v1/audio/speech",
+                b'{"model":"kokoro","input":"hello","speed":NaN}',
+            ),
+        ]:
+            resp = client.post(path, content=raw_body, headers=headers)
+            assert resp.status_code == 422, (path, raw_body, resp.status_code, resp.text)
+            assert resp.json().get("detail")
+
+        for path, raw_body in [
+            (
+                "/v1/messages",
+                b'{"model":"test","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"temperature":NaN}',
+            ),
+            (
+                "/v1/messages",
+                b'{"model":"test","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"repetition_penalty":Infinity}',
+            ),
+            (
+                "/api/chat",
+                b'{"model":"test","messages":[{"role":"user","content":"hi"}],"options":{"temperature":NaN}}',
+            ),
+            (
+                "/api/generate",
+                b'{"model":"test","prompt":"hi","options":{"repeat_penalty":Infinity}}',
+            ),
+        ]:
+            resp = client.post(path, content=raw_body, headers=headers)
+            assert resp.status_code == 400, (path, raw_body, resp.status_code, resp.text)
