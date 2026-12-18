@@ -230,3 +230,125 @@ def test_cache_controls_reach_canonical_request(monkeypatch, path, extra, handle
     assert server._compute_bypass_prefix_cache(request) is bool(
         controls.get('skip_prefix_cache') or controls.get('cache_salt')
     )
+
+
+@pytest.mark.parametrize('path', ['/api/chat', '/api/generate'])
+@pytest.mark.parametrize('raw_body', [b'[]', b'"hello"', b'123', b'null', b'', b'{bad json'])
+def test_non_object_or_malformed_json_body_is_400_not_500(monkeypatch, path, raw_body):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_engine', SimpleNamespace(is_mllm=False, stop=AsyncMock()))
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    generation = Mock(side_effect=AssertionError('invalid body reached inference'))
+    monkeypatch.setattr(server, 'create_chat_completion', generation)
+    monkeypatch.setattr(server, 'create_completion', generation)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        result = client.post(path, content=raw_body, headers={'content-type': 'application/json'})
+    assert result.status_code == 400, result.text
+    assert result.json()['code'] == 'invalid_request_error'
+    generation.assert_not_called()
+
+
+@pytest.mark.parametrize('path,extra,handler', [
+    ('/api/chat', {'messages': [{'role': 'user', 'content': 'hi'}]}, 'create_chat_completion'),
+    ('/api/generate', {'prompt': 'hi'}, 'create_chat_completion'),
+    ('/api/generate', {'prompt': 'hi', 'raw': True}, 'create_completion'),
+])
+def test_null_options_and_null_model_succeed_on_ollama_routes(monkeypatch, path, extra, handler):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_engine', SimpleNamespace(is_mllm=False))
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    monkeypatch.setattr(server, '_model_name', 'resolved-model')
+    generation = AsyncMock(return_value={
+        'choices': [{'text': 'ok', 'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}],
+        'usage': {'prompt_tokens': 2, 'completion_tokens': 1},
+    })
+    monkeypatch.setattr(server, handler, generation)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        result = client.post(path, json={'model': None, 'stream': False, 'options': None, **extra})
+    assert result.status_code == 200, result.text
+    assert result.json()['model'] == 'resolved-model'
+    generation.assert_awaited_once()
+
+
+@pytest.mark.parametrize('path,bad_payload', [
+    ('/api/chat', {'model': 'test', 'stream': False, 'options': 'bad', 'messages': [{'role': 'user', 'content': 'hi'}]}),
+    ('/api/chat', {'model': 'test', 'stream': False, 'messages': None}),
+    ('/api/chat', {'model': 'test', 'stream': False, 'messages': 'not-a-list'}),
+    ('/api/chat', {'model': 'test', 'stream': False, 'messages': [{'role': 'user', 'content': 'hi', 'images': 123}]}),
+    ('/api/generate', {'model': 'test', 'stream': False, 'options': [1, 2], 'prompt': 'hi'}),
+    ('/api/generate', {'model': 'test', 'stream': False, 'raw': True, 'options': 'bad', 'prompt': 'hi'}),
+    ('/api/generate', {'model': 'test', 'stream': 'not-a-bool', 'raw': True, 'prompt': 'hi'}),
+])
+def test_malformed_ollama_fields_return_400_not_500(monkeypatch, path, bad_payload):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_engine', SimpleNamespace(is_mllm=False))
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    generation = Mock(side_effect=AssertionError('invalid request reached inference'))
+    monkeypatch.setattr(server, 'create_chat_completion', generation)
+    monkeypatch.setattr(server, 'create_completion', generation)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        result = client.post(path, json=bad_payload)
+    assert result.status_code == 400, result.text
+    assert result.json()['code'] == 'invalid_request_error'
+    generation.assert_not_called()
+
+
+def test_streaming_chat_route_normalizes_buffered_tool_args_and_flushes_on_done(monkeypatch):
+    from vmlx_engine import server
+
+    async def fake_stream_chat_completion(*args, **kwargs):
+        yield "data: " + json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c1", "function": {"name": "a", "arguments": "[1, 2]"}},
+                            {"index": 1, "id": "c2", "function": {"name": "b", "arguments": '{"x": NaN}'}},
+                            None,
+                            {"index": 2, "id": "c3", "function": None},
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        }) + "\n\n"
+        yield "data: [DONE]\n\n"
+
+    monkeypatch.setattr(
+        server,
+        '_engine',
+        SimpleNamespace(is_mllm=False, preserve_native_tool_format=False, stop=AsyncMock()),
+    )
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    monkeypatch.setattr(server, '_model_name', 'test-model')
+    monkeypatch.setattr(server, 'stream_chat_completion', fake_stream_chat_completion)
+    with TestClient(server.app, raise_server_exceptions=False) as client:
+        result = client.post(
+            '/api/chat',
+            json={
+                'model': 'test-model',
+                'stream': None,
+                'options': None,
+                'messages': [{'role': 'user', 'content': 'run tools'}],
+            },
+        )
+    assert result.status_code == 200, result.text
+    rows = [
+        json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        for line in result.text.splitlines()
+        if line.strip()
+    ]
+    assert len(rows) == 1
+    assert rows[0]['done'] is True
+    assert rows[0]['done_reason'] == 'tool_calls'
+    assert rows[0]['message']['tool_calls'] == [
+        {'function': {'name': 'a', 'arguments': {'_raw': '[1, 2]'}}},
+        {'function': {'name': 'b', 'arguments': {'_raw': '{"x": NaN}'}}},
+    ]

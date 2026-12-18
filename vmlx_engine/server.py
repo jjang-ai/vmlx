@@ -20096,22 +20096,31 @@ async def ollama_chat(fastapi_request: Request):
     """Ollama-compatible chat — translates to /v1/chat/completions internally."""
     from .api.ollama_adapter import (
         _now_iso,
+        ensure_ollama_request_dict,
         merge_ollama_stream_terminal,
+        normalize_ollama_tool_calls,
         ollama_chat_to_openai,
         ollama_duration_fields,
         openai_chat_response_to_ollama,
         openai_chat_chunk_to_ollama_ndjson,
     )
 
-    body = await fastapi_request.json()
-    model_name = body.get("model", _resolve_model_name())
-    is_streaming = body.get("stream", True)
+    try:
+        raw_body = await fastapi_request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: request body must be valid JSON"
+        ) from exc
+    body = ensure_ollama_request_dict(raw_body)
+    raw_model = body.get("model")
+    model_name = _resolve_model_name() if raw_model is None else raw_model
 
     openai_req = ollama_chat_to_openai(body)
 
     from .api.models import ChatCompletionRequest, StreamOptions
 
     chat_req = validate_ollama_request(ChatCompletionRequest, openai_req)
+    is_streaming = chat_req.stream
     _apply_cache_intent_header(chat_req, fastapi_request)
     # Force usage accounting so the Ollama done-line carries eval_count /
     # prompt_eval_count / tok-s (the streaming path otherwise reports 0).
@@ -20490,62 +20499,51 @@ async def ollama_chat(fastapi_request: Request):
                         "done": True,
                         "done_reason": "stop",
                     }
-                yield json.dumps(_with_timings(pending_done)) + "\n"
+                if buffered_tcs:
+                    _msg = pending_done.setdefault(
+                        "message", {"role": "assistant", "content": ""}
+                    )
+                    _existing = _msg.get("tool_calls") or []
+                    _msg["tool_calls"] = [*_existing, *buffered_tcs]
+                    if pending_done.get("done_reason") != "length":
+                        pending_done["done_reason"] = "tool_calls"
+                    buffered_tcs = []
+                yield json.dumps(_with_timings(pending_done), allow_nan=False) + "\n"
                 pending_done = None
                 continue
             # Peek at the SSE line to harvest tool_calls and rewrite the
             # chunk so the stateless adapter never sees them. `[DONE]` and
             # non-data lines pass through untouched.
             rewritten = sse_line
-            if sse_line.startswith("data: "):
-                _payload = sse_line[6:].strip()
+            if sse_line.startswith("data:"):
+                _payload = sse_line[5:].strip()
                 if _payload and _payload != "[DONE]":
                     try:
                         _chunk = json.loads(_payload)
                     except json.JSONDecodeError:
                         _chunk = None
-                    if _chunk is not None:
-                        _choices = _chunk.get("choices") or []
-                        if _choices:
-                            _delta = _choices[0].get("delta", {}) or {}
-                            _dtcs = _delta.get("tool_calls")
-                            if _dtcs:
-                                for _tc in _dtcs:
-                                    _fn = _tc.get("function", {}) or {}
-                                    _name = _fn.get("name") or ""
-                                    _args = _fn.get("arguments", "")
-                                    if isinstance(_args, str):
-                                        try:
-                                            _args_obj = json.loads(_args) if _args else {}
-                                        except json.JSONDecodeError:
-                                            _args_obj = {"_raw": _args}
-                                    elif _args is None:
-                                        _args_obj = {}
-                                    else:
-                                        _args_obj = _args
-                                    if _name:
-                                        buffered_tcs.append(
-                                            {
-                                                "function": {
-                                                    "name": _name,
-                                                    "arguments": _args_obj,
-                                                }
-                                            }
-                                        )
-                                # Strip tool_calls from the chunk before it hits
-                                # the stateless adapter so we don't double-emit.
-                                _delta.pop("tool_calls", None)
-                                _choices[0]["delta"] = _delta
-                                _chunk["choices"] = _choices
-                                rewritten = f"data: {json.dumps(_chunk)}\n\n"
-                                # If this chunk has nothing useful left, skip it.
-                                if (
-                                    not _delta.get("content")
-                                    and not _delta.get("reasoning_content")
-                                    and not _delta.get("reasoning")
-                                    and not _choices[0].get("finish_reason")
-                                ):
-                                    continue
+                    if isinstance(_chunk, dict):
+                        _choices = _chunk.get("choices")
+                        if isinstance(_choices, list) and _choices and isinstance(_choices[0], dict):
+                            _delta = _choices[0].get("delta")
+                            if isinstance(_delta, dict):
+                                _dtcs = _delta.get("tool_calls")
+                                if isinstance(_dtcs, list) and _dtcs:
+                                    buffered_tcs.extend(normalize_ollama_tool_calls(_dtcs))
+                                    # Strip tool_calls from the chunk before it hits
+                                    # the stateless adapter so we don't double-emit.
+                                    _delta.pop("tool_calls", None)
+                                    _choices[0]["delta"] = _delta
+                                    _chunk["choices"] = _choices
+                                    rewritten = f"data: {json.dumps(_chunk)}\n\n"
+                                    # If this chunk has nothing useful left, skip it.
+                                    if (
+                                        not _delta.get("content")
+                                        and not _delta.get("reasoning_content")
+                                        and not _delta.get("reasoning")
+                                        and not _choices[0].get("finish_reason")
+                                    ):
+                                        continue
 
             ndjson = openai_chat_chunk_to_ollama_ndjson(rewritten, model_name)
             if not ndjson:
@@ -20559,10 +20557,11 @@ async def ollama_chat(fastapi_request: Request):
                         _msg = _ndjson_obj.setdefault(
                             "message", {"role": "assistant", "content": ""}
                         )
-                        _msg["tool_calls"] = buffered_tcs
+                        _existing = _msg.get("tool_calls") or []
+                        _msg["tool_calls"] = [*_existing, *buffered_tcs]
                         if _ndjson_obj.get("done_reason") != "length":
                             _ndjson_obj["done_reason"] = "tool_calls"
-                        ndjson = json.dumps(_ndjson_obj) + "\n"
+                        ndjson = json.dumps(_ndjson_obj, allow_nan=False) + "\n"
                         buffered_tcs = []
                 except (json.JSONDecodeError, TypeError):
                     pass
@@ -20630,12 +20629,8 @@ async def ollama_generate(fastapi_request: Request):
     when `raw: true` is requested. Keep that distinction so instruct/chat
     bundles do not receive untemplated prompts.
     """
-    body = await fastapi_request.json()
-    model_name = body.get("model", _resolve_model_name())
-    is_streaming = body.get("stream", True)
-    raw_mode = bool(body.get("raw"))
-
     from .api.ollama_adapter import (
+        ensure_ollama_request_dict,
         ollama_generate_to_openai,
         ollama_generate_to_openai_chat,
         ollama_duration_fields,
@@ -20644,6 +20639,17 @@ async def ollama_generate(fastapi_request: Request):
         openai_chat_chunk_to_ollama_generate_ndjson,
     )
 
+    try:
+        raw_body = await fastapi_request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: request body must be valid JSON"
+        ) from exc
+    body = ensure_ollama_request_dict(raw_body)
+    raw_model = body.get("model")
+    model_name = _resolve_model_name() if raw_model is None else raw_model
+    raw_mode = bool(body.get("raw"))
+
     _ollama_gen_wake_ns = int(getattr(fastapi_request.state, "vmlx_wake_ns", 0) or 0)
 
     if not raw_mode:
@@ -20651,6 +20657,7 @@ async def ollama_generate(fastapi_request: Request):
         from .api.models import ChatCompletionRequest
 
         chat_req = validate_ollama_request(ChatCompletionRequest, openai_chat_req)
+        is_streaming = chat_req.stream
         _apply_cache_intent_header(chat_req, fastapi_request)
         _ollama_gen_max_prompt_tokens = _effective_max_prompt_tokens(chat_req)
         if not is_streaming:
@@ -20757,9 +20764,9 @@ async def ollama_generate(fastapi_request: Request):
 
     from .api.models import CompletionRequest
 
-    if not is_streaming:
-        openai_req["stream"] = False
-        comp_req = validate_ollama_request(CompletionRequest, openai_req)
+    comp_req = validate_ollama_request(CompletionRequest, openai_req)
+
+    if not comp_req.stream:
         _apply_cache_intent_header(comp_req, fastapi_request)
         prompts = [comp_req.prompt] if isinstance(comp_req.prompt, str) else comp_req.prompt
         _ollama_raw_max_prompt_tokens = _effective_max_prompt_tokens(comp_req)
@@ -20809,9 +20816,6 @@ async def ollama_generate(fastapi_request: Request):
     # Streaming: wrap completions SSE → NDJSON
     from starlette.responses import StreamingResponse as _SR
     from .api.ollama_adapter import openai_completion_chunk_to_ollama_ndjson
-
-    openai_req["stream"] = True
-    comp_req = validate_ollama_request(CompletionRequest, openai_req)
 
     engine = get_engine()
     prompts = [comp_req.prompt] if isinstance(comp_req.prompt, str) else comp_req.prompt

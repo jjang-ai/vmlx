@@ -999,3 +999,299 @@ def test_ollama_think_string_levels_enable_and_select_effort():
     req = {}
     _apply_ollama_thinking(body, req)
     assert body["reasoning_effort"] == "low"
+
+
+def test_ollama_converters_handle_null_options_model_stream_and_prompt():
+    from vmlx_engine.api.models import ChatCompletionRequest, CompletionRequest
+    from vmlx_engine.api.ollama_adapter import (
+        ollama_chat_to_openai,
+        ollama_generate_to_openai,
+        ollama_generate_to_openai_chat,
+    )
+
+    chat_req = ollama_chat_to_openai({
+        "model": None,
+        "stream": None,
+        "options": None,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert chat_req["model"] == "default"
+    assert chat_req["stream"] is True
+    ChatCompletionRequest.model_validate(chat_req)
+
+    gen_chat_req = ollama_generate_to_openai_chat({
+        "model": None,
+        "stream": None,
+        "options": None,
+        "prompt": None,
+    })
+    assert gen_chat_req["model"] == "default"
+    assert gen_chat_req["stream"] is True
+    assert gen_chat_req["messages"] == [{"role": "user", "content": ""}]
+    ChatCompletionRequest.model_validate(gen_chat_req)
+
+    gen_raw_req = ollama_generate_to_openai({
+        "model": None,
+        "stream": None,
+        "options": None,
+        "prompt": None,
+    })
+    assert gen_raw_req["model"] == "default"
+    assert gen_raw_req["stream"] is True
+    assert gen_raw_req["prompt"] == ""
+    CompletionRequest.model_validate(gen_raw_req)
+
+
+@pytest.mark.parametrize("bad_options", ["bad", [1, 2], 42, True])
+def test_ollama_converters_reject_non_dict_options_with_validation_error(bad_options):
+    from vmlx_engine.api.ollama_adapter import (
+        OllamaRequestValidationError,
+        ollama_chat_to_openai,
+        ollama_generate_to_openai,
+        ollama_generate_to_openai_chat,
+    )
+
+    with pytest.raises(OllamaRequestValidationError, match="options"):
+        ollama_chat_to_openai({"model": "m", "messages": [], "options": bad_options})
+    with pytest.raises(OllamaRequestValidationError, match="options"):
+        ollama_generate_to_openai({"model": "m", "prompt": "hi", "options": bad_options})
+    with pytest.raises(OllamaRequestValidationError, match="options"):
+        ollama_generate_to_openai_chat({"model": "m", "prompt": "hi", "options": bad_options})
+
+
+@pytest.mark.parametrize("bad_messages", [None, "hello", {"role": "user", "content": "hi"}, 123])
+def test_ollama_chat_passes_non_list_messages_to_validation_without_crashing(bad_messages):
+    from vmlx_engine.api.models import ChatCompletionRequest
+    from vmlx_engine.api.ollama_adapter import (
+        OllamaRequestValidationError,
+        ollama_chat_to_openai,
+        validate_ollama_request,
+    )
+
+    req = ollama_chat_to_openai({"model": "m", "messages": bad_messages})
+    assert req["messages"] == bad_messages
+    with pytest.raises(OllamaRequestValidationError, match="messages"):
+        validate_ollama_request(ChatCompletionRequest, req)
+
+
+def test_ollama_media_handles_null_audio_fallback_list_content_and_rejects_scalars():
+    from vmlx_engine.api.ollama_adapter import (
+        OllamaRequestValidationError,
+        ollama_chat_to_openai,
+    )
+
+    req = ollama_chat_to_openai({
+        "model": "omni",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "existing part"}],
+                "audio": None,
+                "audios": ["SUQz"],
+                "images": ["aW1hZ2U="],
+            }
+        ],
+    })
+    assert req["messages"][0]["content"] == [
+        {"type": "text", "text": "existing part"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="}},
+        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,SUQz"}},
+    ]
+
+    for field, bad_val in (("images", 123), ("videos", True), ("audio", {"a": "b"})):
+        with pytest.raises(OllamaRequestValidationError, match=field):
+            ollama_chat_to_openai({
+                "model": "omni",
+                "messages": [{"role": "user", "content": "hi", field: bad_val}],
+            })
+
+
+@pytest.mark.parametrize(
+    "raw_args,expected",
+    [
+        ("", {}),
+        ("   \n\t ", {}),
+        ("null", {}),
+        (None, {}),
+        ('{"city": "Tokyo"}', {"city": "Tokyo"}),
+        ("[1, 2, 3]", {"_raw": "[1, 2, 3]"}),
+        ("42", {"_raw": "42"}),
+        ('"plain"', {"_raw": '"plain"'}),
+        ("true", {"_raw": "true"}),
+        ('{"x": NaN}', {"_raw": '{"x": NaN}'}),
+        ('{"x": Infinity}', {"_raw": '{"x": Infinity}'}),
+        ('{"x": -Infinity}', {"_raw": '{"x": -Infinity}'}),
+        ([1, 2], {"_raw": "[1, 2]"}),
+        (99, {"_raw": "99"}),
+    ],
+)
+def test_ollama_tool_arguments_always_produce_strict_rfc8259_objects(raw_args, expected):
+    from vmlx_engine.api.ollama_adapter import (
+        openai_chat_chunk_to_ollama_ndjson,
+        openai_chat_response_to_ollama,
+    )
+
+    resp = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "fn", "arguments": raw_args}}
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+    }
+    out = openai_chat_response_to_ollama(resp, "m")
+    assert out["message"]["tool_calls"] == [{"function": {"name": "fn", "arguments": expected}}]
+    # Must serialize under strict RFC 8259 (allow_nan=False).
+    json.dumps(out, allow_nan=False)
+
+    if isinstance(raw_args, (str, list, int, type(None))):
+        sse = "data: " + json.dumps({
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "c1", "function": {"name": "fn", "arguments": raw_args}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        })
+        ndjson = openai_chat_chunk_to_ollama_ndjson(sse, "m")
+        assert ndjson is not None
+        parsed = json.loads(ndjson, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        assert parsed["message"]["tool_calls"] == [{"function": {"name": "fn", "arguments": expected}}]
+
+
+def test_ollama_non_finite_dict_tool_arguments_never_emit_nan_json():
+    from vmlx_engine.api.ollama_adapter import openai_chat_response_to_ollama
+
+    resp = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "fn", "arguments": {"score": float("nan")}}}
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {},
+    }
+    out = openai_chat_response_to_ollama(resp, "m")
+    args = out["message"]["tool_calls"][0]["function"]["arguments"]
+    assert isinstance(args, dict)
+    assert "_raw" in args
+    json.dumps(out, allow_nan=False)
+
+
+def test_ollama_response_and_stream_converters_survive_null_nested_fields():
+    from vmlx_engine.api.ollama_adapter import (
+        openai_chat_chunk_to_ollama_ndjson,
+        openai_chat_response_to_ollama,
+        openai_chat_response_to_ollama_generate,
+        openai_completion_chunk_to_ollama_ndjson,
+    )
+
+    null_resp = {
+        "choices": [{"message": None, "finish_reason": None}],
+        "usage": None,
+    }
+    chat_out = openai_chat_response_to_ollama(null_resp, "m")
+    assert chat_out["message"] == {"role": "assistant", "content": ""}
+    assert chat_out["eval_count"] == 0
+    assert chat_out["prompt_eval_count"] == 0
+
+    gen_out = openai_chat_response_to_ollama_generate(null_resp, "m")
+    assert gen_out["response"] == ""
+    assert gen_out["eval_count"] == 0
+
+    null_fn_resp = {
+        "choices": [{"message": {"role": "assistant", "content": "", "tool_calls": [None, {"function": None}, {"function": "bad"}]}, "finish_reason": "stop"}],
+        "usage": None,
+    }
+    assert "tool_calls" not in openai_chat_response_to_ollama(null_fn_resp, "m")["message"]
+
+    # Streaming null delta / null function / non-dict JSON payloads
+    assert openai_chat_chunk_to_ollama_ndjson("data: null", "m") is None
+    assert openai_chat_chunk_to_ollama_ndjson("data: []", "m") is None
+    assert openai_completion_chunk_to_ollama_ndjson("data: null", "m") is None
+
+    null_delta_line = "data:" + json.dumps({"choices": [{"delta": None, "finish_reason": "stop"}], "usage": None})
+    parsed_delta = json.loads(openai_chat_chunk_to_ollama_ndjson(null_delta_line, "m"))
+    assert parsed_delta["done"] is True
+    assert parsed_delta["done_reason"] == "stop"
+
+    null_fn_stream = "data: " + json.dumps({"choices": [{"delta": {"tool_calls": [None, {"function": None}]}, "finish_reason": None}]})
+    assert openai_chat_chunk_to_ollama_ndjson(null_fn_stream, "m") is None
+
+    null_text_comp = "data:" + json.dumps({"choices": [{"text": None, "finish_reason": "stop"}], "usage": None})
+    parsed_comp = json.loads(openai_completion_chunk_to_ollama_ndjson(null_text_comp, "m"))
+    assert parsed_comp["response"] == ""
+    assert parsed_comp["done"] is True
+
+
+def test_ollama_completion_chunk_handles_usage_only_and_skips_empty_deltas():
+    from vmlx_engine.api.ollama_adapter import openai_completion_chunk_to_ollama_ndjson
+
+    usage_line = "data: " + json.dumps({
+        "choices": [],
+        "usage": {"prompt_tokens": 18, "completion_tokens": 9},
+    })
+    out = openai_completion_chunk_to_ollama_ndjson(usage_line, "m")
+    assert out is not None
+    row = json.loads(out)
+    assert row["done"] is True
+    assert row["done_reason"] == "stop"
+    assert row["prompt_eval_count"] == 18
+    assert row["eval_count"] == 9
+    assert row["response"] == ""
+
+    empty_delta = "data: " + json.dumps({"choices": [{"text": "", "finish_reason": None}]})
+    assert openai_completion_chunk_to_ollama_ndjson(empty_delta, "m") is None
+
+
+def test_ollama_terminal_merge_accumulates_tool_calls_and_ignores_none_counts():
+    from vmlx_engine.api.ollama_adapter import (
+        merge_ollama_generate_stream_terminal,
+        merge_ollama_stream_terminal,
+    )
+
+    call_a = {"function": {"name": "a", "arguments": {"x": 1}}}
+    call_b = {"function": {"name": "b", "arguments": {"y": 2}}}
+    first = {
+        "model": "m",
+        "message": {"role": "assistant", "content": "", "tool_calls": [call_a]},
+        "done": True,
+        "done_reason": "tool_calls",
+        "eval_count": 10,
+        "prompt_eval_count": 20,
+    }
+    second = {
+        "model": "m",
+        "message": {"role": "assistant", "content": "", "tool_calls": [call_b]},
+        "done": True,
+        "done_reason": "tool_calls",
+        "eval_count": None,
+        "prompt_eval_count": None,
+    }
+    merged = merge_ollama_stream_terminal(first, second)
+    assert merged["message"]["tool_calls"] == [call_a, call_b]
+    assert merged["eval_count"] == 10
+    assert merged["prompt_eval_count"] == 20
+
+    gen_merged = merge_ollama_generate_stream_terminal(
+        {"model": "m", "response": "", "done": True, "done_reason": "stop", "eval_count": 7},
+        {"model": "m", "response": "", "done": True, "done_reason": "stop", "eval_count": None},
+    )
+    assert gen_merged["eval_count"] == 7
