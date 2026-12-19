@@ -2069,7 +2069,7 @@ export class ApiGateway extends EventEmitter {
       if (url === "/api/generate") return this.handleOllamaGenerate(req, res);
       if (url === "/api/show") return this.handleOllamaShow(req, res);
       if (url === "/api/embeddings" || url === "/api/embed")
-        return this.handleOllamaEmbed(req, res);
+        return this.handleOllamaEmbed(req, res, url);
       // Unsupported but don't error — return empty success for compat
       if (url === "/api/pull") {
         if (!this.requireAnyGatewayAuth(req, res)) return;
@@ -3282,6 +3282,7 @@ export class ApiGateway extends EventEmitter {
   private async handleOllamaEmbed(
     req: IncomingMessage,
     res: ServerResponse,
+    path: "/api/embeddings" | "/api/embed",
   ): Promise<void> {
     const body = await this.readBody(req);
     const bodyText = body.toString("utf8");
@@ -3339,6 +3340,8 @@ export class ApiGateway extends EventEmitter {
           routedSession.modelName ||
           routedSession.modelPath.split("/").filter(Boolean).pop()
         : parsed.model || routedSession.servedModelName || routedSession.modelName;
+    const legacyPrompt =
+      path === "/api/embeddings" && parsed.input == null && typeof parsed.prompt === "string";
     const openaiBody = JSON.stringify({
       model: embedModel,
       input: parsed.input || parsed.prompt || "",
@@ -3377,6 +3380,7 @@ export class ApiGateway extends EventEmitter {
           this.sendJson(res, 200, {
             model: embedModel,
             embeddings,
+            ...(legacyPrompt && embeddings.length === 1 ? { embedding: embeddings[0] } : {}),
             total_duration: 0,
           });
         } catch (_) {

@@ -370,6 +370,28 @@ def test_ollama_embed_non_object_or_malformed_json_returns_400_not_500(monkeypat
     emb.assert_not_called()
 
 
+@pytest.mark.parametrize('path,body,vectors,extra', [
+    ('/api/embeddings', {'prompt': 'rain'}, [[0.1, 0.2]], {'embedding': [0.1, 0.2]}),
+    ('/api/embeddings', {'input': 'rain'}, [[0.1, 0.2]], {}),
+    ('/api/embed', {'prompt': 'rain'}, [[0.1, 0.2]], {}),
+    ('/api/embeddings', {'input': ['rain', 'sun']}, [[0.1, 0.2], [0.3, 0.4]], {}),
+])
+def test_ollama_embedding_response_shapes(monkeypatch, path, body, vectors, extra):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    embed = AsyncMock(return_value={'data': [{'embedding': v} for v in vectors]})
+    monkeypatch.setattr(server, 'create_embeddings', embed)
+
+    with TestClient(server.app) as client:
+        response = client.post(path, json={'model': 'test-embed', **body})
+
+    assert response.status_code == 200, response.text
+    embed.assert_awaited_once()
+    assert response.json() == {'model': 'test-embed', 'embeddings': vectors, **extra}
+
+
 def test_ollama_embed_null_model_and_eof_tool_flush_without_done(monkeypatch):
     from vmlx_engine import server
 
