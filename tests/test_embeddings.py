@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the OpenAI-compatible Embeddings API."""
 
+import base64
 import platform
+import struct
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -191,6 +193,53 @@ class TestEmbeddingsEndpoint:
         # Verify order matches
         assert body["data"][0]["embedding"] == [1.0, 0.0]
         assert body["data"][2]["embedding"] == [0.5, 0.5]
+
+    @pytest.mark.parametrize("encoding_format", ["base64", "float", None])
+    def test_embedding_format(self, client, monkeypatch, encoding_format):
+        import vmlx_engine.server as srv
+
+        vectors = [[1.0, -0.5], [0.0, 2.25]]
+        engine = MagicMock(model_name="test-embed")
+        engine.embed.return_value = vectors
+        engine.count_tokens.return_value = 7
+        monkeypatch.setattr(srv, "_embedding_engine", engine)
+
+        resp = client.post(
+            "/v1/embeddings",
+            json={
+                "model": "test-embed",
+                "input": ["first", "second"],
+                "encoding_format": encoding_format,
+            },
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["usage"] == {"prompt_tokens": 7, "total_tokens": 7}
+        assert [row["index"] for row in body["data"]] == [0, 1]
+        for row, expected in zip(body["data"], vectors):
+            value = row["embedding"]
+            if encoding_format == "base64":
+                assert isinstance(value, str)
+                raw = base64.b64decode(value, validate=True)
+                assert struct.unpack("<2f", raw) == tuple(expected)
+            else:
+                assert value == expected
+
+    def test_invalid_embedding_format(self, client, monkeypatch):
+        import vmlx_engine.server as srv
+
+        engine = MagicMock(model_name="test-embed")
+        engine.embed.return_value = [[1.0]]
+        engine.count_tokens.return_value = 1
+        monkeypatch.setattr(srv, "_embedding_engine", engine)
+        resp = client.post(
+            "/v1/embeddings",
+            json={"model": "test-embed", "input": "hello", "encoding_format": "hex"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"][0]["loc"][-1] == "encoding_format"
+        engine.embed.assert_not_called()
 
     def test_empty_input_returns_400(self, client):
         """Test that empty input list returns 400 error."""
