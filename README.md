@@ -470,6 +470,9 @@ curl http://localhost:8000/v1/images/generations \
 
 **Reranking**
 
+Pass `documents` as a JSON array of 1 to 1,000 strings or objects with a `text` field.
+For a single document, use `["one document"]`.
+
 ```bash
 curl http://localhost:8000/v1/rerank \
   -H "Content-Type: application/json" \

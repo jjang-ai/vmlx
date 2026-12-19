@@ -19830,6 +19830,9 @@ async def create_rerank(request: Request):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid request body: {e}")
 
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="request body must be an object")
+
     query = body.get("query", "")
     documents = body.get("documents", [])
     top_n = body.get("top_n")
@@ -19838,7 +19841,7 @@ async def create_rerank(request: Request):
 
     if not query:
         raise HTTPException(status_code=400, detail="query is required")
-    if not documents:
+    if not isinstance(documents, list) or not documents:
         raise HTTPException(
             status_code=400, detail="documents list is required and must be non-empty"
         )
