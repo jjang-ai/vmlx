@@ -53,6 +53,7 @@ import platform
 import re
 import secrets
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19613,6 +19614,8 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
     Create embeddings for the given input text(s).
 
     OpenAI-compatible embeddings API supporting single or batch inputs.
+    By default each embedding is an array of floats. Set `encoding_format` to
+    `"base64"` for a string of base64-encoded little-endian float32 values.
 
     Single text:
     ```json
@@ -19721,9 +19724,13 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
         )
 
         # Build OpenAI-compatible response with ordered indices
-        data = [
-            EmbeddingData(index=i, embedding=vec) for i, vec in enumerate(embeddings)
-        ]
+        data = []
+        for i, vec in enumerate(embeddings):
+            embedding: list[float] | str = vec
+            if request.encoding_format == "base64":
+                raw = struct.pack(f"<{len(vec)}f", *vec)
+                embedding = base64.b64encode(raw).decode("ascii")
+            data.append(EmbeddingData(index=i, embedding=embedding))
 
         return EmbeddingResponse(
             data=data,
