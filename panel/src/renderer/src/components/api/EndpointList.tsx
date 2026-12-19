@@ -416,12 +416,12 @@ const OLLAMA_GROUPS: EndpointGroup[] = [
       {
         method: "POST",
         path: "/api/embeddings",
-        description: "Generate embeddings",
+        description: "Generate a single embedding from a legacy prompt",
       },
       {
         method: "POST",
         path: "/api/embed",
-        description: "Generate embeddings (alias)",
+        description: "Generate embeddings for one or more inputs",
       },
     ],
   },

@@ -1579,6 +1579,23 @@ describe("Ollama gateway request translation behavior", () => {
     expect(chunks[2].prompt_eval_count).toBe(2);
   });
 
+  it("returns the flat vector for legacy Ollama prompts only", async () => {
+    backend = await startEmbeddingBackend();
+    const started = await startGateway(backend.port);
+    gateway = started.gateway;
+    const url = `http://127.0.0.1:${started.port}`;
+    const body = { model: "hy3-model", prompt: "hello" };
+
+    const legacy = await postJson(`${url}/api/embeddings`, body);
+    const modern = await postJson(`${url}/api/embed`, body);
+
+    expect(legacy.embedding).toEqual([0.1, 0.2, 0.3]);
+    expect(legacy.embeddings).toEqual([legacy.embedding]);
+    expect(modern).not.toHaveProperty("embedding");
+    expect(modern.embeddings).toEqual(legacy.embeddings);
+    expect(backend.bodies.map((request) => request.input)).toEqual(["hello", "hello"]);
+  });
+
   it("auto-switches single-model Ollama embeddings before proxying embedding data", async () => {
     backend = await startEmbeddingBackend();
     const sessions = [
