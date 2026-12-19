@@ -8,6 +8,7 @@ decoding because tokenizer implementations differ across text/chat families.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -19,39 +20,58 @@ def format_token_logprobs_for_output(
     top_k: int,
 ) -> dict | None:
     """Convert one MLX logprob vector into a compact Python record."""
-    if logprobs is None:
+    if logprobs is None or isinstance(token_id, bool):
         return None
     try:
         import mlx.core as mx
 
-        vec = logprobs
-        if hasattr(vec, "ndim") and vec.ndim > 1:
-            vec = mx.squeeze(vec)
+        vec = logprobs if isinstance(logprobs, mx.array) else mx.array(logprobs)
+        if vec.ndim == 0:
+            return None
+        if vec.ndim > 1:
+            if any(dim != 1 for dim in vec.shape[:-1]):
+                return None
+            vec = mx.reshape(vec, (int(vec.shape[-1]),))
         token_id = int(token_id)
         vocab = int(vec.shape[-1])
         if token_id < 0 or token_id >= vocab:
             return None
-        sampled_lp = float(vec[token_id].item())
+        sampled = vec[token_id]
         top_entries: list[tuple[int, float]] = []
-        k = max(0, int(top_k or 0))
+        k = 0 if isinstance(top_k, bool) else max(0, int(top_k or 0))
         if k > 0:
             k = min(k, vocab)
-            values = mx.topk(vec, k)
-            mx.eval(values)
-            top_values = [float(lp) for lp in values.tolist()]
-            value_to_ids: dict[float, list[int]] = {}
-            for idx, lp in enumerate(vec.tolist()):
-                value_to_ids.setdefault(float(lp), []).append(idx)
-            used: set[int] = set()
-            pairs = []
-            for lp in top_values:
-                for idx in value_to_ids.get(lp, []):
-                    if idx not in used:
-                        used.add(idx)
-                        pairs.append((idx, lp))
-                        break
-            pairs.sort(key=lambda item: item[1], reverse=True)
+            if mx.issubdtype(vec.dtype, mx.floating):
+                rank_vec = mx.where(
+                    mx.isnan(vec),
+                    mx.array(float("-inf"), dtype=vec.dtype),
+                    vec,
+                )
+            else:
+                rank_vec = vec.astype(mx.float32)
+            if k == 1:
+                top_ids = mx.argmax(rank_vec, keepdims=True)
+            elif k < vocab:
+                top_ids = mx.argpartition(-rank_vec, k - 1)[:k]
+            else:
+                top_ids = mx.arange(vocab)
+            top_vals = vec[top_ids]
+            mx.eval(sampled, top_ids, top_vals)
+            pairs = [
+                (int(tid), float(lp))
+                for tid, lp in zip(top_ids.tolist(), top_vals.tolist())
+            ]
+            pairs.sort(
+                key=lambda item: (
+                    math.isnan(item[1]),
+                    0.0 if math.isnan(item[1]) else -item[1],
+                    item[0],
+                )
+            )
             top_entries = pairs
+        else:
+            mx.eval(sampled)
+        sampled_lp = float(sampled.item())
         return {
             "token_id": token_id,
             "logprob": sampled_lp,
@@ -78,7 +98,12 @@ def utf8_bytes(text: str) -> list[int]:
     return list(str(text).encode("utf-8"))
 
 
-def format_completion_logprobs(raw_logprobs: list[dict] | None, tokenizer: Any) -> dict | None:
+def format_completion_logprobs(
+    raw_logprobs: list[dict] | None,
+    tokenizer: Any,
+    *,
+    start_offset: int = 0,
+) -> dict | None:
     """Format legacy /v1/completions logprobs."""
     if not raw_logprobs:
         return None
@@ -86,16 +111,23 @@ def format_completion_logprobs(raw_logprobs: list[dict] | None, tokenizer: Any) 
     token_logprobs: list[float] = []
     top_logprobs: list[dict[str, float]] = []
     text_offset: list[int] = []
-    offset = 0
+    offset = int(start_offset)
     for entry in raw_logprobs:
         token = decode_token(tokenizer, int(entry["token_id"]))
         tokens.append(token)
         token_logprobs.append(float(entry["logprob"]))
         text_offset.append(offset)
         offset += len(token)
-        top = {}
+        top: dict[str, float] = {}
         for tid, lp in entry.get("top_logprobs") or []:
-            top[decode_token(tokenizer, int(tid))] = float(lp)
+            decoded = decode_token(tokenizer, int(tid))
+            lp_val = float(lp)
+            existing = top.get(decoded)
+            if existing is None or (
+                not math.isnan(lp_val)
+                and (math.isnan(existing) or lp_val > existing)
+            ):
+                top[decoded] = lp_val
         top_logprobs.append(top)
     return {
         "tokens": tokens,

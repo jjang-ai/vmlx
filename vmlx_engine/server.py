@@ -28409,6 +28409,7 @@ async def stream_completions_multi(
                 yield f"data: {json.dumps(data, ensure_ascii=True)}\n\n"
                 continue
             stream_logprob_offset = 0
+            stream_text_offset = 0
             async for output in _stream_with_keepalive(
                 engine.stream_generate(**gen_kwargs),
                 total_timeout=_stream_timeout,
@@ -28434,10 +28435,16 @@ async def stream_completions_multi(
                 if request.logprobs is not None:
                     delta_logprobs = raw_logprobs[stream_logprob_offset:]
                     stream_logprob_offset = len(raw_logprobs)
-                    choice["logprobs"] = _format_completion_logprobs(
+                    formatted_logprobs = _format_completion_logprobs(
                         delta_logprobs,
                         engine.tokenizer,
+                        start_offset=stream_text_offset,
                     )
+                    if formatted_logprobs is not None:
+                        stream_text_offset += sum(
+                            len(tok) for tok in formatted_logprobs["tokens"]
+                        )
+                    choice["logprobs"] = formatted_logprobs
                 data = {
                     "id": response_id,
                     "object": "text_completion",
