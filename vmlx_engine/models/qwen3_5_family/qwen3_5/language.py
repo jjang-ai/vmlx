@@ -830,13 +830,27 @@ class Qwen3_5Model(nn.Module):
 
         from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
 
-        _early = early_layer_submit_enabled(int(h.shape[0]) * int(h.shape[1]))
-        for layer, c in zip(self.layers, cache):
+        _rows = int(h.shape[0]) * int(h.shape[1])
+        _early = early_layer_submit_enabled(_rows)
+        # Wave 22 deepLayerFlush: on >=48-layer dense models (e.g. 64-layer Qwen3.8-27B /
+        # Bonsai-2.5-27B), flush every 8 layers during multi-row prefill across M1-M5 so
+        # CPU graph construction overlaps GPU execution and avoids macOS interactivity stalls.
+        _deep_prefill_flush = (
+            not _early
+            and _rows >= 17
+            and len(self.layers) >= 48
+            and mx.default_device() == mx.gpu
+            and os.environ.get("VMLX_DEEP_LAYER_FLUSH", "1").strip().lower() not in _FALSE_ENV_VALUES
+        )
+        n_layers = len(self.layers)
+        for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = ssm_mask if layer.is_linear else fa_mask
             h = layer(
                 h, mask, c, position_ids, position_embeddings=position_embeddings
             )
             if _early:
+                early_submit_layer(h)
+            elif _deep_prefill_flush and (idx & 7) == 7 and idx + 1 < n_layers:
                 early_submit_layer(h)
 
         return self.norm(h)

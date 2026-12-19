@@ -185,18 +185,26 @@ class TestMixedSlidingMasks:
         assert all(m is full[0] for m in full)
         assert sliding[0] is not full[0]
 
-    def test_make_cache_matches_layer_types(self):
-        from mlx_lm.models.cache import KVCache, RotatingKVCache
+    def test_make_cache_matches_layer_types(self, monkeypatch):
+        from mlx_lm.models.cache import KVCache, QuantizedKVCache, RotatingKVCache
 
         config = _text_config(
             num_hidden_layers=4,
             layer_types=["sliding_attention", "full_attention"] * 2,
             sliding_window=8,
         )
+        # Default (VMLX_MUSE_Q8_KV=1): full-attention layers use Q8 QuantizedKVCache.
+        monkeypatch.delenv("VMLX_MUSE_Q8_KV", raising=False)
         cache = LanguageModel(config).make_cache()
         for index, slot in enumerate(cache):
-            expected = RotatingKVCache if config.layer_is_sliding(index) else KVCache
+            expected = RotatingKVCache if config.layer_is_sliding(index) else QuantizedKVCache
             assert isinstance(slot, expected), index
             if expected is RotatingKVCache:
                 # step must cover any prefill chunk the loop can emit.
                 assert slot.step >= config.sliding_window
+        # Opt-out (VMLX_MUSE_Q8_KV=0): full-attention layers fall back to BF16 KVCache.
+        monkeypatch.setenv("VMLX_MUSE_Q8_KV", "0")
+        cache_bf16 = LanguageModel(config).make_cache()
+        for index, slot in enumerate(cache_bf16):
+            expected = RotatingKVCache if config.layer_is_sliding(index) else KVCache
+            assert isinstance(slot, expected), index

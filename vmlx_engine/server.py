@@ -7619,7 +7619,33 @@ async def track_request_time(request: Request, call_next):
                 },
             )
 
-    response = await call_next(request)
+    if not is_inference:
+        return await call_next(request)
+
+    from .utils.thermal import begin_inference_activity, end_inference_activity
+
+    begin_inference_activity()
+    released = False
+    try:
+        response = await call_next(request)
+    except BaseException:
+        end_inference_activity()
+        raise
+    body_iter = getattr(response, "body_iterator", None)
+    if body_iter is not None:
+        async def _guarded_stream():
+            nonlocal released
+            try:
+                async for chunk in body_iter:
+                    yield chunk
+            finally:
+                if not released:
+                    released = True
+                    end_inference_activity()
+
+        response.body_iterator = _guarded_stream()
+        return response
+    end_inference_activity()
     return response
 
 
@@ -19839,8 +19865,8 @@ async def create_rerank(request: Request):
     return_documents = body.get("return_documents", False)
     model = body.get("model", "")
 
-    if not query:
-        raise HTTPException(status_code=400, detail="query is required")
+    if not isinstance(query, str) or not query.strip():
+        raise HTTPException(status_code=400, detail="query must be a non-empty string")
     if not isinstance(documents, list) or not documents:
         raise HTTPException(
             status_code=400, detail="documents list is required and must be non-empty"
@@ -19850,6 +19876,13 @@ async def create_rerank(request: Request):
             status_code=400,
             detail=f"Too many documents ({len(documents)}). Maximum is 1000.",
         )
+    if top_n is not None and (isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1):
+        raise HTTPException(status_code=400, detail="top_n must be a positive integer")
+    if not isinstance(return_documents, bool):
+        raise HTTPException(status_code=400, detail="return_documents must be a boolean")
+    if model is not None and not isinstance(model, str):
+        raise HTTPException(status_code=400, detail="model must be a string")
+    model = model or ""
 
     # Normalize documents to strings
     doc_texts = []
@@ -19857,7 +19890,15 @@ async def create_rerank(request: Request):
         if isinstance(doc, str):
             doc_texts.append(doc)
         elif isinstance(doc, dict):
-            doc_texts.append(doc.get("text", str(doc)))
+            if "text" in doc:
+                text_val = doc["text"]
+                if not isinstance(text_val, str):
+                    raise HTTPException(
+                        status_code=400, detail="document 'text' field must be a string"
+                    )
+                doc_texts.append(text_val)
+            else:
+                doc_texts.append(str(doc))
         else:
             doc_texts.append(str(doc))
 

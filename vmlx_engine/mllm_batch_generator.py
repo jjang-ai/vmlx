@@ -722,21 +722,70 @@ def _ssm_companion_cache_extra_keys(request: Any) -> Optional[Any]:
 
 
 def _hybrid_boundary_checkpoint_every() -> int:
-    """Hybrid (SSM/GDN + attention) companion checkpoints every N prompt tokens of a prefill
-    (VMLX_HYBRID_BOUNDARY_CHECKPOINT_TOKENS, default 4096, 0 = off; rounded up to the paged block size).
+    """Hybrid (SSM/GDN + attention) companion checkpoints every N prompt tokens of a prefill.
 
-    The recurrent companion used to exist only at request ends, so any later prompt that diverges
-    before the end of a stored one (a tools toggle rendered after a long system ledger, a branch, a
-    new chat with the same system prompt) found its KV blocks but no companion and re-prefilled the
-    whole prompt (Qwen3.8 Flash-Next, 37.7k: 33.6 s). The vmlx#91 resume restores the longest stored
-    checkpoint below the KV hit and prefills the rest. Each checkpoint is one snapshot of the fixed-size
-    recurrent state (Flash-Next: ~110 MB, 36 layers) written to the SSD tier as it is captured. Same
-    mechanism as Naive's mixed-SWA boundary checkpoints (utils/single_batch_generator.py).
+    Checks ``VMLX_HYBRID_CHECKPOINT_INTERVAL`` (from config/CLI ``--hybrid-checkpoint-interval``)
+    and ``VMLX_HYBRID_BOUNDARY_CHECKPOINT_TOKENS`` (default 4096, 0 = off; rounded up to the
+    paged block size).
     """
+    raw = os.environ.get("VMLX_HYBRID_CHECKPOINT_INTERVAL")
+    if raw is None or not raw.strip():
+        raw = os.environ.get("VMLX_HYBRID_BOUNDARY_CHECKPOINT_TOKENS", "4096")
     try:
-        return max(0, int(os.environ.get("VMLX_HYBRID_BOUNDARY_CHECKPOINT_TOKENS", "4096").strip() or 0))
+        return max(0, int(raw.strip() or 0))
     except ValueError:
         return 4096
+
+
+def _hybrid_boundary_checkpoint_explicit() -> bool:
+    return bool(
+        (os.environ.get("VMLX_HYBRID_CHECKPOINT_INTERVAL") or "").strip()
+        or (os.environ.get("VMLX_HYBRID_BOUNDARY_CHECKPOINT_TOKENS") or "").strip()
+    )
+
+
+def _hybrid_boundary_checkpoint_max() -> int:
+    """Maximum periodic SSM checkpoints captured per prefill request (default 16, 0 = uncapped)."""
+    try:
+        return max(0, int(os.environ.get("VMLX_HYBRID_CHECKPOINT_MAX", "16").strip() or 16))
+    except ValueError:
+        return 16
+
+
+def _thin_periodic_boundaries_min_span_recency(
+    positions: List[int], max_count: int
+) -> List[int]:
+    """Cap periodic SSM checkpoint positions keeping first, newest quarter dense, and min interior gap.
+
+    Matches vmlx#315 / min_span_recency thinning: long 100K-200K prompts stay within a bounded
+    SSD checkpoint budget while keeping dense resume points near the conversation tail where
+    multi-turn edits and tool-result mutations occur.
+    """
+    pts = sorted(set(int(p) for p in positions))
+    if max_count <= 0 or len(pts) <= max_count:
+        return pts
+    if max_count == 1:
+        return [pts[-1]]
+    if max_count == 2:
+        return [pts[0], pts[-1]]
+    # Protect index 0 and the newest quarter (at least the last 2 points).
+    recent_protect = max(2, max_count // 4)
+    while len(pts) > max_count:
+        removable_end = len(pts) - recent_protect
+        if removable_end <= 1:
+            # Fallback if max_count is very small: drop index 1 (oldest interior).
+            pts.pop(1)
+            continue
+        # Drop the interior point whose removal yields the smallest resulting span pts[i+1] - pts[i-1].
+        best_i = 1
+        best_span = pts[2] - pts[0]
+        for i in range(2, removable_end):
+            span = pts[i + 1] - pts[i - 1]
+            if span < best_span:
+                best_span = span
+                best_i = i
+        pts.pop(best_i)
+    return pts
 
 
 def _uses_ssm_companion_cache(
@@ -4910,6 +4959,9 @@ class MLLMNativeMTPState:
     # statistics and value/safety controllers (they would inflate them).
     copy_proposer: Optional[Any] = None
     copy_cycle: bool = False
+    copy_emitted_tokens: int = 0
+    copy_wall_s: float = 0.0
+    _copy_cycle_start_t: float = 0.0
     _copy_pending: List[int] = field(default_factory=list)
     # In-flight prefetched verify: {snapshot, logits, hidden, n_inputs} or None.
     pending_verify: Optional[Dict[str, Any]] = None
@@ -7156,6 +7208,14 @@ def _mllm_mtp_active_clock(state: Any) -> float:
     return time.perf_counter() - float(getattr(state, "consumer_wait_s", 0.0) or 0.0)
 
 
+def _mllm_mtp_head_clock(state: Any) -> float:
+    """Active wall clock for head-vs-head probes (excludes consumer wait and copy-window wall)."""
+    return (
+        _mllm_mtp_active_clock(state)
+        - float(getattr(state, "copy_wall_s", 0.0) or 0.0)
+    )
+
+
 def _native_mtp_recent_ms_per_tok(state: MLLMNativeMTPState) -> float:
     ring = state.ar_safety.ring
     if len(ring) < 2:
@@ -7239,7 +7299,12 @@ def _native_mtp_reentry_total_cost(
     if trial is None:
         return None
     started, initial_tokens = trial
-    confirmed = initial_tokens + int(state.stats.cycles) + int(state.stats.accepted_tokens)
+    confirmed = (
+        initial_tokens
+        + int(state.stats.cycles)
+        + int(state.stats.accepted_tokens)
+        + int(getattr(state, "copy_emitted_tokens", 0) or 0)
+    )
     wall_ms = (now - started) * 1000.0
     if initial_tokens < 0 or confirmed <= 0 or not math.isfinite(wall_ms) or wall_ms <= 0.0:
         return None
@@ -7304,7 +7369,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             state.depth = depth_now + 1
             state.promote_probe = True
             state.promotion_accounting = (
-                _mllm_mtp_active_clock(state), cycles + int(state.stats.accepted_tokens),
+                _mllm_mtp_head_clock(state), cycles + int(state.stats.accepted_tokens),
                 d1_cost, ar_baseline,
             )
             state.promotions += 1
@@ -7359,7 +7424,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             state.depth = depth_now - 1
             state.depth_probe = True
             state.depth_probe_accounting = (
-                _mllm_mtp_active_clock(state), cycles + int(state.stats.accepted_tokens),
+                _mllm_mtp_head_clock(state), cycles + int(state.stats.accepted_tokens),
                 cfg_cost, ar_baseline,
             )
             state.depth_probes += 1
@@ -7430,16 +7495,22 @@ def _native_mtp_maybe_ar_safety_fallback(
     else:
         baseline = ar_baseline
     any_probe = probing or promoting or depth_probing
-    _safety_now = _mllm_mtp_active_clock(state)
+    head_probe = promoting or depth_probing
+    _safety_now = _mllm_mtp_head_clock(state) if head_probe else _mllm_mtp_active_clock(state)
+    _safety_emitted = (
+        cycles
+        + int(state.stats.accepted_tokens)
+        + (0 if head_probe else int(getattr(state, "copy_emitted_tokens", 0) or 0))
+    )
     _probe_hysteresis = (
         _NATIVE_MTP_PROMOTE_HYSTERESIS
-        if (promoting or depth_probing)
+        if head_probe
         else _NATIVE_MTP_REENTRY_HYSTERESIS
     )
     trip = ar_safety_step(
         state.ar_safety,
         cycles=cycles,
-        emitted=cycles + int(state.stats.accepted_tokens),
+        emitted=_safety_emitted,
         now=_safety_now,
         seed_ar_ms=baseline,
         primed=primed,
@@ -7456,7 +7527,7 @@ def _native_mtp_maybe_ar_safety_fallback(
     if depth_probing:
         if trip is None and not window_full:
             return False
-        decision_now = _mllm_mtp_active_clock(state)
+        decision_now = _mllm_mtp_head_clock(state)
         start = state.depth_probe_accounting
         total = _native_mtp_adjacent_total_cost(state, start, now=decision_now)
         total_wins = (
@@ -7522,7 +7593,7 @@ def _native_mtp_maybe_ar_safety_fallback(
     if promoting:
         if trip is None and not window_full:
             return False
-        decision_now = _mllm_mtp_active_clock(state)
+        decision_now = _mllm_mtp_head_clock(state)
         total = _native_mtp_promotion_total_cost(state, now=decision_now)
         total_wins = (
             total is not None
@@ -11065,18 +11136,30 @@ class MLLMBatchGenerator:
         every = _hybrid_boundary_checkpoint_every()
         block_size = int(getattr(getattr(self, "block_aware_cache", None), "block_size", 0) or 0)
         if every > 0 and block_size > 0 and media_limit is None:
+            # Align default periodic stride up to prefill_step_size so cold prefill
+            # never splits chunks unnecessarily (extra MoE expert weight re-streams).
+            if not _hybrid_boundary_checkpoint_explicit():
+                prefill_step = int(getattr(self, "prefill_step_size", 0) or 0)
+                if prefill_step > every:
+                    every = prefill_step
             every = -(-every // block_size) * block_size
             limit = min(seq_len, clean_boundary) if clean_boundary > 0 else seq_len
             tokens = getattr(request, "_original_token_ids", None)
             if tokens:
                 limit = min(limit, int(self._media_safe_capture_limit(list(tokens))) - base_len)
             planned = set(boundaries)
+            raw_periodic_abs: List[int] = []
             absolute = (max(base_len, 0) // every + 1) * every
             while 0 < absolute - base_len < limit:
                 if absolute - base_len not in planned:
-                    request._periodic_ssm_boundaries.add(absolute)
-                    boundaries.append(absolute - base_len)
+                    raw_periodic_abs.append(absolute)
                 absolute += every
+            kept_abs = _thin_periodic_boundaries_min_span_recency(
+                raw_periodic_abs, _hybrid_boundary_checkpoint_max()
+            )
+            for abs_pos in kept_abs:
+                request._periodic_ssm_boundaries.add(abs_pos)
+                boundaries.append(abs_pos - base_len)
 
         if media_limit is not None:
             # Keep only boundaries inside the pre-media text, and re-align each
@@ -19688,15 +19771,19 @@ class MLLMBatchGenerator:
             if _diag_acceptance_start is not None else 0.0
         )
         if state.copy_cycle:
-            # Copied drafts were verified: record them on the proposer only.
-            # The head's per-depth acceptance, value cycles and the safety /
-            # depth controllers measure head drafts; a copy window would
-            # inflate every one of them.  The value timer is re-armed so the
-            # next head cycle measures only itself.
+            # Copied drafts were verified: record them on the proposer and credit
+            # their emitted tokens (accepted + 1 verified bonus) to MTP-vs-AR cost
+            # accounting while excluding copy wall from head-vs-head probes (vmlx#313).
             state.copy_cycle = False
+            now_active = _mllm_mtp_active_clock(state)
+            start_t = float(getattr(state, "_copy_cycle_start_t", 0.0) or 0.0)
+            if start_t > 0.0 and now_active > start_t:
+                state.copy_wall_s += now_active - start_t
+            state._copy_cycle_start_t = 0.0
+            state.copy_emitted_tokens += int(accepted) + 1
             if state.copy_proposer is not None:
                 state.copy_proposer.observe(depth, accepted)
-            _native_mtp_arm_value_cycle(state, now=time.perf_counter())
+            _native_mtp_arm_value_cycle(state, now=now_active)
             self._finish_native_mtp_verify_outcome(
                 request, cache, state, depth, accepted, hidden, target_tokens,
                 target_ids, target_lps, replay_snapshot, acceptance_rows,
@@ -19829,6 +19916,7 @@ class MLLMBatchGenerator:
         state.draft_lps = [None] * len(copied)
         state.draft_ids = list(copied)
         state.copy_cycle = True
+        state._copy_cycle_start_t = _mllm_mtp_active_clock(state)
 
     def _maybe_capture_decode_block_aligned_ssm(
         self,

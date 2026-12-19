@@ -200,7 +200,10 @@ class MiniMaxToolParser(ToolParser):
             # Strategy 1: <invoke name="func">...</invoke> (standard format)
             invoke_found = False
             for _, _, inv_m, inv_body in scan_delimited_blocks(
-                block_content, self.INVOKE_OPEN_PATTERN, "</invoke>"
+                block_content,
+                self.INVOKE_OPEN_PATTERN,
+                "</invoke>",
+                unbalanced_fallback="outer",
             ):
                 invoke_found = True
                 tool_call = self._tool_call_from_invoke(

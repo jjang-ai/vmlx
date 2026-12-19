@@ -177,7 +177,10 @@ class Step3p5ToolParser(ToolParser):
             cleaned_output, self.TOOL_CALL_OPEN_PATTERN, "</tool_call>"
         ):
             func_blocks = scan_delimited_blocks(
-                tc_body, self.FUNCTION_OPEN_PATTERN, "</function>"
+                tc_body,
+                self.FUNCTION_OPEN_PATTERN,
+                "</function>",
+                unbalanced_fallback="outer",
             )
             if not func_blocks:
                 continue

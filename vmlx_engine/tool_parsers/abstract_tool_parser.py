@@ -71,12 +71,23 @@ def scan_delimited_blocks(
     text: str,
     open_re: re.Pattern[str],
     close_tag: str,
+    *,
+    unbalanced_fallback: str = "skip",
 ) -> list[tuple[int, int, re.Match[str], str]]:
     """Scan top-level ``<open>...</close>`` blocks tolerating embedded close tags inside payloads.
 
     If a block's payload contains a literal ``close_tag`` followed by more payload and a later
     ``close_tag`` before the next ``open_re`` match, captures through that outermost ``close_tag``
     so editing XML/HTML/parser files does not truncate the tool call.
+
+    When another ``open_re`` appears before the first ``close_tag`` and balanced depth tracking
+    cannot close the outer match:
+      - ``unbalanced_fallback="skip"`` (default): treats the outer open as unclosed prose and
+        advances past it (appropriate for top-level envelopes like ``<tool_call>``).
+      - ``unbalanced_fallback="outer"``: captures from the outer open to the outermost matching
+        ``close_tag`` (appropriate for inner ``<function=...>`` / ``<invoke ...>`` tags inside an
+        already-delimited tool envelope, where doubled wrappers or literal code snippets inside a
+        parameter value can contain unclosed inner openers).
     """
     out: list[tuple[int, int, re.Match[str], str]] = []
     pos = 0
@@ -99,8 +110,7 @@ def scan_delimited_blocks(
             # Another open tag appeared before the first close tag.
             # Track balanced nesting depth: if the outer block closes cleanly
             # (e.g., payload contains a literal `<parameter=x>y</parameter>`),
-            # capture the full outer block; otherwise the outer open was
-            # unclosed prose, so advance past it.
+            # capture the full outer block; otherwise fall back per caller mode.
             depth = 1
             scan = m.end()
             matched_close = -1
@@ -119,6 +129,13 @@ def scan_delimited_blocks(
                         break
                     scan = nc + clen
             if matched_close == -1:
+                if unbalanced_fallback == "outer":
+                    # Capture the outer block through its closing tag rather than
+                    # discarding it for an unbalanced inner opener (doubled wrapper
+                    # or literal `<function=...>` inside a parameter payload).
+                    out.append((m.start(), first_close + clen, m, text[m.end():first_close]))
+                    pos = first_close + clen
+                    continue
                 pos = m.end()
                 continue
             after_match_open = open_re.search(text, matched_close + clen)

@@ -97,3 +97,36 @@ class TestRerankerValidation:
         })
         assert resp.status_code == 200
         assert reranker.rerank.call_args.kwargs["documents"] == ["one", "two"]
+
+    @pytest.mark.parametrize("query", [123, ["a"], {"q": 1}, "   "])
+    def test_rerank_requires_non_empty_string_query(self, client, reranker, query):
+        resp = client.post("/v1/rerank", json={
+            "query": query,
+            "documents": ["one"],
+            "model": "some-model",
+        })
+        assert resp.status_code == 400
+        assert "query" in resp.json()["detail"].lower()
+        reranker.rerank.assert_not_called()
+
+    @pytest.mark.parametrize("top_n", [0, -1, True, "2", 1.5])
+    def test_rerank_invalid_top_n_rejected(self, client, reranker, top_n):
+        resp = client.post("/v1/rerank", json={
+            "query": "test query",
+            "documents": ["one", "two"],
+            "top_n": top_n,
+            "model": "some-model",
+        })
+        assert resp.status_code == 400
+        assert "top_n" in resp.json()["detail"].lower()
+        reranker.rerank.assert_not_called()
+
+    def test_rerank_invalid_return_documents_model_and_doc_text_rejected(self, client, reranker):
+        for payload in (
+            {"query": "q", "documents": ["one"], "return_documents": "yes", "model": "some-model"},
+            {"query": "q", "documents": ["one"], "model": 123},
+            {"query": "q", "documents": [{"text": None}], "model": "some-model"},
+        ):
+            resp = client.post("/v1/rerank", json=payload)
+            assert resp.status_code == 400
+        reranker.rerank.assert_not_called()

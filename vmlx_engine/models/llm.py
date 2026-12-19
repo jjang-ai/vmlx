@@ -517,6 +517,16 @@ class MLXLanguageModel:
 
             from ..metal import lane_qmm
 
+            if lane_qmm.native_nax_qmm_preferred():
+                import mlx.core as _mx
+
+                logger.info(
+                    "DFlash2 target lane matmul: skipped on MLX %s M5 NAX "
+                    "(native NAX quantized_matmul + INT8 prefill beats lane_qmm; "
+                    "set VMLX_LANE_QMM=1 to force)",
+                    getattr(_mx, "__version__", ""),
+                )
+                return
             t0 = time.perf_counter()
             counts = lane_qmm.install(
                 lm,

@@ -1,16 +1,30 @@
-"""macOS thermal-pressure readout without a pyobjc dependency.
+"""macOS thermal-pressure readout & App Nap QoS guard without a pyobjc dependency.
 
 Sustained decode/prefill slowdowns on Apple Silicon are frequently OS thermal
-throttling (idle-heals, no code defect), so perf log lines carry the
-NSProcessInfo thermalState to separate throttle from real regressions.
+throttling (idle-heals, no code defect) or macOS App Nap renicing background
+inference processes (NI=5, cutting throughput by 40-45% after ~30s without a
+foreground window). This module provides:
+  1. ``thermal_state_name()``: reads ``NSProcessInfo.thermalState``;
+  2. ``inference_activity()``: reference-counted ``NSProcessInfo.beginActivityWithOptions``
+     with ``NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical``
+     so active engine prefill/decode stays at full P-core & GPU QoS even headless.
 """
 
+from contextlib import contextmanager
 import ctypes
 import ctypes.util
+import os
 import sys
+import threading
 
 _STATE_NAMES = {0: "nominal", 1: "fair", 2: "serious", 3: "critical"}
+# NSActivityUserInitiatedAllowingIdleSystemSleep (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+_ACTIVITY_OPTIONS = 0x00FFFFFF | 0xFF00000000
 _get_state = None
+_activity_fns = None
+_activity_lock = threading.Lock()
+_activity_refcount = 0
+_activity_token = None
 
 
 def _unavailable():
@@ -18,9 +32,10 @@ def _unavailable():
 
 
 def _init():
-    global _get_state
+    global _get_state, _activity_fns
     if sys.platform != "darwin":
         _get_state = _unavailable
+        _activity_fns = False
         return
     try:
         objc = ctypes.CDLL(ctypes.util.find_library("objc"))
@@ -38,11 +53,36 @@ def _init():
             objc.objc_msgSend,
             ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p),
         )
+        send_str = ctypes.cast(
+            objc.objc_msgSend,
+            ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p),
+        )
+        send_begin = ctypes.cast(
+            objc.objc_msgSend,
+            ctypes.CFUNCTYPE(
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint64,
+                ctypes.c_void_p,
+            ),
+        )
+        send_end = ctypes.cast(
+            objc.objc_msgSend,
+            ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),
+        )
         cls = objc.objc_getClass(b"NSProcessInfo")
+        ns_string_cls = objc.objc_getClass(b"NSString")
         sel_proc = objc.sel_registerName(b"processInfo")
         sel_thermal = objc.sel_registerName(b"thermalState")
+        sel_str_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
+        sel_begin = objc.sel_registerName(b"beginActivityWithOptions:reason:")
+        sel_end = objc.sel_registerName(b"endActivity:")
+        sel_retain = objc.sel_registerName(b"retain")
+        sel_release = objc.sel_registerName(b"release")
         if not (cls and sel_proc and sel_thermal):
             _get_state = _unavailable
+            _activity_fns = False
             return
 
         def get_state():
@@ -57,8 +97,40 @@ def _init():
                 return None
 
         _get_state = get_state
+
+        if ns_string_cls and sel_str_utf8 and sel_begin and sel_end and sel_retain and sel_release:
+            def begin_activity(reason: bytes = b"vMLX local model inference"):
+                try:
+                    proc = send_ptr(cls, sel_proc)
+                    if not proc:
+                        return None
+                    ns_reason = send_str(ns_string_cls, sel_str_utf8, reason)
+                    if not ns_reason:
+                        return None
+                    token = send_begin(proc, sel_begin, _ACTIVITY_OPTIONS, ns_reason)
+                    if token:
+                        send_ptr(token, sel_retain)
+                    return token
+                except Exception:
+                    return None
+
+            def end_activity(token):
+                if not token:
+                    return
+                try:
+                    proc = send_ptr(cls, sel_proc)
+                    if proc:
+                        send_end(proc, sel_end, token)
+                    send_ptr(token, sel_release)
+                except Exception:
+                    pass
+
+            _activity_fns = (begin_activity, end_activity)
+        else:
+            _activity_fns = False
     except Exception:
         _get_state = _unavailable
+        _activity_fns = False
 
 
 def thermal_state_name() -> str:
@@ -67,3 +139,45 @@ def thermal_state_name() -> str:
     if _get_state is None:
         _init()
     return _STATE_NAMES.get(_get_state(), "unknown")
+
+
+def begin_inference_activity() -> None:
+    """Increment the active inference refcount; acquires a macOS App Nap guard on 0 -> 1."""
+    global _activity_refcount, _activity_token
+    if os.environ.get("VMLX_DISABLE_APP_NAP_GUARD", "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
+        return
+    if _activity_fns is None:
+        _init()
+    if not _activity_fns:
+        return
+    with _activity_lock:
+        _activity_refcount += 1
+        if _activity_refcount == 1 and _activity_token is None:
+            _activity_token = _activity_fns[0]()
+
+
+def end_inference_activity() -> None:
+    """Decrement the active inference refcount; releases the macOS App Nap guard on 1 -> 0."""
+    global _activity_refcount, _activity_token
+    if not _activity_fns:
+        return
+    with _activity_lock:
+        if _activity_refcount <= 0:
+            return
+        _activity_refcount -= 1
+        if _activity_refcount == 0 and _activity_token is not None:
+            token = _activity_token
+            _activity_token = None
+            _activity_fns[1](token)
+
+
+@contextmanager
+def inference_activity():
+    """Hold a latency-critical macOS NSProcessInfo activity while inference is running."""
+    begin_inference_activity()
+    try:
+        yield
+    finally:
+        end_inference_activity()

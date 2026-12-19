@@ -1206,6 +1206,20 @@ def direct_moe_dedup_slots(
         if nax_slots is not None:
             return nax_slots
 
+    # Wave 21 Universal Metal 3 simdgroup_half8x8 6-bit grouped MoE (M1-M5, R=8..16):
+    # Replaces scalar _dedup_pair_mb_kernel on 6-bit models (e.g. Qwen4-35B-A3B-JANG_6M).
+    if 8 <= rows <= 16 and g_bits == 6 and u_bits == 6 and d_bits == 6:
+        from .qwen4_grouped_affine_moe_nax import grouped_m3_moe_slots
+
+        m3_slots = grouped_m3_moe_slots(
+            gate, up, down, x2,
+            t_expert, t_start, t_count, t_total, s_slots,
+            rows=rows, routes=routes, input_dim=input_dim, expert_dim=expert_dim,
+            num_experts=num_experts, lim=lim, lim_arr=lim_arr, min_rows=8,
+        )
+        if m3_slots is not None:
+            return m3_slots
+
     grid_y = min(n_tok, num_experts)
     if g_bits == 4 and u_bits == 4 and d_bits == 4 and g_gs == u_gs and input_dim % 512 == 0 and expert_dim % 512 == 0:
         pair_grid_x = ((expert_dim + 15) // 16) * 256

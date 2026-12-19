@@ -32,7 +32,10 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
+    dumps_strict_json,
     generate_tool_id,
+    loads_strict_json,
+    scan_delimited_blocks,
 )
 
 
@@ -106,7 +109,7 @@ def _coerce(value: str, declared_type: Any) -> Any:
         return text
     if declared_type in {"object", "array"}:
         try:
-            return json.loads(text)
+            return loads_strict_json(text)
         except (json.JSONDecodeError, ValueError):
             return value
     if declared_type == "boolean":
@@ -116,13 +119,13 @@ def _coerce(value: str, declared_type: Any) -> Any:
         return value
     if declared_type in {"integer", "number"}:
         try:
-            parsed = json.loads(text)
+            parsed = loads_strict_json(text)
         except (json.JSONDecodeError, ValueError):
             return value
         return parsed if isinstance(parsed, (int, float)) and not isinstance(parsed, bool) else value
 
     try:
-        return json.loads(text)
+        return loads_strict_json(text)
     except (json.JSONDecodeError, ValueError):
         return value
 
@@ -136,18 +139,21 @@ class AtemToolParser(ToolParser):
     SUPPORTS_NATIVE_TOOL_FORMAT = True
 
     # Whole <atem:function_calls>...</atem:function_calls> blocks.
+    TOOL_CALL_OPEN_PATTERN = re.compile(r"<atem:function_calls>")
     TOOL_CALL_PATTERN = re.compile(
         r"<atem:function_calls>(.*?)</atem:function_calls>",
         re.DOTALL,
     )
 
+    INVOKE_OPEN_PATTERN = re.compile(r"<atem:invoke\s+name=([^>]+)>")
     INVOKE_PATTERN = re.compile(
-        r"<atem:invoke name=([^>]+)>(.*?)</atem:invoke>",
+        r"<atem:invoke\s+name=([^>]+)>(.*?)</atem:invoke>",
         re.DOTALL,
     )
 
+    PARAM_OPEN_PATTERN = re.compile(r"<atem:parameter\s+name=([^>]+)>")
     PARAM_PATTERN = re.compile(
-        r"<atem:parameter name=([^>]+)>(.*?)</atem:parameter>",
+        r"<atem:parameter\s+name=([^>]+)>(.*?)</atem:parameter>",
         re.DOTALL,
     )
 
@@ -155,12 +161,12 @@ class AtemToolParser(ToolParser):
     # carries a complete, actionable call up to the cut. Scoped to a real
     # ``<atem:invoke name=`` opener so visible prose is never promoted.
     LENIENT_INVOKE_PATTERN = re.compile(
-        r"<atem:invoke name=([^>]+)>(.*?)(?=(?:</atem:invoke>|<atem:invoke name=|$))",
+        r"<atem:invoke\s+name=([^>]+)>(.*?)(?=(?:</atem:invoke>|<atem:invoke\s+name=|$))",
         re.DOTALL,
     )
     LENIENT_PARAM_PATTERN = re.compile(
-        r"<atem:parameter name=([^>]+)>(.*?)"
-        r"(?=(?:</atem:parameter>|<atem:parameter name=|</atem:invoke>|$))",
+        r"<atem:parameter\s+name=([^>]+)>(.*?)"
+        r"(?=(?:</atem:parameter>|<atem:parameter\s+name=|</atem:invoke>|$))",
         re.DOTALL,
     )
 
@@ -171,17 +177,38 @@ class AtemToolParser(ToolParser):
         *,
         lenient: bool,
     ) -> list[dict[str, Any]]:
-        invoke_pat = self.LENIENT_INVOKE_PATTERN if lenient else self.INVOKE_PATTERN
-        param_pat = self.LENIENT_PARAM_PATTERN if lenient else self.PARAM_PATTERN
+        if lenient:
+            invokes = list(self.LENIENT_INVOKE_PATTERN.findall(block))
+        else:
+            invokes = [
+                (m.group(1), body)
+                for _, _, m, body in scan_delimited_blocks(
+                    block,
+                    self.INVOKE_OPEN_PATTERN,
+                    "</atem:invoke>",
+                    unbalanced_fallback="outer",
+                )
+            ]
 
         calls: list[dict[str, Any]] = []
-        for raw_name, body in invoke_pat.findall(block):
+        for raw_name, body in invokes:
             fn_name = _extract_name(raw_name)
             if not fn_name:
                 continue
             props = _schema_for(request, fn_name)
             args: dict[str, Any] = {}
-            for raw_key, raw_value in param_pat.findall(body):
+            if lenient:
+                params = list(self.LENIENT_PARAM_PATTERN.findall(body))
+            else:
+                params = [
+                    (pm.group(1), pval)
+                    for _, _, pm, pval in scan_delimited_blocks(
+                        body,
+                        self.PARAM_OPEN_PATTERN,
+                        "</atem:parameter>",
+                    )
+                ]
+            for raw_key, raw_value in params:
                 key = _extract_name(raw_key)
                 if not key:
                     continue
@@ -199,7 +226,7 @@ class AtemToolParser(ToolParser):
                 {
                     "id": generate_tool_id(),
                     "name": fn_name,
-                    "arguments": json.dumps(args, ensure_ascii=False),
+                    "arguments": dumps_strict_json(args),
                 }
             )
         return calls
@@ -216,7 +243,14 @@ class AtemToolParser(ToolParser):
             )
 
         tool_calls: list[dict[str, Any]] = []
-        blocks = self.TOOL_CALL_PATTERN.findall(cleaned_text)
+        blocks = [
+            body
+            for _, _, _, body in scan_delimited_blocks(
+                cleaned_text,
+                self.TOOL_CALL_OPEN_PATTERN,
+                "</atem:function_calls>",
+            )
+        ]
         for block in blocks:
             tool_calls.extend(self._parse_invocations(block, request, lenient=False))
 
@@ -247,6 +281,44 @@ class AtemToolParser(ToolParser):
             content=content or None,
         )
 
+    @staticmethod
+    def _top_level_closed_spans(
+        text: str, open_pattern: re.Pattern[str], close_tag: str
+    ) -> list[tuple[int, int]]:
+        """Return ``(start, end)`` spans of balanced top-level blocks only.
+
+        Unlike ``scan_delimited_blocks``'s fallback, an unclosed outer block
+        stops scanning instead of promoting an inner nested pair inside a
+        parameter payload into a premature streaming emission.
+        """
+        spans: list[tuple[int, int]] = []
+        pos = 0
+        close_len = len(close_tag)
+        while pos < len(text):
+            m = open_pattern.search(text, pos)
+            if m is None:
+                break
+            start = m.start()
+            cursor = m.end()
+            depth = 1
+            while cursor < len(text) and depth > 0:
+                next_open = open_pattern.search(text, cursor)
+                next_close = text.find(close_tag, cursor)
+                if next_close < 0:
+                    return spans
+                if next_open is not None and next_open.start() < next_close:
+                    depth += 1
+                    cursor = next_open.end()
+                else:
+                    depth -= 1
+                    cursor = next_close + close_len
+            if depth == 0:
+                spans.append((start, cursor))
+                pos = cursor
+            else:
+                break
+        return spans
+
     def extract_tool_calls_streaming(
         self,
         previous_text: str,
@@ -262,33 +334,32 @@ class AtemToolParser(ToolParser):
         ATEM parameter values are only decodable once their closing tag lands,
         so emitting partial arguments would surface malformed JSON to clients.
 
-        EVERY completed block emits, not just the first. This guard used to be
-        ``if "</atem:function_calls>" in previous_text: return None``, which
-        latched the extractor OFF for the rest of the turn as soon as one block
-        closed — so a multi-step agentic turn emitted its first block and then
-        silently dropped every later one. Unemitted markup falls through to the
-        renderer, and MEASURED on Muse-Glimmer-30B that put ~26 raw
-        ``<atem:function_calls>`` blocks (39 ``<atem:`` occurrences) into the
-        visible transcript. A tool loop is exactly the case that regresses,
-        because it is the case with more than one block.
-
-        Counting CLOSED blocks is what makes emit-once still hold: the parse
-        starts after the last block that was already complete in
-        ``previous_text``, so nothing is re-emitted on subsequent deltas.
+        EVERY completed block emits, not just the first. Counting top-level
+        balanced closed blocks ensures emit-once holds across multi-step tool
+        turns, ignores embedded markup inside code parameters, and also supports
+        bare ``<atem:invoke>...</atem:invoke>`` emissions when the model omits
+        the outer ``<atem:function_calls>`` wrapper.
         """
         if "<atem:invoke" not in current_text:
             return None
-        closed = "</atem:function_calls>"
-        already_done = previous_text.count(closed)
-        if current_text.count(closed) <= already_done:
+        has_wrapper = "<atem:function_calls>" in current_text
+        if has_wrapper:
+            prev_spans = self._top_level_closed_spans(
+                previous_text, self.TOOL_CALL_OPEN_PATTERN, "</atem:function_calls>"
+            )
+            curr_spans = self._top_level_closed_spans(
+                current_text, self.TOOL_CALL_OPEN_PATTERN, "</atem:function_calls>"
+            )
+        else:
+            prev_spans = self._top_level_closed_spans(
+                previous_text, self.INVOKE_OPEN_PATTERN, "</atem:invoke>"
+            )
+            curr_spans = self._top_level_closed_spans(
+                current_text, self.INVOKE_OPEN_PATTERN, "</atem:invoke>"
+            )
+        if len(curr_spans) <= len(prev_spans):
             return None  # nothing NEWLY completed since the last delta
         # Resume just past the last block that had already closed, so only the
-        # newly-completed blocks are parsed.
-        offset = 0
-        for _ in range(already_done):
-            found = current_text.find(closed, offset)
-            if found < 0:
-                offset = 0
-                break
-            offset = found + len(closed)
+        # newly-completed blocks are parsed without splitting on embedded tags.
+        offset = curr_spans[len(prev_spans) - 1][1] if prev_spans else 0
         return self.extract_tool_calls(current_text[offset:], request)

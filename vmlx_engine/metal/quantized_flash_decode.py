@@ -1220,6 +1220,99 @@ def attend_q8_matrix_prefill(
     return out
 
 
+_TIER_A_MAX_BYTES_CACHE: Optional[int] = None
+
+
+def _tier_a_max_deq_bytes() -> int:
+    """Transient BF16 K+V dequant budget for Tier-A pad8/chunk8 verify SDPA.
+
+    Scales safely with system memory so 16 GB Macs stay well below the wired GPU
+    ceiling (160 MiB) while 32-64 GB (320 MiB) and 96+ GB Macs (512 MiB) unlock
+    2.5x-4.6x long-context Q8-KV verify wins through 128K-256K context.
+    """
+    global _TIER_A_MAX_BYTES_CACHE
+    raw = os.environ.get("VMLX_Q8KV_TIERA_MAX_MB")
+    if raw is not None and raw.strip():
+        try:
+            return max(0, int(raw.strip())) * 1024 * 1024
+        except ValueError:
+            pass
+    if _TIER_A_MAX_BYTES_CACHE is None:
+        mem_gb = 16.0
+        try:
+            info = mx.device_info()
+            mem_bytes = int(info.get("memory_size", 0) or 0)
+            if mem_bytes > 0:
+                mem_gb = mem_bytes / (1024 ** 3)
+        except Exception:
+            pass
+        if mem_gb >= 96.0:
+            _TIER_A_MAX_BYTES_CACHE = 512 * 1024 * 1024
+        elif mem_gb >= 32.0:
+            _TIER_A_MAX_BYTES_CACHE = 320 * 1024 * 1024
+        else:
+            _TIER_A_MAX_BYTES_CACHE = 160 * 1024 * 1024
+    return _TIER_A_MAX_BYTES_CACHE
+
+
+def _tier_a_deq_pad8_sdpa(
+    queries: mx.array,
+    kw: mx.array,
+    ks: mx.array,
+    kb: mx.array,
+    vw: mx.array,
+    vs: mx.array,
+    vb: mx.array,
+    *,
+    scale: float,
+    mask: Any,
+    group_size: int,
+    bits: int,
+) -> mx.array:
+    """Dequantize compact GQA K/V once and run 8-row-padded causal native SDPA.
+
+    On MLX 0.33+ (both M5 NAX and M1-M4 Metal 3), `L == 8` with `mask="causal"`
+    hits the fused multi-row SDPA path that shares each K/V tile across all 8
+    query rows and all GQA heads — beating `attend_q8_matrix_verify` and scalar
+    FlashDecode by 1.8x-4.6x across Muse (32/4/128), Qwen4 (16/2/256), and
+    Qwen3.8-27B (24/4/256) at 8K-128K context with max diff <= 1e-4.
+    """
+    dk = mx.dequantize(
+        kw, ks, kb, group_size=int(group_size), bits=int(bits), mode="affine"
+    ).astype(queries.dtype)
+    dv = mx.dequantize(
+        vw, vs, vb, group_size=int(group_size), bits=int(bits), mode="affine"
+    ).astype(queries.dtype)
+    B, H_q, L, D = (int(x) for x in queries.shape)
+    T = int(dk.shape[2])
+    if mask != "causal" or L <= 1 or T < 8:
+        return mx.fast.scaled_dot_product_attention(
+            queries, dk, dv, scale=scale, mask=mask
+        )
+    outs = []
+    for s in range(0, L, 8):
+        e = min(L, s + 8)
+        sub_l = e - s
+        ke = T - L + e
+        q_sub = queries[:, :, s:e, :]
+        k_sub = dk[:, :, :ke, :]
+        v_sub = dv[:, :, :ke, :]
+        if sub_l < 8:
+            pad = 8 - sub_l
+            q_pad = mx.concatenate(
+                [mx.zeros((B, H_q, pad, D), dtype=queries.dtype), q_sub], axis=2
+            )
+            o_sub = mx.fast.scaled_dot_product_attention(
+                q_pad, k_sub, v_sub, scale=scale, mask="causal"
+            )[:, :, pad:, :]
+        else:
+            o_sub = mx.fast.scaled_dot_product_attention(
+                q_sub, k_sub, v_sub, scale=scale, mask="causal"
+            )
+        outs.append(o_sub)
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+
+
 def quantized_flash_decode(
     queries: mx.array,
     q_keys: tuple[mx.array, mx.array, mx.array],
@@ -1244,8 +1337,43 @@ def quantized_flash_decode(
     is_causal = 1 if (mask == "causal" and L > 1) else 0
     fparams = _get_fparams(float(scale) * _LOG2E)
 
-    # Fused Q8-KV `simdgroup_half8x8` matrix-core verify (`L=4..16, D=128, bits=8, N>=4096`):
-    # Zero BF16 K/V dequantization in HBM, pure Metal 3 (universal M1-M5!).
+    # Tier-A fast path for multi-row speculative verify (M1-M5 universal):
+    # Placed AHEAD of attend_q8_matrix_verify because dequantizing compact GQA K/V
+    # once + 8-row-padded native SDPA beats both attend_q8_matrix_verify and scalar
+    # FlashDecode by 1.4x-4.6x across Muse (32/4/128), Qwen4 (16/2/256), and
+    # Qwen3.8-27B (24/4/256) on BOTH M5 NAX and M1-M4 Metal 3 (NO_NAX=1) with
+    # max_err <= 1e-4. Skipped under row_exact_scope_active() to preserve bit-exact
+    # Native MTP greedy == AR parity, and skipped when dequant_bytes exceeds the
+    # RAM-aware budget (falling through cleanly to zero-HBM Tier-B Q8 MMA).
+    _tier_a_min_l = 2 if D <= 128 else 3
+    if (
+        L >= _tier_a_min_l
+        and T >= 2048
+        and sinks is None
+        and mask in ("causal", None)
+    ):
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            elem_bytes = 4 if queries.dtype == mx.float32 else 2
+            dequant_bytes = 2 * B * H_kv * T * D * elem_bytes
+            if dequant_bytes <= _tier_a_max_deq_bytes():
+                return _tier_a_deq_pad8_sdpa(
+                    queries,
+                    kw,
+                    ks,
+                    kb,
+                    vw,
+                    vs,
+                    vb,
+                    scale=scale,
+                    mask=mask,
+                    group_size=int(group_size),
+                    bits=int(bits),
+                )
+
+    # Tier-B zero-HBM fused Q8-KV `simdgroup_half8x8` matrix-core verify
+    # (`L=4..16, D=128, bits=8`, ultra-long contexts exceeding Tier-A RAM budget):
     _q8_verify_min_n = int(os.environ.get("VMLX_Q8KV_MATRIX_VERIFY_MIN_N", "4096") or "4096")
     if (
         q8_matrix_attention_enabled()
@@ -1269,24 +1397,6 @@ def quantized_flash_decode(
             is_causal=bool(is_causal),
             group_size=int(group_size),
         )
-
-    # Tier-A fast path for multi-row speculative verify (`L >= 4, T >= 2048, sinks is None`):
-    # When compact GQA K+V dequantizes into <= 160 MiB, dequantizing once and invoking
-    # native Steel/NAX MMA `scaled_dot_product_attention` beats scalar multi-row FlashDecode
-    # by 2.8x-6.0x on M1-M5 (0.347 ms vs 2.090 ms at N=32K, L=8) with zero [B,H_q,L,N] scores.
-    if L >= 4 and T >= 2048 and sinks is None:
-        elem_bytes = 4 if queries.dtype == mx.float32 else 2
-        dequant_bytes = 2 * B * H_kv * T * D * elem_bytes
-        if dequant_bytes <= 160 * 1024 * 1024:
-            dk = mx.dequantize(
-                kw, ks, kb, group_size=int(group_size), bits=int(bits), mode="affine"
-            ).astype(queries.dtype)
-            dv = mx.dequantize(
-                vw, vs, vb, group_size=int(group_size), bits=int(bits), mode="affine"
-            ).astype(queries.dtype)
-            return mx.fast.scaled_dot_product_attention(
-                queries, dk, dv, scale=scale, mask=mask
-            )
 
     caps = _get_chip_caps()
     max_by_t = max(1, (T + 63) // 64)

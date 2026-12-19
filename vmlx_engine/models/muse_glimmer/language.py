@@ -62,23 +62,25 @@ def _scaled_rms_norm(x: mx.array, scale: float, eps: float) -> mx.array:
     return mx.fast.rms_norm(x, gain, eps)
 
 
-def _try_pack_qpair(a: Any, b: Any):
-    """Lazily pack two side-by-side QuantizedLinear projections into one QuantizedProjectionGroup."""
-    if type(a) is not nn.QuantizedLinear or type(b) is not nn.QuantizedLinear:
-        return False
+def _pack_qgroup(linears):
+    """Pack compatible QuantizedLinear projections into one QuantizedProjectionGroup.
+
+    Callers MUST drop references to the original linears immediately after
+    evaluating the returned group so no duplicate weight copies stay resident.
+    """
+    if not all(type(m) is nn.QuantizedLinear for m in linears):
+        return None
     try:
         from vmlx_engine.metal.quantized_projection_group import (
             QuantizedProjectionGroup,
             quantized_projection_group_reason,
         )
 
-        if quantized_projection_group_reason((a, b)) is not None:
-            return False
-        grp = QuantizedProjectionGroup((a, b))
-        mx.eval(grp.weight, grp.scales, grp.biases)
-        return (grp, int(a.weight.shape[0]))
+        if quantized_projection_group_reason(linears) is not None:
+            return None
+        return QuantizedProjectionGroup(linears)
     except Exception:
-        return False
+        return None
 
 
 class MuseAttention(nn.Module):
@@ -116,27 +118,73 @@ class MuseAttention(nn.Module):
             else None
         )
 
+        self.qkvg_group = None
+        self.qg_group = None
+        self.kv_group = None
+
+    def prepare_runtime(self, *, eval_now: bool = True) -> List[mx.array]:
+        """Replace compatible affine projections in-place with packed QuantizedProjectionGroup(s).
+
+        Replaces (and drops) the originals so resident RAM stays strictly neutral
+        (zero weight duplication — avoids +11 GB RAM bloat on 30B JANG_4M/6M).
+        Prefers a single 4-way (q, k, v, gate) group when all 4 share quant specs,
+        saving 156 dispatches/step across 52 layers.
+        """
+        new_tensors: List[mx.array] = []
+        if (
+            self.qkvg_group is None
+            and self.qg_group is None
+            and self.kv_group is None
+            and self.q_proj is not None
+            and self.k_proj is not None
+            and self.v_proj is not None
+            and self.gate_proj is not None
+        ):
+            grp4 = _pack_qgroup((self.q_proj, self.k_proj, self.v_proj, self.gate_proj))
+            if grp4 is not None:
+                if eval_now:
+                    mx.eval(*(t for t in (grp4.weight, grp4.scales, grp4.biases) if t is not None))
+                else:
+                    new_tensors.extend(t for t in (grp4.weight, grp4.scales, grp4.biases) if t is not None)
+                self.qkvg_group = grp4
+                self.q_proj = None
+                self.k_proj = None
+                self.v_proj = None
+                self.gate_proj = None
+                return new_tensors
+        if self.qkvg_group is None and self.qg_group is None and self.q_proj is not None and self.gate_proj is not None:
+            grp_qg = _pack_qgroup((self.q_proj, self.gate_proj))
+            if grp_qg is not None:
+                if eval_now:
+                    mx.eval(*(t for t in (grp_qg.weight, grp_qg.scales, grp_qg.biases) if t is not None))
+                else:
+                    new_tensors.extend(t for t in (grp_qg.weight, grp_qg.scales, grp_qg.biases) if t is not None)
+                self.qg_group = grp_qg
+                self.q_proj = None
+                self.gate_proj = None
+        if self.qkvg_group is None and self.kv_group is None and self.k_proj is not None and self.v_proj is not None:
+            grp_kv = _pack_qgroup((self.k_proj, self.v_proj))
+            if grp_kv is not None:
+                if eval_now:
+                    mx.eval(*(t for t in (grp_kv.weight, grp_kv.scales, grp_kv.biases) if t is not None))
+                else:
+                    new_tensors.extend(t for t in (grp_kv.weight, grp_kv.scales, grp_kv.biases) if t is not None)
+                self.kv_group = grp_kv
+                self.k_proj = None
+                self.v_proj = None
+        return new_tensors
+
     def _project_qkv_gate(self, x: mx.array):
-        qg = self.__dict__.get("_vmlx_qg_packed")
-        if qg is None:
-            qg = _try_pack_qpair(self.q_proj, self.gate_proj)
-            self.__dict__["_vmlx_qg_packed"] = qg
-        if qg:
-            grp, split_d = qg
-            raw_qg = grp.raw(x)
-            raw_q, raw_gate = mx.split(raw_qg, [split_d], axis=-1)
+        if self.qkvg_group is not None:
+            raw_q, raw_k, raw_v, raw_gate = self.qkvg_group(x)
+            return raw_q, raw_k, raw_v, raw_gate
+        if self.qg_group is not None:
+            raw_q, raw_gate = self.qg_group(x)
         else:
             raw_q = self.q_proj(x)
             raw_gate = self.gate_proj(x)
-
-        kv = self.__dict__.get("_vmlx_kv_packed")
-        if kv is None:
-            kv = _try_pack_qpair(self.k_proj, self.v_proj)
-            self.__dict__["_vmlx_kv_packed"] = kv
-        if kv:
-            grp, split_d = kv
-            raw_kv = grp.raw(x)
-            raw_k, raw_v = mx.split(raw_kv, [split_d], axis=-1)
+        if self.kv_group is not None:
+            raw_k, raw_v = self.kv_group(x)
         else:
             raw_k = self.k_proj(x)
             raw_v = self.v_proj(x)
@@ -204,25 +252,43 @@ class MuseMLP(nn.Module):
         self.gate_proj = nn.Linear(dim, hidden, bias=False)
         self.up_proj = nn.Linear(dim, hidden, bias=False)
         self.down_proj = nn.Linear(hidden, dim, bias=False)
+        self.gate_up_group = None
+
+    def prepare_runtime(self, *, eval_now: bool = True) -> List[mx.array]:
+        """Replace affine (gate_proj, up_proj) in-place with one QuantizedProjectionGroup."""
+        if (
+            self.gate_up_group is not None
+            or self.gate_proj is None
+            or self.up_proj is None
+            or getattr(self.gate_proj, "is_jangtq2_dense", False)
+        ):
+            return []
+        grp = _pack_qgroup((self.gate_proj, self.up_proj))
+        if grp is None:
+            return []
+        tensors = [t for t in (grp.weight, grp.scales, grp.biases) if t is not None]
+        if eval_now and tensors:
+            mx.eval(*tensors)
+            tensors = []
+        self.gate_up_group = grp
+        self.gate_proj = None
+        self.up_proj = None
+        return tensors
 
     def __call__(self, x: mx.array) -> mx.array:
         # 1. Dense JANGH2 (TQLinear): fused M=1..4 QMV / Split-K / M5 NAX INT8
         #    prefill (project_mlp_int8) / M1-M4 128-thread Steel + fused H32 ROT_OUT!
-        if getattr(self.gate_proj, "is_jangtq2_dense", False):
+        if self.gate_proj is not None and getattr(self.gate_proj, "is_jangtq2_dense", False):
             from vmlx_engine.jangh.dense import TQLinear
 
             fused = TQLinear.fused_mlp(self.gate_proj, self.up_proj, self.down_proj, x)
             if fused is not None:
                 return fused
-        # 2. Affine QuantizedLinear (JANG_4M / JANG_6M): fused (gate+up) + SwiGLU!
-        gu = self.__dict__.get("_vmlx_gu_packed")
-        if gu is None:
-            gu = _try_pack_qpair(self.gate_proj, self.up_proj)
-            self.__dict__["_vmlx_gu_packed"] = gu
-        if gu:
-            grp, split_d = gu
-            raw = grp.raw(x)
-            if int(raw.shape[-1]) == 2 * int(split_d):
+        # 2. Affine QuantizedLinear (JANG_4M / JANG_6M): zero-duplicate fused (gate+up) + SwiGLU!
+        if self.gate_up_group is not None:
+            raw = self.gate_up_group.raw(x)
+            split_d = int(self.gate_up_group.split_indices[0])
+            if int(raw.shape[-1]) == 2 * split_d:
                 try:
                     from vmlx_engine.metal.qwen4_moe_epilogue import swiglu_split_fused
 
@@ -270,6 +336,36 @@ class MuseTextModel(nn.Module):
             MuseDecoderLayer(config, i) for i in range(config.num_hidden_layers)
         ]
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._runtime_prepared = False
+
+    def prepare_runtime(self) -> int:
+        """Replace affine attention/MLP sibling projections in-place in small batches.
+
+        Evaluates and clears cache every 8 layers so peak conversion RAM stays
+        minimal and resident RAM has zero duplicate weight buffers.
+        """
+        if self._runtime_prepared:
+            return 0
+        self._runtime_prepared = True
+        packed = 0
+        pending: List[mx.array] = []
+        for idx, layer in enumerate(self.layers):
+            t_attn = layer.self_attn.prepare_runtime(eval_now=False)
+            t_mlp = layer.mlp.prepare_runtime(eval_now=False)
+            if t_attn:
+                packed += 1
+                pending.extend(t_attn)
+            if t_mlp:
+                packed += 1
+                pending.extend(t_mlp)
+            if pending and ((idx & 7) == 7 or idx + 1 == len(self.layers)):
+                mx.eval(*pending)
+                pending.clear()
+                try:
+                    mx.clear_cache()
+                except Exception:
+                    pass
+        return packed
 
     def embed(self, inputs: mx.array) -> mx.array:
         """Normed embedding: a weightless RMSNorm over the raw table lookup.
@@ -319,6 +415,8 @@ class MuseTextModel(nn.Module):
         # stream stay raw and must not be normed a second time.
         # Note: position_ids / gdn_sink are accepted for _TargetAdapter parity
         # (Muse uses 1D RoPE from cache.offset on sliding layers and NoPE on full).
+        if not self._runtime_prepared:
+            self.prepare_runtime()
         h = self.embed(inputs) if inputs_embeds is None else inputs_embeds
         if cache is None:
             cache = [None] * len(self.layers)
@@ -328,8 +426,26 @@ class MuseTextModel(nn.Module):
         # past their 2048-token window. Accept a per-layer sequence or a
         # {layer_type: mask} mapping; otherwise build our own.
         layer_masks = self._resolve_layer_masks(h, cache, mask)
+        from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
+        import os
+
+        _rows = int(h.shape[0]) * int(h.shape[1])
+        _early = early_layer_submit_enabled(_rows)
+        _deep_prefill_flush = (
+            not _early
+            and _rows >= 17
+            and len(self.layers) >= 48
+            and mx.default_device() == mx.gpu
+            and os.environ.get("VMLX_DEEP_LAYER_FLUSH", "1").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        n_layers = len(self.layers)
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             h = layer(h, mask=layer_masks[index], cache=layer_cache)
+            if _early:
+                early_submit_layer(h)
+            elif _deep_prefill_flush and (index & 7) == 7 and index + 1 < n_layers:
+                early_submit_layer(h)
         return h if return_unnormed else self.norm(h)
 
     def _resolve_layer_masks(self, h, cache, mask):
@@ -367,6 +483,9 @@ class LanguageModel(nn.Module):
         # checkpoint carries its own lm_head tensor.
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+    def prepare_runtime(self) -> int:
+        return self.model.prepare_runtime()
+
     def project_logits(self, h: mx.array) -> mx.array:
         """Project final-normed hidden states to softcapped Muse logits.
 
@@ -386,9 +505,16 @@ class LanguageModel(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
         cache: Optional[List[Any]] = None,
+        prefill_last_logits_only: bool = False,
     ) -> mx.array:
         h = self.model(inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache)
+        if prefill_last_logits_only and h.ndim >= 2 and h.shape[1] > 1:
+            # Skip full-chunk [B, 2048, 262144] lm_head + tanh softcap (1.07 GiB transient)
+            # during prompt prefill when callers sample only the last token!
+            h = h[:, -1:, :]
         return self.project_logits(h)
+
+    __call__._vmlx_prefill_last_logits_only = True  # type: ignore[attr-defined]
 
     def make_cache(self):
         """One cache per text layer, matching each layer's attention type.

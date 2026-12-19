@@ -426,7 +426,10 @@ class QwenToolParser(ToolParser):
         """
         calls: list[dict[str, Any]] = []
         for _, _, m, raw_body in scan_delimited_blocks(
-            text, cls.FUNCTION_OPEN_PATTERN, "</function>"
+            text,
+            cls.FUNCTION_OPEN_PATTERN,
+            "</function>",
+            unbalanced_fallback="outer",
         ):
             name = m.group(1).strip()
             if not name:

@@ -4954,6 +4954,19 @@ class MLXMultimodalLM:
             except Exception as _g4_err:
                 logger.debug("Gemma-4 megakernel install skipped: %s", _g4_err)
             try:
+                if (
+                    str(getattr(self.model, "model_type", "") or "").lower() == "muse_glimmer"
+                    and callable(getattr(self.model, "prepare_runtime", None))
+                ):
+                    _muse_packed = self.model.prepare_runtime()
+                    if _muse_packed:
+                        logger.info(
+                            "Muse Glimmer runtime prepared: %d zero-duplicate packed projection groups",
+                            _muse_packed,
+                        )
+            except Exception as _muse_prep_err:
+                logger.debug("Muse Glimmer prepare_runtime skipped: %s", _muse_prep_err)
+            try:
                 from ..metal.affine_moe_expert_tiles import install_affine_moe_prefill_fast_path
 
                 install_affine_moe_prefill_fast_path()
@@ -4998,18 +5011,28 @@ class MLXMultimodalLM:
                     import time as _time
                     from ..metal import lane_qmm
 
-                    _t0 = _time.perf_counter()
-                    counts = lane_qmm.install(
-                        getattr(self.model, "language_model", self.model),
-                        tile=os.environ.get("VMLX_LANE_QMM_TILED", "1").strip()
-                        not in ("0", "off", "false", "no"),
-                    )
-                    logger.info(
-                        "DFlash2 target lane matmul: %d projections (%d tiled), "
-                        "kept on MLX: %s (%.1fs)",
-                        counts["lane"], counts["tiled"], counts["skipped"] or "none",
-                        _time.perf_counter() - _t0,
-                    )
+                    if lane_qmm.native_nax_qmm_preferred():
+                        import mlx.core as _mx
+
+                        logger.info(
+                            "DFlash2 target lane matmul: skipped on MLX %s M5 NAX "
+                            "(native NAX quantized_matmul + INT8 prefill beats lane_qmm by "
+                            "18-33%% and saves 1-2 GB RAM; set VMLX_LANE_QMM=1 to force)",
+                            getattr(_mx, "__version__", ""),
+                        )
+                    else:
+                        _t0 = _time.perf_counter()
+                        counts = lane_qmm.install(
+                            getattr(self.model, "language_model", self.model),
+                            tile=os.environ.get("VMLX_LANE_QMM_TILED", "1").strip()
+                            not in ("0", "off", "false", "no"),
+                        )
+                        logger.info(
+                            "DFlash2 target lane matmul: %d projections (%d tiled), "
+                            "kept on MLX: %s (%.1fs)",
+                            counts["lane"], counts["tiled"], counts["skipped"] or "none",
+                            _time.perf_counter() - _t0,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("DFlash2 lane matmul not installed: %s", exc)
             try:

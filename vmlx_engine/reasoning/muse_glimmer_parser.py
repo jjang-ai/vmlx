@@ -239,11 +239,14 @@ def _segments(text: str) -> list[tuple[str, str]]:
     if not matches:
         if not text:
             return []
-        # A generation cut off mid-header (max_tokens inside `to=self<|mess`)
-        # has no body to show. Emitting the half-written header as prose is a
-        # leak, and it made the non-streaming path disagree with streaming,
-        # which correctly shows nothing.
-        if _viable_header_prefix(text):
+        # A generation cut off mid-header (max_tokens inside `to=self<|mess` or
+        # `<|start|>assistant`) has no body to show. Emitting the half-written
+        # header as prose is a leak, and it made the non-streaming path disagree
+        # with streaming, which correctly shows nothing. Require an actual
+        # structural header marker (`<|` or `to=`) so ordinary 1-word answers
+        # like "a", "as", "to", or "assistant" (with thinking off) are NOT
+        # mistaken for a truncated header and silently dropped!
+        if ("<|" in text or "to=" in text) and _viable_header_prefix(text):
             return []
         # Cut terminators here too. Every other branch does, but this one
         # returned the raw text, so a plain answer ending in a terminator —

@@ -579,10 +579,19 @@ class LaneQuantizedLinear(nn.QuantizedLinear):
         else:
             weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
             scales, biases = self._scales_biases()
-            y = lazy_matched_quantized_matmul(
-                x, weight, scales, biases,
-                group_size=self.group_size, bits=self.bits, mode=self.mode,
-            )
+            y = None
+            if rows >= 64:
+                from .affine_prefill_int8_nax import maybe_matmul as _aff_i8_maybe
+
+                y = _aff_i8_maybe(
+                    x, weight, scales, biases,
+                    group_size=self.group_size, bits=self.bits, mode=self.mode, outlier_guard=True,
+                )
+            if y is None:
+                y = lazy_matched_quantized_matmul(
+                    x, weight, scales, biases,
+                    group_size=self.group_size, bits=self.bits, mode=self.mode,
+                )
         if "bias" in self:
             y = y + self["bias"]
         return y
@@ -647,6 +656,15 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
         else:
             sbt = self._lane_sbt
             scales, biases = mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
+        if rows >= 64:
+            from .affine_prefill_int8_nax import maybe_matmul as _aff_i8_maybe
+
+            y_i8 = _aff_i8_maybe(
+                x, weight, scales, biases,
+                group_size=self.group_size, bits=self.bits, mode=self.mode, outlier_guard=True,
+            )
+            if y_i8 is not None:
+                return y_i8
         return lazy_matched_quantized_matmul(
             x,
             weight,
@@ -713,6 +731,33 @@ def _one_row_enabled(model) -> bool:
     if raw in ("0", "off", "false", "no"):
         return False
     return getattr(model, "model_type", None) in ONE_ROW_FAMILIES
+
+
+def native_nax_qmm_preferred() -> bool:
+    """True on M5+ NAX with MLX >= 0.33 where native NAX ``quantized_matmul`` beats ``lane_qmm``.
+
+    Measured clock-matched on M5 Max (MLX 0.33.1, thermal=nominal):
+      - Muse-Glimmer-1.5-30B-JANG_4M: native NAX beats lane_qmm at EVERY width
+        (R=1 38.98 vs 45.92 ms, R=8 42.08 vs 49.38 ms, R=16 43.32 vs 51.87 ms,
+        +18-20% faster decode/verify, +18% prefill, -2.0 GB RAM).
+      - Qwen3.8-27B-JANG_4D: native NAX beats lane_qmm at EVERY width
+        (R=1 40.45 vs 48.65 ms, R=8 44.87 vs 53.17 ms, R=16 46.83 vs 57.33 ms,
+        +19-22% faster decode/verify, +33% prefill, -1.0 GB RAM).
+
+    M1-M4 (``not available()``) keeps ``metal3_lane_qmm``; MLX < 0.33 keeps ``lane_qmm``.
+    Explicit ``VMLX_LANE_QMM=1`` forces ``lane_qmm`` for A/B diagnostics.
+    """
+    if not available():
+        return False
+    raw = os.environ.get("VMLX_LANE_QMM", "").strip().lower()
+    if raw in ("1", "on", "true", "yes", "force"):
+        return False
+    ver = getattr(mx, "__version__", "")
+    try:
+        parts = [int(p.split(".")[0]) for p in str(ver).split(".")[:2]]
+        return (parts[0], parts[1]) >= (0, 33)
+    except Exception:
+        return False
 
 
 def _model_uses_float16_activations(model) -> bool:

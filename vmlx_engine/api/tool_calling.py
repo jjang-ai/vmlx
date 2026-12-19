@@ -3216,6 +3216,41 @@ def parse_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]:
     return cleaned_text, tool_calls if tool_calls else None
 
 
+def _normalize_nullable_schema_value(value: Any) -> Any:
+    """Deep-copy JSON Schema normalizing ``type: ["T", "null"]`` to ``type: "T", nullable: true``.
+
+    Matches vmlx-swift ``normalizedToolsForChatTemplate``: Jinja chat templates
+    (Gemma 4, Qwen, Muse) frequently inspect ``prop.type`` as a scalar string
+    (e.g. ``prop.type | upper`` or ``prop.type == "string"``) and fail or emit
+    raw Python list reprs when given JSON Schema 2020-12 nullable type unions.
+    Leaves multi-type non-null unions (e.g. ``["string", "integer"]``) untouched
+    and never mutates the caller's original validation schema.
+    """
+    if isinstance(value, dict):
+        out = {k: _normalize_nullable_schema_value(v) for k, v in value.items()}
+        raw_type = out.get("type")
+        if isinstance(raw_type, list) and all(isinstance(entry, str) for entry in raw_type):
+            has_null = False
+            scalar: Optional[str] = None
+            multi_scalar = False
+            for entry in raw_type:
+                if entry == "null":
+                    has_null = True
+                elif scalar is None:
+                    scalar = entry
+                else:
+                    multi_scalar = True
+                    break
+            if scalar is not None and not multi_scalar:
+                out["type"] = scalar
+                if has_null:
+                    out["nullable"] = True
+        return out
+    if isinstance(value, list):
+        return [_normalize_nullable_schema_value(item) for item in value]
+    return value
+
+
 def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
@@ -3266,7 +3301,7 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "function": {
                         "name": func_name,
                         "description": func_desc,
-                        "parameters": func_params,
+                        "parameters": _normalize_nullable_schema_value(func_params),
                     },
                 }
             )
@@ -3278,8 +3313,8 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
                     "function": {
                         "name": tool.get("name", ""),
                         "description": tool.get("description", ""),
-                        "parameters": tool.get(
-                            "parameters", {"type": "object", "properties": {}}
+                        "parameters": _normalize_nullable_schema_value(
+                            tool.get("parameters", {"type": "object", "properties": {}})
                         ),
                     },
                 }

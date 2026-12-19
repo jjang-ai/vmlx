@@ -103,19 +103,85 @@ def decode_attention(queries, keys, values, scale: float, mask) -> Optional[mx.a
     return _flash(queries, keys, values, scale)
 
 
+def pad8_sdpa_enabled() -> bool:
+    """True when padded-8-row causal SDPA is enabled for long-context D=256 decode/verify.
+
+    Measured across M5 NAX and emulated M1-M4 Metal 3 (NO_NAX=1) on MLX 0.33.1
+    (Qwen3.8-27B H=24, Hk=4, D=256, 16 full-attention layers):
+      - N=32K  L=8:  8.09 ms vs 17.56 ms sdpa_flash (2.17x; NO_NAX 12.35 vs 31.10 ms, 2.52x)
+      - N=32K  L=16: 13.68 ms vs 33.22 ms sdpa_flash (2.43x; NO_NAX 17.12 vs 47.81 ms, 2.79x)
+      - N=128K L=8:  21.10 ms vs 54.33 ms sdpa_flash (2.57x; NO_NAX 21.09 vs 54.22 ms, 2.57x)
+      - N=128K L=16: 37.55 ms vs 109.90 ms sdpa_flash (2.93x; NO_NAX 38.55 vs 109.91 ms, 2.85x)
+
+    Prepending ``pad = 8 - sub_l`` zero query rows under ``mask="causal"`` preserves exact
+    causal alignment: real query ``j`` at padded index ``pad + j`` attends to keys
+    ``0 .. N - 8 + (pad + j) = N - sub_l + j`` with zero mask-tensor allocation.
+    Opt-out: ``VMLX_QWEN35_PAD8_SDPA=0``.
+    """
+    raw = os.environ.get("VMLX_QWEN35_PAD8_SDPA", "1").strip().lower()
+    if raw in {"0", "off", "false", "no"}:
+        return False
+    ver = getattr(mx, "__version__", "")
+    try:
+        parts = [int(p.split(".")[0]) for p in str(ver).split(".")[:2]]
+        return (parts[0], parts[1]) >= (0, 33)
+    except Exception:
+        return False
+
+
+def _pad8_causal_sdpa(queries: mx.array, keys: mx.array, values: mx.array, scale: float) -> mx.array:
+    """Evaluate 1..32 query rows in 8-row causal blocks to hit MLX's fast 8-row SDPA path."""
+    B, H, L, D = (int(v) for v in queries.shape)
+    N = int(keys.shape[2])
+    chunks = []
+    for r0 in range(0, L, 8):
+        r1 = min(L, r0 + 8)
+        sub_l = r1 - r0
+        k_end = N - (L - r1)
+        qs = queries[:, :, r0:r1, :]
+        ks = keys[:, :, :k_end, :]
+        vs = values[:, :, :k_end, :]
+        if sub_l < 8:
+            pad = 8 - sub_l
+            z = mx.zeros((B, H, pad, D), dtype=queries.dtype)
+            qp = mx.concatenate([z, qs], axis=2)
+            op = mx.fast.scaled_dot_product_attention(qp, ks, vs, scale=scale, mask="causal")
+            chunks.append(op[:, :, pad:, :])
+        else:
+            chunks.append(mx.fast.scaled_dot_product_attention(qs, ks, vs, scale=scale, mask="causal"))
+    return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=2)
+
+
 def decode_or_verify_attention(queries, keys, values, scale: float, mask) -> Optional[mx.array]:
-    """Unified split-key flash decode/verify for 1 <= L <= MAX_ROWS (eliminates the MLX SDPA qL*gqa > 32 cliff
-    for DFlash2 verify blocks S=2..32 on Qwen3.8-27B, Ornith-122B, Qwen3.5, and Bonsai-2.5-27B!)."""
+    """Unified long-context decode/verify attention for 1 <= L <= MAX_ROWS (eliminates the
+    MLX SDPA qL*gqa > 32 cliff and sdpa_flash register spill at 8K-200K+ context on
+    Qwen3.8-27B, Ornith-122B, Qwen3.5, and Bonsai-2.5-27B across M1-M5!)."""
     rows = int(queries.shape[2])
-    if rows == 1:
-        return decode_attention(queries, keys, values, scale, mask)
-    if not (2 <= rows <= MAX_ROWS):
+    if not (1 <= rows <= MAX_ROWS):
         return None
     if not (mask is None or (isinstance(mask, str) and mask == "causal")):
         return None
-    threshold = multi_row_min_keys()
-    if threshold <= 0 or not _geometry(queries, keys, values) or int(keys.shape[2]) < threshold:
+    if not _geometry(queries, keys, values):
         return None
+    n_keys = int(keys.shape[2])
+    if rows == 1:
+        threshold = min_keys()
+        if threshold <= 0 or n_keys < threshold:
+            return None
+        if pad8_sdpa_enabled() and n_keys >= 8:
+            from .row_exact_qmv import row_exact_scope_active
+
+            if not row_exact_scope_active():
+                return _pad8_causal_sdpa(queries, keys, values, scale)
+        return _flash(queries, keys, values, scale)
+    threshold = multi_row_min_keys()
+    if threshold <= 0 or n_keys < threshold:
+        return None
+    if pad8_sdpa_enabled() and n_keys >= 8:
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            return _pad8_causal_sdpa(queries, keys, values, scale)
     return _flash(queries, keys, values, scale)
 
 

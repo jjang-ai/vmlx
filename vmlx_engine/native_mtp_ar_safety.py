@@ -368,7 +368,7 @@ def ar_safety_step(
                 return ArSafetyTrip(
                     cycles=int(cycles) + int(st.cycle_base), mtp_ms_per_tok=d_ms / d_e,
                     ar_baseline=float(seed_ar_ms), seed_ar_ms=float(seed_ar_ms),
-                    margin=float(margin), window=len(ring) - 1,
+                    margin=float(PROBE_EARLY_ABORT_RATIO), window=len(ring) - 1,
                     cycle_median_ms_per_tok=median(per_tok),
                     cycle_max_ms_per_tok=max(per_tok) if per_tok else 0.0,
                     anchor_cycle_ms=0.0, cur_cycle_ms=0.0,

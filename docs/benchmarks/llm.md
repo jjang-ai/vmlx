@@ -6,21 +6,24 @@
 vmlx-engine-bench --model mlx-community/Llama-3.2-1B-Instruct-4bit --prompts 5 --max-tokens 256
 ```
 
-## Frontier & Long-Context Results (`v1.6.101`)
+## Frontier & Long-Context Results (`v1.6.102`)
 
 ### 128 GB MacBook Pro (Apple M5 Max, 614 GB/s)
 
 | Model & Quantization | Context | Prefill | Decode / Speculative | Memory & Cache |
 |---|---|---|---|---|
 | **DeepSeek-V4.1-Flash-1214** (`JANGHT1.4`) | `4K → 32K → 207K` | **2,113 pp/s** (`32K`) · `2,008` (`8K`) · `1,888` (`4K`) | **105.3 tok/s** steady code (Adaptive DSpark) · **53.8 tok/s** prose · **86.4 tok/s** @ `207K` | `~1.0 GB` KV @ 1M (`34.7 MB` @ 32K) · `1.17 s` RAM / `1.22 s` SSD TTFT @ `207K` (`19/19` hits) |
+| **Muse Glimmer 1.5-30B Slim v2** (`JANG_4M`, NAX) | `4K → 22K → 64K` | **1,384 pp/s** (`4K`) · **1,306** (`8K`) · `1,065` (`32K`) | **181.0 tok/s** code (`+44%`) · **50.0 tok/s** prose · **95.6 tok/s** ATEM tool · **80.1 tok/s** post-VL | **`20.8 GB` model / `23.0 GB` w/ DFlash2 (`-11.3 GB` zero-dup)** · **`509 ms` Pure-SSD TTFT @ `22K` (`99.1 tok/s`)** · `54.95 ms` R=8 @ `64K` |
 | **Muse Glimmer 1.5-30B Slim v2** (`JANGH2`, NAX) | `4K → 8K → 32K` | **1,702 pp/s** (`4K`) · `1,644` (`8K`) · `1,331` (`16K`) | **109.5 tok/s** code greedy · **84.2 tok/s** code `t=1.0` · **47.4 tok/s** prose · **49.8 tok/s** VL | `15.7 GB` total (Q6 vision + Q4 DFlash2 + default Q8 KV) · **`263 ms` Pure-SSD TTFT @ `32K`** (`31,581` cached) |
-| **Muse Glimmer 1.5-30B Slim v2** (`JANG_4M`, NAX) | `4K → 8K → 32K` | **1,120 pp/s** (`8K`) · `1,116` (`16K`) | **125.4 tok/s** code `t=1.0` · **124.0 tok/s** greedy · **74.1 tok/s** VL | `21.7 GB` total · **`272 ms` Pure-SSD TTFT @ `32K`** (`51.0 tok/s` @ `32K`) |
-| **Muse Glimmer 1.5-30B Slim v2** (`JANGH2`, Metal 3 `NO_NAX=1`) | `4K / 8K` | **319 pp/s** (`8K`, 128-thread Steel + H32) | **59.9 tok/s** code · **42.3 tok/s** prose · **56.0 tok/s** VL | First-class M1–M4 Metal 3 Q8-KV + lattice + Steel path · `344 ms` VL SSD hit |
+| **Muse Glimmer 1.5-30B Slim v2** (`JANGH2`, Metal 3 `NO_NAX=1`) | `4K / 8K` | **319 pp/s** (`8K`, 128-thread Steel + H32) | **59.9 tok/s** code · **42.3 tok/s** prose · **56.0 tok/s** VL | First-class M1–M4 Metal 3 Q8-KV Tier-A `pad8` + lattice + Steel path · `344 ms` VL SSD hit |
+| **Qwen4-35B-A3B** (`JANG_6M`, NAX) | `4K → 32K → 64K` | **6,548 pp/s** (`8K`) · **6,264** (`32K`) · **5,941** (`64K`) | **252.5 tok/s** code · **112.8 tok/s** prose · **184.5 tok/s** tool cont. · **204–245 tok/s** @ `25K` | `31.3 GB` active (`33.8 GB` @ 64K) · **`263–316 ms` Pure-SSD TTFT @ `25K`** · `R=16 23.8 ms` @ `64K` |
+| **Qwen4-35B-A3B** (`JANG_6M`, Metal 3 `NO_NAX=1`) | `4K → 12K` | **2,627 pp/s** (`8K`) · `2,545` (`12K`) | **244.0 tok/s** code · **109.2 tok/s** prose · **240.7 tok/s** @ `12K` | First-class M1–M4 Metal 3 path · **`282 ms` Pure-SSD TTFT @ `12K`** |
 | **Qwen4-35B-A3B** (`JANG_4M`, NAX) | `4K / 8K` | **5,852 pp/s** (`8K`) · `5,701 pp/s` (`4K`) | **200.0 tok/s** code (`+12.5%`) · **146.3 tok/s** prose (Adaptive DFlash2) | K-amortized INT8 NAX + fused GDN |
+| **Qwen3.8-27B** (`JANG_4D`, NAX + Q8 KV + `pad8`) | `4K → 25K → 32K` | **1,206 pp/s** (`4K`) · `1,140` (`8K`) · `931` (`25K`) | **116.2 tok/s** code · **93.6 tok/s** tool · **115.4 tok/s** @ `25K` (`83.0%` accept) | `pad8` D=256 (`-29.5%` @32K R=16) + 8-layer `deepLayerFlush` · **`505 ms` Pure-SSD TTFT @ `25K`** |
+| **Qwen3.8-Flash-Next** (`JANGH4`, Native MTP + SSM `#315`) | `8K → 15K` | **2,156 pp/s** (`8K`) · **2,257** (`15K`) | **90.7 tok/s** code · **52.1 tok/s** prose · **84.3 tok/s** @ `15K` | Periodic 4K SSM checkpoints (`4096/8192/12288`) · **`501 ms` tail-edit hit (`15,104/15,148` cached, `13.4×` vs cold)** |
 | **Gemma 4 26B-A4B-it-qat** (`JANG_4M`) | `1K / 4K` | **7,221 pp/s** (`4K`) · `5,648 pp/s` (`1K`) | **93.6 tok/s** (`270 tok/s eq` @ `S=4`) | Fused Metal GeGLU MoE (`3.89×` faster) |
 | **Gemma 4 12B-it-qat** (`JANG_4M`, 16 GB Emulated) | `4K` | **2,295 pp/s** (`4K`) | **37.8 tok/s** | `9.44 GiB` model in `10.67 GiB` wired limit (`157 MiB` cache cap, `kv_inc=512`, `88.8 ms` active-chat SSD restore under rotation) |
 | **Nemotron-3.5-Lightning 30B-A3B** (`JANG_6M`) | `4K` | **5,649 pp/s** | **121.8 tok/s** | Hybrid Mamba-2 SSM + NAX SwitchMLP |
-| **Qwen3.8-Flash-Next / 27B** (`JANGH4 / H2`) | `1K / 4K` | **2,621 / 1,227 pp/s** (`4K`) | `+43.7%` @ `1K` dense | INT8×INT8 NAX Dual-Z (`cos = 0.999986`) |
 
 ### 256 GB Mac Studio (Apple M5 Ultra)
 

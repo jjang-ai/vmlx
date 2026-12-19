@@ -238,7 +238,12 @@ class XMLFunctionToolParser(ToolParser):
         tool_calls: list[dict[str, Any]] = []
         matches = [
             (m.group(1), body.strip())
-            for _, _, m, body in scan_delimited_blocks(text, cls.FUNCTION_OPEN_PATTERN, "</function>")
+            for _, _, m, body in scan_delimited_blocks(
+                text,
+                cls.FUNCTION_OPEN_PATTERN,
+                "</function>",
+                unbalanced_fallback="outer",
+            )
         ]
         if not matches:
             # Fallback: Ornith-1.0 may emit `<function=name>` without `</function>`.

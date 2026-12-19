@@ -202,6 +202,18 @@ class AutoToolParser(ToolParser):
                 tool_calls.extend(minimax_result.tool_calls)
                 cleaned_text = minimax_result.content or ""
 
+        # 3.8. Try Muse Glimmer ATEM pattern (<atem:function_calls> / <atem:invoke>)
+        if "<atem:function_calls>" in cleaned_text or "<atem:invoke" in cleaned_text:
+            from .atem_tool_parser import AtemToolParser
+
+            atem_parser = AtemToolParser(self.model_tokenizer)
+            atem_result = atem_parser.extract_tool_calls(
+                cleaned_text, request=request
+            )
+            if atem_result.tools_called:
+                tool_calls.extend(atem_result.tool_calls)
+                cleaned_text = atem_result.content or ""
+
         # 4. Try Llama pattern
         llama_matches = self.LLAMA_PATTERN.findall(cleaned_text)
         for name, args_str in llama_matches:

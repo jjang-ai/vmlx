@@ -181,6 +181,7 @@ class Model(nn.Module):
         cache: Optional[List[Any]] = None,
         **kwargs,
     ) -> mx.array:
+        prefill_last_logits_only = bool(kwargs.pop("prefill_last_logits_only", False))
         inputs_embeds = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -190,8 +191,14 @@ class Model(nn.Module):
             grid_thw=kwargs.get("grid_thw"),
         )
         return self.language_model(
-            inputs=None, inputs_embeds=inputs_embeds, mask=mask, cache=cache
+            inputs=None,
+            inputs_embeds=inputs_embeds,
+            mask=mask,
+            cache=cache,
+            prefill_last_logits_only=prefill_last_logits_only,
         )
+
+    __call__._vmlx_prefill_last_logits_only = True  # type: ignore[attr-defined]
 
     # ---- weights ---------------------------------------------------------
 
@@ -243,6 +250,10 @@ class Model(nn.Module):
             if self._is_centered_norm_weight(key):
                 out[key] = value + 1
         return out
+
+    def prepare_runtime(self) -> int:
+        """Pack affine language projections in-place with zero RAM duplication."""
+        return self.language_model.prepare_runtime()
 
     @property
     def layers(self):
