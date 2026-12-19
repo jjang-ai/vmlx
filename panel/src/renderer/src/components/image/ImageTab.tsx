@@ -12,7 +12,7 @@ import { getDefaultSteps, getDefaultGuidance, getImageModel, resolveImageModelFr
 import { imageRuntimeSnapshot, type ImageCapabilities, type ImageServerStatus } from '../../../../shared/imageCapabilities'
 import { ImageSubmissionGuard } from '../../../../shared/imageSubmissionGuard'
 import { observeImageServerDiscovery } from '../../../../shared/imageServerDiscovery'
-import { defaultImageRuntimeSettings } from '../../../../shared/imageRuntimeSettings'
+import { defaultImageRuntimeSettings, type ImageRuntimeSettings } from '../../../../shared/imageRuntimeSettings'
 import { ImageDraftStore } from '../../../../shared/imageDrafts'
 import type { ImageServerSettings } from './ImageModelPicker'
 import type { ImageJobProgress } from '../../../../shared/imageJobProgress'
@@ -48,19 +48,7 @@ export interface ImageGenerationInfo {
 
 type ServerStatus = ImageServerStatus
 
-interface ImageSettings {
-  resolution?: number | string
-  softness?: number
-  steps: number
-  width: number
-  height: number
-  guidance: number
-  negativePrompt: string
-  seed?: number
-  count: number
-  quantize: number
-  strength: number
-}
+type ImageSettings = ImageRuntimeSettings
 
 interface ImageGenerationStatus {
   progress?: ImageJobProgress | null
@@ -77,9 +65,12 @@ export function ImageTab() {
   const { t } = useTranslation()
   const draftSnapshot = useSyncExternalStore(imageDrafts.subscribe, imageDrafts.getSnapshot)
   const { currentSessionId, draft } = draftSnapshot
-  const { prompt, sourceImage, maskBase64, iteratePrompt, iterateCounter } = draft
+  const { prompt, sourceImage, referenceImages, maskBase64, iteratePrompt, iterateCounter } = draft
   const setPrompt = (prompt: string) => { imageDrafts.update(draftSnapshot, { prompt }) }
   const setMaskBase64 = (maskBase64: string | null) => { imageDrafts.update(draftSnapshot, { maskBase64 }) }
+  const setReferenceImages = (referenceImages: Array<{ dataUrl: string; name: string }>) => {
+    imageDrafts.update(draftSnapshot, { referenceImages })
+  }
   const [sessions, setSessions] = useState<ImageSessionInfo[]>([])
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [selectedModelDisplayName, setSelectedModelDisplayName] = useState<string | null>(null)
@@ -348,6 +339,7 @@ export function ImageTab() {
 
   const handleSourceImageChange = useCallback((img: { dataUrl: string; name: string } | null) => {
     imageDrafts.update(draftSnapshot, { sourceImage: img, maskBase64: null })
+    if (!img) imageDrafts.update(imageDrafts.getSnapshot(), { referenceImages: [] })
   }, [draftSnapshot])
 
   // Main-process start failures carry a stable code plus parameters; translate
@@ -556,6 +548,7 @@ export function ImageTab() {
           negativePrompt: s.negativePrompt || undefined,
           model: selectedModel,
           imageBase64: sourceImage!.dataUrl,
+          referenceImagesBase64: referenceImages.length ? referenceImages.map(r => r.dataUrl) : undefined,
           operation: capabilities?.upscale ? 'upscale' : undefined,
           resolution: s.resolution,
           softness: s.softness,
@@ -566,6 +559,21 @@ export function ImageTab() {
           guidance: s.guidance,
           strength: s.strength,
           seed: s.seed,
+          turbo: s.turbo,
+          scheduler: s.scheduler,
+          stepCacheRatio: s.stepCacheRatio,
+          teacacheRatio: s.teacacheRatio,
+          cfgEnd: s.cfgEnd,
+          useKvCache: s.useKvCache,
+          autoMask: s.autoMask,
+          outputResolution: s.outputResolution,
+          enhancePrompt: s.enhancePrompt,
+          outputFormat: s.outputFormat,
+          outputCompression: s.outputCompression,
+          shift: s.shift,
+          precision: s.precision,
+          ditMode: s.ditMode,
+          backend: s.backend,
           serverPort
         })
       } else {
@@ -581,6 +589,21 @@ export function ImageTab() {
           seed: s.seed,
           count: s.count,
           quantize: s.quantize,
+          turbo: s.turbo,
+          scheduler: s.scheduler,
+          stepCacheRatio: s.stepCacheRatio,
+          teacacheRatio: s.teacacheRatio,
+          cfgEnd: s.cfgEnd,
+          useKvCache: s.useKvCache,
+          pidDecode: s.pidDecode,
+          conditioningSigma: s.conditioningSigma,
+          enhancePrompt: s.enhancePrompt,
+          outputFormat: s.outputFormat,
+          outputCompression: s.outputCompression,
+          shift: s.shift,
+          precision: s.precision,
+          ditMode: s.ditMode,
+          backend: s.backend,
           serverPort
         }
         genParams.preset = imageNativePreset(capabilities, s.steps)
@@ -603,7 +626,7 @@ export function ImageTab() {
     } finally {
       if (submissionGuard.current.finish(owner)) setGenerating(false)
     }
-  }, [capabilities, serverPort, serverStatus, selectedModel, currentSessionId, settings, settingsOwner, sessionMode, sourceImage, maskBase64, loadSessions, loadGenerations])
+  }, [capabilities, serverPort, serverStatus, selectedModel, currentSessionId, settings, settingsOwner, sessionMode, sourceImage, referenceImages, maskBase64, loadSessions, loadGenerations])
 
   const handleStop = useCallback(async () => {
     try {
@@ -885,6 +908,8 @@ export function ImageTab() {
           capabilities={capabilities}
           sourceImage={sourceImage}
           onSourceImageChange={handleSourceImageChange}
+          referenceImages={referenceImages}
+          onReferenceImagesChange={setReferenceImages}
           maskBase64={maskBase64}
           onMaskChange={setMaskBase64}
           iteratePrompt={iteratePrompt}

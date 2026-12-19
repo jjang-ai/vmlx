@@ -7166,10 +7166,14 @@ class MLXMultimodalLM:
         from ..inkling_dflash2 import is_inkling2
 
         language_model = getattr(self.model, "language_model", None)
-        glm = is_glm5_next(self.model) or is_inkling2(self.model)
-        if glm and (language_model is None or not hasattr(self.model, "get_input_embeddings")):
+        no_mrope = (
+            is_glm5_next(self.model)
+            or is_inkling2(self.model)
+            or str(getattr(self.model, "model_type", "") or "").lower() == "muse_glimmer"
+        )
+        if no_mrope and (language_model is None or not hasattr(self.model, "get_input_embeddings")):
             return None
-        if not glm and (
+        if not no_mrope and (
             language_model is None
             or not hasattr(language_model, "get_rope_index")
             or not hasattr(self.model, "get_input_embeddings")
@@ -7211,7 +7215,7 @@ class MLXMultimodalLM:
             runs (M-RoPE delta caching)."""
             features = self.model.get_input_embeddings(input_ids, pixel_values, mask=attention_mask, **extra)
             embeds = getattr(features, "inputs_embeds", features)
-            if glm:
+            if no_mrope:
                 # 1-D positions from the cache offset: nothing else to plan.
                 mx.eval(embeds)
                 return {"embeds": embeds, "positions": None, "rope_delta": 0}
@@ -7230,7 +7234,7 @@ class MLXMultimodalLM:
             int(v) for v in (getattr(config, "image_token_index", None), getattr(config, "video_token_index", None))
             if v is not None
         }
-        if glm:
+        if no_mrope:
             media_ids |= {
                 int(v) for v in (getattr(config, "image_token_id", None), getattr(config, "video_token_id", None))
                 if v is not None
@@ -7240,7 +7244,7 @@ class MLXMultimodalLM:
                 or extra.get("video_grid_thw") is not None
             ):
                 logger.info(
-                    "DFlash2 media request on %s: GLM video in the conversation; native VLM path",
+                    "DFlash2 media request on %s: native video in the conversation; native VLM path",
                     self.model_name,
                 )
                 return None

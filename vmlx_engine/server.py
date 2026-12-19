@@ -1358,16 +1358,29 @@ def _reasoning_strength_family() -> bool:
         return False
 
 
-# Muse accepts low/medium/high/xhigh. Map the OpenAI-style effort vocabulary
-# onto it; anything unrecognised is left alone rather than guessed at.
+# Muse accepts low/medium/high/xhigh (1.0 keys on `reasoning_strength`, default
+# `high`; 1.5 keys on `reasoning_effort`, default `xhigh`, and throws on any
+# value outside the 4-level vocabulary). Map OpenAI/internal synonyms cleanly.
 _REASONING_STRENGTH_BY_EFFORT = {
     "minimal": "low",
+    "none": "low",
+    "off": "low",
+    "false": "low",
+    "no_think": "low",
+    "instruct": "low",
     "low": "low",
     "medium": "medium",
     "high": "high",
     "xhigh": "xhigh",
     "max": "xhigh",
+    "highest": "xhigh",
+    "ultra": "xhigh",
 }
+
+
+def _normalize_muse_reasoning_level(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    return _REASONING_STRENGTH_BY_EFFORT.get(text, "high")
 
 
 def _merge_ct_kwargs(
@@ -1382,10 +1395,11 @@ def _merge_ct_kwargs(
     Normalizes enable_thinking to a real bool — guards against bool("false") == True
     when API clients send string values instead of JSON booleans.
 
-    ``reasoning_effort`` is translated to ``reasoning_strength`` for families that
-    steer on that kwarg, so the plain API path reaches the same depth control the
-    panel already sets. An explicit ``reasoning_strength`` in the request always
-    wins — a caller who names the kwarg directly meant it.
+    For Muse Glimmer (1.0 ``reasoning_strength`` and 1.5 ``reasoning_effort``),
+    normalizes any incoming reasoning control to ``low|medium|high|xhigh`` and
+    populates BOTH keys identically so 1.0 and 1.5 templates both steer cleanly
+    without ever throwing on out-of-vocabulary effort strings. When none is set,
+    both keys stay unset so 1.0 defaults to ``high`` and 1.5 defaults to ``xhigh``.
     """
     base = dict(_default_chat_template_kwargs) if _default_chat_template_kwargs else {}
     request_mode = (request_kwargs or {}).get("thinking_mode")
@@ -1398,14 +1412,30 @@ def _merge_ct_kwargs(
         base.pop("thinking_mode", None)
     if request_kwargs:
         base.update(request_kwargs)
-    if (
-        reasoning_effort
-        and "reasoning_strength" not in base
-        and _reasoning_strength_family()
-    ):
-        mapped = _REASONING_STRENGTH_BY_EFFORT.get(str(reasoning_effort).strip().lower())
-        if mapped:
-            base["reasoning_strength"] = mapped
+    if _reasoning_strength_family():
+        explicit_strength = base.get("reasoning_strength")
+        explicit_effort = reasoning_effort or base.get("reasoning_effort")
+        if explicit_strength is not None and str(explicit_strength).strip():
+            level = _normalize_muse_reasoning_level(explicit_strength)
+            base["reasoning_strength"] = level
+            base["reasoning_effort"] = level
+            base.pop("enable_thinking", None)
+        elif explicit_effort is not None and str(explicit_effort).strip():
+            level = _normalize_muse_reasoning_level(explicit_effort)
+            base["reasoning_strength"] = level
+            base["reasoning_effort"] = level
+            base.pop("enable_thinking", None)
+        elif enable_thinking is not None or "enable_thinking" in base:
+            raw_et = enable_thinking if enable_thinking is not None else base.get("enable_thinking")
+            if isinstance(raw_et, str):
+                et_bool = raw_et.strip().lower() not in ("false", "0", "no", "off")
+            else:
+                et_bool = bool(raw_et) if raw_et is not None else None
+            if et_bool is not None:
+                level = "high" if et_bool else "low"
+                base["reasoning_strength"] = level
+                base["reasoning_effort"] = level
+            base.pop("enable_thinking", None)
     # Normalize enable_thinking: reject non-bool values that bool() would mishandle
     if "enable_thinking" in base:
         val = base["enable_thinking"]
@@ -7316,7 +7346,7 @@ async def lifespan(app: FastAPI):
     # Initialize MCP from explicit env/CLI config or the standard mcp.json/yaml
     # discovery paths for chat/completion servers only. Dedicated image,
     # encoder, and decision sessions never invoke MCP tools.
-    if _model_type not in ("image", "decision", "embedding", "reranker"):
+    if _model_type not in ("image", "video", "decision", "embedding", "reranker"):
         try:
             mcp_config = _discover_mcp_config_for_startup()
             if mcp_config:
@@ -7333,6 +7363,7 @@ async def lifespan(app: FastAPI):
         or encoder_engine is not None
         or _engine is not None
         or (_image_gen is not None and _image_gen.is_loaded)
+        or (_video_gen is not None and _video_gen.is_loaded)
     ):
         _lifecycle_progress.report(model_loaded=True, ready=True)
 
@@ -7553,7 +7584,7 @@ async def track_request_time(request: Request, call_next):
 
         request.state.vmlx_wake_ns = time.perf_counter_ns() - _wake_wait_t0
 
-    # Gate: image servers only serve /health, /v1/models, /v1/images/*
+    # Gate: image and video servers only serve their media endpoints + /v1/models
     if _model_type == "image" and path.startswith("/v1/"):
         allowed_image_paths = ["/v1/images/", "/v1/videos/", "/v1/models"]
         if not any(path.startswith(p) for p in allowed_image_paths):
@@ -7566,6 +7597,22 @@ async def track_request_time(request: Request, call_next):
                         "message": "This is an image server. "
                         "Text endpoints are not available. "
                         "Use /v1/images/generations or /v1/images/edits.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+    elif _model_type == "video" and path.startswith("/v1/"):
+        allowed_video_paths = ["/v1/videos/", "/v1/models"]
+        if not any(path.startswith(p) for p in allowed_video_paths):
+            from starlette.responses import JSONResponse
+
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "This is a video server. "
+                        "Text endpoints are not available. "
+                        "Use /v1/videos/generations or /v1/videos/models.",
                         "type": "invalid_request_error",
                     }
                 },
@@ -15115,6 +15162,12 @@ def _health_status_value() -> str:
             if (_image_gen is not None and _image_gen.is_loaded)
             else "no_model"
         )
+    if _model_type == "video":
+        return (
+            "healthy"
+            if (_video_gen is not None and _video_gen.is_loaded)
+            else "no_model"
+        )
     return "healthy" if _engine is not None else "no_model"
 
 
@@ -15489,6 +15542,22 @@ async def health():
                 result["image"] = _image_gen.capabilities()
             except Exception as exc:  # never let a probe break /health
                 result["image"] = {"loaded": True, "error": str(exc)[:200]}
+    elif _model_type == "video":
+        result = {
+            "status": status,
+            "model_loaded": _video_gen is not None and _video_gen.is_loaded,
+            "model_name": _resolve_model_name(),
+            "loaded_model_name": _model_name,
+            "served_model_name": _served_model_name,
+            "model_type": "video",
+            "engine_type": "video",
+            "last_request_time": _last_request_time if _last_request_time > 0 else None,
+        }
+        if _video_gen is not None:
+            try:
+                result["video"] = _video_gen.capabilities()
+            except Exception as exc:
+                result["video"] = {"loaded": bool(_video_gen.is_loaded), "error": str(exc)[:200]}
     elif _model_type in ("decision", "embedding", "reranker"):
         engine = getattr(app.state, "decision_engine" if _model_type == "decision" else "encoder_engine", None)
         result = {
@@ -15519,7 +15588,7 @@ async def health():
 
         sanitized = re.sub(r"(/[^\s:]+)+", "<path>", _model_load_error)
         result["error"] = sanitized
-    _is_text_model = _model_type not in ("image", "decision", "embedding", "reranker")
+    _is_text_model = _model_type not in ("image", "video", "decision", "embedding", "reranker")
     if memory_info:
         result["memory"] = memory_info
     if kv_quant_info and _is_text_model:
@@ -15959,6 +16028,8 @@ async def admin_deep_sleep():
 
             if _model_type == "image" and _image_gen is not None:
                 await _run_image_gen_call(_image_gen.unload)
+            elif _model_type == "video" and _video_gen is not None:
+                await _run_video_gen_call(_video_gen.unload)
             elif _engine is not None:
                 if hasattr(_engine, "stop"):
                     try:
@@ -16091,6 +16162,19 @@ async def _admin_wake_impl():
                 logger.info(
                     f"Woke from deep sleep — image model {_model_name} reloaded"
                 )
+                return {"status": "active"}
+            elif _model_type == "video" and _video_gen is not None:
+                await _run_video_gen_call(
+                    _video_gen.load,
+                    _model_name or getattr(_video_gen, "_model_name", None) or "minimax-h3",
+                    model_path=getattr(_video_gen, "_model_path", None) or _model_path,
+                    video_family=getattr(_video_gen, "_family", None),
+                    text_encoder_path=getattr(_video_gen, "_text_encoder_path", None),
+                    quantize=getattr(_video_gen, "_quantize", None),
+                    turbo=getattr(_video_gen, "_turbo", None),
+                )
+                _standby_state = None
+                logger.info(f"Woke from deep sleep — video model {_model_name} reloaded")
                 return {"status": "active"}
             elif _model_path or _model_name:
                 await _post_async_engine_teardown_mlx_cleanup("admin_wake_before_deep_reload")
@@ -21108,11 +21192,23 @@ def _validate_image_request_parameters(body: Any) -> None:
     """
     if not isinstance(body, dict):
         raise HTTPException(400, detail="Invalid request body: object required")
-    for key in ("prompt", "model", "size", "image", "mask", "negative_prompt", "model_path", "preset"):
+    for key in (
+        "prompt", "model", "size", "image", "mask", "negative_prompt", "model_path",
+        "preset", "scheduler", "output_format", "output_resolution", "precision",
+        "dit_mode", "backend",
+    ):
         value = body.get(key)
         if value is not None and not isinstance(value, str):
             raise HTTPException(400, detail=f"{key} must be a string")
-    for key in ("n", "steps", "seed"):
+    for key, allowed in (
+        ("precision", {"auto", "int8", "bf16", "fp16", "fp32"}),
+        ("dit_mode", {"auto", "stream", "resident"}),
+        ("backend", {"auto", "w8a8", "fp16", "bf16"}),
+    ):
+        value = body.get(key)
+        if value is not None and value.strip().lower() not in allowed:
+            raise HTTPException(400, detail=f"{key} must be one of {sorted(allowed)}")
+    for key in ("n", "steps", "seed", "output_compression"):
         value = body.get(key)
         if value is None and key != "n":
             continue
@@ -21121,6 +21217,12 @@ def _validate_image_request_parameters(body: Any) -> None:
         if type(value) is not int or (key in ("n", "steps") and value < 1):
             suffix = "positive integer" if key in ("n", "steps") else "integer"
             raise HTTPException(400, detail=f"{key} must be a {suffix}")
+        if key == "output_compression" and not (1 <= value <= 100):
+            raise HTTPException(400, detail="output_compression must be between 1 and 100")
+    for key in ("turbo", "use_kv_cache", "pid_decode", "auto_mask", "enhance_prompt", "strict_caption_validation"):
+        value = body.get(key)
+        if value is not None and not isinstance(value, bool):
+            raise HTTPException(400, detail=f"{key} must be a boolean")
     resolution = body.get("resolution")
     if resolution is not None:
         valid_resolution = type(resolution) is int and resolution >= 2
@@ -21129,7 +21231,10 @@ def _validate_image_request_parameters(body: Any) -> None:
             valid_resolution = math.isfinite(scale) and scale > 0
         if not valid_resolution:
             raise HTTPException(400, detail="resolution must be an integer of at least 2 pixels or a positive scale such as '2x'")
-    for key in ("guidance", "strength", "softness"):
+    for key in (
+        "guidance", "strength", "softness", "step_cache_ratio", "teacache_ratio",
+        "cfg_end", "conditioning_sigma", "shift",
+    ):
         value = body.get(key)
         if value is None:
             continue
@@ -21139,6 +21244,17 @@ def _validate_image_request_parameters(body: Any) -> None:
             finite = False
         if not finite:
             raise HTTPException(400, detail=f"{key} must be a finite number")
+    lora_scales = body.get("lora_scales")
+    if lora_scales is not None:
+        if not isinstance(lora_scales, list):
+            raise HTTPException(400, detail="lora_scales must be a list of finite numbers")
+        for idx, scale in enumerate(lora_scales):
+            try:
+                ok = type(scale) in (int, float) and math.isfinite(scale)
+            except OverflowError:
+                ok = False
+            if not ok:
+                raise HTTPException(400, detail=f"lora_scales[{idx}] must be a finite number")
 
 
 @app.post(
@@ -21356,6 +21472,7 @@ async def create_image(request: Request):
                             "preset", "scheduler", "step_cache_ratio", "teacache_ratio",
                             "cfg_end", "use_kv_cache", "pid_decode", "conditioning_sigma",
                             "strict_caption_validation", "output_format", "output_compression",
+                            "turbo", "shift", "precision", "dit_mode", "backend", "enhance_prompt",
                         )
                         if body.get(k) is not None
                     }
@@ -21791,6 +21908,7 @@ async def create_image_edit(request: Request):
                         "scheduler", "step_cache_ratio", "cfg_end", "use_kv_cache",
                         "auto_mask", "output_resolution", "enhance_prompt",
                         "output_format", "output_compression",
+                        "turbo", "shift", "precision", "dit_mode", "backend",
                     )
                     if body.get(k) is not None
                 }
@@ -21989,13 +22107,65 @@ async def list_video_models():
                 "supports_last_frame": spec.supports_last_frame,
                 "supports_reference_images": spec.supports_reference_images,
                 "max_reference_images": spec.max_reference_images,
+                "supports_reference_videos": spec.supports_reference_videos,
+                "max_reference_videos": spec.max_reference_videos,
+                "supports_reference_audios": spec.supports_reference_audios,
+                "max_reference_audios": spec.max_reference_audios,
                 "supports_lora": spec.supports_lora,
                 "supports_remote_only": spec.supports_remote_only,
+                "supports_turbo": spec.supports_turbo,
+                "is_turbo_default": spec.is_turbo_default,
+                "turbo_steps": spec.turbo_steps,
+                "turbo_guidance": spec.turbo_guidance,
+                "supports_precision_control": spec.supports_precision_control,
                 "quantize_options": list(spec.quantize_options),
             }
             for spec in VIDEO_MODELS.values()
         ],
     }
+
+
+def _parse_finite_float_field(name: str, raw: Any, *, min_val: float | None = None, max_val: float | None = None) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(400, detail=f"{name} must be a finite number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, detail=f"{name} must be a finite number")
+    if not math.isfinite(val):
+        raise HTTPException(400, detail=f"{name} must be a finite number")
+    if min_val is not None and val < min_val:
+        raise HTTPException(400, detail=f"{name} must be >= {min_val}")
+    if max_val is not None and val > max_val:
+        raise HTTPException(400, detail=f"{name} must be <= {max_val}")
+    return val
+
+
+def _parse_int_field(name: str, raw: Any, *, min_val: int | None = None, max_val: int | None = None) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise HTTPException(400, detail=f"{name} must be an integer")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise HTTPException(400, detail=f"{name} must be an integer")
+        val = int(raw)
+    elif isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            raise HTTPException(400, detail=f"{name} must be an integer")
+    else:
+        raise HTTPException(400, detail=f"{name} must be an integer")
+    if min_val is not None and val < min_val:
+        raise HTTPException(400, detail=f"{name} must be >= {min_val}")
+    if max_val is not None and val > max_val:
+        raise HTTPException(400, detail=f"{name} must be <= {max_val}")
+    return val
 
 
 @app.post("/v1/videos/cancel", dependencies=[Depends(verify_api_key)])
@@ -22028,6 +22198,8 @@ async def create_video_generation(request: Request):
             raise HTTPException(400, detail=f"Invalid multipart body: {e}")
         body: dict[str, Any] = {}
         ref_b64s: list[str] = []
+        ref_vid_b64s: list[str] = []
+        ref_aud_b64s: list[str] = []
         for k, v in form.multi_items():
             if hasattr(v, "read"):
                 raw = await v.read()
@@ -22035,12 +22207,22 @@ async def create_video_generation(request: Request):
                 if k in {"reference_images", "reference_images[]"}:
                     if b64:
                         ref_b64s.append(b64)
+                elif k in {"reference_videos", "reference_videos[]"}:
+                    if b64:
+                        ref_vid_b64s.append(b64)
+                elif k in {"reference_audios", "reference_audios[]"}:
+                    if b64:
+                        ref_aud_b64s.append(b64)
                 elif k in {"image", "first_frame", "last_frame"}:
                     body[k] = b64
             else:
                 body[k] = str(v)
         if ref_b64s:
             body["reference_images"] = ref_b64s
+        if ref_vid_b64s:
+            body["reference_videos"] = ref_vid_b64s
+        if ref_aud_b64s:
+            body["reference_audios"] = ref_aud_b64s
     else:
         try:
             body = await request.json()
@@ -22056,58 +22238,94 @@ async def create_video_generation(request: Request):
     width = body.get("width")
     height = body.get("height")
     size = body.get("size")
-    if size and isinstance(size, str) and "x" in size.lower():
+    if size is not None:
+        if not isinstance(size, str) or "x" not in size.lower():
+            raise HTTPException(400, detail=f"Invalid size format: {size}. Use WxH.")
         try:
             w_s, h_s = size.lower().split("x", 1)
             width = int(w_s)
             height = int(h_s)
         except ValueError:
             raise HTTPException(400, detail=f"Invalid size format: {size}. Use WxH.")
-    if width is not None:
-        width = int(width)
-    if height is not None:
-        height = int(height)
+    width = _parse_int_field("width", width, min_val=64, max_val=4096)
+    height = _parse_int_field("height", height, min_val=64, max_val=4096)
 
-    fps = int(body["fps"]) if body.get("fps") not in (None, "") else None
-    num_frames = int(body["num_frames"]) if body.get("num_frames") not in (None, "") else None
-    if num_frames is None and body.get("duration") not in (None, ""):
-        dur = float(body["duration"])
+    fps = _parse_int_field("fps", body.get("fps"), min_val=1, max_val=120)
+    num_frames = _parse_int_field("num_frames", body.get("num_frames"), min_val=1, max_val=1024)
+    duration = _parse_finite_float_field("duration", body.get("duration"), min_val=0.1, max_val=60.0)
+    if num_frames is None and duration is not None:
         eff_fps = fps or 24
-        num_frames = max(9, int(round(dur * eff_fps)) + 1)
+        num_frames = max(9, min(1024, int(round(duration * eff_fps)) + 1))
 
-    steps = int(body["steps"]) if body.get("steps") not in (None, "") else None
+    steps = _parse_int_field("steps", body.get("steps"), min_val=1, max_val=500)
     guidance_raw = body.get("guidance_scale", body.get("cfg_scale", body.get("guidance")))
-    guidance_scale = float(guidance_raw) if guidance_raw not in (None, "") else None
-    shift = float(body["shift"]) if body.get("shift") not in (None, "") else None
-    seed = int(body["seed"]) if body.get("seed") not in (None, "") else None
-    image_strength = float(body["image_strength"]) if body.get("image_strength") not in (None, "") else 1.0
+    guidance_scale = _parse_finite_float_field("guidance_scale", guidance_raw, min_val=0.0, max_val=50.0)
+    shift = _parse_finite_float_field("shift", body.get("shift"), min_val=0.0, max_val=50.0)
+    seed = _parse_int_field("seed", body.get("seed"))
+    image_strength_parsed = _parse_finite_float_field("image_strength", body.get("image_strength"), min_val=0.0, max_val=1.0)
+    image_strength = 1.0 if image_strength_parsed is None else image_strength_parsed
+    quantize = _parse_int_field("quantize", body.get("quantize"))
+    if quantize is not None and quantize not in (0, 4, 6, 8):
+        raise HTTPException(400, detail="quantize must be one of 0, 4, 6, 8")
+
+    raw_lora_scales = body.get("lora_scales")
+    lora_scales: list[float] | None = None
+    if raw_lora_scales is not None:
+        if not isinstance(raw_lora_scales, list):
+            raise HTTPException(400, detail="lora_scales must be a list of finite numbers")
+        lora_scales = [
+            _parse_finite_float_field(f"lora_scales[{idx}]", item) or 0.0
+            for idx, item in enumerate(raw_lora_scales)
+        ]
+
     raw_audio = body.get("audio", True)
     audio = raw_audio if isinstance(raw_audio, bool) else str(raw_audio).strip().lower() not in {"0", "false", "no", "off"}
     raw_enhance = body.get("enhance_prompt", False)
     enhance_prompt = raw_enhance if isinstance(raw_enhance, bool) else str(raw_enhance).strip().lower() in {"1", "true", "yes", "on"}
+    raw_turbo = body.get("turbo")
+    turbo: bool | None = None
+    if raw_turbo is not None and raw_turbo != "":
+        turbo = raw_turbo if isinstance(raw_turbo, bool) else str(raw_turbo).strip().lower() in {"1", "true", "yes", "on"}
     response_format = str(body.get("response_format") or "b64_json").strip().lower()
 
-    # Reject unsafe file:// or remote URLs in base64 image inputs
-    def _decode_frame(b64_val: Any, dest: Path) -> str | None:
+    # Reject unsafe file:// or remote URLs in base64 media inputs
+    def _decode_b64_media(b64_val: Any, dest: Path, label: str) -> str | None:
         if not b64_val or not isinstance(b64_val, str):
             return None
         if b64_val.strip().lower().startswith(("file://", "http://", "https://")):
-            raise HTTPException(400, detail="Frame image inputs must be base64-encoded image data")
-        cleaned = re.sub(r"^data:image/[^;]+;base64,", "", b64_val)
-        dest.write_bytes(base64.b64decode(cleaned))
+            raise HTTPException(400, detail=f"{label} inputs must be base64-encoded data")
+        cleaned = re.sub(r"^data:[^;]+;base64,", "", b64_val)
+        try:
+            dest.write_bytes(base64.b64decode(cleaned))
+        except Exception as exc:
+            raise HTTPException(400, detail=f"Invalid base64 in {label}: {exc}")
         return str(dest)
 
     tmp_in = Path(tempfile.mkdtemp(prefix="vmlx_vid_in_"))
     try:
-        first_frame = _decode_frame(body.get("image") or body.get("first_frame"), tmp_in / "first.png")
-        last_frame = _decode_frame(body.get("last_frame"), tmp_in / "last.png")
+        first_frame = _decode_b64_media(body.get("image") or body.get("first_frame"), tmp_in / "first.png", "Frame image")
+        last_frame = _decode_b64_media(body.get("last_frame"), tmp_in / "last.png", "Last frame image")
         ref_paths: list[str] = []
         raw_refs = body.get("reference_images")
         if isinstance(raw_refs, list):
-            for idx, r_b64 in enumerate(raw_refs[:8]):
-                rp = _decode_frame(r_b64, tmp_in / f"ref_{idx}.png")
+            for idx, r_b64 in enumerate(raw_refs[:9]):
+                rp = _decode_b64_media(r_b64, tmp_in / f"ref_{idx}.png", "Reference image")
                 if rp:
                     ref_paths.append(rp)
+        ref_vid_paths: list[str] = []
+        raw_ref_vids = body.get("reference_videos")
+        if isinstance(raw_ref_vids, list):
+            for idx, r_b64 in enumerate(raw_ref_vids[:3]):
+                vp = _decode_b64_media(r_b64, tmp_in / f"ref_vid_{idx}.mp4", "Reference video")
+                if vp:
+                    ref_vid_paths.append(vp)
+        ref_aud_paths: list[str] = []
+        raw_ref_auds = body.get("reference_audios")
+        if isinstance(raw_ref_auds, list):
+            for idx, r_b64 in enumerate(raw_ref_auds[:3]):
+                ap = _decode_b64_media(r_b64, tmp_in / f"ref_aud_{idx}.wav", "Reference audio")
+                if ap:
+                    ref_aud_paths.append(ap)
 
         if _video_gen_lock is None:
             _video_gen_lock = asyncio.Lock()
@@ -22133,11 +22351,19 @@ async def create_video_generation(request: Request):
                     seed=seed,
                     scheduler=str(body.get("scheduler") or "unipc"),
                     audio=audio,
+                    turbo=turbo,
+                    quantize=quantize,
+                    precision=body.get("precision"),
+                    dit_mode=body.get("dit_mode"),
+                    backend=body.get("backend"),
                     image_path=first_frame,
                     last_frame_path=last_frame,
                     reference_image_paths=ref_paths or None,
+                    reference_video_paths=ref_vid_paths or None,
+                    reference_audio_paths=ref_aud_paths or None,
                     image_strength=image_strength,
                     lora_paths=body.get("lora_paths") if isinstance(body.get("lora_paths"), list) else None,
+                    lora_scales=lora_scales,
                     loras_high=body.get("loras_high") if isinstance(body.get("loras_high"), list) else None,
                     loras_low=body.get("loras_low") if isinstance(body.get("loras_low"), list) else None,
                     tiling=str(body.get("tiling") or "auto"),

@@ -40,6 +40,7 @@ import { createTray, destroyTray, hasTray } from './tray'
 import { startMemoryEnforcer, stopMemoryEnforcer } from './memory-enforcer'
 import { registerModelSettingsHandlers } from './db/model-settings'
 import { registerImageHandlers } from './ipc/image'
+import { registerVideoHandlers } from './ipc/video'
 import { networkInterfaces } from 'os'
 import { selectLanAddress, type NetworkInterfaceMap } from './network-address'
 import {
@@ -254,6 +255,7 @@ function createWindow(): void {
     registerDeveloperHandlers(() => mainWindow)
     registerModelSettingsHandlers()
     registerImageHandlers()
+    registerVideoHandlers()
     registerCodingToolHandlers()
     registerDistributedHandlers(() => mainWindow)
 

@@ -85,3 +85,37 @@ event.
 Reduced sampling can legitimately miss content: a budget that keeps three
 frames of an eight-screen clip may lose a screen. Transport success is not
 unchanged understanding; the warnings exist so the caller can tell.
+
+## Image & Video Generation Endpoints (`/v1/images/*`, `/v1/videos/*`)
+
+Generative image and video endpoints enforce strict finite-number and bounds
+validation (rejecting `NaN`, `Infinity`, non-numeric types, invalid enum values,
+or out-of-range dimensions/steps/ratios with HTTP 400):
+
+- **`/v1/images/generations` & `/v1/images/edits`**: support `turbo` distilled
+  presets (MiniMax H3 Image Turbo 6-step, Ideogram 4 `V4_TURBO_12`, Qwen-Image
+  2.1 Turbo 8-step, FLUX/Z-Image 4-step), multi-reference edits (`images` JSON
+  array or multipart `image[]`, up to 16 refs on MiniMax H3 Image, 10 on FLUX 3
+  Klein Edit, 8 on Qwen-Image 2.1 Edit), `output_format` (`png`/`jpeg`/`webp`),
+  `output_compression` (`1..100`), `scheduler`, `step_cache_ratio` /
+  `teacache_ratio`, `cfg_end`, `shift`, `conditioning_sigma`,
+  `output_resolution`, `use_kv_cache`, `pid_decode`, `auto_mask`,
+  `enhance_prompt`, `lora_paths`/`lora_scales`, and MiniMax H3 `precision`
+  (`auto`/`int8`/`bf16`), `dit_mode` (`auto`/`stream`/`resident`), and
+  `backend` (`auto`/`w8a8`/`bf16`/`fp16`).
+- **`/v1/videos/generations`**: supports local **MiniMax H3 / H3 Turbo** (4-step
+  and 8-step Video + 32 kHz Stereo Audio, Ref2VA up to 9 reference images, 3
+  reference videos, and 3 reference audios), **Wan 2.1/2.2**, **LTX-2/2.3/2.5**,
+  and remote **Seedance** endpoints via JSON or multipart upload, forwarding
+  `turbo`, `width`/`height`/`size`, `num_frames`, `fps`, `duration`, `steps`,
+  `guidance_scale`, `shift`, `seed`, `scheduler`, `audio`, `negative_prompt`,
+  `image_strength`, `tiling`, `enhance_prompt`, `quantize`, `precision`,
+  `dit_mode`, `backend`, `lora_paths`, `lora_scales`, `loras_high`, and
+  `loras_low`.
+- **Zero-regex local bundle detection**: image and video bundles are detected
+  strictly from bundle JSON configs (`model_index.json`, `config.json`,
+  `transformer/config.json`, `dit/config.json`, `vae/config.json`), component
+  directories (`audio_vae/`), and header-only `.safetensors` `__metadata__` /
+  tensor keys—never regex on directory or shard names. Explicit compatibility
+  override dropdowns (`--mflux-class`, `--video-family`) remain available in CLI
+  and MLX Studio for custom exports.

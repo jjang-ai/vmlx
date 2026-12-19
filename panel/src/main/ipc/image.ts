@@ -339,6 +339,21 @@ export function registerImageHandlers(): void {
     preset?: string        // Native sampler; mutually exclusive with numeric controls on the wire
     imageBase64?: string    // Source image for img2img (optional)
     strength?: number       // img2img strength (0-1, optional)
+    turbo?: boolean
+    scheduler?: string
+    stepCacheRatio?: number
+    teacacheRatio?: number
+    cfgEnd?: number
+    useKvCache?: boolean
+    pidDecode?: boolean
+    conditioningSigma?: number
+    enhancePrompt?: boolean
+    outputFormat?: 'png' | 'jpeg' | 'webp'
+    outputCompression?: number
+    shift?: number
+    precision?: string
+    ditMode?: string
+    backend?: string
   }) => {
     let generationController: AbortController | null = null
     const logOwner = activeImageSessionId
@@ -374,6 +389,21 @@ export function registerImageHandlers(): void {
       if (negativePrompt) body.negative_prompt = negativePrompt
       if (seed != null) body.seed = seed
       if (params.quantize != null) body.quantize = params.quantize
+      if (params.turbo != null) body.turbo = params.turbo
+      if (params.scheduler) body.scheduler = params.scheduler
+      if (params.stepCacheRatio != null) body.step_cache_ratio = params.stepCacheRatio
+      if (params.teacacheRatio != null) body.teacache_ratio = params.teacacheRatio
+      if (params.cfgEnd != null) body.cfg_end = params.cfgEnd
+      if (params.useKvCache != null) body.use_kv_cache = params.useKvCache
+      if (params.pidDecode != null) body.pid_decode = params.pidDecode
+      if (params.conditioningSigma != null) body.conditioning_sigma = params.conditioningSigma
+      if (params.enhancePrompt != null) body.enhance_prompt = params.enhancePrompt
+      if (params.outputFormat) body.output_format = params.outputFormat
+      if (params.outputCompression != null) body.output_compression = params.outputCompression
+      if (params.shift != null) body.shift = params.shift
+      if (params.precision) body.precision = params.precision
+      if (params.ditMode) body.dit_mode = params.ditMode
+      if (params.backend) body.backend = params.backend
       // img2img: pass source image + strength to generation endpoint
       if (params.imageBase64 && params.strength != null) {
         const cleanB64 = params.imageBase64.replace(/^data:image\/[\w+.-]+;base64,/, '')
@@ -529,10 +559,19 @@ export function registerImageHandlers(): void {
     maskBase64?: string       // Base64-encoded mask (for inpainting)
     scheduler?: string
     stepCacheRatio?: number
+    teacacheRatio?: number
     cfgEnd?: number
     useKvCache?: boolean
     autoMask?: boolean
+    outputResolution?: string
+    enhancePrompt?: boolean
     outputFormat?: 'png' | 'jpeg' | 'webp'
+    outputCompression?: number
+    turbo?: boolean
+    shift?: number
+    precision?: string
+    ditMode?: string
+    backend?: string
     width: number
     height: number
     steps: number
@@ -711,7 +750,7 @@ export function registerImageHandlers(): void {
 
   ipcMain.handle('image:inspectLocalModel', async (_, path: string) => inspectLocalImageModel(path))
 
-  ipcMain.handle('image:startServer', async (event, modelName: string, quantize?: number, imageMode?: 'generate' | 'edit', serverSettings?: { host?: string; port?: number; apiKey?: string; logLevel?: string; mfluxClass?: string }, progressRequestId?: string) => {
+  ipcMain.handle('image:startServer', async (event, modelName: string, quantize?: number, imageMode?: 'generate' | 'edit', serverSettings?: { host?: string; port?: number; apiKey?: string; logLevel?: string; mfluxClass?: string; imageTurbo?: boolean; imagePrecision?: 'int8' | 'bf16'; imageDitMode?: 'auto' | 'stream' | 'resident'; imageBackend?: 'auto' | 'w8a8' | 'fp16' | 'bf16' }, progressRequestId?: string) => {
     // Serialize concurrent startServer calls to prevent race conditions.
     // Each call chains onto the previous one so only one stop+create+start
     // sequence runs at a time.
@@ -919,6 +958,10 @@ export function registerImageHandlers(): void {
             servedModelName: mfluxName,
             // Explicit mflux class — buildArgs passes --mflux-class flag
             mfluxClass: mfluxClass || undefined,
+            imageTurbo: serverSettings?.imageTurbo || (modelDef?.turbo === true) || undefined,
+            imagePrecision: serverSettings?.imagePrecision || undefined,
+            imageDitMode: serverSettings?.imageDitMode || undefined,
+            imageBackend: serverSettings?.imageBackend || undefined,
           }
 
           const session = await sessionManager.createSession(modelPath, config)

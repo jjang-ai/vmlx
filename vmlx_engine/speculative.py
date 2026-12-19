@@ -326,7 +326,7 @@ def load_draft_model(config: SpeculativeConfig) -> tuple[Any, Any]:
             from .patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_patch
 
             target_type, draft_bits = _bundled_dflash2_target(resolved_draft)
-            if target_type not in ("glm5_next", "inkling2", "inkling2_loop", "qwen4_moe", "qwen4_exp"):
+            if target_type not in ("glm5_next", "inkling2", "inkling2_loop", "qwen4_moe", "qwen4_exp", "muse_glimmer"):
                 # DFlash2 reuses the Qwen text-RoPE and hybrid rollback hooks from
                 # the native-MTP adapter even though its own external draft wins.
                 # (glm5_next, inkling2, and qwen4_moe/qwen4_exp have their own adapters;

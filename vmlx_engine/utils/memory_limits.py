@@ -1039,6 +1039,8 @@ def resolve_working_set_override(base_bytes: int) -> int:
     Supported env vars:
     - VMLX_METAL_WS_MAX_BYTES: exact bytes.
     - VMLX_METAL_WS_MAX_GB: size in gigabytes.
+    - VMLX_EMULATE_WORKING_SET_MB: emulated recommendedMaxWorkingSetSize in MiB
+      (parity with constrained-host 16 GB testing, e.g. 10922 for 10.67 GiB).
 
     When override is provided and valid, it is clamped to ``base_bytes`` so the
     guard cannot exceed the MLX-reported device limit. This prevents callers from
@@ -1051,9 +1053,16 @@ def resolve_working_set_override(base_bytes: int) -> int:
             parsed = int((override or "").strip().replace(",", ""))
         except (TypeError, ValueError):
             parsed = _parse_working_set_bytes(override)
-    else:
+    elif os.environ.get("VMLX_METAL_WS_MAX_GB") is not None:
         override = os.environ.get("VMLX_METAL_WS_MAX_GB")
-        parsed = _parse_working_set_bytes(override) if override is not None else None
+        parsed = _parse_working_set_bytes(override)
+    elif os.environ.get("VMLX_EMULATE_WORKING_SET_MB") is not None:
+        raw_mb = (os.environ.get("VMLX_EMULATE_WORKING_SET_MB") or "").strip()
+        try:
+            mb_val = float(raw_mb)
+            parsed = int(mb_val * _MB) if mb_val > 0 else None
+        except (TypeError, ValueError):
+            parsed = None
     if parsed is None:
         return base_bytes
     if parsed <= 0:

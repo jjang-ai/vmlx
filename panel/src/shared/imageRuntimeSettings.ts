@@ -5,6 +5,23 @@ export interface ImageRuntimeSettings {
   steps: number; width: number; height: number; guidance: number
   resolution?: number | string; softness?: number
   negativePrompt: string; seed?: number; count: number; quantize: number; strength: number
+  turbo?: boolean
+  scheduler?: string
+  stepCacheRatio?: number
+  teacacheRatio?: number
+  cfgEnd?: number
+  useKvCache?: boolean
+  pidDecode?: boolean
+  conditioningSigma?: number
+  autoMask?: boolean
+  outputResolution?: string
+  enhancePrompt?: boolean
+  outputFormat?: 'png' | 'jpeg' | 'webp'
+  outputCompression?: number
+  shift?: number
+  precision?: string
+  ditMode?: string
+  backend?: string
 }
 type Preferences = Omit<ImageRuntimeSettings, 'seed' | 'quantize'>
 export interface ImageSettingsOwner { sessionId: string; modelId: string; quantize: number }
@@ -40,6 +57,24 @@ function preferences(value: unknown): Partial<Preferences> {
   if (resolution !== undefined) result.resolution = resolution
   if (typeof raw.softness === 'number' && Number.isFinite(raw.softness) && raw.softness >= 0 && raw.softness <= 1) result.softness = raw.softness
   if (typeof raw.negativePrompt === 'string') result.negativePrompt = raw.negativePrompt
+  if (typeof raw.turbo === 'boolean') result.turbo = raw.turbo
+  if (typeof raw.useKvCache === 'boolean') result.useKvCache = raw.useKvCache
+  if (typeof raw.pidDecode === 'boolean') result.pidDecode = raw.pidDecode
+  if (typeof raw.autoMask === 'boolean') result.autoMask = raw.autoMask
+  if (typeof raw.enhancePrompt === 'boolean') result.enhancePrompt = raw.enhancePrompt
+  for (const key of ['stepCacheRatio', 'teacacheRatio', 'cfgEnd', 'conditioningSigma', 'shift'] as const) {
+    const v = raw[key]
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) result[key] = v
+  }
+  if (typeof raw.outputCompression === 'number' && Number.isSafeInteger(raw.outputCompression) && raw.outputCompression >= 1 && raw.outputCompression <= 100) {
+    result.outputCompression = raw.outputCompression
+  }
+  if (typeof raw.scheduler === 'string') result.scheduler = raw.scheduler
+  if (typeof raw.outputResolution === 'string') result.outputResolution = raw.outputResolution
+  if (raw.outputFormat === 'png' || raw.outputFormat === 'jpeg' || raw.outputFormat === 'webp') result.outputFormat = raw.outputFormat
+  if (typeof raw.precision === 'string') result.precision = raw.precision
+  if (typeof raw.ditMode === 'string') result.ditMode = raw.ditMode
+  if (typeof raw.backend === 'string') result.backend = raw.backend
   return result
 }
 

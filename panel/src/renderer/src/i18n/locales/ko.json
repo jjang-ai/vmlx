@@ -61,7 +61,18 @@
       "dark": "어두운 테마",
       "light": "밝은 테마",
       "system": "시스템 테마"
-    }
+    },
+    "settings": "설정",
+    "logs": "로그",
+    "auto": "자동",
+    "off": "끄기",
+    "clear": "지우기",
+    "model": "모델",
+    "default": "기본값",
+    "high": "높음",
+    "low": "낮음",
+    "random": "랜덤",
+    "modelDefault": "모델 기본값"
   },
   "status": {
     "running": "실행 중",
@@ -226,7 +237,10 @@
     "showModelEndpoint": "모델 세부 정보 표시",
     "ollamaEmbeddingsEndpoint": "임베딩 생성",
     "ollamaEmbedAliasEndpoint": "임베딩 생성 (별칭)",
-    "livenessCheckEndpoint": "활성 상태 확인 — \"vMLX Gateway is running\"을 반환합니다"
+    "livenessCheckEndpoint": "활성 상태 확인 — \"vMLX Gateway is running\"을 반환합니다",
+    "videoGeneration": "비디오 생성",
+    "images": "이미지",
+    "video": "비디오"
   },
   "snippets": {
     "quickStart": "빠른 시작"
@@ -243,7 +257,8 @@
       "server": "서버",
       "tools": "도구",
       "image": "이미지",
-      "api": "API"
+      "api": "API",
+      "video": "비디오"
     },
     "sidebar": {
       "show": "사이드바 표시",
@@ -1851,7 +1866,12 @@
       "classIris": "Iris",
       "classMing": "Ming",
       "classBoogu": "Boogu",
-      "classLens": "Lens"
+      "classLens": "Lens",
+      "classQwenImage21": "QwenImage21 (생성)",
+      "turboDefault": "Turbo 모드로 시작",
+      "compatHelpBody": "vMLX는 폴더명 정규식 대신 model_index.json, config.json, transformer/config.json, vae/config.json 및 safetensors 헤더 메타데이터로 런타임을 자동 선택합니다. 표준 메타데이터가 없는 커스텀 모델만 호환성 옵션을 사용하세요.",
+      "compatHelpTitle": "이미지 아키텍처 감지 방식 (이름 정규식 미사용)",
+      "compatHelpAria": "이미지 아키텍처 감지 도움말"
     },
     "prompt": {
       "upscale": "확대",
@@ -1891,7 +1911,10 @@
       "placeholderGenerate": "생성할 이미지를 설명하세요...",
       "vary": "변형",
       "edit": "편집",
-      "generate": "생성"
+      "generate": "생성",
+      "removeRefTitle": "참조 이미지 제거",
+      "addRef": "+ 참조 ({{current}}/{{max}})",
+      "toggleTurboTitle": "증류 Turbo 고속 샘플링 프리셋 전환"
     },
     "settings": {
       "nativeJsonPromptInvalid": "유효한 JSON 프롬프트를 입력하세요.",
@@ -1950,7 +1973,27 @@
       "presetBalanced": "균형 · 20단계",
       "presetQuality": "고품질 · 48단계",
       "presetGuidance": "프리셋이 생성 과정의 가이던스를 제어합니다.",
-      "ideogramCaption": "Ideogram은 구조화된 JSON 설명에 최적화되어 있으며 일반 텍스트도 사용할 수 있습니다."
+      "ideogramCaption": "Ideogram은 구조화된 JSON 설명에 최적화되어 있으며 일반 텍스트도 사용할 수 있습니다.",
+      "turboHelpTitle": "증류 Turbo 샘플링 사용 (MiniMax H3 Image Turbo 6스텝, Ideogram 4 V4_TURBO_12, Qwen 2.1 Turbo 8스텝, FLUX/Z-Image 4스텝).",
+      "widthAria": "너비",
+      "heightAria": "높이",
+      "outputFormat": "출력 형식",
+      "outputFormatTitle": "출력 이미지 컨테이너 형식",
+      "formatPng": "PNG (무손실)",
+      "formatWebp": "WebP",
+      "formatJpeg": "JPEG",
+      "compressionQuality": "압축 품질 (1–100)",
+      "schedulerTitle": "디퓨전 스케줄러 / 솔버",
+      "stepCacheRatio": "Step/TeaCache 비율",
+      "stepCacheRatioTitle": "스텝 캐시 / TeaCache 임계값 (0 = 끄기, 예: 0.12–0.25)",
+      "cfgEnd": "CFG 종료 (0–1)",
+      "cfgEndTitle": "지정 스텝 비율 이후 CFG 적용 중단",
+      "flowShiftTitle": "플로우 매칭 타임스텝 시프트",
+      "conditioningSigma": "컨디셔닝 시그마",
+      "outputResolutionMode": "출력 해상도 모드",
+      "attentionKvCache": "어텐션 KV 캐시",
+      "pidDecode": "PID 디코드",
+      "autoMask": "자동 마스크"
     },
     "topbar": {
       "historyTitle": "기록 표시",
@@ -2458,5 +2501,117 @@
     "skip": "건너뛰기",
     "download": "다운로드",
     "starting": "시작 중…"
+  },
+  "video": {
+    "picker": {
+      "title": "비디오 생성",
+      "subtitle": "로컬 MiniMax H3 / H3 Turbo(비디오 + 스테레오 오디오), Wan 2.1/2.2, LTX-2/2.3/2.5 MLX 번들을 불러오거나 원격 Seedance API에 연결하세요.",
+      "findModelsHelp": "Hugging Face에서 MiniMax H3, Wan 2.2, LTX-2 MLX 비디오 모델을 찾아 다운로드합니다.",
+      "findVideoModels": "비디오 모델 찾기",
+      "localBundle": "로컬 MLX 번들",
+      "remoteSeedance": "Seedance / 원격 API",
+      "folderHeading": "로컬 비디오 모델 폴더",
+      "detectedFrom": "번들 {{source}} 메타데이터로 감지됨 (이름 정규식 미사용)",
+      "unknownFamily": "폴더를 찾았지만 메타데이터에서 비디오 계열을 식별하지 못했습니다. 아래에서 계열을 직접 선택하세요.",
+      "familyOverride": "비디오 계열",
+      "turboMode": "Turbo 모드 (4–8 스텝)",
+      "familyHelpBody": "vMLX는 폴더명 정규식 대신 번들의 JSON(model_index.json, config.json, dit/config.json, vae/config.json), audio_vae/ 구조 및 safetensors 헤더만으로 비디오 모델을 판별합니다.",
+      "turboHelpBody": "기본으로 증류 고속 샘플링(MiniMax H3 Turbo 4/8스텝, LTX-2 Turbo / Wan Turbo 8스텝)을 활성화합니다. 생성 시마다 켜고 끌 수 있습니다.",
+      "textEncoderOptional": "별도 텍스트 인코더 폴더 (선택, 예: LTX-2용 Gemma)",
+      "remoteHeading": "원격 Seedance / OpenAI 호환 비디오 서버",
+      "remoteDesc": "가벼운 로컬 프록시 세션을 시작합니다. 생성 전에 비디오 설정에서 원격 Seedance URL과 API 키를 입력하세요.",
+      "startRemote": "비디오 스튜디오 연결",
+      "loadModel": "비디오 모델 불러오기",
+      "folderPlaceholder": "/path/to/MiniMax-H3-MLX 또는 Wan2.2-TI2V-5B-mlx 또는 ltx-2.5-mlx",
+      "familyHelpTitle": "비디오 패밀리 호환성 감지 방식",
+      "familyHelpAria": "비디오 패밀리 감지 도움말",
+      "turboHelpTitle": "Turbo 모드 안내",
+      "turboHelpAria": "Turbo 모드 도움말",
+      "familyMinimaxH3": "MiniMax H3 / H3 Turbo (비디오 + 스테레오 오디오)",
+      "familyWan": "Wan 2.1 / 2.2 (T2V / I2V / TI2V / VACE)",
+      "familyLtx2": "LTX-2 / 2.3 / 2.5 (비디오 + 오디오)",
+      "familySeedance": "Seedance (원격 / 로컬)",
+      "textEncoderPlaceholder": "모델 폴더에 포함된 경우 비워 두세요",
+      "seedance20Option": "Seedance 2.0 (오디오 + Ref2V + FL2V)",
+      "seedance15Option": "Seedance 1.5 Pro (오디오 + FL2V)"
+    },
+    "settings": {
+      "title": "비디오 생성 설정",
+      "audio": "동시 오디오",
+      "enhancePrompt": "프롬프트 보강",
+      "frames": "프레임 수",
+      "advanced": "고급 샘플링, 메모리 및 백엔드 제어",
+      "loras": "LoRA 어댑터 (스타일 / LightX2V Turbo)",
+      "widthAria": "비디오 너비",
+      "heightAria": "비디오 높이",
+      "fpsLabel": "FPS:",
+      "cfgLabel": "CFG:",
+      "i2vStrengthLabel": "I2V 강도:",
+      "negativePlaceholder": "흐림, 움직임 왜곡, 깜박임, 아티팩트, 워터마크",
+      "remoteUrl": "원격 비디오 API URL",
+      "remoteUrlPlaceholder": "https://api.example.com/v1/videos/generations",
+      "remoteApiKey": "원격 API 키",
+      "remoteApiKeyPlaceholder": "sk-...",
+      "schedulerUnipc": "UniPC",
+      "schedulerDpmpp": "DPM++",
+      "schedulerEuler": "Euler",
+      "schedulerFlowMatch": "Flow Match",
+      "vaeTiling": "VAE 타일링",
+      "tilingConservative": "보수적",
+      "tilingAggressive": "공격적 (저메모리)",
+      "tilingSpatial": "공간 타일링",
+      "tilingTemporal": "시간 타일링",
+      "durationOverride": "길이 재정의 (초)",
+      "fromFramesPlaceholder": "프레임 기준",
+      "addLora": "LoRA 추가 (.safetensors)",
+      "wanHighLora": "Wan 고노이즈 LoRA",
+      "wanLowLora": "Wan 저노이즈 LoRA"
+    },
+    "topbar": {
+      "changeModel": "모델 변경"
+    },
+    "gallery": {
+      "emptyTitle": "비디오 생성 준비 완료",
+      "emptyBody": "장면을 입력하고 선택적으로 시작/끝 프레임이나 Ref2VA 레퍼런스 미디어를 첨부한 뒤 Turbo(4–8 스텝)를 켜고 생성하세요."
+    },
+    "tab": {
+      "startModelForLogs": "로그를 확인하려면 비디오 모델을 시작하세요.",
+      "generatingSummary": "비디오 생성 중 ({{width}}×{{height}}, {{frames}}프레임 @ {{fps}}fps, {{steps}}스텝{{turboSuffix}})…",
+      "elapsed": "경과 시간: {{seconds}}초",
+      "metaLine": "{{model}} · {{width}}×{{height}} · {{frames}}f@{{fps}}fps · {{steps}}스텝{{turboSuffix}}{{audioSuffix}} · {{elapsed}}s",
+      "saveMp4": "MP4 저장",
+      "refImagesCount": "참조 이미지 ({{count}}/{{max}})",
+      "refVideosCount": "참조 비디오 ({{count}}/{{max}})",
+      "refAudioCount": "참조 오디오 ({{count}}/{{max}})",
+      "stepsLabel": "스텝",
+      "generate": "생성"
+    }
+  },
+  "media": {
+    "turbo": "터보",
+    "turboOn": "Turbo 켜짐",
+    "turboOff": "Turbo 꺼짐",
+    "audio": "오디오",
+    "audioOn": "오디오 켜짐",
+    "audioOff": "오디오 꺼짐",
+    "h3Precision": "H3 정밀도",
+    "h3DitMode": "H3 DiT 모드",
+    "h3Backend": "H3 백엔드",
+    "ditResidency": "DiT 상주 모드",
+    "computeBackend": "연산 백엔드",
+    "backend": "백엔드",
+    "precisionInt8Stream": "INT8 (W8A8, ~7 GB 스트림)",
+    "precisionInt8LowRam": "INT8 (W8A8, 저메모리)",
+    "precisionInt8": "INT8 (W8A8)",
+    "precisionBf16Full": "BF16 (전체)",
+    "precisionBf16": "BF16",
+    "precisionFp16": "FP16",
+    "backendW8a8": "W8A8 (INT8)",
+    "ditStream": "스트림 (저메모리)",
+    "ditResident": "상주 (최고 속도)",
+    "scheduler": "스케줄러",
+    "flowShift": "플로우 시프트",
+    "enhancePrompt": "프롬프트 강화",
+    "fullPrecisionBf16": "전체 정밀도 (BF16)"
   }
 }

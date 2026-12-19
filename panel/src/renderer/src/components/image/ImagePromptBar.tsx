@@ -1,29 +1,18 @@
 import { useState, useEffect, useRef, useCallback, KeyboardEvent, DragEvent, ClipboardEvent } from 'react'
-import { Send, ImagePlus, X, Pencil, RefreshCw, HelpCircle, Paintbrush } from 'lucide-react'
+import { Send, ImagePlus, X, Pencil, RefreshCw, HelpCircle, Paintbrush, Zap } from 'lucide-react'
 import { ImageUpscaleSettings } from './ImageUpscaleSettings'
 import { parseUpscaleResolution, isNativeJsonPrompt, imagePromptForRequest } from '../../../../shared/imageNativeInputs'
 import { MaskPainter } from './MaskPainter'
 import { useTranslation } from '../../i18n'
 import { imageGuidanceFromInput, imageVariationPreservesSource, type ImageCapabilities } from '../../../../shared/imageCapabilities'
+import type { ImageRuntimeSettings } from '../../../../shared/imageRuntimeSettings'
 
 /** Inline help icon with tooltip */
 function Help({ tip }: { tip: string }) {
   return <span title={tip} className="inline-flex cursor-help flex-shrink-0"><HelpCircle className="h-3 w-3 text-muted-foreground/50 hover:text-muted-foreground" /></span>
 }
 
-interface ImagePromptBarSettings {
-  resolution?: number | string
-  softness?: number
-  steps: number
-  width: number
-  height: number
-  guidance: number
-  negativePrompt: string
-  seed?: number
-  count: number
-  quantize: number
-  strength: number
-}
+type ImagePromptBarSettings = ImageRuntimeSettings
 
 const SIZE_PRESETS = [
   { label: '512x512', width: 512, height: 512 },
@@ -32,6 +21,8 @@ const SIZE_PRESETS = [
   { label: '1024x768 (Landscape)', width: 1024, height: 768 },
   { label: '768x1024 (Portrait)', width: 768, height: 1024 },
   { label: '1280x720 (16:9)', width: 1280, height: 720 },
+  { label: '2048x2048 (2K)', width: 2048, height: 2048 },
+  { label: '4096x4096 (4K)', width: 4096, height: 4096 },
 ]
 
 interface ImagePromptBarProps {
@@ -47,6 +38,9 @@ interface ImagePromptBarProps {
   modelName?: string | null
   sourceImage: { dataUrl: string; name: string } | null
   onSourceImageChange: (img: { dataUrl: string; name: string } | null) => void
+  /** Additional reference images for multi-reference editing (MiniMax H3 up to 16, Flux 3 Klein up to 10, Qwen 2.1 up to 8) */
+  referenceImages?: Array<{ dataUrl: string; name: string }>
+  onReferenceImagesChange?: (imgs: Array<{ dataUrl: string; name: string }>) => void
   /** Mask data URL for Fill inpainting (only for Fill model) */
   maskBase64?: string | null
   /** Called when mask is created/cleared */
@@ -61,7 +55,7 @@ interface ImagePromptBarProps {
   capabilities?: ImageCapabilities | null
 }
 
-export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities, onGenerate, disabled, generating, cancelling, settings, onSettingsChange, mode, sourceImage, onSourceImageChange, maskBase64, onMaskChange, iteratePrompt, iterateCounter, onClearIterate }: ImagePromptBarProps) {
+export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities, onGenerate, disabled, generating, cancelling, settings, onSettingsChange, mode, sourceImage, onSourceImageChange, referenceImages = [], onReferenceImagesChange, maskBase64, onMaskChange, iteratePrompt, iterateCounter, onClearIterate }: ImagePromptBarProps) {
   const { t } = useTranslation()
   const nativePreset = capabilities?.mflux_class === 'Ideogram4'
   const upscale = capabilities?.loaded === true && capabilities.upscale === true
@@ -160,8 +154,25 @@ export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities
     }
   }
 
-  const currentSize = SIZE_PRESETS.find(p => p.width === settings.width && p.height === settings.height)
+  const maxDim = capabilities?.max_dimension ?? (nativePreset ? 2048 : 4096)
+  const availablePresets = SIZE_PRESETS.filter(p => p.width <= maxDim && p.height <= maxDim)
+  const currentSize = availablePresets.find(p => p.width === settings.width && p.height === settings.height)
   const sizeLabel = currentSize?.label || `${settings.width}x${settings.height}`
+  const maxRefImages = capabilities?.max_reference_images ?? 1
+  const supportsMultiRef = isEdit && maxRefImages > 1 && !!onReferenceImagesChange
+  const turboSupported = capabilities?.turbo_supported === true || capabilities?.mflux_class === 'MiniMaxH3Image' || nativePreset
+
+  const handleAddReferenceImages = async () => {
+    if (!onReferenceImagesChange) return
+    try {
+      const picked = await window.api.chat.pickImages()
+      if (!picked?.length) return
+      const remaining = Math.max(0, maxRefImages - 1 - referenceImages.length)
+      if (remaining > 0) {
+        onReferenceImagesChange([...referenceImages, ...picked.slice(0, remaining)])
+      }
+    } catch {}
+  }
 
   return (
     <div className="border-t border-border bg-background px-4 py-3">
@@ -235,6 +246,34 @@ export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities
               <span className="text-xs text-muted-foreground">{t('image.promptBar.uploadSourceImage')}</span>
             </div>
           )}
+          {supportsMultiRef && sourceImage && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5" data-vmlx-section="image-multi-ref">
+              {referenceImages.map((refImg, idx) => (
+                <div key={`${refImg.name}-${idx}`} className="relative group">
+                  <img src={refImg.dataUrl} alt={refImg.name} className="h-9 w-9 rounded object-cover border border-border" title={refImg.name} />
+                  <button
+                    type="button"
+                    onClick={() => onReferenceImagesChange?.(referenceImages.filter((_, i) => i !== idx))}
+                    className="absolute -top-1 -right-1 bg-background border border-border rounded-full p-0.5 text-muted-foreground hover:text-destructive"
+                    title={t('image.prompt.removeRefTitle')}
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              ))}
+              {referenceImages.length + 1 < maxRefImages && (
+                <button
+                  type="button"
+                  onClick={handleAddReferenceImages}
+                  data-vmlx-control="image-add-ref"
+                  className="px-2 py-1 text-[11px] rounded border border-dashed border-border hover:border-primary/50 text-muted-foreground hover:text-foreground inline-flex items-center gap-1"
+                >
+                  <ImagePlus className="h-3 w-3" />
+                  {t('image.prompt.addRef', { current: referenceImages.length + 1, max: maxRefImages })}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : null}
 
@@ -243,12 +282,35 @@ export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities
       {upscale && <ImageUpscaleSettings settings={settings} onChange={onSettingsChange} />}
       {upscale && !validUpscale && <p className="text-xs text-destructive mb-2">{t('image.settings.upscaleInvalid')}</p>}
       {/* Quick settings row */}
-      {!upscale && <div className="flex items-center gap-4 mb-2 text-xs">
+      {!upscale && <div className="flex flex-wrap items-center gap-3 mb-2 text-xs">
+        {turboSupported && (
+          <button
+            type="button"
+            onClick={() => {
+              const nextTurbo = !settings.turbo
+              const nextSteps = nativePreset
+                ? (nextTurbo ? 12 : 20)
+                : (nextTurbo && typeof capabilities?.turbo_steps === 'number'
+                  ? capabilities.turbo_steps
+                  : (!nextTurbo && typeof capabilities?.default_steps === 'number' ? capabilities.default_steps : settings.steps))
+              onSettingsChange({ ...settings, turbo: nextTurbo, steps: nextSteps })
+            }}
+            data-vmlx-control="image-quick-turbo"
+            className={`px-2 py-0.5 rounded border text-[11px] inline-flex items-center gap-1 transition-colors ${
+              settings.turbo
+                ? 'border-amber-400/60 bg-amber-500/15 text-amber-300 font-medium'
+                : 'border-border text-muted-foreground hover:text-foreground'
+            }`}
+            title={t('image.prompt.toggleTurboTitle')}
+          >
+            <Zap className="h-3 w-3" /> {settings.turbo ? t('media.turboOn') : t('media.turboOff')}
+          </button>
+        )}
         <div className="flex items-center gap-1">
           <label className="text-muted-foreground">{t('image.prompt.steps')}</label>
           <Help tip={t('image.prompt.stepsTip')} />
           {nativePreset ? <select data-vmlx-control="image-native-preset" value={settings.steps}
-            onChange={(e) => onSettingsChange({ ...settings, steps: Number(e.target.value) })} className="bg-background border border-input rounded text-xs">
+            onChange={(e) => onSettingsChange({ ...settings, steps: Number(e.target.value), turbo: Number(e.target.value) === 12 })} className="bg-background border border-input rounded text-xs">
             <option value={12}>{t('image.settings.presetFast')}</option>
             <option value={20}>{t('image.settings.presetBalanced')}</option>
             <option value={48}>{t('image.settings.presetQuality')}</option>
@@ -263,9 +325,9 @@ export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities
           <label className="text-muted-foreground">{t('image.prompt.size')}</label>
           <Help tip={t('image.prompt.sizeTip')} />
           <select value={sizeLabel}
-            onChange={(e) => { const preset = SIZE_PRESETS.find(p => p.label === e.target.value); if (preset) onSettingsChange({ ...settings, width: preset.width, height: preset.height }) }}
+            onChange={(e) => { const preset = availablePresets.find(p => p.label === e.target.value); if (preset) onSettingsChange({ ...settings, width: preset.width, height: preset.height }) }}
             className="px-1.5 py-0.5 bg-muted border border-input rounded text-xs focus:outline-none focus:ring-1 focus:ring-ring">
-            {SIZE_PRESETS.map((p) => (<option key={p.label} value={p.label}>{p.label}</option>))}
+            {availablePresets.map((p) => (<option key={p.label} value={p.label}>{p.label}</option>))}
           </select>
         </div>
         <div className="flex items-center gap-1">

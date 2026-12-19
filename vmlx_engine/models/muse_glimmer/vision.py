@@ -65,44 +65,42 @@ def _bilinear_position_rows(
 ) -> mx.array:
     """Resample the learned ``side x side`` position table onto ``grid_h x grid_w``.
 
-    This is ``F.grid_sample(align_corners=False, padding_mode="zeros")`` written
-    out. The zeros padding is load-bearing: an out-of-range corner contributes
-    weight ZERO. Clamping the index and keeping its weight instead smears the
-    border inward, which looks fine and is wrong.
+    Vectorized exact ``F.grid_sample(align_corners=False, padding_mode="zeros")``
+    (4 indexed gathers + weighted sum instead of ``grid_h * grid_w * 4`` Python
+    graph nodes). The zeros padding is load-bearing: an out-of-range corner
+    contributes weight ZERO.
     """
-
-    def axis(n: int) -> Tuple[List[int], List[int], List[float], List[float]]:
-        lo_idx, hi_idx, lo_w, hi_w = [], [], [], []
-        for i in range(n):
-            g = (i + 0.5) * (side / n) - 0.5
-            f = math.floor(g)
-            frac = g - f
-            fi = int(f)
-            lo_idx.append(min(max(fi, 0), side - 1))
-            hi_idx.append(min(max(fi + 1, 0), side - 1))
-            lo_w.append((1.0 - frac) if 0 <= fi <= side - 1 else 0.0)
-            hi_w.append(frac if 0 <= fi + 1 <= side - 1 else 0.0)
+    def _axis_np(n: int):
+        g = (np.arange(n, dtype=np.float32) + 0.5) * (float(side) / float(n)) - 0.5
+        fi = np.floor(g).astype(np.int32)
+        frac = g - fi.astype(np.float32)
+        lo_idx = np.clip(fi, 0, side - 1)
+        hi_idx = np.clip(fi + 1, 0, side - 1)
+        lo_w = np.where((fi >= 0) & (fi <= side - 1), 1.0 - frac, 0.0).astype(np.float32)
+        hi_w = np.where((fi + 1 >= 0) & (fi + 1 <= side - 1), frac, 0.0).astype(np.float32)
         return lo_idx, hi_idx, lo_w, hi_w
 
-    r_lo, r_hi, r_wlo, r_whi = axis(grid_h)
-    c_lo, c_hi, c_wlo, c_whi = axis(grid_w)
+    r_lo, r_hi, r_wlo, r_whi = _axis_np(grid_h)
+    c_lo, c_hi, c_wlo, c_whi = _axis_np(grid_w)
+
+    # Broadcast 2D grid indices [grid_h, grid_w] -> flat [grid_h * grid_w]
+    idx_ll = mx.array((r_lo[:, None] * side + c_lo[None, :]).reshape(-1), dtype=mx.int32)
+    idx_lh = mx.array((r_lo[:, None] * side + c_hi[None, :]).reshape(-1), dtype=mx.int32)
+    idx_hl = mx.array((r_hi[:, None] * side + c_lo[None, :]).reshape(-1), dtype=mx.int32)
+    idx_hh = mx.array((r_hi[:, None] * side + c_hi[None, :]).reshape(-1), dtype=mx.int32)
+
+    w_ll = mx.array((r_wlo[:, None] * c_wlo[None, :]).reshape(-1, 1), dtype=mx.float32)
+    w_lh = mx.array((r_wlo[:, None] * c_whi[None, :]).reshape(-1, 1), dtype=mx.float32)
+    w_hl = mx.array((r_whi[:, None] * c_wlo[None, :]).reshape(-1, 1), dtype=mx.float32)
+    w_hh = mx.array((r_whi[:, None] * c_whi[None, :]).reshape(-1, 1), dtype=mx.float32)
 
     table32 = table.astype(mx.float32)
-    rows = []
-    for i in range(grid_h):
-        for j in range(grid_w):
-            acc = None
-            for r, wr in ((r_lo[i], r_wlo[i]), (r_hi[i], r_whi[i])):
-                for c, wc in ((c_lo[j], c_wlo[j]), (c_hi[j], c_whi[j])):
-                    w = wr * wc
-                    if w == 0.0:
-                        continue
-                    # Table is indexed ROW-MAJOR. A transposed index (c*side+r)
-                    # is the documented failure signature.
-                    term = table32[r * side + c] * w
-                    acc = term if acc is None else acc + term
-            rows.append(acc if acc is not None else mx.zeros_like(table32[0]))
-    return mx.stack(rows, axis=0)
+    return (
+        table32[idx_ll] * w_ll
+        + table32[idx_lh] * w_lh
+        + table32[idx_hl] * w_hl
+        + table32[idx_hh] * w_hh
+    )
 
 
 def _rope_tables(grid_h: int, grid_w: int, head_dim: int, theta: float) -> mx.array:
@@ -371,8 +369,16 @@ class VisionModel(nn.Module):
         inverse = mx.argsort(window_index)
         order = np.asarray(window_index).tolist()
         per_frame = grid_h * grid_w
-        window_mask = _block_diagonal_mask(window_bounds, length)
-        full_mask = _segment_mask([p // per_frame for p in order])
+        # Single-segment fast path: pass mask=None to unlock FlashAttention without
+        # allocating an [1, 1, L, L] all-True boolean mask.
+        if len(window_bounds) == 2 and window_bounds[0] == 0 and window_bounds[1] >= length:
+            window_mask = None
+        else:
+            window_mask = _block_diagonal_mask(window_bounds, length)
+        if grid_t <= 1:
+            full_mask = None
+        else:
+            full_mask = _segment_mask([p // per_frame for p in order])
 
         h = h[:, window_index]
         freqs = freqs[window_index]

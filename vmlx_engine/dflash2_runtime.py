@@ -195,6 +195,8 @@ def jangh_dense_lane_enabled() -> bool:
 # take Split-K NAX gather_qmm_dense instead of scalar row_exact_verify at S=6..16.
 DENSE_SPEED_FIRST_FAMILIES = frozenset({
     "ricursive",
+    "muse_glimmer",
+    "muse_glimmer_text",
     "qwen3_5",
     "qwen3_5_text",
     "qwen3_5_vl",
@@ -285,14 +287,23 @@ class _TargetAdapter:
     def _media_inputs(self, inputs, cache) -> dict:
         import mlx.core as mx
 
-        start = int(cache[self.model.fa_idx].offset) if cache is not None else 0
+        if cache is not None and len(cache) > 0:
+            fa_idx = getattr(self.model, "fa_idx", 0)
+            layer_c = cache[fa_idx] if isinstance(fa_idx, int) and 0 <= fa_idx < len(cache) else cache[0]
+            start = int(layer_c.offset)
+        else:
+            start = 0
         rows = int(inputs.shape[1])
         embeds = self.media_embeds
         if embeds is not None and start + rows <= int(embeds.shape[1]):
-            return {
-                "inputs_embeds": embeds[:, start:start + rows],
-                "position_ids": self.media_positions[:, :, start:start + rows],
-            }
+            out = {"inputs_embeds": embeds[:, start:start + rows]}
+            if self.media_positions is not None:
+                out["position_ids"] = self.media_positions[:, :, start:start + rows]
+            return out
+        # 1-D RoPE / NoPE VLMs (e.g. Muse Glimmer 1.5, GLM-5.3) derive positions
+        # directly from cache.offset and have no M-RoPE position_ids tensor.
+        if self.media_positions is None and int(self.rope_delta) == 0:
+            return {}
         # Text rows after the media: 2-D ids take the text RoPE kernel (and the
         # row-exact verify path) at offset start + rope_delta.
         return {"position_ids": (mx.arange(start, start + rows) + int(self.rope_delta))[None]}
@@ -360,6 +371,9 @@ class _TargetAdapter:
         hidden = self.model.norm(hidden)
         if self.last_row_logits and hidden.shape[1] > 1:
             hidden = hidden[:, -1:]
+        project_logits = getattr(self._target, "project_logits", None)
+        if callable(project_logits):
+            return project_logits(hidden)
         return self._target.lm_head(hidden)
 
     def release_request_state(self) -> None:
@@ -1022,18 +1036,97 @@ def _clone_cache_shells(cache: list, factory) -> Optional[list]:
         return None
 
 
+_KNOWN_TURN_START_TOKENS = (
+    "<|im_start|>",
+    "<|start|>",
+    "<|turn>",
+    "<|start_header_id|>",
+)
+_KNOWN_TURN_END_TOKENS = (
+    "<|im_end|>",
+    "<|eot|>",
+    "<end_of_turn>",
+    "<turn|>",
+    "<|eot_id|>",
+)
+
+
+def _resolve_turn_start_token_id(tokenizer: Any, prompt_list: Optional[list[int]] = None) -> Optional[int]:
+    """Return the chat-template message-start special token id (zero regex; pure tokenizer vocab lookup)."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    candidates: list[int] = []
+    for tok_str in _KNOWN_TURN_START_TOKENS:
+        try:
+            tid = tokenizer.convert_tokens_to_ids(tok_str)
+        except Exception:
+            tid = None
+        if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+            if prompt_list is not None and tid in prompt_list:
+                return tid
+            candidates.append(tid)
+    return candidates[0] if candidates else None
+
+
+def _resolve_session_eos_ids(
+    tokenizer: Any,
+    draft: Any = None,
+    prompt_list: Optional[list[int]] = None,
+) -> set[int]:
+    """Union tokenizer EOS ids, draft config EOS ids, and prompt-confirmed turn-end special tokens."""
+    ids: set[int] = set()
+    for attr in ("eos_token_ids", "eos_token_id"):
+        raw = getattr(tokenizer, attr, None)
+        if isinstance(raw, int):
+            ids.add(int(raw))
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                try:
+                    ids.add(int(item))
+                except (TypeError, ValueError):
+                    pass
+    inner_tok = getattr(tokenizer, "_tokenizer", None)
+    if inner_tok is not None and inner_tok is not tokenizer:
+        for attr in ("eos_token_ids", "eos_token_id"):
+            raw = getattr(inner_tok, attr, None)
+            if isinstance(raw, int):
+                ids.add(int(raw))
+            elif isinstance(raw, (list, tuple, set)):
+                for item in raw:
+                    try:
+                        ids.add(int(item))
+                    except (TypeError, ValueError):
+                        pass
+    draft_cfg = getattr(draft, "config", None)
+    d_eos = getattr(draft_cfg, "eos_token_id", None)
+    if isinstance(d_eos, int):
+        ids.add(int(d_eos))
+    elif isinstance(d_eos, (list, tuple, set)):
+        for t in d_eos:
+            try:
+                ids.add(int(t))
+            except (TypeError, ValueError):
+                pass
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    prompt_set = set(prompt_list) if prompt_list is not None else None
+    for tok_str in _KNOWN_TURN_END_TOKENS:
+        try:
+            tid = tokenizer.convert_tokens_to_ids(tok_str)
+        except Exception:
+            tid = None
+        if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+            if prompt_set is None or tid in prompt_set:
+                ids.add(tid)
+    return ids
+
+
 def _assistant_tag_cut(tokenizer: Any, prompt_list: list[int], cache_len: int):
-    """Index of the last assistant generation tag (<|im_start|>) in the
+    """Index of the last assistant generation tag (e.g. <|im_start|>, <|start|>) in the
     prompt, or None. Snapshotting the cache BEFORE this position makes the
     boundary entry immune to generation-tag / think-opener divergence
     between this prompt and how the next prompt renders this turn."""
-    try:
-        tag = tokenizer.convert_tokens_to_ids("<|im_start|>")
-    except Exception:
+    tag = _resolve_turn_start_token_id(tokenizer, prompt_list)
+    if tag is None:
         return None
-    if tag is None or int(tag) < 0:
-        return None
-    tag = int(tag)
     for i in range(len(prompt_list) - 1, -1, -1):
         if prompt_list[i] == tag:
             return i if cache_len < i < len(prompt_list) else None
@@ -1041,19 +1134,21 @@ def _assistant_tag_cut(tokenizer: Any, prompt_list: list[int], cache_len: int):
 
 
 def _system_block_cuts(tokenizer: Any, prompt_list: list[int], cache_len: int) -> list[int]:
-    """Index of the first <|im_start|> after EACH of the consecutive leading system blocks, cache_len < cut <
+    """Index of the first message-start tag after EACH of the consecutive leading system blocks, cache_len < cut <
     len(prompt_list) (empty: no system message, or the cache already covers them).
 
     MiMo-V2.6's template renders the tools as their own first system block and the conversation's system prompt as a
     second one. The end of the last block serves a new chat with the same tools AND system prompt (raw API: 77 ->
     4,581 of 4,602 tokens reused); the end of the first serves a chat whose system prompt differs but whose tools do
     not (in-app: a thinking-off image turn restored 3,737 tokens with the tools-only cut, 0 with only the last cut)."""
+    tag = _resolve_turn_start_token_id(tokenizer, prompt_list)
+    if tag is None:
+        return []
     try:
-        tag = int(tokenizer.convert_tokens_to_ids("<|im_start|>"))
         role = list(tokenizer.encode("system", add_special_tokens=False))
     except Exception:
         return []
-    if tag < 0 or not prompt_list or prompt_list[0] != tag or prompt_list[1:1 + len(role)] != role:
+    if not prompt_list or prompt_list[0] != tag or prompt_list[1:1 + len(role)] != role:
         return []
     cuts, pos = [], 0
     while True:
@@ -1089,6 +1184,52 @@ def _checkpoint_correction(cycle_committed: int, cycle_kept: int):
         return None
     # accepted+1 positions survive a rollback of block_size=cycle_committed.
     return (int(cycle_kept) - 1, excess)
+
+
+def _bind_draft_to_adapter(draft: Any, adapter: Any) -> None:
+    """Bind a DFlash2 drafter to a target adapter, honoring the drafter's trained config.
+
+    Calls ``draft.bind(adapter)`` so the drafter uses the target's raw ``embed_tokens``
+    and ``lm_head`` while keeping ``draft.config.output_multiplier`` and
+    ``draft.config.final_logit_softcapping`` strictly as declared by ``dflash2/config.json``.
+    (Empirically verified on Muse Glimmer 1.5 Slim v2: overriding ``embed_tokens`` with
+    RMSNormed ``embed`` or injecting target ``output_multiplier=0.196`` drops ``temp=1.0``
+    acceptance by 8.2x because the drafter's own norm and selector edges were trained
+    against raw embeddings and unscaled draft logits.)
+    """
+    draft.bind(adapter)
+
+
+def _rollback_target_cache(
+    runtime: Any,
+    target_cache: list,
+    trim_i: int,
+    accepted_i: int,
+    target_can_trim: bool,
+    capture: Any,
+) -> bool:
+    """Roll back ``trim_i`` newly appended positions across heterogeneous caches.
+
+    Handles ``KVCache``/``QuantizedKVCache`` (``is_trimmable()``), full
+    ``RotatingKVCache`` past its sliding window (``rollback_recent()``), and
+    hybrid GDN targets (``capture.rollback()``).
+    """
+    if trim_i <= 0:
+        return True
+    if target_can_trim and all(c.is_trimmable() for c in target_cache):
+        runtime._trim_recent_cache(target_cache, trim_i)
+        return True
+    if all(c.is_trimmable() or hasattr(c, "rollback_recent") for c in target_cache):
+        for layer_cache in target_cache:
+            if layer_cache.is_trimmable():
+                layer_cache.trim(int(trim_i))
+            else:
+                layer_cache.rollback_recent(int(trim_i))
+        return True
+    if capture is not None:
+        capture.rollback(target_cache, accepted_i, trim_i)
+        return True
+    return False
 
 
 def _prepare_dflash2_q4_draft_head(draft: Any, adapter: Any) -> None:
@@ -1154,7 +1295,10 @@ def _stream_generate_resumable(
     if not isinstance(tokenizer, runtime.TokenizerWrapper):
         cached_tw = getattr(tokenizer, "_vmlx_dflash_tw", None)
         if cached_tw is None:
-            cached_tw = runtime.TokenizerWrapper(tokenizer)
+            _init_eos = sorted(_resolve_session_eos_ids(tokenizer, draft))
+            cached_tw = runtime.TokenizerWrapper(
+                tokenizer, eos_token_ids=_init_eos or None
+            )
             try:
                 setattr(tokenizer, "_vmlx_dflash_tw", cached_tw)
             except Exception:
@@ -1169,6 +1313,12 @@ def _stream_generate_resumable(
         if prompt_tokens is not None
         else [int(t) for t in tokenizer.encode(prompt, add_special_tokens=add_special_tokens)]
     )
+    _stop_eos_ids = _resolve_session_eos_ids(tokenizer, draft, prompt_list=prompt_list)
+    if _stop_eos_ids and hasattr(tokenizer, "eos_token_ids"):
+        try:
+            tokenizer.eos_token_ids.update(_stop_eos_ids)
+        except Exception:
+            pass
     prompt_arr = mx.array(prompt_list)
     # Session-store key tokens: equal to the prompt for text; for media with a
     # per-item plan, each media item's placeholder run carries that item's
@@ -1204,14 +1354,12 @@ def _stream_generate_resumable(
         if resume is None and media is not None and not per_item_media:
             resume = _SESSION_STORE.take_matching(base_key, prompt_list)
     if resume is None and reuse_prefix and _SESSION_SSD is not None:
-        try:
-            _im_start = tokenizer.convert_tokens_to_ids("<|im_start|>")
-        except Exception:
-            _im_start = None
+        _im_start = _resolve_turn_start_token_id(tokenizer, key_list)
+        _ssd_eos = _resolve_session_eos_ids(tokenizer, draft)
         resume = _SESSION_SSD.take_matching(
             key_list,
-            im_start_id=int(_im_start) if isinstance(_im_start, int) and _im_start >= 0 else None,
-            eos_ids=tokenizer.eos_token_ids,
+            im_start_id=_im_start,
+            eos_ids=_ssd_eos,
             make_target=lambda: runtime.make_prompt_cache(adapter),
             # restored drafter caches carry offsets past the sliding window
             make_draft=lambda: (_patch_rotating_cache_resume_math(), runtime.make_prompt_cache(draft))[1],
@@ -1274,7 +1422,10 @@ def _stream_generate_resumable(
             r.persistence_future = _terminal_write
         return r
 
-    draft.bind(adapter)
+    from .cache.kv_growth_patch import install_kv_growth_patch
+
+    install_kv_growth_patch()
+    _bind_draft_to_adapter(draft, adapter)
     if isinstance(draft, runtime.DFlash2DraftModel):
         from .metal.dflash2_fast_draft import prepare_dflash2_draft
 
@@ -1573,11 +1724,9 @@ def _stream_generate_resumable(
             correction = _checkpoint_correction(cycle_committed, cycle_kept)
             if correction is not None:
                 accepted_i, trim_i = correction
-                if _target_can_trim:
-                    runtime._trim_recent_cache(target_cache, trim_i)
-                elif _capture is not None:
-                    _capture.rollback(target_cache, accepted_i, trim_i)
-                else:
+                if not _rollback_target_cache(
+                    runtime, target_cache, trim_i, accepted_i, _target_can_trim, _capture
+                ):
                     return  # cannot align this cache; skip storing
             confirmed = prompt_list + [int(t) for t in tokens]
             draft_trim = draft_cache[0].offset - (len(confirmed) - 1)
@@ -1654,10 +1803,17 @@ def _stream_generate_resumable(
             _capture = _VLMGDNStateCapture(adapter)
 
         # Verify width per cycle (see _dflash2_block_plan / _BlockChooser):
-        # the width with the best predicted tokens per measured second.
+        # the width with the best predicted tokens per measured second,
+        # bucketed by context length without triggering a redundant AR stall
+        # when crossing into a longer context bucket.
         _codebook = _codebook_mlp(adapter)
         widths = _dflash2_block_plan(block_size, _lane_flat(adapter), codebook=_codebook)
-        chooser = _BlockChooser(widths, cost=_width_costs(adapter, widths), first_widest=_codebook)
+        _cost_table, _seeded_from_prior = _width_costs_for_context(
+            adapter, widths, context_len=int(prompt_arr.size)
+        )
+        chooser = _BlockChooser(widths, cost=_cost_table, first_widest=_codebook)
+        if _seeded_from_prior:
+            chooser._request_ar_pending = False
         after_ar = False
 
         def _ar_step(tok_arr, history):
@@ -1988,10 +2144,9 @@ def _stream_generate_resumable(
             # draft forward overlaps with detokenization & SSE emission!
             trim = bs - accepted - 1
             if trim > 0:
-                if _target_can_trim:
-                    runtime._trim_recent_cache(target_cache, trim)
-                elif _capture is not None:
-                    _capture.rollback(target_cache, accepted, trim)
+                _rollback_target_cache(
+                    runtime, target_cache, trim, accepted, _target_can_trim, _capture
+                )
             if used_lookup:
                 hidden = mx.concatenate([hidden, hidden_v[:, : accepted + 1, :]], axis=1)
                 if hidden_limit is not None and hidden.shape[1] > hidden_limit:
@@ -2437,9 +2592,42 @@ class _BlockChooser:
 _WIDTH_COSTS: dict = {}
 
 
-def _width_costs(adapter: Any, widths: tuple) -> dict:
+def _context_cost_bucket(context_len: int) -> int:
+    """Coarse context-length bucket so 1K and 64K-100K verify costs stay separate."""
+    n = max(0, int(context_len or 0))
+    if n < 8192:
+        return 0
+    if n < 24576:
+        return 1
+    if n < 65536:
+        return 2
+    return 3
+
+
+def _width_costs(adapter: Any, widths: tuple, bucket: int = 0) -> dict:
     """Process-wide measured cycle cost per verify width for one target (see _BlockChooser)."""
-    return _WIDTH_COSTS.setdefault((id(adapter), tuple(widths)), {})
+    return _WIDTH_COSTS.setdefault((id(adapter), tuple(widths), int(bucket)), {})
+
+
+def _width_costs_for_context(adapter: Any, widths: tuple, context_len: int = 0) -> tuple[dict, bool]:
+    """Return ``(cost_table, seeded_ar_from_prior_bucket)`` for ``context_len``.
+
+    Long-context bucket no-AR-stall (vmlx-swift#900): when a conversation grows
+    into a higher context bucket (e.g. 8K -> 24K -> 64K+) and the lower bucket
+    already timed AR, carry over its AR baseline so the first turn at the new
+    bucket does not stall behind a redundant AR probe burst.
+    """
+    bucket = _context_cost_bucket(context_len)
+    table = _width_costs(adapter, widths, bucket=bucket)
+    if table.get("ar") is not None or bucket == 0:
+        return table, False
+    for prev_b in range(bucket - 1, -1, -1):
+        prev = _WIDTH_COSTS.get((id(adapter), tuple(widths), prev_b))
+        if prev and prev.get("ar") is not None:
+            table["ar"] = float(prev["ar"])
+            table.setdefault("warm", set()).add("ar")
+            return table, True
+    return table, False
 
 
 def _lane_flat(adapter: Any) -> bool:
@@ -2538,11 +2726,15 @@ def _dflash2_block_plan(trained_max: int, lane_flat: bool = False, codebook: boo
     # 29.6 / 29.9 (2026-10-19 A/B, 2 reps at 1294-1333 MHz). Code keeps width 16 once the first cycle has observed
     # every position (see _BlockChooser: the first cycle of a request runs the widest window).
     if codebook:
-        return tuple(sorted({3, min(5, trained), trained, 2 * trained}))
-    # Other non-flat targets keep (5, trained, 2*trained). Qwen3.8-27B JANG_4D (affine on the lane matmul, head on MLX)
-    # measured worse with width 3 (story 37.1 -> 35.7-36.1, 3 reps) and worse still with (8, 16) (32.7-33.0): its verify
-    # costs 62-70 ms at 5 rows vs 71-78 at 8 (A/B 2026-10-19 at matched 1,302-1,387 MHz).
-    return tuple(sorted({min(5, trained), trained, 2 * trained}))
+        rungs = {3, min(5, trained), trained, 2 * trained}
+        if trained >= 12:
+            rungs.update({8, 12})
+        return tuple(sorted(rungs))
+    # Other non-flat targets keep (5, trained, 2*trained) plus intermediate (8, 12) when trained >= 12.
+    rungs = {min(5, trained), trained, 2 * trained}
+    if trained >= 12:
+        rungs.update({8, 12})
+    return tuple(sorted(rungs))
 
 
 _PREWARM_FAMILIES = DENSE_SPEED_FIRST_FAMILIES | frozenset({
@@ -2640,7 +2832,12 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
     if tokenizer is not None and not isinstance(tokenizer, runtime.TokenizerWrapper):
         if getattr(tokenizer, "_vmlx_dflash_tw", None) is None:
             try:
-                setattr(tokenizer, "_vmlx_dflash_tw", runtime.TokenizerWrapper(tokenizer))
+                _pw_eos = sorted(_resolve_session_eos_ids(tokenizer, draft))
+                setattr(
+                    tokenizer,
+                    "_vmlx_dflash_tw",
+                    runtime.TokenizerWrapper(tokenizer, eos_token_ids=_pw_eos or None),
+                )
             except Exception:
                 pass
 
@@ -2649,7 +2846,10 @@ def prewarm_dflash2_target(model: Any, draft: Any, *, rounds: int = 2, tokenizer
     try:
         with runtime.wired_limit(adapter, [runtime.generation_stream]):
             runtime._patch_model(adapter, draft.config.target_layer_ids)
-            draft.bind(adapter)
+            from .cache.kv_growth_patch import install_kv_growth_patch
+
+            install_kv_growth_patch()
+            _bind_draft_to_adapter(draft, adapter)
             if isinstance(draft, runtime.DFlash2DraftModel):
                 from .metal.dflash2_fast_draft import prepare_dflash2_draft
 

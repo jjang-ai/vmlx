@@ -8,7 +8,7 @@ export function ConsoleSubnavigation() {
   const { t } = useTranslation()
   const page = consolePageForMode(state.mode)
   const items: Array<[AppMode, string]> = page === 'chat'
-    ? [['chat', t('app.mode.chat')], ['image', t('app.mode.image')]]
+    ? [['chat', t('app.mode.chat')], ['image', t('app.mode.image')], ['video', t('app.mode.video', { defaultValue: 'Video' })]]
     : page === 'server'
       ? [['server', t('app.mode.server')], ['api', t('app.mode.api')]]
       : [['tools', t('console.libraryTools')], ['models', t('console.findDownload')]]

@@ -61,7 +61,18 @@
       "dark": "Dark theme",
       "light": "Light theme",
       "system": "System theme"
-    }
+    },
+    "settings": "Settings",
+    "logs": "Logs",
+    "auto": "Auto",
+    "off": "Off",
+    "clear": "Clear",
+    "model": "Model",
+    "default": "Default",
+    "high": "High",
+    "low": "Low",
+    "random": "Random",
+    "modelDefault": "Model default"
   },
   "status": {
     "running": "Running",
@@ -226,7 +237,10 @@
     "showModelEndpoint": "Show model details",
     "ollamaEmbeddingsEndpoint": "Generate embeddings",
     "ollamaEmbedAliasEndpoint": "Generate embeddings (alias)",
-    "livenessCheckEndpoint": "Liveness check — returns \"vMLX Gateway is running\""
+    "livenessCheckEndpoint": "Liveness check — returns \"vMLX Gateway is running\"",
+    "videoGeneration": "Video Generation",
+    "images": "Images",
+    "video": "Video"
   },
   "snippets": {
     "quickStart": "Quick Start"
@@ -243,7 +257,8 @@
       "server": "Server",
       "tools": "Tools",
       "image": "Image",
-      "api": "API"
+      "api": "API",
+      "video": "Video"
     },
     "sidebar": {
       "show": "Show sidebar",
@@ -1851,7 +1866,12 @@
       "classIris": "Iris",
       "classMing": "Ming",
       "classBoogu": "Boogu",
-      "classLens": "Lens"
+      "classLens": "Lens",
+      "classQwenImage21": "QwenImage21 (Gen)",
+      "turboDefault": "Start in Turbo Mode",
+      "compatHelpBody": "vMLX inspects model_index.json, config.json, transformer/config.json, vae/config.json, and safetensors metadata headers (never folder-name regex) to choose the image runtime. Use the Compatibility dropdown only for custom exports missing standard metadata.",
+      "compatHelpTitle": "How image architecture detection works (zero name regex)",
+      "compatHelpAria": "Image architecture detection help"
     },
     "prompt": {
       "upscale": "Upscale",
@@ -1891,7 +1911,10 @@
       "placeholderGenerate": "Describe the image you want to generate...",
       "vary": "Vary",
       "edit": "Edit",
-      "generate": "Generate"
+      "generate": "Generate",
+      "removeRefTitle": "Remove reference image",
+      "addRef": "+ Ref ({{current}}/{{max}})",
+      "toggleTurboTitle": "Toggle distilled Turbo sampling preset"
     },
     "settings": {
       "nativeJsonPromptInvalid": "Enter a valid JSON prompt.",
@@ -1950,7 +1973,27 @@
       "presetBalanced": "Balanced · 20 steps",
       "presetQuality": "Quality · 48 steps",
       "presetGuidance": "The preset controls guidance throughout generation.",
-      "ideogramCaption": "Ideogram works best with a structured JSON caption; plain text is also accepted."
+      "ideogramCaption": "Ideogram works best with a structured JSON caption; plain text is also accepted.",
+      "turboHelpTitle": "Uses distilled turbo sampling (MiniMax H3 Image Turbo 6-step, Ideogram 4 V4_TURBO_12, Qwen 2.1 Turbo 8-step, FLUX/Z-Image 4-step).",
+      "widthAria": "Width",
+      "heightAria": "Height",
+      "outputFormat": "Output Format",
+      "outputFormatTitle": "Output image container format",
+      "formatPng": "PNG (Lossless)",
+      "formatWebp": "WebP",
+      "formatJpeg": "JPEG",
+      "compressionQuality": "Compression Quality (1–100)",
+      "schedulerTitle": "Diffusion scheduler / solver",
+      "stepCacheRatio": "Step/TeaCache Ratio",
+      "stepCacheRatioTitle": "Step-cache / TeaCache threshold ratio (0 = off, e.g., 0.12–0.25 for faster denoising)",
+      "cfgEnd": "CFG End (0–1)",
+      "cfgEndTitle": "Stop applying CFG after this fraction of steps",
+      "flowShiftTitle": "Flow-matching timestep shift",
+      "conditioningSigma": "Conditioning Sigma",
+      "outputResolutionMode": "Output Resolution Mode",
+      "attentionKvCache": "Attention KV Cache",
+      "pidDecode": "PID Decode",
+      "autoMask": "Auto Mask"
     },
     "topbar": {
       "historyTitle": "Show history",
@@ -2458,5 +2501,117 @@
     "skip": "Skip",
     "download": "Download",
     "starting": "Starting…"
+  },
+  "video": {
+    "picker": {
+      "title": "Video Generation",
+      "subtitle": "Load a local MiniMax H3 / H3 Turbo (Video + Stereo Audio), Wan 2.1/2.2, or LTX-2/2.3/2.5 MLX bundle, or connect a remote Seedance endpoint.",
+      "findModelsHelp": "Browse and download MiniMax H3, Wan 2.2, and LTX-2 MLX video bundles from Hugging Face.",
+      "findVideoModels": "Find Video Models",
+      "localBundle": "Local MLX Bundle",
+      "remoteSeedance": "Seedance / Remote API",
+      "folderHeading": "Local Video Model Directory",
+      "detectedFrom": "Detected from bundle {{source}} metadata (no name regex)",
+      "unknownFamily": "Folder found, but metadata did not identify a video family. Choose the Video Family compatibility override below.",
+      "familyOverride": "Video Family",
+      "turboMode": "Turbo Mode (4–8 steps)",
+      "familyHelpBody": "vMLX detects video models strictly from bundle JSON files (model_index.json, config.json, dit/config.json, vae/config.json), component folders (audio_vae/), and safetensors headers — never by regex on folder names. If a custom export lacks standard metadata, pick the matching family manually here.",
+      "turboHelpBody": "Enables distilled fast sampling by default (8-step or 4-step on MiniMax H3 Turbo, 8-step on LTX-2 Turbo / Wan Turbo LoRAs). You can still toggle Turbo or override steps per generation in the Video Studio bar.",
+      "textEncoderOptional": "Separate Text Encoder Folder (optional, e.g. Gemma for LTX-2)",
+      "remoteHeading": "Remote Seedance / OpenAI-Compatible Video Server",
+      "remoteDesc": "Starts a lightweight local video proxy session. Enter your remote Seedance endpoint URL and API key in Video Settings before generating.",
+      "startRemote": "Connect Video Studio",
+      "loadModel": "Load Video Model",
+      "folderPlaceholder": "/path/to/MiniMax-H3-MLX or Wan2.2-TI2V-5B-mlx or ltx-2.5-mlx",
+      "familyHelpTitle": "How video family compatibility detection works",
+      "familyHelpAria": "Video family detection help",
+      "turboHelpTitle": "About Turbo Mode",
+      "turboHelpAria": "Turbo mode help",
+      "familyMinimaxH3": "MiniMax H3 / H3 Turbo (Video + Stereo Audio)",
+      "familyWan": "Wan 2.1 / 2.2 (T2V / I2V / TI2V / VACE)",
+      "familyLtx2": "LTX-2 / 2.3 / 2.5 (Video + Audio)",
+      "familySeedance": "Seedance (Remote / Local)",
+      "textEncoderPlaceholder": "Leave empty if bundled inside model folder",
+      "seedance20Option": "Seedance 2.0 (Audio + Ref2V + FL2V)",
+      "seedance15Option": "Seedance 1.5 Pro (Audio + FL2V)"
+    },
+    "settings": {
+      "title": "Video Generation Settings",
+      "audio": "Joint Audio",
+      "enhancePrompt": "Enhance Prompt",
+      "frames": "Frames",
+      "advanced": "Advanced Sampling, Memory & Backend Controls",
+      "loras": "LoRA Adapters (Style / LightX2V Turbo)",
+      "widthAria": "Video width",
+      "heightAria": "Video height",
+      "fpsLabel": "FPS:",
+      "cfgLabel": "CFG:",
+      "i2vStrengthLabel": "I2V Str:",
+      "negativePlaceholder": "blurry, distorted motion, flickering, artifacts, watermark",
+      "remoteUrl": "Remote Video API URL",
+      "remoteUrlPlaceholder": "https://api.example.com/v1/videos/generations",
+      "remoteApiKey": "Remote API Key",
+      "remoteApiKeyPlaceholder": "sk-...",
+      "schedulerUnipc": "UniPC",
+      "schedulerDpmpp": "DPM++",
+      "schedulerEuler": "Euler",
+      "schedulerFlowMatch": "Flow Match",
+      "vaeTiling": "VAE Tiling",
+      "tilingConservative": "Conservative",
+      "tilingAggressive": "Aggressive (Low RAM)",
+      "tilingSpatial": "Spatial",
+      "tilingTemporal": "Temporal",
+      "durationOverride": "Duration Override (s)",
+      "fromFramesPlaceholder": "From frames",
+      "addLora": "Add LoRA (.safetensors)",
+      "wanHighLora": "Wan High-Noise LoRA",
+      "wanLowLora": "Wan Low-Noise LoRA"
+    },
+    "topbar": {
+      "changeModel": "Change Model"
+    },
+    "gallery": {
+      "emptyTitle": "Ready to generate video",
+      "emptyBody": "Describe a scene below, attach optional first/last frames or Ref2VA reference media, toggle Turbo for 4–8 step synthesis, and press Generate."
+    },
+    "tab": {
+      "startModelForLogs": "Start a video model to inspect logs.",
+      "generatingSummary": "Generating video ({{width}}×{{height}}, {{frames}} frames @ {{fps}} fps, {{steps}} steps{{turboSuffix}})…",
+      "elapsed": "Elapsed: {{seconds}}s",
+      "metaLine": "{{model}} · {{width}}×{{height}} · {{frames}}f@{{fps}}fps · {{steps}} steps{{turboSuffix}}{{audioSuffix}} · {{elapsed}}s",
+      "saveMp4": "Save MP4",
+      "refImagesCount": "Ref Images ({{count}}/{{max}})",
+      "refVideosCount": "Ref Videos ({{count}}/{{max}})",
+      "refAudioCount": "Ref Audio ({{count}}/{{max}})",
+      "stepsLabel": "Steps",
+      "generate": "Generate"
+    }
+  },
+  "media": {
+    "turbo": "Turbo",
+    "turboOn": "Turbo ON",
+    "turboOff": "Turbo OFF",
+    "audio": "Audio",
+    "audioOn": "Audio ON",
+    "audioOff": "Audio OFF",
+    "h3Precision": "H3 Precision",
+    "h3DitMode": "H3 DiT Mode",
+    "h3Backend": "H3 Backend",
+    "ditResidency": "DiT Residency",
+    "computeBackend": "Compute Backend",
+    "backend": "Backend",
+    "precisionInt8Stream": "INT8 (W8A8, ~7 GB stream)",
+    "precisionInt8LowRam": "INT8 (W8A8, low RAM)",
+    "precisionInt8": "INT8 (W8A8)",
+    "precisionBf16Full": "BF16 (Full)",
+    "precisionBf16": "BF16",
+    "precisionFp16": "FP16",
+    "backendW8a8": "W8A8 (INT8)",
+    "ditStream": "Stream (Low RAM)",
+    "ditResident": "Resident (Fastest)",
+    "scheduler": "Scheduler",
+    "flowShift": "Flow Shift",
+    "enhancePrompt": "Enhance Prompt",
+    "fullPrecisionBf16": "Full Precision (BF16)"
   }
 }

@@ -26,7 +26,8 @@ import { ModelDoctor } from './components/tools/ModelDoctor'
 import { ModelConverter } from './components/tools/ModelConverter'
 import { ApiDashboard } from './components/api/ApiDashboard'
 import { ImageTab } from './components/image/ImageTab'
-import { isImageSession, sessionMatchesModelPath } from '../../shared/sessionUtils'
+import { VideoTab } from './components/video/VideoTab'
+import { isMediaSession, sessionMatchesModelPath } from '../../shared/sessionUtils'
 import { resolveDownloadModelType, type DownloadModelType } from '../../shared/modelDiscoveryNavigation'
 import { useTranslation, LOCALES, LOCALE_NAMES, LOCALE_FLAGS } from './i18n'
 
@@ -40,8 +41,8 @@ function App() {
   const { state, restored, dispatch, setMode, openChat } = useAppState()
   const { sessions: allSessions, ready: sessionsReady } = useSessionsContext()
 
-  // For chat mode, exclude image sessions — they belong in the Image tab
-  const sessions = useMemo(() => allSessions.filter(s => !isImageSession(s)), [allSessions])
+  // For chat mode, exclude image/video sessions — they belong in Image / Video tabs
+  const sessions = useMemo(() => allSessions.filter(s => !isMediaSession(s)), [allSessions])
 
   // Check if engine is already installed (skip setup screen if so)
   useEffect(() => {
@@ -331,6 +332,9 @@ function App() {
             )}
             {state.mode === 'image' && (
               <ImageTab />
+            )}
+            {state.mode === 'video' && (
+              <VideoTab />
             )}
             {state.mode === 'api' && (
               <ApiDashboard />

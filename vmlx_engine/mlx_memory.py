@@ -561,6 +561,117 @@ def maybe_harmonize_quant_metadata_dtypes(
     return summary
 
 
+def working_set_headroom_bytes(
+    *,
+    mx: Any | None = None,
+    resident_bytes: int | None = None,
+) -> tuple[int, int, int | None]:
+    """Return ``(active_bytes, effective_max_ws_bytes, headroom_bytes)``.
+
+    Honors ``VMLX_EMULATE_WORKING_SET_MB`` / ``VMLX_METAL_WS_MAX_*`` via
+    ``get_effective_metal_working_set_bytes``. Returns ``headroom_bytes=None``
+    when Metal working-set geometry is unavailable (e.g. unit tests without MLX).
+    """
+    try:
+        from .utils.memory_limits import get_effective_metal_working_set_bytes
+
+        active, max_ws = get_effective_metal_working_set_bytes(mx)
+    except Exception:
+        active, max_ws = 0, 0
+        try:
+            if mx is None:
+                import mlx.core as mx  # type: ignore[no-redef]
+            info = (
+                mx.device_info()
+                if callable(getattr(mx, "device_info", None))
+                else (
+                    mx.metal.device_info()
+                    if getattr(mx, "metal", None) is not None
+                    and callable(getattr(mx.metal, "device_info", None))
+                    else {}
+                )
+            )
+            max_ws = int((info or {}).get("max_recommended_working_set_size", 0) or 0)
+            from .utils.memory_limits import resolve_working_set_override
+
+            max_ws = resolve_working_set_override(max_ws)
+            get_active = getattr(mx, "get_active_memory", None) or getattr(
+                getattr(mx, "metal", None), "get_active_memory", None
+            )
+            active = int(get_active() or 0) if callable(get_active) else 0
+        except Exception:
+            pass
+    effective_active = max(int(active or 0), int(resident_bytes or 0))
+    if max_ws <= 0:
+        return effective_active, 0, None
+    return effective_active, max_ws, max(0, max_ws - effective_active)
+
+
+def kv_growth_max_increment(
+    step: int = 256,
+    *,
+    headroom_bytes: int | None = None,
+    mx: Any | None = None,
+) -> int:
+    """Headroom-aware cap on geometric KV cache doubling (16 GB vs high-RAM parity).
+
+    - ``headroom >= 4 GiB`` (or unknown): full ``16384`` tokens (zero change on
+      32–256 GB Macs or small models).
+    - ``2 GiB <= headroom < 4 GiB``: ``2048`` tokens.
+    - ``headroom < 2 GiB`` (e.g. 9.5 GB model on 16 GB Mac with ~1.17 GiB wired
+      headroom): ``max(step, 512)`` tokens so a restored KV cache never doubles
+      straight past macOS ``iogpu.wired_limit_mb``.
+    """
+    base_step = max(1, int(step or 256))
+    if headroom_bytes is None:
+        _, _, headroom_bytes = working_set_headroom_bytes(mx=mx)
+    if headroom_bytes is None or headroom_bytes >= (4 << 30):
+        return 16384
+    if headroom_bytes >= (2 << 30):
+        return max(base_step, 2048)
+    return max(base_step, 512)
+
+
+def prefill_pool_clear_threshold_bytes(
+    *,
+    headroom_bytes: int | None = None,
+    mx: Any | None = None,
+) -> int:
+    """Allocator free-list threshold at which mid-prefill clears Metal cache.
+
+    - ``headroom >= 4 GiB`` (or unknown): ``2 GiB`` (zero change on high-RAM Macs).
+    - ``headroom < 4 GiB``: ``max(256 MiB, headroom // 2)`` so tight 16 GB hosts
+      reclaim transient prefill scratch before crossing wired limits.
+    """
+    if headroom_bytes is None:
+        _, _, headroom_bytes = working_set_headroom_bytes(mx=mx)
+    if headroom_bytes is None or headroom_bytes >= (4 << 30):
+        return 2 << 30
+    return max(256 << 20, int(headroom_bytes) // 2)
+
+
+def inflight_disk_write_budget_bytes(
+    *,
+    headroom_bytes: int | None = None,
+    mx: Any | None = None,
+) -> int:
+    """Default write-behind pending buffer budget for ``BlockDiskStore``.
+
+    - ``headroom >= 12 GiB`` (or unknown): ``4 GiB`` (unchanged high-RAM default).
+    - ``4 GiB <= headroom < 12 GiB``: ``min(2 GiB, max(512 MiB, headroom // 2))``.
+    - ``headroom < 4 GiB`` (e.g. 9.5 GB model on 16 GB Mac):
+      ``min(1 GiB, max(128 MiB, headroom // 2))`` so queued write-behind buffers
+      stay well below the wired GPU ceiling.
+    """
+    if headroom_bytes is None:
+        _, _, headroom_bytes = working_set_headroom_bytes(mx=mx)
+    if headroom_bytes is None or headroom_bytes >= (12 << 30):
+        return 4 << 30
+    if headroom_bytes >= (4 << 30):
+        return min(2 << 30, max(512 << 20, int(headroom_bytes) // 2))
+    return min(1 << 30, max(128 << 20, int(headroom_bytes) // 2))
+
+
 def apply_serving_cache_limit(
     model_resident_bytes: int,
     *,
@@ -586,29 +697,25 @@ def apply_serving_cache_limit(
 
     max_default = None
     try:
-        info = None
-        if callable(getattr(mx, "device_info", None)):
-            info = mx.device_info() or {}
-        else:
-            metal = getattr(mx, "metal", None)
-            if metal is not None and callable(getattr(metal, "device_info", None)):
-                info = metal.device_info() or {}
-        if isinstance(info, dict):
-            max_ws = int(info.get("max_recommended_working_set_size", 0) or 0)
-            res = max(0, int(model_resident_bytes or 0))
-            if max_ws > 0 and res > 0:
-                headroom = max_ws - res
-                # Tight working-set headroom on any unified-memory Mac (32-256 GB):
-                # when resident weights occupy >= 75% of max_ws (or leave < 24 GiB
-                # headroom, e.g. 88-102 GB models on 128 GB Macs or 215 GiB models
-                # on 256 GB Macs), letting MLX's free-list cache hoard 10-16 GB pushes
-                # active+cache past the Metal working-set cliff and causes 2-3x decode
-                # and speculative-verify regressions. Models with >= 24 GiB headroom
-                # (e.g. 73-78 GB on 128 GB Macs) retain full prefill scratch cache.
-                if headroom < (12 * 1024**3):
-                    max_default = max(128 * 1024**2, max(0, headroom) // 8)
-                elif res >= int(max_ws * 0.75) or headroom < (24 * 1024**3):
-                    max_default = min(1024 * 1024**2, max(512 * 1024**2, headroom // 24))
+        res, max_ws, headroom = working_set_headroom_bytes(
+            mx=mx, resident_bytes=model_resident_bytes
+        )
+        if max_ws > 0 and res > 0 and headroom is not None:
+            # Tight working-set headroom on any unified-memory Mac (16-256 GB):
+            # - Critical (< 2 GiB headroom, e.g. 9.5 GB model on 16 GB Mac with
+            #   ~10.67 GiB wired working set): cap free-list cache at
+            #   max(64 MiB, headroom // 8) (~150 MiB) so allocator hoarding
+            #   never pushes active+cache past iogpu.wired_limit_mb.
+            # - Tight (< 12 GiB headroom): cap at max(128 MiB, headroom // 8).
+            # - Constrained (>= 75% of max_ws or < 24 GiB headroom): cap at
+            #   [512 MiB, 1 GiB].
+            # - Generous (>= 24 GiB headroom): full serving scratch retained.
+            if headroom < (2 * 1024**3):
+                max_default = max(64 * 1024**2, headroom // 8)
+            elif headroom < (12 * 1024**3):
+                max_default = max(128 * 1024**2, headroom // 8)
+            elif res >= int(max_ws * 0.75) or headroom < (24 * 1024**3):
+                max_default = min(1024 * 1024**2, max(512 * 1024**2, headroom // 24))
     except Exception:  # noqa: BLE001
         max_default = None
 
@@ -658,12 +765,14 @@ def apply_serving_cache_limit(
 
 
 def ensure_metal_wired_limit(mx_module: Any = None) -> int:
-    """Raise MLX Metal wired working-set limit to max_recommended_working_set_size.
+    """Raise MLX Metal wired working-set limit to effective max_recommended_working_set_size.
 
     MLX defaults wired_limit to 0 (unwired), which lets macOS compress or page
     out large (70-105 GiB on 128 GB, 180-220 GiB on 256 GB) resident model
     weights mid-generation (causing 1.5-2.5x AR/SpecDec slowdowns and 80+ ms
-    page-fault spikes). Official MLX API (`mx.set_wired_limit`).
+    page-fault spikes). Official MLX API (`mx.set_wired_limit`), strictly
+    bounded by ``recommendedMaxWorkingSetSize`` (and any emulated working-set
+    override).
     """
     if os.environ.get("VMLX_SKIP_WIRED_LIMIT", "0").strip().lower() in _TRUE_ENV_VALUES:
         return 0
@@ -679,6 +788,12 @@ def ensure_metal_wired_limit(mx_module: Any = None) -> int:
             return 0
         info = mx.device_info() if callable(getattr(mx, "device_info", None)) else metal.device_info()
         max_ws = int((info or {}).get("max_recommended_working_set_size", 0) or 0)
+        try:
+            from .utils.memory_limits import resolve_working_set_override
+
+            max_ws = resolve_working_set_override(max_ws)
+        except Exception:
+            pass
         if max_ws <= 0:
             return 0
         setter = getattr(mx, "set_wired_limit", None) or getattr(metal, "set_wired_limit", None)

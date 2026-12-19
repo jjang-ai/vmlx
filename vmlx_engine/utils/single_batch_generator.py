@@ -1117,6 +1117,12 @@ class SingleBatchGenerator:
             from .prefill_fastpath import forward_prefill_discard_logits
 
             return forward_prefill_discard_logits(self.model, arr, req.cache)
+        if (
+            arr.ndim >= 2
+            and int(arr.shape[1]) > 1
+            and getattr(getattr(type(self.model), "__call__", None), "_vmlx_prefill_last_logits_only", False)
+        ):
+            return self.model(arr, cache=req.cache, prefill_last_logits_only=True)
         return self.model(arr, cache=req.cache)
 
     @staticmethod
@@ -1563,6 +1569,11 @@ class SingleBatchGenerator:
         pos = 0
         _prefill_keep_alloc = _prefill_keep_alloc_enabled()
         _clear_each = self._m3_clear_each_chunk()
+        try:
+            from ..mlx_memory import prefill_pool_clear_threshold_bytes
+            _pool_clear_threshold = prefill_pool_clear_threshold_bytes(mx=mx)
+        except Exception:
+            _pool_clear_threshold = 2 << 30
         _reserved = None
 
         def _chunk_len(at: int) -> int:
@@ -1599,8 +1610,17 @@ class SingleBatchGenerator:
                         mx.array(chunk, dtype=mx.int32)
                     )
                 self._sync()
-                if not _prefill_keep_alloc and _clear_each and hasattr(mx, "clear_cache"):
-                    mx.clear_cache()
+                if not _prefill_keep_alloc and hasattr(mx, "clear_cache"):
+                    _should_clear = _clear_each
+                    if not _should_clear and _pool_clear_threshold > 0:
+                        _get_cm = getattr(mx, "get_cache_memory", None)
+                        if callable(_get_cm):
+                            try:
+                                _should_clear = int(_get_cm() or 0) >= _pool_clear_threshold
+                            except Exception:
+                                pass
+                    if _should_clear:
+                        mx.clear_cache()
                 pos += n
 
             final_chunk = tokens[pos:]
@@ -1719,6 +1739,11 @@ class SingleBatchGenerator:
         pieces = self.m3_prefill_pieces(req, plan)
         _prefill_keep_alloc = _prefill_keep_alloc_enabled()
         _clear_each = self._m3_clear_each_chunk()
+        try:
+            from ..mlx_memory import prefill_pool_clear_threshold_bytes
+            _pool_clear_threshold = prefill_pool_clear_threshold_bytes(mx=mx)
+        except Exception:
+            _pool_clear_threshold = 2 << 30
         _reserved = None
         groups = self._m3_piece_groups(req, pieces)
         with self._stream_context():
@@ -1748,8 +1773,17 @@ class SingleBatchGenerator:
                     if req.logits_processors:
                         req.token_context.update_and_fetch(mx.array(chunk, dtype=mx.int32))
                     self._sync()
-                    if not _prefill_keep_alloc and _clear_each and hasattr(mx, "clear_cache"):
-                        mx.clear_cache()
+                    if not _prefill_keep_alloc and hasattr(mx, "clear_cache"):
+                        _should_clear = _clear_each
+                        if not _should_clear and _pool_clear_threshold > 0:
+                            _get_cm = getattr(mx, "get_cache_memory", None)
+                            if callable(_get_cm):
+                                try:
+                                    _should_clear = int(_get_cm() or 0) >= _pool_clear_threshold
+                                except Exception:
+                                    pass
+                        if _should_clear:
+                            mx.clear_cache()
                     continue
                 (logits,) = self._eval_on_stream(logits)
                 if getattr(req, "prefill_started", None) is not None:

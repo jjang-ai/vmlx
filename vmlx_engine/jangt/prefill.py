@@ -162,7 +162,7 @@ struct JTBlockLoader_K{_tag(K)} {{
 
 
 def _loader_steel(K, L: int) -> str:
-    """Metal 3 non-NAX (M1-M4) 32x32 vectorized trellis tile loader for JK._STEEL_IMPL (64 threads = 2 per row x 16 cols)."""
+    """Metal 3 non-NAX (M1-M4) hoisted-FMA vectorized trellis tile loader (supports 32x32/64t & 64x32/128t)."""
     mu, isd = VL.code_stats(L, K); so = VL.step_offsets(K, 9); MU = VL.MULTS[K]
     PL16 = int(VL.step_offsets(K, 17)[16]) // 2
     M2 = MASK | (MASK << 16); O2 = ORB | (ORB << 16)
@@ -176,29 +176,32 @@ def _loader_steel(K, L: int) -> str:
             f"{{ uint s0 = {ex0}; uint s1 = {ex1};"
             f" half2 v0 = as_type<half2>(((s0 * {MU}u) & {M2}u) | {O2}u);"
             f" half2 v1 = as_type<half2>(((s1 * {MU}u) & {M2}u) | {O2}u);"
+            f" float2 w0 = fma(float2(v0), sc2, bi2);"
+            f" float2 w1 = fma(float2(v1), sc2, bi2);"
             f" if constexpr (sizeof(T) == 2) {{"
             f" ((threadgroup ushort4*)d)[{p}] = ushort4("
-            f"   as_type<ushort>(T((float(v0.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v0.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v1.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row)),"
-            f"   as_type<ushort>(T((float(v1.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row)));"
+            f"   as_type<ushort>(T(w0.x)), as_type<ushort>(T(w0.y)),"
+            f"   as_type<ushort>(T(w1.x)), as_type<ushort>(T(w1.y)));"
             f" }} else {{"
-            f" d[{2*j0}] = T((float(v0.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row); d[{2*j0+1}] = T((float(v0.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row);"
-            f" d[{2*j1}] = T((float(v1.x) - {float(mu[0])}f) * {float(isd[0])}f * s_row); d[{2*j1+1}] = T((float(v1.y) - {float(mu[1])}f) * {float(isd[1])}f * s_row);"
+            f" d[{2*j0}] = T(w0.x); d[{2*j0+1}] = T(w0.y);"
+            f" d[{2*j1}] = T(w1.x); d[{2*j1+1}] = T(w1.y);"
             f" }} }}"
         )
     body = " ".join(steps_vec)
     return f'''
 template <typename T, short BROWS, short BCOLS, short dst_ld, short tgp_size>
 struct JTBlockLoader32_K{_tag(K)} {{
-  static_assert(BCOLS == 32 && tgp_size == 64, "JANGT steel loader: 32-column tiles, 64 threads");
+  static_assert(BCOLS == 32 && ((BROWS == 32 && tgp_size == 64) || (BROWS == 64 && tgp_size == 128)),
+                "JANGT steel loader: 32-col tiles, (32x64t) or (64x128t)");
   const short thread_idx; const short bi; const short hf;
-  threadgroup T* dst; const device uint32_t* src; float s_row; uint bitpos;
+  threadgroup T* dst; const device uint32_t* src; float2 sc2; float2 bi2; uint bitpos;
   JTBlockLoader32_K{_tag(K)}(const device uint32_t* src_, const device float* scales_, const int src_ld_,
                 threadgroup T* dst_, ushort simd_group_id, ushort simd_lane_id)
       : thread_idx(simd_group_id * 32 + simd_lane_id), bi(thread_idx / 2), hf(thread_idx % 2),
         dst(dst_ + bi * dst_ld + hf * 16), src(src_ + size_t(bi) * size_t(src_ld_)),
-        s_row((bi < BROWS) ? scales_[bi] : 0.0f), bitpos(uint(hf) * {PL16}u) {{}}
+        sc2(float2({float(isd[0])}f, {float(isd[1])}f) * ((bi < BROWS) ? scales_[bi] : 0.0f)),
+        bi2(float2({float(-mu[0] * isd[0])}f, {float(-mu[1] * isd[1])}f) * ((bi < BROWS) ? scales_[bi] : 0.0f)),
+        bitpos(uint(hf) * {PL16}u) {{}}
   METAL_FUNC void sub_(uint b, threadgroup T* d) const {{
     const device uint32_t* r = src; uint wi = b >> 5; uint sh = b & 31u; (void)sh;
     {ld}
@@ -420,6 +423,11 @@ def gather_qmm_sorted_jt(x, P: dict, idx_sorted, Pu: dict | None = None, limit: 
     if not JK.nax_available():
         if row_idx is not None:
             x = x[row_idx]
+        if plan is not None and Kin % 32 == 0 and x.dtype in (mx.bfloat16, mx.float16):
+            return gather_qmm_sorted_jt_steel_v2(
+                x, P, idx_sorted, Pu=Pu, limit=limit, plan=plan,
+                rotate_output=rotate_output, act=act, alpha=alpha,
+            )
         g = gather_qmm_sorted_jt_steel(x, P, idx)
         if not fused:
             return g
@@ -542,6 +550,11 @@ def gather_gate_up_sorted_jt(x, xo, Pg: dict, Pu: dict, idx_sorted, limit: float
         if row_idx is not None:
             x = x[row_idx]
             xo = xo[row_idx]
+        if plan is not None and Kin % 32 == 0 and x.dtype in (mx.bfloat16, mx.float16) and NO <= 16:
+            return gather_gate_up_sorted_jt_steel(
+                x, xo, Pg, Pu, idx_sorted, limit=limit, plan=plan,
+                rotate_output=rotate_output, act=act, alpha=alpha,
+            )
         g = gather_qmm_sorted_jt_steel(x, Pg, idx).astype(mx.float32)
         u = gather_qmm_sorted_jt_steel(x, Pu, idx).astype(mx.float32)
         if NO > 0:
@@ -681,6 +694,8 @@ def gather_down_sorted_jt(x_rot, x_raw, P: dict, idx_sorted, plan=None, bm: int 
     if NO <= 0:
         return gather_qmm_sorted_jt(x_rot, P, idx_sorted, plan=plan, bm=bm).astype(mx.float32)
     if not JK.nax_available():
+        if plan is not None and Kin % 32 == 0 and x_rot.dtype in (mx.bfloat16, mx.float16) and NO <= 16:
+            return gather_down_sorted_jt_steel(x_rot, x_raw, P, idx_sorted, plan=plan)
         out = gather_qmm_sorted_jt_steel(x_rot, P, _pad_idx(idx_sorted)).astype(mx.float32)
         oc = P["ocol"][idx_sorted]
         safe_oc = mx.maximum(oc, 0)
@@ -780,4 +795,361 @@ def gather_qmm_sorted_jt_steel(x, P: dict, idx_sorted):
         threadgroup=(64, 1, 1),
         output_shapes=[(M, N)],
         output_dtypes=[x.dtype],
+    )[0]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Metal 3 non-NAX (M1-M4) 128-thread Expert-Aligned 32x64x32 Steel JANGT kernels (Fused GU + Outliers + H32 / Down)
+def _steel_act_fn(act: str, alpha) -> str:
+    variant = MK.check_act(act)
+    if variant == "bailing":
+        return """\
+METAL_FUNC float jt_act_steel(float g, float u, float lim) {
+  float sg = g / (1.0f + metal::fast::exp(-g));
+  if (lim > 0.0f) { sg = metal::min(sg, lim); u = metal::clamp(u, -lim, lim); }
+  return sg * u;
+}
+"""
+    expr = MK.act_value_metal(variant, alpha, "g", "u", 0.0)
+    return f"""\
+METAL_FUNC float jt_act_steel(float g, float u, float lim) {{
+  if (lim > 0.0f) {{ g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }}
+  return {expr};
+}}
+"""
+
+
+def _impl_steel_v2(
+    K,
+    fused: bool,
+    h32: bool,
+    gate_out: bool,
+    down_out: bool,
+    act: str = "silu",
+    alpha=0.0,
+    wtname: str = "half",
+    xtname: str = "float",
+) -> str:
+    tag = _tag(K)
+    out_t = "float" if down_out else "T"
+    extra_params = ""
+    if gate_out:
+        extra_params = f", const int n_out, const device float* xo, const device {wtname}* wog, const device {wtname}* wou"
+    elif down_out:
+        extra_params = f", const int n_out, const device {xtname}* xraw, const device int* ocol, const device {wtname}* wog"
+
+    if gate_out:
+        outl_epi = """\
+  if (n_out > 0) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* xo_tg = reinterpret_cast<threadgroup float*>(Xs);
+    const uint lin_t = simd_group_id * 32u + simd_lane_id;
+    const uint n_xo = uint(tgp_bm) * uint(n_out);
+    for (uint ix = lin_t; ix < n_xo; ix += 128u) {
+      const int rr = int(ix / uint(n_out));
+      const int oj = int(ix - uint(rr) * uint(n_out));
+      xo_tg[ix] = xo[size_t(y_row + rr) * size_t(n_out) + uint(oj)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short i = 0; i < mma_g.TM; ++i) {
+      const int row = int(mma_g.sm) + int(i) * (8 * WM);
+      if (row < int(tgp_bm)) {
+        for (short j = 0; j < mma_g.TN; ++j) {
+          for (short e = 0; e < 2; ++e) {
+            const int col = int(mma_g.sn) + int(j) * (8 * WN) + int(e);
+            if (col < int(tgp_bn)) {
+              const size_t wb = (size_t(index) * size_t(N) + size_t(y_col + col)) * size_t(n_out);
+              float ag = 0.0f, au = 0.0f;
+              for (int oj = 0; oj < n_out; ++oj) {
+                const float xv = xo_tg[row * n_out + oj];
+                ag = fma(xv, float(wog[wb + oj]), ag);
+                au = fma(xv, float(wou[wb + oj]), au);
+              }
+              mma_g.Ctile.frag_at(i, j)[e] += ag;
+              mma_u.Ctile.frag_at(i, j)[e] += au;
+            }
+          }
+        }
+      }
+    }
+  }"""
+    elif down_out:
+        outl_epi = """\
+  if (n_out > 0) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* xo_tg = reinterpret_cast<threadgroup float*>(Wg);
+    threadgroup int* oc_sh = reinterpret_cast<threadgroup int*>(xo_tg + 32 * 16);
+    const device int* oc_e = ocol + size_t(index) * size_t(n_out);
+    const uint lin_t = simd_group_id * 32u + simd_lane_id;
+    if (lin_t < uint(n_out)) oc_sh[lin_t] = oc_e[lin_t];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_xo = uint(tgp_bm) * uint(n_out);
+    for (uint ix = lin_t; ix < n_xo; ix += 128u) {
+      const int rr = int(ix / uint(n_out));
+      const int oj = int(ix - uint(rr) * uint(n_out));
+      const int c = oc_sh[oj];
+      xo_tg[ix] = (c >= 0) ? float(xraw[size_t(y_row + rr) * size_t(K) + uint(c)]) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short i = 0; i < mma_g.TM; ++i) {
+      const int row = int(mma_g.sm) + int(i) * (8 * WM);
+      if (row < int(tgp_bm)) {
+        for (short j = 0; j < mma_g.TN; ++j) {
+          for (short e = 0; e < 2; ++e) {
+            const int col = int(mma_g.sn) + int(j) * (8 * WN) + int(e);
+            if (col < int(tgp_bn)) {
+              const size_t wb = (size_t(index) * size_t(N) + size_t(y_col + col)) * size_t(n_out);
+              float ad = 0.0f;
+              for (int oj = 0; oj < n_out; ++oj) {
+                ad = fma(xo_tg[row * n_out + oj], float(wog[wb + oj]), ad);
+              }
+              mma_g.Ctile.frag_at(i, j)[e] += ad;
+            }
+          }
+        }
+      }
+    }
+  }"""
+    else:
+        outl_epi = ""
+
+    act_epi = """\
+  for (short f = 0; f < decltype(mma_g.Ctile)::kNumFrags; ++f) {
+    for (short e = 0; e < decltype(mma_g.Ctile)::kElemsPerFrag; ++e) {
+      mma_g.Ctile.val_frags[f][e] = jt_act_steel(
+          float(mma_g.Ctile.val_frags[f][e]),
+          float(mma_u.Ctile.val_frags[f][e]),
+          lim);
+    }
+  }""" if fused else ""
+
+    if h32:
+        store_epi = """\
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  mma_g.Ctile.template store<T, WM, WN, BN, 1>(Wg + mma_g.sm * BN + mma_g.sn);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint col_half = simd_group_id & 1u;
+  const int gcol = int(col_half * 32u + simd_lane_id);
+  if (gcol < int(tgp_bn)) {
+    for (int r = int(simd_group_id >> 1u); r < int(tgp_bm); r += 2) {
+      float v = float(Wg[r * BN + gcol]);
+      #pragma clang loop unroll(full)
+      for (ushort st = 1; st < 32; st <<= 1) {
+        float o = simd_shuffle_xor(v, st);
+        v = (simd_lane_id & st) ? (o - v) : (v + o);
+      }
+      y[size_t(r) * size_t(N) + size_t(gcol)] = T(v * 0.17677669529663687f);
+    }
+  }"""
+    else:
+        store_epi = """\
+  if (tgp_bm == BM && tgp_bn == BN) mma_g.store_result(y, N);
+  else mma_g.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));"""
+
+    return f"""
+{_steel_act_fn(act, alpha) if fused else ""}
+template <typename T>
+METAL_FUNC void jt_gather_qmm_steel_v2_K{tag}(
+    const device T* x, const device uint32_t* wg, const device float* sg,
+    const device uint32_t* wu, const device float* su,
+    const device uint32_t* indices, device {out_t}* y,
+    const int M, const int N, const int K, const int K_w, const int E, const float lim,
+    const device int* expert_offsets, const device int* tile_offsets{extra_params},
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {{
+  constexpr int BM = 32, BN = 64, BK = 32, WM = 2, WN = 2;
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::BlockMMA<T, {out_t}, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, 128>;
+  using loader_w_t = JTBlockLoader32_K{tag}<T, BN, BK, BK_padded, 128>;
+
+  if (int(tid.y) >= tile_offsets[E]) return;
+  int lo = 0, hi = E;
+  while (lo < hi) {{
+    int mid = (lo + hi) >> 1;
+    if (tile_offsets[mid + 1] <= int(tid.y)) lo = mid + 1; else hi = mid;
+  }}
+  const int y_row = expert_offsets[lo] + (int(tid.y) - tile_offsets[lo]) * BM;
+  const int row_end = expert_offsets[lo + 1];
+  const int y_col = int(tid.x) * BN;
+  const short tgp_bm = short(min(BM, row_end - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  if (tgp_bm <= 0 || tgp_bn <= 0) return;
+  const uint32_t index = indices[y_row];
+
+  const int K_it = K / BK;
+  const size_t stride_w = size_t(N) * size_t(K_w);
+  x += size_t(y_row) * size_t(K);
+  y += size_t(y_row) * size_t(N) + y_col;
+
+  thread mma_t mma_g(simd_group_id, simd_lane_id);
+  {'thread mma_t mma_u(simd_group_id, simd_lane_id);' if fused else ''}
+  thread loader_x_t lx(x, K, Xs, simd_group_id, simd_lane_id);
+  thread loader_w_t lg(wg + size_t(index) * stride_w + size_t(y_col) * size_t(K_w), sg + size_t(index) * size_t(N) + y_col, K_w, Wg, simd_group_id, simd_lane_id);
+  {'thread loader_w_t lu(wu + size_t(index) * stride_w + size_t(y_col) * size_t(K_w), su + size_t(index) * size_t(N) + y_col, K_w, Wu, simd_group_id, simd_lane_id);' if fused else '(void)wu; (void)su; (void)Wu; (void)lim;'}
+
+  const bool aligned = (tgp_bm == BM && tgp_bn == BN);
+  for (int k = 0; k < K_it; ++k) {{
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (aligned) {{
+      lx.load_unsafe();
+      lg.load_unsafe();
+      {'lu.load_unsafe();' if fused else ''}
+    }} else {{
+      if (tgp_bm == BM) lx.load_unsafe(); else lx.load_safe(short2(BK, tgp_bm));
+      if (tgp_bn == BN) {{ lg.load_unsafe(); {'lu.load_unsafe();' if fused else ''} }}
+      else {{ lg.load_safe(short2(BK, tgp_bn)); {'lu.load_safe(short2(BK, tgp_bn));' if fused else ''} }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_g.mma(Xs, Wg);
+    {'mma_u.mma(Xs, Wu);' if fused else ''}
+    lx.next();
+    lg.next();
+    {'lu.next();' if fused else ''}
+  }}
+{outl_epi}
+{act_epi}
+{store_epi}
+}}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _kernel_steel_v2(
+    K,
+    tname: str,
+    fused: bool,
+    h32: bool,
+    gate_out: bool,
+    down_out: bool,
+    act: str = "silu",
+    alpha=0.0,
+    wtname: str = "half",
+    xtname: str = "float",
+):
+    a = _act_suffix(act, alpha) if fused else ""
+    header = (
+        JK._mlx_headers(["steel/gemm/gemm.h", "quantized_utils.h", "quantized.h"])
+        + _loader_steel(K, 12)
+        + _impl_steel_v2(K, fused, h32, gate_out, down_out, act, alpha, wtname, xtname)
+    )
+    in_names = ["x", "wg", "sg", "wu", "su", "indices", "meta", "lim", "expert_offsets", "tile_offsets"]
+    extra_call = ""
+    if gate_out:
+        in_names += ["xo", "wog", "wou"]
+        extra_call = ", meta[5], xo, wog, wou"
+    elif down_out:
+        in_names += ["xraw", "ocol", "wog"]
+        extra_call = ", meta[5], xraw, ocol, wog"
+    src = f"""
+  constexpr int BK_padded = (32 + 16 / sizeof({tname}));
+  threadgroup {tname} Xs[32 * BK_padded];
+  threadgroup {tname} Wg[64 * BK_padded];
+  threadgroup {tname} Wu[{64 if fused else 1} * BK_padded];
+  jt_gather_qmm_steel_v2_K{_tag(K)}<{tname}>(
+      x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], meta[4], lim[0],
+      expert_offsets, tile_offsets{extra_call}, Xs, Wg, Wu,
+      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
+    return mx.fast.metal_kernel(
+        name=f"jt_qmm_steelv2_K{_tag(K)}_f{int(fused)}_h{int(h32)}_go{int(gate_out)}_do{int(down_out)}_{tname}_{wtname}_{xtname}{a}",
+        input_names=in_names,
+        output_names=["y"],
+        header=header,
+        source=src,
+    )
+
+
+def _pad_steel_plan(plan):
+    starts, tiles = plan
+    if int(starts.size) < 8:
+        starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
+    if int(tiles.size) < 8:
+        tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
+    return starts, tiles
+
+
+def gather_qmm_sorted_jt_steel_v2(
+    x, P: dict, idx_sorted, *, Pu: dict | None = None, limit: float = 0.0, plan=None,
+    rotate_output: bool = False, act: str = "silu", alpha=0.0,
+):
+    """128-thread 32x64x32 expert-aligned Metal 3 Steel JANGT projection (single or fused Gate+Up+H32)."""
+    M, Kin = int(x.shape[0]), int(x.shape[1])
+    E, N, W = P["packed"].shape
+    fused = Pu is not None
+    ro = bool(rotate_output and fused and N % 64 == 0 and x.dtype in (mx.bfloat16, mx.float16))
+    variant = MK.check_act(act) if fused else "silu"
+    eff_alpha = MK.act_param(variant, alpha) if fused else 0.0
+    starts, tiles = _pad_steel_plan(plan)
+    idx = _pad_idx(idx_sorted)
+    k = _kernel_steel_v2(P["K"], JK._TNAME[x.dtype], fused, ro, False, False, variant, eff_alpha)
+    return k(
+        inputs=[
+            x, P["packed"], P["scale"], Pu["packed"] if fused else P["packed"], Pu["scale"] if fused else P["scale"],
+            idx, mx.array([M, N, Kin, W, E], dtype=mx.int32), mx.array([float(limit)], dtype=mx.float32),
+            starts, tiles,
+        ],
+        grid=(((N + 63) // 64) * 128, (M + 31) // 32 + E, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def gather_gate_up_sorted_jt_steel(
+    x, xo, Pg: dict, Pu: dict, idx_sorted, *, limit: float = 0.0, plan=None,
+    rotate_output: bool = False, act: str = "silu", alpha=0.0,
+):
+    """128-thread 32x64x32 expert-aligned Metal 3 Steel fused Gate+Up+Outliers(+H32)."""
+    M, Kin = int(x.shape[0]), int(x.shape[1])
+    E, N, W = Pg["packed"].shape
+    NO = int(Pg["n_out"])
+    ro = bool(rotate_output and N % 64 == 0 and x.dtype in (mx.bfloat16, mx.float16))
+    variant = MK.check_act(act)
+    eff_alpha = MK.act_param(variant, alpha)
+    starts, tiles = _pad_steel_plan(plan)
+    idx = _pad_idx(idx_sorted)
+    wog, wou = Pg["wout"], Pu["wout"]
+    if wou.dtype != wog.dtype:
+        wou = wou.astype(wog.dtype)
+    k = _kernel_steel_v2(Pg["K"], JK._TNAME[x.dtype], True, ro, True, False, variant, eff_alpha, _WOUT_TNAME[wog.dtype])
+    return k(
+        inputs=[
+            x, Pg["packed"], Pg["scale"], Pu["packed"], Pu["scale"],
+            idx, mx.array([M, N, Kin, W, E, NO], dtype=mx.int32), mx.array([float(limit)], dtype=mx.float32),
+            starts, tiles, xo.astype(mx.float32), wog, wou,
+        ],
+        grid=(((N + 63) // 64) * 128, (M + 31) // 32 + E, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def gather_down_sorted_jt_steel(x_rot, x_raw, P: dict, idx_sorted, *, plan=None):
+    """128-thread 32x64x32 expert-aligned Metal 3 Steel Down+Outliers (FP32 output)."""
+    M, Kin = int(x_rot.shape[0]), int(x_rot.shape[1])
+    E, N, W = P["packed"].shape
+    NO = int(P["n_out"])
+    starts, tiles = _pad_steel_plan(plan)
+    idx = _pad_idx(idx_sorted)
+    wo = P["wout"]
+    xr_raw = x_raw if x_raw.dtype in _WOUT_TNAME else x_raw.astype(mx.float32)
+    ocol_i32 = P["ocol"].astype(mx.int32).reshape(-1)
+    if ocol_i32.size < 8:
+        ocol_i32 = mx.concatenate([ocol_i32, mx.full((8 - ocol_i32.size,), -1, dtype=mx.int32)])
+    k = _kernel_steel_v2(
+        P["K"], JK._TNAME[x_rot.dtype], False, False, False, True,
+        "silu", 0.0, _WOUT_TNAME[wo.dtype], _WOUT_TNAME[xr_raw.dtype],
+    )
+    return k(
+        inputs=[
+            x_rot, P["packed"], P["scale"], P["packed"], P["scale"],
+            idx, mx.array([M, N, Kin, W, E, NO], dtype=mx.int32), mx.array([0.0], dtype=mx.float32),
+            starts, tiles, xr_raw, ocol_i32, wo,
+        ],
+        grid=(((N + 63) // 64) * 128, (M + 31) // 32 + E, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[mx.float32],
     )[0]

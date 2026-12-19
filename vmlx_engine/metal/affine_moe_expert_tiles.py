@@ -704,7 +704,7 @@ METAL_FUNC float affine_unary_act_steel(float g) {
   return g;
 }
 
-template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int ACT_MODE = 0>
+template <typename T, int bits_g, int gs_g, int bits_u, int gs_u, bool FUSED, int ACT_MODE = 0, int BM_ = 16, int BN_ = 32, int WM_ = 1, int WN_ = 2>
 METAL_FUNC void affine_expert_qmm_steel_16x32(
     const device T* x,
     const device uint32_t* wg, const device T* sg, const device T* bg,
@@ -714,7 +714,8 @@ METAL_FUNC void affine_expert_qmm_steel_16x32(
     const int M, const int N, const int K, const int E, const float lim,
     threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
     uint3 tid, uint simd_group_id, uint simd_lane_id) {
-  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  constexpr int BM = BM_, BN = BN_, BK = 32, WM = WM_, WN = WN_;
+  constexpr int TGP = WM * WN * 32;
   constexpr int BK_padded = BK + 16 / sizeof(T);
 
   if (int(tid.y) >= tile_offsets[E]) return;
@@ -733,9 +734,9 @@ METAL_FUNC void affine_expert_qmm_steel_16x32(
   if (tgp_bm <= 0 || tgp_bn <= 0) return;
 
   using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
-  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, 64>;
-  using loader_g_t = AffineBlockLoader<T, BN, BK, BK_padded, 64, bits_g, gs_g>;
-  using loader_u_t = AffineBlockLoader<T, BN, BK, BK_padded, 64, bits_u, gs_u>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, TGP>;
+  using loader_g_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_g, gs_g>;
+  using loader_u_t = AffineBlockLoader<T, BN, BK, BK_padded, TGP, bits_u, gs_u>;
 
   const int k_bytes_g = (K * bits_g) >> 3;
   const int n_groups_g = K / gs_g;
@@ -1743,22 +1744,26 @@ def _gated_act_vec4_kernel(tname: str, act_mode: int):
 
 
 @functools.lru_cache(maxsize=None)
-def _expert_steel_kernel(bits_g: int, gs_g: int, bits_u: int, gs_u: int, fused: bool, tname: str, act_mode: int = 0):
+def _expert_steel_kernel(
+    bits_g: int, gs_g: int, bits_u: int, gs_u: int, fused: bool, tname: str, act_mode: int = 0,
+    bm: int = 16, bn: int = 32, wm: int = 1, wn: int = 2,
+):
     src = f'''
   constexpr int BK_padded = (32 + 16 / sizeof({tname}));
-  threadgroup {tname} Xs[16 * BK_padded];
-  threadgroup {tname} Wg[32 * BK_padded];
-  threadgroup {tname} Wu[{32 if fused else 1} * BK_padded];
-  affine_expert_qmm_steel_16x32<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {act_mode}>(
+  threadgroup {tname} Xs[{bm} * BK_padded];
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
+  affine_expert_qmm_steel_16x32<{tname}, {bits_g}, {gs_g}, {bits_u}, {gs_u}, {'true' if fused else 'false'}, {act_mode}, {bm}, {bn}, {wm}, {wn}>(
       x, wg, sg, bg, wu, su, bu, expert_offsets, tile_offsets, y,
       meta[0], meta[1], meta[2], meta[3], lim[0], Xs, Wg, Wu,
       uint3(threadgroup_position_in_grid.y, threadgroup_position_in_grid.x, 0),
       simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 '''
     act_tag = f"a{act_mode}_" if act_mode != 0 else ""
+    t_tag = "" if (bm == 16 and bn == 32) else f"_{bm}x{bn}"
     tag = f"{act_tag}fg{bits_g}x{gs_g}_u{bits_u}x{gs_u}" if fused else f"{act_tag}s{bits_g}x{gs_g}"
     return mx.fast.metal_kernel(
-        name=f"vmlx_affine_expert_steel16_{tag}_{tname}",
+        name=f"vmlx_affine_expert_steel{bm}{t_tag}_{tag}_{tname}",
         input_names=["x", "wg", "sg", "bg", "wu", "su", "bu", "expert_offsets", "tile_offsets", "meta", "lim"],
         output_names=["y"],
         header=_steel_header(),
@@ -2175,7 +2180,7 @@ def _csort_scatter_kernel():
 def expert_counting_plan(flat_ids: mx.array, num_experts: int, *, bm: int = 64) -> tuple[mx.array, mx.array, mx.array, mx.array]:
     """O(M) blocked GPU counting sort + tile plan returning ``(order, inv, starts, tiles)`` for ``E <= 512``."""
     M = int(flat_ids.size)
-    if num_experts > 512 or M <= 0 or not mx.metal.is_available() or mx.default_device() != mx.gpu:
+    if num_experts < 8 or num_experts > 512 or M <= 0 or not mx.metal.is_available() or mx.default_device() != mx.gpu:
         order = mx.argsort(flat_ids).astype(mx.uint32)
         idx_s = flat_ids[order]
         inv = JK.invert_permutation(order)
@@ -2286,8 +2291,11 @@ def affine_projs_prefill(
         bn_gu, wm_gu, wn_gu, tg_gu = 32, 4, 1, 128
         bn_dn, wm_dn, wn_dn, tg_dn = 64, 4, 1, 128
     else:
+        # 64-thread 16x32 Metal 3 Steel avoids AffineBlockLoader register spilling
+        # and beats 128-thread 32x64 by 1.28x-1.67x across E=64..512, bits=2..6, gs=32..64.
         bm = 16
         bn_gu = bn_dn = 32
+        wm_s, wn_s = 1, 2
         tg_gu = tg_dn = 64
     tname = _TNAME[x.dtype]
 
@@ -2311,8 +2319,33 @@ def affine_projs_prefill(
         and _int_nax_headers_available()
         and os.environ.get("VMLX_AFFINE_MOE_INT8_NAX", "1").strip().lower() not in {"", "0", "false", "no", "off"}
     )
+    _fullk_env = os.environ.get("VMLX_AFFINE_MOE_FULLK_INT8", "auto").strip().lower()
+    _fullk_force = _fullk_env in {"1", "true", "yes", "on"}
+    _fullk_auto = (
+        not use_int_nax
+        and _fullk_env not in {"0", "false", "no", "off"}
+        and M >= 512 * num_experts
+        and hidden >= 2048
+        and inter >= 1024
+    )
+    use_fullk_int_nax = (
+        use_nax
+        and (_fullk_force or _fullk_auto)
+        and M >= 4096
+        and (inter % 64) == 0
+        and (hidden % 64) == 0
+        and g_bits in (2, 3, 4, 6, 8)
+        and g_bits == u_bits
+        and g_gs == u_gs
+        and d_bits in (2, 3, 4, 6, 8)
+        and act_mode in (0, 1)
+        and os.environ.get("VMLX_AFFINE_MOE_INT8_NAX", "1").strip().lower() not in {"", "0", "false", "no", "off"}
+    )
+    if use_fullk_int_nax:
+        use_int_nax = False
     use_dual_z = (
         not use_int_nax
+        and not use_fullk_int_nax
         and use_nax
         and (M >= 8192 or (g_bits in (2, 3) and M >= 192))
         and (inter % 64) == 0
@@ -2321,7 +2354,7 @@ def affine_projs_prefill(
         and act_mode in (0, 1)
         and os.environ.get("VMLX_AFFINE_MOE_DUALZ", "1").strip().lower() not in {"", "0", "false", "no", "off"}
     )
-    if use_nax and not use_int_nax:
+    if use_nax and not use_int_nax and not use_fullk_int_nax:
         if use_dual_z:
             bn_gu = 64
             gu_kern = _expert_nax_kernel(
@@ -2338,10 +2371,10 @@ def affine_projs_prefill(
     elif not use_nax:
         xs = flat_x[order // top_k]
         gu_kern = _expert_steel_kernel(
-            g_bits, g_gs, u_bits, u_gs, True, tname, act_mode,
+            g_bits, g_gs, u_bits, u_gs, True, tname, act_mode, bm, bn_gu, wm_s, wn_s,
         )
         dn_kern = _expert_steel_kernel(
-            d_bits, d_gs, d_bits, d_gs, False, tname, 0,
+            d_bits, d_gs, d_bits, d_gs, False, tname, 0, bm, bn_dn, wm_s, wn_s,
         )
 
     g_s = gate.scales.astype(x.dtype) if gate.scales.dtype != x.dtype else gate.scales
@@ -2351,7 +2384,19 @@ def affine_projs_prefill(
     d_s = down.scales.astype(x.dtype) if down.scales.dtype != x.dtype else down.scales
     d_b = down.biases.astype(x.dtype) if down.biases.dtype != x.dtype else down.biases
 
-    if use_int_nax:
+    if use_fullk_int_nax:
+        from vmlx_engine.metal.affine_moe_int8_nax import affine_moe_fullk_int8_forward
+        down_out = affine_moe_fullk_int8_forward(
+            flat_x, order, starts, tiles,
+            g_w=gate.weight, g_s=g_s, g_b=g_b, g_bits=g_bits, g_gs=g_gs,
+            u_w=up.weight, u_s=u_s, u_b=u_b, u_bits=u_bits, u_gs=u_gs,
+            d_w=down.weight, d_s=d_s, d_b=d_b, d_bits=d_bits, d_gs=d_gs,
+            M=M, hidden=hidden, inter=inter, num_experts=num_experts, top_k=top_k,
+            act_mode=act_mode, lim_arr=lim_arr,
+        )
+        if down_out is None:
+            return None
+    elif use_int_nax:
         qrows_k = _quant_rows_i8_kernel(tname, g_bits, g_gs)
         n8_x = rows * (hidden // 8)
         xq, xs_i = qrows_k(
@@ -2481,7 +2526,7 @@ def affine_projs_prefill(
             output_dtypes=[x.dtype],
         )[0]
 
-    mode_key = "int_nax" if use_int_nax else ("nax" if use_nax else "steel")
+    mode_key = "fullk_int_nax" if use_fullk_int_nax else ("int_nax" if use_int_nax else ("nax" if use_nax else "steel"))
     if not _WITNESSED.get(mode_key):
         _WITNESSED[mode_key] = True
         logger.info(

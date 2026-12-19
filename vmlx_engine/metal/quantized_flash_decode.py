@@ -743,6 +743,483 @@ def _stage1_multirow_kernel(
     )
 
 
+# ---------------------------------------------------------------------------
+# Pure Metal 3 Fused Q8-KV Matrix-Core (`simdgroup_half8x8`) Attention
+# (Ported from vmlx-swift#900 8c31f329f — universal M1-M5, zero BF16 K/V dequant!)
+# ---------------------------------------------------------------------------
+
+_Q8_MATRIX_ATTENTION_SRC = r"""
+    constexpr int D = 128;
+    constexpr int KV_STRIDE = 136;
+    const uint tid  = thread_position_in_threadgroup.x;
+    const uint sgi  = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const int HQ = int(q_shape[1]);
+    const int L  = int(q_shape[2]);
+    const int HKV = int(kw_shape[1]);
+    const int N  = int(kw_shape[2]);
+    const int gqa = HQ / HKV;
+    const float scale = sc[0];
+
+    int b = 0;
+    int hkv = 0;
+    int hq = 0;
+    int l_base = 0;
+    bool head_valid = true;
+    int nblk = 1;
+    int blk = 0;
+    int t0 = 0;
+    int t1 = N;
+
+    if (PREFILL != 0) {
+        const int tg_q = int(threadgroup_position_in_grid.y);
+        const int bhq  = int(threadgroup_position_in_grid.z);
+        b   = bhq / HQ;
+        hq  = bhq % HQ;
+        hkv = hq / gqa;
+        l_base = tg_q * 32 + int(sgi) * 8;
+        if (CAUSAL != 0) {
+            const int max_lr = min(L - 1, tg_q * 32 + 31);
+            t1 = min(N, (N - L) + max_lr + 1);
+        }
+    } else {
+        nblk = int(threadgroups_per_grid.y);
+        blk  = int(threadgroup_position_in_grid.y);
+        const int z = int(threadgroup_position_in_grid.z);
+        const int heads_per_tg = (L <= 8) ? min(4, gqa) : min(2, gqa);
+        const int sgs_per_head = (L <= 8) ? 1 : 2;
+        const int h_tiles = (gqa + heads_per_tg - 1) / heads_per_tg;
+        const int ht   = z % h_tiles;
+        const int bhkv = z / h_tiles;
+        b   = bhkv / HKV;
+        hkv = bhkv % HKV;
+        const int h_local = int(sgi) / sgs_per_head;
+        const int l_half  = int(sgi) % sgs_per_head;
+        const int g_idx   = ht * heads_per_tg + h_local;
+        head_valid = (h_local < heads_per_tg) && (g_idx < gqa);
+        hq = hkv * gqa + (head_valid ? g_idx : 0);
+        l_base = l_half * 8;
+
+        int per = (N + nblk - 1) / nblk;
+        per = ((per + 31) / 32) * 32;
+        t0 = blk * per;
+        t1 = min(N, t0 + per);
+    }
+
+    const int prefix_end = (CAUSAL != 0 || USE_WBITS != 0) ? (N - L) : N;
+
+    threadgroup half  sh_q[32 * KV_STRIDE];
+    threadgroup half  sh_kv[32 * KV_STRIDE];
+    threadgroup float sh_s[32 * 32];
+    threadgroup half  sh_p[32 * 32];
+    threadgroup float sh_corr[32];
+
+    bool row_valid[8];
+    uint row_wbits[8];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 8; ++r) {
+        const int lr = l_base + r;
+        row_valid[r] = head_valid && (lr < L);
+        row_wbits[r] = (USE_WBITS != 0 && row_valid[r]) ? wbits[lr] : 0u;
+    }
+
+    // Prologue: load Q * scale into sh_q (stays in SRAM so q_frag[16] does not spill regs).
+    const size_t q_head_base = (size_t)b * q_strides[0] + (size_t)hq * q_strides[1];
+    const size_t q_rstride   = q_strides[2];
+    const size_t q_dstride   = q_strides[3];
+    for (int r = 0; r < 8; ++r) {
+        const uint dst_row = sgi * 8u + uint(r);
+        const uint dst_off = dst_row * uint(KV_STRIDE) + lane * 4u;
+        if (row_valid[r]) {
+            const size_t qr = q_head_base + (size_t)(l_base + r) * q_rstride;
+            const uint d0 = lane * 4u;
+            const half4 qh = half4(
+                float(q[qr + (size_t)(d0 + 0u) * q_dstride]) * scale,
+                float(q[qr + (size_t)(d0 + 1u) * q_dstride]) * scale,
+                float(q[qr + (size_t)(d0 + 2u) * q_dstride]) * scale,
+                float(q[qr + (size_t)(d0 + 3u) * q_dstride]) * scale);
+            *(threadgroup half4*)(sh_q + dst_off) = qh;
+        } else {
+            *(threadgroup half4*)(sh_q + dst_off) = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 o_frag[16];
+    _Pragma("clang loop unroll(full)")
+    for (int c = 0; c < 16; ++c) {
+        o_frag[c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    float m[8];
+    float l_sum[8];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < 8; ++r) {
+        m[r] = -INFINITY;
+        l_sum[r] = 0.0f;
+    }
+
+    const size_t kw_base = (size_t)b * kw_strides[0] + (size_t)hkv * kw_strides[1];
+    const size_t kw_rstride = kw_strides[2];
+    const size_t kw_dstride = kw_strides[3];
+    const int g_lane = int(lane * 4u) / G;
+    const size_t ks_base = (size_t)b * ks_strides[0] + (size_t)hkv * ks_strides[1]
+        + (size_t)g_lane * ks_strides[3];
+    const size_t ks_rstride = ks_strides[2];
+    const size_t kb_base = (size_t)b * kb_strides[0] + (size_t)hkv * kb_strides[1]
+        + (size_t)g_lane * kb_strides[3];
+    const size_t kb_rstride = kb_strides[2];
+
+    const size_t vw_base = (size_t)b * vw_strides[0] + (size_t)hkv * vw_strides[1];
+    const size_t vw_rstride = vw_strides[2];
+    const size_t vw_dstride = vw_strides[3];
+    const size_t vs_base = (size_t)b * vs_strides[0] + (size_t)hkv * vs_strides[1]
+        + (size_t)g_lane * vs_strides[3];
+    const size_t vs_rstride = vs_strides[2];
+    const size_t vb_base = (size_t)b * vb_strides[0] + (size_t)hkv * vb_strides[1]
+        + (size_t)g_lane * vb_strides[3];
+    const size_t vb_rstride = vb_strides[2];
+
+    for (int t = t0; t < t1; t += 32) {
+        const int tile_len = min(32, t1 - t);
+
+        // Step A: Load & dequantize 32 Q8 K rows into sh_kv (100% coalesced uint32 -> half4).
+        _Pragma("clang loop unroll(full)")
+        for (int r_off = 0; r_off < 32; r_off += 4) {
+            const int kr = r_off + int(sgi);
+            const uint dst_off = uint(kr) * uint(KV_STRIDE) + lane * 4u;
+            if (kr < tile_len) {
+                const size_t kt = (size_t)(t + kr);
+                const uint word = kw[kw_base + kt * kw_rstride + (size_t)lane * kw_dstride];
+                const float s_val = float(ks[ks_base + kt * ks_rstride]);
+                const float b_val = float(kb[kb_base + kt * kb_rstride]);
+                const uchar4 q4 = as_type<uchar4>(word);
+                *(threadgroup half4*)(sh_kv + dst_off) = half4(fma(float4(q4), s_val, b_val));
+            } else {
+                *(threadgroup half4*)(sh_kv + dst_off) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step B: S = Q @ K^T via hardware simdgroup_multiply_accumulate.
+        simdgroup_float8x8 s_frag[4];
+        _Pragma("clang loop unroll(full)")
+        for (int nb = 0; nb < 4; ++nb) {
+            s_frag[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int c = 0; c < 16; ++c) {
+            simdgroup_half8x8 q_frag;
+            simdgroup_load(q_frag, sh_q + (sgi * 8u) * uint(KV_STRIDE) + uint(c * 8), KV_STRIDE);
+            _Pragma("clang loop unroll(full)")
+            for (int nb = 0; nb < 4; ++nb) {
+                simdgroup_half8x8 k_frag;
+                simdgroup_load(
+                    k_frag, sh_kv + uint(nb * 8) * uint(KV_STRIDE) + uint(c * 8),
+                    KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_frag[nb], q_frag, k_frag, s_frag[nb]);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int nb = 0; nb < 4; ++nb) {
+            simdgroup_store(s_frag[nb], sh_s + (sgi * 8u) * 32u + uint(nb * 8), 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step C: Online softmax across 32 keys (one lane per key column).
+        const int k_pos = t + int(lane);
+        bool any_rescale = false;
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 8; ++r) {
+            const int lr = l_base + r;
+            bool k_valid = (int(lane) < tile_len);
+            if (k_valid) {
+                if (PREFILL != 0) {
+                    if (CAUSAL != 0 && k_pos > prefix_end + lr) k_valid = false;
+                } else if (USE_WBITS != 0) {
+                    if (k_pos >= prefix_end) {
+                        const uint bit = uint(k_pos - prefix_end);
+                        if (bit >= 32u || ((row_wbits[r] >> bit) & 1u) == 0u) k_valid = false;
+                    }
+                } else if (CAUSAL != 0) {
+                    if (k_pos > prefix_end + lr) k_valid = false;
+                }
+            }
+            const uint row_idx = sgi * 8u + uint(r);
+            const float s_val = (row_valid[r] && k_valid) ? sh_s[row_idx * 32u + lane] : -INFINITY;
+            const float row_max = simd_max(s_val);
+            const float m_old = m[r];
+            const float m_new = max(m_old, row_max);
+            const float corr = (m_old == -INFINITY || m_new == m_old) ? 1.0f : fast::exp(m_old - m_new);
+            if (corr != 1.0f) any_rescale = true;
+            const float p_val = (m_new == -INFINITY || s_val == -INFINITY) ? 0.0f : fast::exp(s_val - m_new);
+            const float p_sum = simd_sum(p_val);
+            l_sum[r] = (m_old == -INFINITY) ? p_sum : fma(l_sum[r], corr, p_sum);
+            m[r] = m_new;
+            sh_p[row_idx * 32u + lane] = half(p_val);
+            if (lane == 0u) sh_corr[row_idx] = corr;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (any_rescale) {
+            for (int cg = 0; cg < 16; cg += 4) {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_store(o_frag[cg + j], sh_s + (sgi * 8u) * 32u + uint(j * 8), 32);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 8; ++r) {
+                    const uint row_idx = sgi * 8u + uint(r);
+                    sh_s[row_idx * 32u + lane] *= sh_corr[row_idx];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                    simdgroup_load(o_frag[cg + j], sh_s + (sgi * 8u) * 32u + uint(j * 8), 32);
+                }
+            }
+        }
+
+        // Step D: Load & dequantize 32 Q8 V rows into sh_kv.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (int r_off = 0; r_off < 32; r_off += 4) {
+            const int vr = r_off + int(sgi);
+            const uint dst_off = uint(vr) * uint(KV_STRIDE) + lane * 4u;
+            if (vr < tile_len) {
+                const size_t vt = (size_t)(t + vr);
+                const uint word = vw[vw_base + vt * vw_rstride + (size_t)lane * vw_dstride];
+                const float s_val = float(vs[vs_base + vt * vs_rstride]);
+                const float b_val = float(vb[vb_base + vt * vb_rstride]);
+                const uchar4 q4 = as_type<uchar4>(word);
+                *(threadgroup half4*)(sh_kv + dst_off) = half4(fma(float4(q4), s_val, b_val));
+            } else {
+                *(threadgroup half4*)(sh_kv + dst_off) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Step E: O += P @ V via hardware simdgroup_multiply_accumulate.
+        _Pragma("clang loop unroll(full)")
+        for (int kb_i = 0; kb_i < 4; ++kb_i) {
+            simdgroup_half8x8 p_frag;
+            simdgroup_load(p_frag, sh_p + (sgi * 8u) * 32u + uint(kb_i * 8), 32);
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 16; ++c) {
+                simdgroup_half8x8 v_frag;
+                simdgroup_load(
+                    v_frag, sh_kv + uint(kb_i * 8) * uint(KV_STRIDE) + uint(c * 8), KV_STRIDE);
+                simdgroup_multiply_accumulate(o_frag[c], p_frag, v_frag, o_frag[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Epilogue: store O via sh_s (4 blocks = 32 cols at a time).
+    for (int cg = 0; cg < 16; cg += 4) {
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            simdgroup_store(o_frag[cg + j], sh_s + (sgi * 8u) * 32u + uint(j * 8), 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < 8; ++r) {
+            if (!row_valid[r]) continue;
+            const int lr = l_base + r;
+            const uint row_idx = sgi * 8u + uint(r);
+            const float val = sh_s[row_idx * 32u + lane];
+            const size_t q_row = ((size_t)b * (size_t)HQ + (size_t)hq) * (size_t)L + (size_t)lr;
+            if (PREFILL != 0) {
+                const float inv_l = (l_sum[r] > 0.0f) ? (1.0f / l_sum[r]) : 0.0f;
+                out[q_row * 128u + (size_t)(cg * 8) + (size_t)lane] = T(val * inv_l);
+            } else {
+                const size_t out_idx = q_row * (size_t)nblk + (size_t)blk;
+                if (cg == 0 && lane == 0u) {
+                    pm[out_idx] = m[r];
+                    pl[out_idx] = l_sum[r];
+                }
+                pacc[out_idx * 128u + (size_t)(cg * 8) + (size_t)lane] = val;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+_Q8_MATRIX_PASS2_SRC = r"""
+    constexpr int E = 4;
+    const int q_row = int(threadgroup_position_in_grid.x);
+    const int lane = int(thread_position_in_threadgroup.x);
+    const int total_q = int(pm_shape[0]);
+    const int nblk = int(pm_shape[1]);
+    if (q_row >= total_q) return;
+
+    const size_t row_off = (size_t)q_row * (size_t)nblk;
+    float m_max = -INFINITY;
+    for (int blk = 0; blk < nblk; blk++) {
+        m_max = max(m_max, pm[row_off + (size_t)blk]);
+    }
+    const size_t out_base = (size_t)q_row * 128u + (size_t)(lane * E);
+    if (m_max == -INFINITY) {
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < E; j++) out[out_base + j] = T(0.0f);
+        return;
+    }
+    float acc[E] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float denom = 0.0f;
+    for (int blk = 0; blk < nblk; blk++) {
+        const float mb = pm[row_off + (size_t)blk];
+        if (mb == -INFINITY) continue;
+        const float w = fast::exp(mb - m_max);
+        denom = fma(pl[row_off + (size_t)blk], w, denom);
+        const size_t pacc_base = (row_off + (size_t)blk) * 128u + (size_t)(lane * E);
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < E; j++) {
+            acc[j] = fma(pacc[pacc_base + j], w, acc[j]);
+        }
+    }
+    const float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < E; j++) {
+        out[out_base + j] = T(acc[j] * inv_denom);
+    }
+"""
+
+_DUMMY_WBITS: Optional[mx.array] = None
+_Q8_SCALE_CACHE: dict[float, mx.array] = {}
+
+
+def q8_matrix_attention_enabled() -> bool:
+    return os.environ.get("VMLX_Q8KV_MATRIX_ATTN", "1").strip().lower() not in {
+        "0", "false", "off", "no"
+    }
+
+
+def _q8_cached_scale(scale: float) -> mx.array:
+    val = float(scale)
+    arr = _Q8_SCALE_CACHE.get(val)
+    if arr is None:
+        arr = mx.array([val], dtype=mx.float32)
+        if len(_Q8_SCALE_CACHE) > 64:
+            _Q8_SCALE_CACHE.clear()
+        _Q8_SCALE_CACHE[val] = arr
+    return arr
+
+
+@functools.lru_cache(maxsize=2)
+def _q8_matrix_kernel(prefill: bool):
+    return mx.fast.metal_kernel(
+        name="vmlx_q8kv_mma_prefill_v1" if prefill else "vmlx_q8kv_mma_verify_v1",
+        input_names=["q", "kw", "ks", "kb", "vw", "vs", "vb", "sc", "wbits"],
+        output_names=["out", "pm", "pl", "pacc"],
+        header="#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        source=_Q8_MATRIX_ATTENTION_SRC,
+        ensure_row_contiguous=False,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _q8_matrix_pass2_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_q8kv_mma_pass2_v1",
+        input_names=["pm", "pl", "pacc"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_Q8_MATRIX_PASS2_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def attend_q8_matrix_verify(
+    queries: mx.array,
+    q_keys: tuple[mx.array, mx.array, mx.array],
+    q_values: tuple[mx.array, mx.array, mx.array],
+    *,
+    scale: float,
+    is_causal: bool = True,
+    group_size: int = 64,
+    window_bits: Optional[mx.array] = None,
+) -> mx.array:
+    """Fused Q8-KV `simdgroup_half8x8` multi-row verify (`L=4..16, D=128`, M1-M5)."""
+    global _DUMMY_WBITS
+    B, H_q, L, _ = (int(x) for x in queries.shape)
+    kw, ks, kb = q_keys
+    vw, vs, vb = q_values
+    H_kv = int(kw.shape[1])
+    N = int(kw.shape[2])
+    gqa = H_q // H_kv
+    heads_per_tg = min(4, gqa) if L <= 8 else min(2, gqa)
+    h_tiles = (gqa + heads_per_tg - 1) // heads_per_tg
+    z_total = B * H_kv * h_tiles
+    max_blocks_by_n = max(1, (N + 127) // 128)
+    desired_blocks = max(1, (256 + z_total - 1) // max(1, z_total))
+    nblk = min(128, min(max_blocks_by_n, max(desired_blocks, 64 if N >= 32768 else 16)))
+    total_q = B * H_q * L
+    if _DUMMY_WBITS is None:
+        _DUMMY_WBITS = mx.zeros((1,), dtype=mx.uint32)
+    wbits_arr = window_bits.astype(mx.uint32) if window_bits is not None else _DUMMY_WBITS
+    use_wbits = 1 if window_bits is not None else 0
+    k1 = _q8_matrix_kernel(prefill=False)
+    _, pm, pl, pacc = k1(
+        inputs=[queries, kw, ks, kb, vw, vs, vb, _q8_cached_scale(scale), wbits_arr],
+        template=[
+            ("T", queries.dtype),
+            ("G", int(group_size)),
+            ("PREFILL", 0),
+            ("CAUSAL", 1 if is_causal else 0),
+            ("USE_WBITS", use_wbits),
+        ],
+        grid=(128, nblk, z_total),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1,), (total_q, nblk), (total_q, nblk), (total_q, nblk, 128)],
+        output_dtypes=[queries.dtype, mx.float32, mx.float32, mx.float32],
+    )
+    out = _q8_matrix_pass2_kernel()(
+        inputs=[pm, pl, pacc],
+        template=[("T", queries.dtype)],
+        grid=(total_q * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(B, H_q, L, 128)],
+        output_dtypes=[queries.dtype],
+    )[0]
+    return out
+
+
+def attend_q8_matrix_prefill(
+    queries: mx.array,
+    q_keys: tuple[mx.array, mx.array, mx.array],
+    q_values: tuple[mx.array, mx.array, mx.array],
+    *,
+    scale: float,
+    is_causal: bool = True,
+    group_size: int = 64,
+) -> mx.array:
+    """Fused Q8-KV `simdgroup_half8x8` FlashAttention-2 prefill (`L>=32, N>=16K, D=128`, M1-M5)."""
+    global _DUMMY_WBITS
+    B, H_q, L, _ = (int(x) for x in queries.shape)
+    kw, ks, kb = q_keys
+    vw, vs, vb = q_values
+    q_tiles = (L + 31) // 32
+    if _DUMMY_WBITS is None:
+        _DUMMY_WBITS = mx.zeros((1,), dtype=mx.uint32)
+    k1 = _q8_matrix_kernel(prefill=True)
+    out = k1(
+        inputs=[queries, kw, ks, kb, vw, vs, vb, _q8_cached_scale(scale), _DUMMY_WBITS],
+        template=[
+            ("T", queries.dtype),
+            ("G", int(group_size)),
+            ("PREFILL", 1),
+            ("CAUSAL", 1 if is_causal else 0),
+            ("USE_WBITS", 0),
+        ],
+        grid=(128, q_tiles, B * H_q),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(B, H_q, L, 128), (1, 1), (1, 1), (1,)],
+        output_dtypes=[queries.dtype, mx.float32, mx.float32, mx.float32],
+    )[0]
+    return out
+
+
 def quantized_flash_decode(
     queries: mx.array,
     q_keys: tuple[mx.array, mx.array, mx.array],
@@ -766,6 +1243,32 @@ def quantized_flash_decode(
     bhl = B * H_q * L
     is_causal = 1 if (mask == "causal" and L > 1) else 0
     fparams = _get_fparams(float(scale) * _LOG2E)
+
+    # Fused Q8-KV `simdgroup_half8x8` matrix-core verify (`L=4..16, D=128, bits=8, N>=4096`):
+    # Zero BF16 K/V dequantization in HBM, pure Metal 3 (universal M1-M5!).
+    _q8_verify_min_n = int(os.environ.get("VMLX_Q8KV_MATRIX_VERIFY_MIN_N", "4096") or "4096")
+    if (
+        q8_matrix_attention_enabled()
+        and sinks is None
+        and int(bits) == 8
+        and D == 128
+        and int(group_size) in (32, 64)
+        and 4 <= L <= 16
+        and T >= _q8_verify_min_n
+        and queries.dtype in (mx.bfloat16, mx.float16)
+        and ks.dtype == queries.dtype
+        and kb.dtype == queries.dtype
+        and vs.dtype == queries.dtype
+        and vb.dtype == queries.dtype
+    ):
+        return attend_q8_matrix_verify(
+            queries,
+            q_keys,
+            q_values,
+            scale=scale,
+            is_causal=bool(is_causal),
+            group_size=int(group_size),
+        )
 
     # Tier-A fast path for multi-row speculative verify (`L >= 4, T >= 2048, sinks is None`):
     # When compact GQA K+V dequantizes into <= 160 MiB, dequantizing once and invoking
@@ -928,8 +1431,14 @@ def quantized_flash_prefill(
     elem_bytes = 2 if queries.dtype in (mx.float16, mx.bfloat16) else 4
     dequant_bytes = 2 * B * H_kv * N * D * elem_bytes
 
-    # Tier A: compact GQA dequant + fused FlashAttention-2 (NAX D=256 BDV when eligible -> 5.2x faster!)
-    if dequant_bytes <= max_dequant_mb * 1024 * 1024 and (N >= 2048 or (N >= 1024 and gqa * L >= D)):
+    # Tier A: compact GQA dequant + fused FlashAttention-2 (NAX on M5+ / Steel on M1-M4).
+    # For compact GQA KV (e.g. 2-8 KV heads at 16K-128K, dequant_bytes <= max_dequant_mb),
+    # dequantizing only H_kv heads costs <0.1-0.4 ms and unlocks hardware NAX/Steel FA2
+    # (up to 3-20x faster than custom scalar/matrix Q8 prefill loops!).
+    _force_q8_mma_prefill = os.environ.get("VMLX_Q8KV_MATRIX_PREFILL_FORCE", "0").strip().lower() in {
+        "1", "true", "on", "yes",
+    }
+    if not _force_q8_mma_prefill and dequant_bytes <= max_dequant_mb * 1024 * 1024 and (N >= 2048 or (N >= 1024 and gqa * L >= D)):
         k_deq = mx.dequantize(kw, ks, kb, group_size=group_size, bits=bits, dtype=queries.dtype)
         v_deq = mx.dequantize(vw, vs, vb, group_size=group_size, bits=bits, dtype=queries.dtype)
         if D == 256 and mask == "causal":
@@ -947,6 +1456,33 @@ def quantized_flash_prefill(
         if sinks is not None:
             sdpa_kw["sinks"] = sinks
         return mx.fast.scaled_dot_product_attention(queries, k_deq, v_deq, **sdpa_kw)
+
+    # Tier B-fast: Fused Q8-KV `simdgroup_half8x8` matrix-core prefill when BF16 K/V
+    # dequantization would exceed `max_dequant_mb` (massive 256K-1M ctx or tight-RAM Mac)
+    # or when explicitly forced (`VMLX_Q8KV_MATRIX_PREFILL_FORCE=1`). Zero BF16 HBM blowup!
+    _q8_prefill_min_n = int(os.environ.get("VMLX_Q8KV_MATRIX_PREFILL_MIN_N", "16384") or "16384")
+    if (
+        q8_matrix_attention_enabled()
+        and sinks is None
+        and int(bits) == 8
+        and D == 128
+        and int(group_size) in (32, 64)
+        and L >= 32
+        and N >= _q8_prefill_min_n
+        and queries.dtype in (mx.bfloat16, mx.float16)
+        and ks.dtype == queries.dtype
+        and kb.dtype == queries.dtype
+        and vs.dtype == queries.dtype
+        and vb.dtype == queries.dtype
+    ):
+        return attend_q8_matrix_prefill(
+            queries,
+            q_keys,
+            q_values,
+            scale=scale,
+            is_causal=(mask == "causal"),
+            group_size=int(group_size),
+        )
 
     # Tier B: blocked online-softmax quantized_matmul (O(1) HBM up to 1M tokens)
     if dequant_bytes > max_dequant_mb * 1024 * 1024:

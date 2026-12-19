@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { FolderOpen, Play, Download } from 'lucide-react'
+import { FolderOpen, Play, Download, HelpCircle, Zap } from 'lucide-react'
 import { canLaunchInspectedImageFolder } from '../../../../shared/imageFolderLaunch'
 import type { inspectLocalImageModel } from '../../../../shared/imageLocalModel'
 import { IMAGE_MODEL_DISCOVERY_NAVIGATION } from '../../../../shared/modelDiscoveryNavigation'
@@ -11,6 +11,10 @@ export interface ImageServerSettings {
   apiKey: string
   mfluxClass?: string
   logLevel: string
+  imageTurbo?: boolean
+  imagePrecision?: 'int8' | 'bf16'
+  imageDitMode?: 'auto' | 'stream' | 'resident'
+  imageBackend?: 'auto' | 'w8a8' | 'fp16' | 'bf16'
 }
 
 interface ImageModelPickerProps {
@@ -66,13 +70,24 @@ export function ImageModelPicker({ onSelect, currentModel, onKeepCurrent }: Imag
   const [serverPort, setServerPort] = useState(0) // 0 = auto
   const [serverApiKey, setServerApiKey] = useState('')
   const [serverLogLevel, setServerLogLevel] = useState('INFO')
+  const [imageTurbo, setImageTurbo] = useState(false)
+  const [imagePrecision, setImagePrecision] = useState<'' | 'int8' | 'bf16'>('')
+  const [imageDitMode, setImageDitMode] = useState<'auto' | 'stream' | 'resident'>('auto')
+  const [imageBackend, setImageBackend] = useState<'auto' | 'w8a8' | 'fp16' | 'bf16'>('auto')
+  const [showCompatHelp, setShowCompatHelp] = useState(false)
 
+  const resolvedClass = customMfluxClass || (localPreview?.success ? localPreview.model?.mfluxClass : '') || ''
+  const isMiniMaxH3 = resolvedClass === 'MiniMaxH3Image'
 
   const handleStart = () => {
     if (!canLoadFolder || !localPreview?.success) return
     const settings: ImageServerSettings = {
       host: serverHost, port: serverPort, apiKey: serverApiKey,
       logLevel: serverLogLevel, mfluxClass: customMfluxClass || undefined,
+      imageTurbo: imageTurbo || undefined,
+      imagePrecision: isMiniMaxH3 && imagePrecision ? imagePrecision : undefined,
+      imageDitMode: isMiniMaxH3 ? imageDitMode : undefined,
+      imageBackend: isMiniMaxH3 ? imageBackend : undefined,
     }
     onSelect(localPreview.path, localPreview.quantize, customCategory || localPreview.model?.category, settings)
   }
@@ -148,6 +163,15 @@ export function ImageModelPicker({ onSelect, currentModel, onKeepCurrent }: Imag
                 </div>
                 <div className="flex items-center gap-2">
                   <label className="text-xs text-muted-foreground" title={t('image.picker.classTitle')}>{t('image.picker.classLabel')}</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowCompatHelp(v => !v)}
+                    className="text-muted-foreground hover:text-foreground"
+                    title={t('image.picker.compatHelpTitle')}
+                    aria-label={t('image.picker.compatHelpAria')}
+                  >
+                    <HelpCircle className="h-3.5 w-3.5" />
+                  </button>
                   <select
                     value={customMfluxClass}
                     onChange={e => setCustomMfluxClass(e.target.value)}
@@ -158,6 +182,7 @@ export function ImageModelPicker({ onSelect, currentModel, onKeepCurrent }: Imag
                     <option value="ZImage">{t('image.picker.classZImage')}</option>
                     <option value="Flux2Klein">{t('image.picker.classFlux2Klein')}</option>
                     <option value="QwenImage">{t('image.picker.classQwenImage')}</option>
+                    <option value="QwenImage21">{t('image.picker.classQwenImage21', { defaultValue: 'QwenImage21 (Gen)' })}</option>
                     <option value="QwenImage21Edit">{t('image.picker.classQwenImage21Edit')}</option>
                     <option value="QwenImageEdit">{t('image.picker.classQwenImageEdit')}</option>
                     <option value="Flux1Kontext">{t('image.picker.classFlux1Kontext')}</option>
@@ -170,19 +195,69 @@ export function ImageModelPicker({ onSelect, currentModel, onKeepCurrent }: Imag
                     <option value="Ideogram4">{t('image.picker.classIdeogram4')}</option>
                     <option value="Fibo2">{t('image.picker.classFibo2')}</option>
                     <option value="Fibo2Edit">{t('image.picker.classFibo2Edit')}</option>
-                    <option value="FiboEdit">{t('image.picker.classFiboEdit')}</option>
+                    <option value="FIBOEdit">{t('image.picker.classFiboEdit')}</option>
                     <option value="Krea2">{t('image.picker.classKrea2')}</option>
                     <option value="ErnieImage">{t('image.picker.classErnieImage')}</option>
                     <option value="Anima">{t('image.picker.classAnima')}</option>
-                    <option value="Moss">{t('image.picker.classMoss')}</option>
+                    <option value="MOSSImage">{t('image.picker.classMoss')}</option>
                     <option value="Iris">{t('image.picker.classIris')}</option>
-                    <option value="Ming">{t('image.picker.classMing')}</option>
-                    <option value="Boogu">{t('image.picker.classBoogu')}</option>
-                    <option value="Lens">{t('image.picker.classLens')}</option>
+                    <option value="MingImage">{t('image.picker.classMing')}</option>
+                    <option value="BooguImage">{t('image.picker.classBoogu')}</option>
+                    <option value="LensImage">{t('image.picker.classLens')}</option>
                     <option value="SeedVR2">{t('image.picker.classSeedVR2')}</option>
                   </select>
                 </div>
+                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={imageTurbo}
+                    onChange={e => setImageTurbo(e.target.checked)}
+                    data-vmlx-control="image-picker-turbo"
+                    className="rounded border-input"
+                  />
+                  <Zap className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{t('image.picker.turboDefault', { defaultValue: 'Start in Turbo Mode' })}</span>
+                </label>
               </div>
+              {showCompatHelp && (
+                <p className="text-[11px] text-muted-foreground bg-muted/50 rounded px-2.5 py-2 mt-2">
+                  {t('image.picker.compatHelpBody', {
+                    defaultValue: 'vMLX inspects model_index.json, config.json, transformer/config.json, vae/config.json, and safetensors metadata headers (never folder-name regex) to choose the image runtime. Use the Compatibility dropdown only for custom exports missing standard metadata.',
+                  })}
+                </p>
+              )}
+              {isMiniMaxH3 && (
+                <div className="grid grid-cols-3 gap-2 mt-2">
+                  <div>
+                    <label className="text-[10px] text-muted-foreground block mb-0.5">{t('media.h3Precision')}</label>
+                    <select value={imagePrecision} onChange={e => setImagePrecision(e.target.value as any)}
+                      className="w-full px-2 py-1 text-xs bg-background border border-input rounded">
+                      <option value="">{t('common.auto')}</option>
+                      <option value="int8">{t('media.precisionInt8Stream')}</option>
+                      <option value="bf16">{t('media.precisionBf16Full')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-muted-foreground block mb-0.5">{t('media.ditResidency')}</label>
+                    <select value={imageDitMode} onChange={e => setImageDitMode(e.target.value as any)}
+                      className="w-full px-2 py-1 text-xs bg-background border border-input rounded">
+                      <option value="auto">{t('common.auto')}</option>
+                      <option value="stream">{t('media.ditStream')}</option>
+                      <option value="resident">{t('media.ditResident')}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-muted-foreground block mb-0.5">{t('media.backend')}</label>
+                    <select value={imageBackend} onChange={e => setImageBackend(e.target.value as any)}
+                      className="w-full px-2 py-1 text-xs bg-background border border-input rounded">
+                      <option value="auto">{t('common.auto')}</option>
+                      <option value="w8a8">{t('media.backendW8a8')}</option>
+                      <option value="bf16">{t('media.precisionBf16')}</option>
+                      <option value="fp16">{t('media.precisionFp16')}</option>
+                    </select>
+                  </div>
+                </div>
+              )}
               </details>
               <div role="status" data-vmlx-control="image-folder-detection" className="text-xs text-muted-foreground break-words">
                 {inspecting ? t('image.picker.inspectingFolder') : localPreview?.success ? (

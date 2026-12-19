@@ -343,19 +343,26 @@ class JTMixedSwitchGLU(nn.Module):
         """Expert-sorted JANGT projection: NAX (or Metal 3 steel on M1-M4) trellis tiles + outlier columns. fp32 out."""
         use_nax = nax_prefill()
         if (
-            use_nax
-            and 0 < P["n_out"] <= 16
+            0 < P["n_out"] <= 16
             and xs_rot.shape[0] <= 131072
             and FUSED_DN_PREFILL
             and os.environ.get("JANGT_FUSED_DN_PREFILL", "1") != "0"
         ):
-            from vmlx_engine.jangt.prefill import gather_down_sorted_jt
             xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
-            return gather_down_sorted_jt(xr_bf, xs_raw, P, idx_s, plan=plan, bm=bm).astype(mx.float32)
+            if use_nax:
+                from vmlx_engine.jangt.prefill import gather_down_sorted_jt
+                return gather_down_sorted_jt(xr_bf, xs_raw, P, idx_s, plan=plan, bm=bm).astype(mx.float32)
+            if plan is not None and int(xr_bf.shape[-1]) % 32 == 0:
+                from vmlx_engine.jangt.prefill import gather_down_sorted_jt_steel
+                return gather_down_sorted_jt_steel(xr_bf, xs_raw, P, idx_s, plan=plan).astype(mx.float32)
         if use_nax:
             from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt
             xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
             y = gather_qmm_sorted_jt(xr_bf, P, idx_s, plan=plan, bm=bm).astype(mx.float32)
+        elif plan is not None and int(xs_rot.shape[-1]) % 32 == 0:
+            from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel_v2
+            xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
+            y = gather_qmm_sorted_jt_steel_v2(xr_bf, P, idx_s, plan=plan).astype(mx.float32)
         else:
             from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel
             xr_bf = xs_rot if xs_rot.dtype == mx.bfloat16 else xs_rot.astype(mx.bfloat16)
@@ -373,19 +380,18 @@ class JTMixedSwitchGLU(nn.Module):
         T, k = idx2.shape
         flat = idx2.reshape(-1).astype(mx.uint32); M = int(flat.size)
         use_nax = nax_prefill()
-        # Empirically tuned on M5 Max (E=384, k=6):
-        #  - JANGH down (jh2/3/4): INT8 NAX (bm=64) wins +9-12% across all T >= 2048!
-        #  - JANGT-only layers: bm=32 BF16 cuts tail waste (-6-9%) when M < 40*E (T=2048);
-        #    at M >= 48*E (T>=3072..4096+), INT8 NAX (bm=64) wins!
+        # Register-fed 4-SG double-buffered 1-barrier INT8 NAX (BM=64) beats BF16 across
+        # real prefills (M >= 4096 and M >= 16*E -> T >= 512..1024 on E=256..384) while
+        # keeping short prompts / small synthetic tests on exact BF16 tiles.
         jt_i8_env = os.environ.get("VMLX_JANGT_PREFILL_INT8", "auto").strip().lower()
         force_jt_i8 = jt_i8_env in ("1", "true", "yes", "on", "force", "always")
-        use_jt_i8 = (jt_i8_env not in ("0", "false", "off", "no")) and (force_jt_i8 or M >= 48 * self.E)
-        bm = 32 if (use_nax and self.gu_fmt == "jangt" and self.dn_fmt == "jangt" and not use_jt_i8 and M < 40 * self.E) else 64
+        use_jt_i8 = (jt_i8_env not in ("0", "false", "off", "no")) and (force_jt_i8 or (M >= 4096 and M >= 16 * self.E))
+        bm = 32 if ((not use_nax) or (self.gu_fmt == "jangt" and self.dn_fmt == "jangt" and not use_jt_i8 and M < 40 * self.E)) else 64
         wm_dn, wn_dn = (2, 2) if bm == 32 else (4, 1)
         wm_gu, wn_gu = (2, 1) if bm == 32 else (4, 1)
         plan = None
         inv_perm = None
-        if use_nax and EXPERT_TILES and os.environ.get("JANGT_EXPERT_TILES", "1") != "0":      # env read per call: in-process A/B
+        if EXPERT_TILES and os.environ.get("JANGT_EXPERT_TILES", "1") != "0":      # env read per call: in-process A/B
             from vmlx_engine.metal.affine_moe_expert_tiles import expert_counting_plan
             order, inv_perm, starts, tiles = expert_counting_plan(flat, self.E, bm=bm)
             idx_s = flat[order]
@@ -403,7 +409,7 @@ class JTMixedSwitchGLU(nn.Module):
             h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
         elif self.gu_fmt == "jangt":
             U = self._unit()
-            ro = (use_nax and plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
+            ro = (plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
             h_s = None
             if use_nax and plan is not None and bm == 64 and FUSED_GU_PREFILL and use_jt_i8:
@@ -431,6 +437,23 @@ class JTMixedSwitchGLU(nn.Module):
                 h_s = gather_qmm_sorted_jt(xr, U["gate"], idx_s, U["up"], limit=self.limit,
                                            plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm, row_idx=tok)
                 h_rot = ro
+            elif (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] > 0 and U["gate"]["n_out"] <= 16 and U.get("gu_cols") is not None:
+                xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)[tok]
+                xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
+                from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt_steel
+                h_s = gather_gate_up_sorted_jt_steel(
+                    xr, xo, U["gate"], U["up"], idx_s, limit=self.limit,
+                    plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha,
+                )
+                h_rot = ro
+            elif (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] == 0:
+                xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)[tok]
+                from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel_v2
+                h_s = gather_qmm_sorted_jt_steel_v2(
+                    xr, U["gate"], idx_s, Pu=U["up"], limit=self.limit,
+                    plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha,
+                )
+                h_rot = ro
             else:
                 xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)
                 xs_r, xs_x = xr[tok], x2[tok]
@@ -441,24 +464,61 @@ class JTMixedSwitchGLU(nn.Module):
         else:
             from vmlx_engine.jangh import kernels as K
             gp, upr = self.gate_proj, self.up_proj
-            xh_u = K.h32_rows(x2, x2.dtype)
             same_shape = (gp.tq2_packed.shape == upr.tq2_packed.shape
                           and gp.tq2_scales.shape == upr.tq2_scales.shape and gp.bits == upr.bits)
-            if same_shape and plan is not None and K.nax_available():
+            h_s = None
+            ro_jh = (use_nax and plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0)
+            if (
+                same_shape
+                and use_nax
+                and plan is not None
+                and bm == 64
+                and M >= 4096
+                and gp.bits in (2, 3, 4)
+            ):
+                from vmlx_engine.jangh.prefill_int8 import project_gate_up_int8 as jh_project_gu_int8
+                h_s = jh_project_gu_int8(
+                    x2,
+                    gp.tq2_packed, gp.tq2_scales,
+                    upr.tq2_packed, upr.tq2_scales,
+                    gp.bits, idx_s, plan,
+                    source_rows=tok,
+                    rotate_input=bool(gp.rotated),
+                    limit=self.limit,
+                    act=self.act,
+                    alpha=self.alpha,
+                    rotate_h32=ro_jh,
+                    out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
+                )
+                if h_s is not None:
+                    h_rot = ro_jh
+            if h_s is not None:
+                pass
+            elif same_shape and plan is not None and K.nax_available():
+                xh_u = K.h32_rows(x2, x2.dtype)
                 h_s = K.gather_qmm_expert_sorted(
                     xh_u, gp.tq2_packed, gp.tq2_scales, idx_s, gp.bits, plan,
                     packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
                     act=self.act, alpha=self.alpha, bm=bm, bn=32, wm=wm_gu, wn=wn_gu, row_idx=tok,
                 ).astype(mx.float32)
+            elif same_shape and plan is not None and not K.nax_available():
+                xh = K.h32_rows(x2, x2.dtype)[tok]
+                ro_st = bool(self.dn_fmt == "jangtq2" and self.I % 64 == 0)
+                h_s = K.gather_qmm_expert_sorted_steel(
+                    xh, gp.tq2_packed, gp.tq2_scales, idx_s, gp.bits, plan,
+                    packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
+                    rotate_output=ro_st, act=self.act, alpha=self.alpha,
+                ).astype(mx.float32)
+                h_rot = ro_st
             elif same_shape:
-                xh = xh_u[tok]
+                xh = K.h32_rows(x2, x2.dtype)[tok]
                 h_s = K.gather_qmm_sorted(
                     xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits,
                     packed_u=upr.tq2_packed, scales_u=upr.tq2_scales, limit=self.limit,
                     act=self.act, alpha=self.alpha,
                 ).astype(mx.float32)
             else:
-                xh = xh_u[tok]
+                xh = K.h32_rows(x2, x2.dtype)[tok]
                 g = K.gather_qmm_sorted(xh, gp.tq2_packed, gp.tq2_scales, gp._cb, idx_s, gp.bits).astype(mx.float32)
                 u = K.gather_qmm_sorted(xh, upr.tq2_packed, upr.tq2_scales, upr._cb, idx_s, upr.bits).astype(mx.float32)
                 h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
@@ -485,15 +545,17 @@ class JTMixedSwitchGLU(nn.Module):
             d = self.down_proj
             hr = h_s.astype(mx.bfloat16) if h_rot else K.h32_rows(h_s.astype(mx.bfloat16), mx.bfloat16)
             y_s = None
-            if use_nax and plan is not None and bm == 64:
+            if use_nax and plan is not None and bm == 64 and M >= 4096:
                 from vmlx_engine.jangh.prefill_int8 import project_down_int8 as jh_project_down_int8
                 y_s = jh_project_down_int8(
                     hr, d.tq2_packed, d.tq2_scales, d.bits, idx_s, plan,
                     out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
                 )
             if y_s is None:
-                if plan is not None:
+                if plan is not None and use_nax:
                     y_s = K.gather_qmm_expert_sorted(hr, d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, bm=bm, bn=64, wm=wm_dn, wn=wn_dn)
+                elif plan is not None:
+                    y_s = K.gather_qmm_expert_sorted_steel(hr, d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan)
                 else:
                     y_s = K.gather_qmm_sorted(hr, d.tq2_packed, d.tq2_scales, d._cb, idx_s, d.bits)
         if return_unsort_parts and inv_perm is not None and y_s.dtype in (mx.bfloat16, mx.float16):

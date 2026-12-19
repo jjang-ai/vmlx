@@ -392,6 +392,24 @@ const api = {
     getModelPaths: () => ipcRenderer.invoke('image:getModelPaths'),
   },
 
+  // Video generation
+  video: {
+    inspectLocalModel: (path: string) => ipcRenderer.invoke('video:inspectLocalModel', path),
+    getModels: () => ipcRenderer.invoke('video:getModels'),
+    getGenerations: () => ipcRenderer.invoke('video:getGenerations'),
+    deleteGeneration: (id: string) => ipcRenderer.invoke('video:deleteGeneration', id),
+    readFile: (videoPath: string) => ipcRenderer.invoke('video:readFile', videoPath),
+    saveFile: (videoPath: string) => ipcRenderer.invoke('video:saveFile', videoPath),
+    pickMedia: (kind: 'image' | 'video' | 'audio' | 'lora', multiple = false) =>
+      ipcRenderer.invoke('video:pickMedia', kind, multiple),
+    getRunningServer: () => ipcRenderer.invoke('video:getRunningServer'),
+    startServer: (modelOrPath: string, settings?: any) => ipcRenderer.invoke('video:startServer', modelOrPath, settings),
+    stopServer: () => ipcRenderer.invoke('video:stopServer'),
+    isGenerating: () => ipcRenderer.invoke('video:isGenerating'),
+    cancelGeneration: () => ipcRenderer.invoke('video:cancelGeneration'),
+    generate: (params: any) => ipcRenderer.invoke('video:generate', params),
+  },
+
   // Coding tool integration
   tools: {
     getCodingToolStatus: () => ipcRenderer.invoke('tools:getCodingToolStatus'),

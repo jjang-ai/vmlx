@@ -43,11 +43,16 @@ def kv_geometric_growth_enabled() -> bool:
 class _QuantizedKVView(tuple):
     """3-tuple ``(w, s, b)`` exposing ``.shape``, ``.ndim``, ``.dtype``, ``.nbytes`` for VLM/MTP callers."""
 
-    def __new__(cls, triple: tuple, logical_dim: int):
+    def __new__(cls, triple: tuple, logical_dim: int | None = None):
         obj = super().__new__(cls, triple)
-        w, s = triple[0], triple[1]
-        obj._logical_shape = tuple(w.shape[:-1]) + (int(logical_dim),)
-        obj._dtype = s.dtype
+        if len(obj) >= 2 and hasattr(obj[0], "shape") and hasattr(obj[1], "shape"):
+            w, s = obj[0], obj[1]
+            dim = int(logical_dim) if logical_dim is not None else int(w.shape[-1]) * 4
+            obj._logical_shape = tuple(w.shape[:-1]) + (dim,)
+            obj._dtype = s.dtype
+        else:
+            obj._logical_shape = ()
+            obj._dtype = mx.float32
         return obj
 
     @property
@@ -67,14 +72,36 @@ class _QuantizedKVView(tuple):
         return int(sum(int(a.nbytes) for a in self))
 
 
-def _next_capacity(prev: int, need: int, step: int, reserved: int = 0) -> int:
-    """Compute next allocated sequence capacity >= max(need, reserved)."""
+def _next_capacity(
+    prev: int,
+    need: int,
+    step: int,
+    reserved: int = 0,
+    max_grow_chunk: int | None = None,
+) -> int:
+    """Compute next allocated sequence capacity >= max(need, reserved).
+
+    Uses headroom-aware geometric growth: full 16,384-token doubling when
+    Metal working-set headroom >= 4 GiB (zero change on 32-256 GB Macs),
+    tightening smoothly to 2,048 (< 4 GiB) and max(step, 512) (< 2 GiB, e.g.
+    9.5 GB model on 16 GB Mac) so restored KV caches never spike past
+    macOS ``iogpu.wired_limit_mb``.
+    """
     target = max(int(need), int(reserved))
     if prev <= 0 or not kv_geometric_growth_enabled():
         n_steps = (target - prev + step - 1) // step
         return prev + max(1, n_steps) * step
-    # Double up to _MAX_GROW_CHUNK extra tokens, always aligned to `step`.
-    extra = min(max(prev, step), _MAX_GROW_CHUNK)
+    if max_grow_chunk is None:
+        try:
+            from ..mlx_memory import kv_growth_max_increment
+
+            max_grow = kv_growth_max_increment(step=step, mx=mx)
+        except Exception:
+            max_grow = _MAX_GROW_CHUNK
+    else:
+        max_grow = max(int(step), int(max_grow_chunk))
+    # Double up to max_grow extra tokens, always aligned to `step`.
+    extra = min(max(prev, step), max_grow)
     desired = max(target, prev + extra)
     delta = desired - prev
     n_steps = (delta + step - 1) // step
@@ -299,6 +326,141 @@ def install_kv_growth_patch() -> bool:
             BatchKVCache.update_and_fetch = _bkv_update_and_fetch  # type: ignore[method-assign]
     except Exception:
         pass
+
+    # Bit-exact O(1) rollback_recent() for RotatingKVCache so speculative
+    # verification (DFlash2/MTP) on sliding-window targets (Muse Glimmer 1.5,
+    # Gemma 4, etc.) stays 100% lossless even after offset >= max_size (2K..1M).
+    try:
+        from mlx_lm.models.cache import RotatingKVCache
+
+        if not getattr(RotatingKVCache.update_and_fetch, "_vmlx_rollback_patched", False):
+            _orig_rot_uaf = RotatingKVCache.update_and_fetch
+
+            def _rot_update_and_fetch(self, keys, values):
+                S = int(keys.shape[2])
+                if 1 <= S <= 32 and self.keys is not None:
+                    prev_offset = int(self.offset)
+                    prev_idx = int(self._idx)
+                    if S == 1:
+                        # In-place update overwrites 1 ring slot; save the displaced row
+                        # (and any pre-trim prefix if the buffer exceeded max_size).
+                        buf_len = int(self.keys.shape[2])
+                        if buf_len > self.max_size:
+                            # Will call _trim first -> keep zero-copy ref to pre-trim buffer
+                            self._vmlx_rot_snap = (
+                                "ref",
+                                self.keys,
+                                self.values,
+                                prev_offset,
+                                prev_idx,
+                                1,
+                            )
+                        else:
+                            slot = self.keep if prev_idx == self.max_size else prev_idx
+                            if slot < buf_len:
+                                self._vmlx_rot_snap = (
+                                    "slot1",
+                                    slot,
+                                    mx.array(self.keys[..., slot : slot + 1, :]),
+                                    mx.array(self.values[..., slot : slot + 1, :]),
+                                    prev_offset,
+                                    prev_idx,
+                                )
+                            else:
+                                self._vmlx_rot_snap = None
+                    else:
+                        # _update_concat never mutates prior arrays in place; save zero-copy refs.
+                        self._vmlx_rot_snap = (
+                            "ref",
+                            self.keys,
+                            self.values,
+                            prev_offset,
+                            prev_idx,
+                            S,
+                        )
+                else:
+                    self._vmlx_rot_snap = None
+                return _orig_rot_uaf(self, keys, values)
+
+            def _rot_rollback_recent(self, n_trim: int) -> int:
+                n = int(n_trim)
+                if n <= 0:
+                    return 0
+                if self.offset < self.max_size and self.keys is not None and self.keys.shape[2] <= self.max_size:
+                    self._vmlx_rot_snap = None
+                    return self.trim(n)
+                snap = getattr(self, "_vmlx_rot_snap", None)
+                self._vmlx_rot_snap = None
+                if snap is None:
+                    # Fallback when no wrap snapshot exists (best-effort offset rewind)
+                    n = min(int(self.offset), n)
+                    self.offset -= n
+                    self._idx = max(0, int(self._idx) - n)
+                    return n
+                kind = snap[0]
+                if kind == "slot1":
+                    _, slot, old_k, old_v, prev_offset, prev_idx = snap
+                    if n != 1:
+                        raise ValueError(
+                            f"RotatingKVCache slot1 rollback expected n_trim=1, got {n}"
+                        )
+                    self.keys[..., slot : slot + 1, :] = old_k
+                    self.values[..., slot : slot + 1, :] = old_v
+                    self.offset = prev_offset
+                    self._idx = prev_idx
+                    return 1
+                # kind == "ref": previous update appended S rows via _update_concat (or pre-trimmed S=1)
+                _, prev_k, prev_v, prev_offset, prev_idx, S = snap
+                if n > S:
+                    raise ValueError(
+                        f"RotatingKVCache rollback_recent({n}) exceeds last update S={S}"
+                    )
+                keep_n = S - n
+                if keep_n == 0:
+                    self.keys = prev_k
+                    self.values = prev_v
+                    self.offset = prev_offset
+                    self._idx = prev_idx
+                    return n
+                # Keep the first `keep_n` newly appended rows on top of the exact
+                # previous temporal state, trimmed to max_size.
+                cur_k, cur_v = self.keys, self.values
+                kept_new_k = cur_k[..., -S : -S + keep_n, :]
+                kept_new_v = cur_v[..., -S : -S + keep_n, :]
+                self.keys = prev_k
+                self.values = prev_v
+                self.offset = prev_offset
+                self._idx = prev_idx
+                # Re-materialize exact temporal prefix + kept_new rows (length <= max_size)
+                pk = self._temporal_order(self.keys)
+                pv = self._temporal_order(self.values)
+                total_len = int(pk.shape[2]) + keep_n
+                drop = max(0, total_len - int(self.max_size))
+                if drop > 0:
+                    if self.keep > 0:
+                        self.keys = mx.concatenate(
+                            [pk[..., : self.keep, :], pk[..., self.keep + drop :, :], kept_new_k],
+                            axis=2,
+                        )
+                        self.values = mx.concatenate(
+                            [pv[..., : self.keep, :], pv[..., self.keep + drop :, :], kept_new_v],
+                            axis=2,
+                        )
+                    else:
+                        self.keys = mx.concatenate([pk[..., drop:, :], kept_new_k], axis=2)
+                        self.values = mx.concatenate([pv[..., drop:, :], kept_new_v], axis=2)
+                else:
+                    self.keys = mx.concatenate([pk, kept_new_k], axis=2)
+                    self.values = mx.concatenate([pv, kept_new_v], axis=2)
+                self.offset = prev_offset + keep_n
+                self._idx = int(self.keys.shape[2])
+                return n
+
+            _rot_update_and_fetch._vmlx_rollback_patched = True  # type: ignore[attr-defined]
+            RotatingKVCache.update_and_fetch = _rot_update_and_fetch  # type: ignore[method-assign]
+            RotatingKVCache.rollback_recent = _rot_rollback_recent  # type: ignore[attr-defined]
+    except Exception as exc:
+        logger.debug("RotatingKVCache rollback patch skipped: %s", exc)
 
     _INSTALLED = True
     return True

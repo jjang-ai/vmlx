@@ -1085,13 +1085,219 @@ METAL_FUNC void tq_dense_qmm_steel_splitk(
   if (tgp_bm == BM && tgp_bn == BN) mma_op.store_result(y, N);
   else mma_op.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));
 }
+
+METAL_FUNC float tq_act_steel(float g, float u, float lim) {
+  if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }
+  return (g / (1.0f + metal::fast::exp(-g))) * u;
+}
+
+template <typename T, int bits, bool FUSED, bool EXPERT_ALIGNED, bool H32, int BM_, int BN_, int WM_, int WN_>
+METAL_FUNC void tq_gather_qmm_steel_v2(
+    const device T* x, const device uint32_t* wg, const device half* sg,
+    const device uint32_t* wu, const device half* su,
+    const device uint32_t* indices, device T* y,
+    const int M, const int N, const int K, const float lim,
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id,
+    const device int* expert_offsets = nullptr, const device int* tile_offsets = nullptr,
+    const int E = 0, const float h32_scale = 0.0f) {
+  constexpr int BM = BM_, BN = BN_, BK = 32, WM = WM_, WN = WN_;
+  constexpr int TGP = WM * WN * SIMD_SIZE;
+  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, TGP>;
+  using loader_w_t = TQBlockLoader<T, BN, BK, BK_padded, TGP, bits>;
+
+  int y_row;
+  int row_end;
+  if constexpr (EXPERT_ALIGNED) {
+    if (int(tid.y) >= tile_offsets[E]) return;
+    int lo = 0, hi = E;
+    while (lo < hi) {
+      int mid = (lo + hi) >> 1;
+      if (tile_offsets[mid + 1] <= int(tid.y)) lo = mid + 1;
+      else hi = mid;
+    }
+    y_row = expert_offsets[lo] + (int(tid.y) - tile_offsets[lo]) * BM;
+    row_end = expert_offsets[lo + 1];
+  } else {
+    y_row = int(tid.y) * BM;
+    row_end = M;
+  }
+  const int y_col = int(tid.x) * BN;
+  const short tgp_bm = short(min(BM, row_end - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  if (tgp_bm <= 0 || tgp_bn <= 0) return;
+
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_it = K / BK;
+  const size_t stride_w = size_t(N) * size_t(K_w);
+  auto wgl = (const device uint8_t*)wg + size_t(y_col) * size_t(K_w);
+  auto wul = (const device uint8_t*)wu + size_t(y_col) * size_t(K_w);
+  x += size_t(y_row) * size_t(K);
+  y += size_t(y_row) * size_t(N) + y_col;
+
+  uint32_t index;
+  short offset;
+  uint32_t index_next = indices[y_row];
+  short offset_next = 0;
+  int n = 0;
+  const bool aligned = (tgp_bm == BM && tgp_bn == BN);
+  while (n < tgp_bm) {
+    if constexpr (EXPERT_ALIGNED) {
+      offset = 0;
+      offset_next = tgp_bm;
+      index = index_next;
+      n = tgp_bm;
+    } else {
+      n++;
+      offset = offset_next;
+      index = index_next;
+      offset_next = tgp_bm;
+      for (; n < tgp_bm; n++) {
+        if (indices[y_row + n] != index) {
+          offset_next = n;
+          index_next = indices[y_row + n];
+          break;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_none);
+    thread mma_t mma_g(simd_group_id, simd_lane_id);
+    thread mma_t mma_u(simd_group_id, simd_lane_id);
+    thread loader_x_t lx(x, K, Xs, simd_group_id, simd_lane_id);
+    thread loader_w_t lg(wgl + size_t(index) * stride_w, sg + size_t(index) * size_t(N) + y_col, K, Wg, simd_group_id, simd_lane_id);
+    thread loader_w_t lu(wul + size_t(index) * stride_w, FUSED ? (su + size_t(index) * size_t(N) + y_col) : sg, K, FUSED ? Wu : Wg, simd_group_id, simd_lane_id);
+
+    for (int k = 0; k < K_it; ++k) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (aligned) {
+        lx.load_unsafe();
+        lg.load_unsafe();
+        if constexpr (FUSED) lu.load_unsafe();
+      } else {
+        if (tgp_bm == BM) lx.load_unsafe();
+        else lx.load_safe(short2(BK, tgp_bm));
+        if (tgp_bn == BN) {
+          lg.load_unsafe();
+          if constexpr (FUSED) lu.load_unsafe();
+        } else {
+          lg.load_safe(short2(BK, tgp_bn));
+          if constexpr (FUSED) lu.load_safe(short2(BK, tgp_bn));
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mma_g.mma(Xs, Wg);
+      if constexpr (FUSED) mma_u.mma(Xs, Wu);
+      lx.next();
+      lg.next();
+      if constexpr (FUSED) lu.next();
+    }
+
+    if constexpr (FUSED) {
+      for (short f = 0; f < decltype(mma_g.Ctile)::kNumFrags; ++f) {
+        for (short e = 0; e < decltype(mma_g.Ctile)::kElemsPerFrag; ++e) {
+          mma_g.Ctile.val_frags[f][e] = tq_act_steel(
+              float(mma_g.Ctile.val_frags[f][e]),
+              float(mma_u.Ctile.val_frags[f][e]),
+              lim);
+        }
+      }
+    }
+
+    if constexpr (H32) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // Reuse dead Wg (BN * BK_padded >= BM * BN for BM=32, BN=64, BK_padded=40 -> 2560 >= 2048).
+      mma_g.Ctile.template store<T, WM, WN, BN, 1>(Wg + mma_g.sm * BN + mma_g.sn);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint col_half = simd_group_id & 1u;
+      const int gcol = int(col_half * 32u + simd_lane_id);
+      if (gcol < int(tgp_bn)) {
+        for (int r = int(simd_group_id >> 1u); r < int(tgp_bm); r += 2) {
+          float v = float(Wg[r * BN + gcol]);
+          #pragma clang loop unroll(full)
+          for (ushort st = 1; st < 32; st <<= 1) {
+            float o = simd_shuffle_xor(v, st);
+            v = (simd_lane_id & st) ? (o - v) : (v + o);
+          }
+          y[size_t(r) * size_t(N) + size_t(gcol)] = T(v * h32_scale);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      if (offset_next - offset == BM && tgp_bn == BN) mma_g.store_result(y, N);
+      else mma_g.store_result_slice(y, N, short2(0, offset), short2(tgp_bn, offset_next));
+    }
+  }
+}
 '''
 
 
 @functools.lru_cache(maxsize=None)
-def _steel_header() -> str:
+def _steel_header(act: str = "silu", alpha=0.0) -> str:
+    impl = _STEEL_IMPL
+    if act == "bailing":
+        old_fn = (
+            "METAL_FUNC float tq_act_steel(float g, float u, float lim) {\n"
+            "  if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return (g / (1.0f + metal::fast::exp(-g))) * u;\n"
+            "}"
+        )
+        new_fn = (
+            "METAL_FUNC float tq_act_steel(float g, float u, float lim) {\n"
+            "  float sg = g / (1.0f + metal::fast::exp(-g));\n"
+            "  if (lim > 0.0f) { sg = metal::min(sg, lim); u = metal::clamp(u, -lim, lim); }\n"
+            "  return sg * u;\n"
+            "}"
+        )
+        assert impl.count(old_fn) == 1, "tq_act_steel bailing anchor"
+        impl = impl.replace(old_fn, new_fn, 1)
+    elif act != "silu":
+        expr, _ = _act_metal_and_tag(act, alpha)
+        impl = impl.replace(
+            "  return (g / (1.0f + metal::fast::exp(-g))) * u;\n}",
+            f"  return {expr};\n}}",
+            1,
+        )
     return (_mlx_headers(["steel/gemm/gemm.h", "quantized_utils.h", "quantized.h"])
-            + _cb_header() + _LOADER + _STEEL_IMPL)
+            + _cb_header() + _LOADER + impl)
+
+
+@functools.lru_cache(maxsize=None)
+def _steel_v2_kernel(
+    bits: int,
+    fused: bool,
+    expert: bool,
+    h32: bool,
+    tname: str,
+    bm: int = 32,
+    bn: int = 64,
+    wm: int = 2,
+    wn: int = 2,
+    act: str = "silu",
+    alpha=0.0,
+):
+    _, tag = _act_metal_and_tag(act, alpha) if fused else ("", "")
+    tail_args = ", expert_offsets, tile_offsets, meta[3]" + (", scale[0]" if h32 else "") if expert else (", nullptr, nullptr, 0, scale[0]" if h32 else "")
+    extra_ins = (["expert_offsets", "tile_offsets"] if expert else []) + (["scale"] if h32 else [])
+    src = f'''
+  constexpr int BK_padded = (32 + 16 / sizeof({tname}));
+  threadgroup {tname} Xs[{bm} * BK_padded];
+  threadgroup {tname} Wg[{bn} * BK_padded];
+  threadgroup {tname} Wu[{bn if fused else 1} * BK_padded];
+  tq_gather_qmm_steel_v2<{tname}, {bits}, {'true' if fused else 'false'}, {'true' if expert else 'false'}, {'true' if h32 else 'false'}, {bm}, {bn}, {wm}, {wn}>(
+      x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], lim[0], Xs, Wg, Wu,
+      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup{tail_args});
+'''
+    return mx.fast.metal_kernel(
+        name=f"jangtq2_qmm_steelv2_b{bits}_f{int(fused)}_e{int(expert)}_h{int(h32)}_{bm}x{bn}_{tname}{tag}",
+        input_names=["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"] + extra_ins,
+        output_names=["y"],
+        header=_steel_header(act if fused else "silu", alpha if fused else 0.0),
+        source=src,
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1186,12 +1392,64 @@ def _consts(*vals, dtype=None):
     return mx.array(list(vals), dtype=dtype)
 
 
+def gather_qmm_expert_sorted_steel(
+    x,
+    packed,
+    scales,
+    idx_sorted,
+    bits,
+    plan,
+    *,
+    packed_u=None,
+    scales_u=None,
+    limit: float = 0.0,
+    rotate_output: bool = False,
+    act: str = "silu",
+    alpha=0.0,
+):
+    """128-thread (BM=32, BN=64, BK=32) Metal 3 expert-aligned JANGH prefill with optional fused Gate+Up+H32."""
+    M, K = int(x.shape[0]), int(x.shape[1])
+    experts, N = int(packed.shape[0]), int(packed.shape[1])
+    fused = packed_u is not None
+    if K % 32 != 0:
+        raise ValueError(f"jangtq2 steel prefill requires K % 32 == 0 (K={K})")
+    if rotate_output and not (fused and N % 64 == 0 and x.dtype in (mx.bfloat16, mx.float16)):
+        rotate_output = False
+    if fused and act != "silu":
+        from vmlx_engine.jangt import moe_kernels as MK
+        act = MK.check_act(act)
+        alpha = MK.act_param(act, alpha)
+    else:
+        act, alpha = "silu", 0.0
+    idx = idx_sorted.astype(mx.uint32).reshape(-1)
+    if idx.size < 8:
+        idx = mx.concatenate([idx, mx.broadcast_to(idx[-1:], (8 - idx.size,))])
+    starts, tiles = plan
+    if int(starts.size) < 8:
+        starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
+    if int(tiles.size) < 8:
+        tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
+    extra = [starts, tiles] + ([_h32_scale()] if rotate_output else [])
+    k = _steel_v2_kernel(bits, fused, True, bool(rotate_output), _TNAME[x.dtype], 32, 64, 2, 2, act, alpha)
+    return k(
+        inputs=[
+            x, packed, scales, packed_u if fused else packed, scales_u if fused else scales,
+            idx, mx.array([M, N, K, experts], dtype=mx.int32), _consts(float(limit), dtype=mx.float32),
+        ] + extra,
+        grid=(((N + 63) // 64) * 128, (M + 31) // 32 + experts, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
 def gather_qmm_sorted(x, packed, scales, cb_unused, idx_sorted, bits, *, packed_u=None, scales_u=None, limit=0.0,
-                      act: str = "silu", alpha=0.0):
+                      act: str = "silu", alpha=0.0, rotate_output: bool = False):
     """Prefill: x (M, K) rows sorted by expert (idx_sorted (M,) uint32).
     single: returns x W_e^T (M, N).  fused (packed_u given): returns act(x Wg^T, x Wu^T)."""
     M, K = x.shape
     N = packed.shape[1]
+    experts = int(packed.shape[0])
     fused = packed_u is not None
     if fused and act != "silu":
         from vmlx_engine.jangt import moe_kernels as MK
@@ -1205,19 +1463,56 @@ def gather_qmm_sorted(x, packed, scales, cb_unused, idx_sorted, bits, *, packed_
     if not nax_available():
         if K % 32:
             raise ValueError(f"jangtq2 steel prefill requires K % 32 == 0 (K={K})")
+        # Metal 3 (M1-M4) 128-thread large-tile Steel (vmlx-swift#895):
+        # - Dense large-M (E == 1, M >= 32, f16/bf16, N >= 64):
+        #     fused or rotate_output: BM=32, BN=64, WM=2, WN=2 + in-kernel H32 ROT_OUT
+        #     unfused plain linear:   BM=64, BN=64, WM=2, WN=2 (M >= 64) or BM=32 (M >= 32)
+        # - Small-M / MoE (M >= 16, f16/bf16, N >= 64):
+        #     BM=16, BN=64, WM=2, WN=2 (2x fewer X reads) + in-kernel H32 ROT_OUT for E == 1
+        _large_steel = os.environ.get("VMLX_JANGH_STEEL_LARGE", "1").strip().lower() not in (
+            "0", "false", "off", "no"
+        )
+        use_h32 = bool(
+            rotate_output
+            and fused
+            and N % 64 == 0
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and experts == 1
+        )
+        if _large_steel and M >= 16 and N >= 64 and x.dtype in (mx.bfloat16, mx.float16):
+            if experts == 1 and M >= 64 and not fused and not use_h32:
+                bm_s = 64
+            elif experts == 1 and M >= 32:
+                bm_s = 32
+            else:
+                bm_s = 16
+            extra = [_h32_scale()] if use_h32 else []
+            k = _steel_v2_kernel(bits, fused, False, use_h32, _TNAME[x.dtype], bm_s, 64, 2, 2, act, alpha)
+            return k(
+                inputs=[
+                    x, packed, scales, packed_u if fused else packed, scales_u if fused else scales,
+                    idx, mx.array([M, N, K], dtype=mx.int32), _consts(float(limit), dtype=mx.float32),
+                ] + extra,
+                grid=(((N + 63) // 64) * 128, (M + bm_s - 1) // bm_s, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(M, N)],
+                output_dtypes=[x.dtype],
+            )[0]
         if fused and act == "silu":
-            return _steel_gate_up_kernel(bits, _TNAME[x.dtype])(
+            out = _steel_gate_up_kernel(bits, _TNAME[x.dtype])(
                 inputs=[x, packed, scales, packed_u, scales_u, idx,
                         mx.array([M, N, K], dtype=mx.int32), _consts(float(limit), dtype=mx.float32)],
                 grid=(((N + 31) // 32) * 64, (M + 15) // 16, 1), threadgroup=(64, 1, 1),
                 output_shapes=[(M, N)], output_dtypes=[x.dtype])[0]
+            return h32_rows(out, x.dtype) if rotate_output else out
         g = _gather_qmm_sorted_steel(x, packed, scales, idx, bits)
         if not fused:
             return g
         u = _gather_qmm_sorted_steel(x, packed_u, scales_u, idx, bits).astype(mx.float32)
         g = g.astype(mx.float32)
         from vmlx_engine.jangt import moe_kernels as MK
-        return MK.act_mlx(g, u, act, limit, alpha).astype(x.dtype)
+        out = MK.act_mlx(g, u, act, limit, alpha).astype(x.dtype)
+        return h32_rows(out, x.dtype) if rotate_output else out
     if K % BK:
         raise ValueError(f"jangtq2 prefill requires K % {BK} == 0 (K={K})")
     bn_nax = 32 if fused else BN

@@ -34,6 +34,7 @@ interface CodeSnippetsProps {
   modelId: string | null
   isImage?: boolean
   isEdit?: boolean
+  isVideo?: boolean
   format?: ApiFormat
 }
 
@@ -367,6 +368,89 @@ const OLLAMA_BUILDERS: Record<string, (b: string, k: string | null, m: string) =
   'python-requests': buildOllamaPython,
 }
 
+// ── Video snippets ──
+
+export function buildVideoCurl(baseUrl: string, apiKey: string | null, model: string): string {
+  return `curl ${baseUrl}/v1/videos/generations \\
+  -H "Content-Type: application/json" \\${imageAuthHeader(apiKey)}
+  -d '{
+    "model": "${model}",
+    "prompt": "A slow aerial pan over snow-dusted alpine peaks at sunrise, cinematic soundscape",
+    "size": "1280x736",
+    "num_frames": 121,
+    "fps": 24,
+    "steps": 8,
+    "turbo": true,
+    "audio": true,
+    "response_format": "b64_json"
+  }'`
+}
+
+export function buildVideoPython(baseUrl: string, apiKey: string | null, model: string): string {
+  const headers = apiKey
+    ? `headers = {"Authorization": "Bearer ${apiKey}"}`
+    : 'headers = {}'
+  return `import base64
+import requests
+
+${headers}
+
+response = requests.post(
+    "${baseUrl}/v1/videos/generations",
+    headers=headers,
+    json={
+        "model": "${model}",
+        "prompt": "A slow aerial pan over snow-dusted alpine peaks at sunrise, cinematic soundscape",
+        "size": "1280x736",
+        "num_frames": 121,
+        "fps": 24,
+        "steps": 8,
+        "turbo": True,
+        "audio": True,
+        "response_format": "b64_json",
+    },
+)
+response.raise_for_status()
+item = response.json()["data"][0]
+with open("output.mp4", "wb") as f:
+    f.write(base64.b64decode(item["b64_json"]))
+print("Saved output.mp4", item["id"])`
+}
+
+export function buildVideoJavaScript(baseUrl: string, apiKey: string | null, model: string): string {
+  const authLine = apiKey ? `\n    Authorization: "Bearer ${apiKey}",` : ''
+  return `import { writeFile } from "node:fs/promises";
+
+const response = await fetch("${baseUrl}/v1/videos/generations", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",${authLine}
+  },
+  body: JSON.stringify({
+    model: "${model}",
+    prompt: "A slow aerial pan over snow-dusted alpine peaks at sunrise, cinematic soundscape",
+    size: "1280x736",
+    num_frames: 121,
+    fps: 24,
+    steps: 8,
+    turbo: true,
+    audio: true,
+    response_format: "b64_json",
+  }),
+});
+
+if (!response.ok) throw new Error(await response.text());
+const data = await response.json();
+await writeFile("output.mp4", Buffer.from(data.data[0].b64_json, "base64"));
+console.log("Saved output.mp4", data.data[0].id);`
+}
+
+const VIDEO_BUILDERS: Record<string, (b: string, k: string | null, m: string) => string> = {
+  'curl': buildVideoCurl,
+  'python-requests': buildVideoPython,
+  'javascript': buildVideoJavaScript,
+}
+
 const IMAGE_BUILDERS: Record<string, (b: string, k: string | null, m: string, e: boolean) => string> = {
   'curl': buildImageCurl,
   'python-requests': buildImagePython,
@@ -385,9 +469,9 @@ const FORMAT_BUILDERS: Record<ApiFormat, Record<string, (b: string, k: string | 
   ollama: OLLAMA_BUILDERS,
 }
 
-export function CodeSnippets({ baseUrl, apiKey, modelId, isImage = false, isEdit = false, format = 'openai' }: CodeSnippetsProps) {
+export function CodeSnippets({ baseUrl, apiKey, modelId, isImage = false, isEdit = false, isVideo = false, format = 'openai' }: CodeSnippetsProps) {
   const { t } = useTranslation()
-  const availableLangs = isImage ? IMAGE_LANGS : FORMAT_LANGS[format]
+  const availableLangs = (isImage || isVideo) ? IMAGE_LANGS : FORMAT_LANGS[format]
   const [lang, setLang] = useState<Lang>(availableLangs[0].key)
   const [copied, setCopied] = useState(false)
 
@@ -401,13 +485,17 @@ export function CodeSnippets({ baseUrl, apiKey, modelId, isImage = false, isEdit
   const builders = FORMAT_BUILDERS[format]
   const snippet = useMemo(
     () => {
+      if (isVideo) {
+        const videoBuilder = VIDEO_BUILDERS[lang] || VIDEO_BUILDERS[availableLangs[0].key]
+        return videoBuilder(baseUrl, apiKey, model)
+      }
       if (isImage) {
         const imageBuilder = IMAGE_BUILDERS[lang] || IMAGE_BUILDERS[availableLangs[0].key]
         return imageBuilder(baseUrl, apiKey, model, isEdit)
       }
       return (builders[lang] || builders[availableLangs[0].key])(baseUrl, apiKey, model)
     },
-    [lang, baseUrl, apiKey, model, format, isImage, isEdit]
+    [lang, baseUrl, apiKey, model, format, isImage, isEdit, isVideo]
   )
 
   const handleCopy = () => {

@@ -61,7 +61,18 @@
       "dark": "ダークテーマ",
       "light": "ライトテーマ",
       "system": "システムテーマ"
-    }
+    },
+    "settings": "設定",
+    "logs": "ログ",
+    "auto": "自動",
+    "off": "オフ",
+    "clear": "クリア",
+    "model": "モデル",
+    "default": "デフォルト",
+    "high": "高",
+    "low": "低",
+    "random": "ランダム",
+    "modelDefault": "モデル既定"
   },
   "status": {
     "running": "実行中",
@@ -226,7 +237,10 @@
     "showModelEndpoint": "モデルの詳細を表示",
     "ollamaEmbeddingsEndpoint": "埋め込みを生成",
     "ollamaEmbedAliasEndpoint": "埋め込みを生成（エイリアス）",
-    "livenessCheckEndpoint": "死活チェック — \"vMLX Gateway is running\" を返します"
+    "livenessCheckEndpoint": "死活チェック — \"vMLX Gateway is running\" を返します",
+    "videoGeneration": "動画生成",
+    "images": "画像",
+    "video": "動画"
   },
   "snippets": {
     "quickStart": "クイックスタート"
@@ -243,7 +257,8 @@
       "server": "サーバー",
       "tools": "ツール",
       "image": "画像",
-      "api": "API"
+      "api": "API",
+      "video": "動画"
     },
     "sidebar": {
       "show": "サイドバーを表示",
@@ -1851,7 +1866,12 @@
       "classIris": "Iris",
       "classMing": "Ming",
       "classBoogu": "Boogu",
-      "classLens": "Lens"
+      "classLens": "Lens",
+      "classQwenImage21": "QwenImage21 (生成)",
+      "turboDefault": "Turbo モードで開始",
+      "compatHelpBody": "vMLX はフォルダ名の正規表現を使わず、model_index.json、config.json、transformer/config.json、vae/config.json、safetensors ヘッダーからランタイムを自動選択します。標準メタデータがない場合のみ互換性設定を使用してください。",
+      "compatHelpTitle": "画像アーキテクチャの検出方法（フォルダ名の正規表現なし）",
+      "compatHelpAria": "画像アーキテクチャ検出のヘルプ"
     },
     "prompt": {
       "upscale": "拡大",
@@ -1891,7 +1911,10 @@
       "placeholderGenerate": "生成したい画像を記述してください...",
       "vary": "バリエーション",
       "edit": "編集",
-      "generate": "生成"
+      "generate": "生成",
+      "removeRefTitle": "参照画像を削除",
+      "addRef": "+ 参照 ({{current}}/{{max}})",
+      "toggleTurboTitle": "蒸留 Turbo 高速サンプリングを切り替え"
     },
     "settings": {
       "nativeJsonPromptInvalid": "有効なJSONプロンプトを入力してください。",
@@ -1950,7 +1973,27 @@
       "presetBalanced": "バランス · 20ステップ",
       "presetQuality": "高品質 · 48ステップ",
       "presetGuidance": "生成中のガイダンスはプリセットで制御されます。",
-      "ideogramCaption": "Ideogramには構造化JSONキャプションが適しています。通常のテキストも使用できます。"
+      "ideogramCaption": "Ideogramには構造化JSONキャプションが適しています。通常のテキストも使用できます。",
+      "turboHelpTitle": "蒸留 Turbo サンプリングを使用します（MiniMax H3 Image Turbo 6ステップ、Ideogram 4 V4_TURBO_12、Qwen 2.1 Turbo 8ステップ、FLUX/Z-Image 4ステップ）。",
+      "widthAria": "幅",
+      "heightAria": "高さ",
+      "outputFormat": "出力形式",
+      "outputFormatTitle": "出力画像のファイル形式",
+      "formatPng": "PNG (可逆)",
+      "formatWebp": "WebP",
+      "formatJpeg": "JPEG",
+      "compressionQuality": "圧縮品質 (1–100)",
+      "schedulerTitle": "拡散スケジューラー / ソルバー",
+      "stepCacheRatio": "Step/TeaCache 比率",
+      "stepCacheRatioTitle": "ステップキャッシュ / TeaCache しきい値（0 = オフ、例: 0.12–0.25）",
+      "cfgEnd": "CFG 終了位置 (0–1)",
+      "cfgEndTitle": "このステップ比率以降は CFG を停止",
+      "flowShiftTitle": "フローマッチングのタイムステップシフト",
+      "conditioningSigma": "条件付けシグマ",
+      "outputResolutionMode": "出力解像度モード",
+      "attentionKvCache": "アテンション KV キャッシュ",
+      "pidDecode": "PID デコード",
+      "autoMask": "自動マスク"
     },
     "topbar": {
       "historyTitle": "履歴を表示",
@@ -2458,5 +2501,117 @@
     "skip": "スキップ",
     "download": "ダウンロード",
     "starting": "開始中…"
+  },
+  "video": {
+    "picker": {
+      "title": "動画生成",
+      "subtitle": "ローカルの MiniMax H3 / H3 Turbo（動画＋ステレオ音声）、Wan 2.1/2.2、LTX-2/2.3/2.5 MLX バンドルを読み込むか、リモート Seedance API に接続します。",
+      "findModelsHelp": "Hugging Face から MiniMax H3、Wan 2.2、LTX-2 の MLX 動画モデルを検索・ダウンロードします。",
+      "findVideoModels": "動画モデルを探す",
+      "localBundle": "ローカル MLX バンドル",
+      "remoteSeedance": "Seedance / リモート API",
+      "folderHeading": "ローカル動画モデルフォルダ",
+      "detectedFrom": "バンドルの {{source}} メタデータから検出（名前正規表現不使用）",
+      "unknownFamily": "フォルダは見つかりましたがメタデータから動画ファミリーを特定できませんでした。下で手動選択してください。",
+      "familyOverride": "動画ファミリー",
+      "turboMode": "Turbo モード（4–8 ステップ）",
+      "familyHelpBody": "vMLX はフォルダ名の正規表現を使わず、JSON 設定（model_index.json、config.json、dit/config.json、vae/config.json）、audio_vae/ 構成、safetensors ヘッダーのみで動画モデルを判別します。",
+      "turboHelpBody": "蒸留高速サンプリング（MiniMax H3 Turbo 4/8ステップ、LTX-2 Turbo / Wan Turbo 8ステップ）を既定で有効にします。生成ごとに切り替え可能です。",
+      "textEncoderOptional": "独立テキストエンコーダフォルダ（任意、LTX-2 用 Gemma など）",
+      "remoteHeading": "リモート Seedance / OpenAI 互換動画サーバー",
+      "remoteDesc": "軽量なローカルプロキシセッションを起動します。生成前に動画設定で Seedance の URL と API キーを入力してください。",
+      "startRemote": "動画スタジオに接続",
+      "loadModel": "動画モデルを読み込む",
+      "folderPlaceholder": "/path/to/MiniMax-H3-MLX または Wan2.2-TI2V-5B-mlx または ltx-2.5-mlx",
+      "familyHelpTitle": "動画ファミリー互換性検出の仕組み",
+      "familyHelpAria": "動画ファミリー検出のヘルプ",
+      "turboHelpTitle": "Turbo モードについて",
+      "turboHelpAria": "Turbo モードのヘルプ",
+      "familyMinimaxH3": "MiniMax H3 / H3 Turbo (動画 + ステレオ音声)",
+      "familyWan": "Wan 2.1 / 2.2 (T2V / I2V / TI2V / VACE)",
+      "familyLtx2": "LTX-2 / 2.3 / 2.5 (動画 + 音声)",
+      "familySeedance": "Seedance (リモート / ローカル)",
+      "textEncoderPlaceholder": "モデルフォルダ内に含まれる場合は空欄",
+      "seedance20Option": "Seedance 2.0 (音声 + Ref2V + FL2V)",
+      "seedance15Option": "Seedance 1.5 Pro (音声 + FL2V)"
+    },
+    "settings": {
+      "title": "動画生成設定",
+      "audio": "音声同時生成",
+      "enhancePrompt": "プロンプト拡張",
+      "frames": "フレーム数",
+      "advanced": "詳細サンプリング・メモリ・バックエンド制御",
+      "loras": "LoRA アダプタ（スタイル / LightX2V Turbo）",
+      "widthAria": "動画の幅",
+      "heightAria": "動画の高さ",
+      "fpsLabel": "FPS:",
+      "cfgLabel": "CFG:",
+      "i2vStrengthLabel": "I2V 強度:",
+      "negativePlaceholder": "ぼやけ、動きの歪み、ちらつき、アーティファクト、透かし",
+      "remoteUrl": "リモート動画 API URL",
+      "remoteUrlPlaceholder": "https://api.example.com/v1/videos/generations",
+      "remoteApiKey": "リモート API キー",
+      "remoteApiKeyPlaceholder": "sk-...",
+      "schedulerUnipc": "UniPC",
+      "schedulerDpmpp": "DPM++",
+      "schedulerEuler": "Euler",
+      "schedulerFlowMatch": "Flow Match",
+      "vaeTiling": "VAE タイリング",
+      "tilingConservative": "控えめ",
+      "tilingAggressive": "積極的 (省メモリ)",
+      "tilingSpatial": "空間タイリング",
+      "tilingTemporal": "時間タイリング",
+      "durationOverride": "長さの上書き (秒)",
+      "fromFramesPlaceholder": "フレーム数から計算",
+      "addLora": "LoRA を追加 (.safetensors)",
+      "wanHighLora": "Wan 高ノイズ LoRA",
+      "wanLowLora": "Wan 低ノイズ LoRA"
+    },
+    "topbar": {
+      "changeModel": "モデル変更"
+    },
+    "gallery": {
+      "emptyTitle": "動画生成の準備ができました",
+      "emptyBody": "シーンを入力し、必要に応じて開始/終了フレームや Ref2VA 参照メディアを添付して、Turbo（4–8 ステップ）で生成できます。"
+    },
+    "tab": {
+      "startModelForLogs": "ログを確認するには動画モデルを起動してください。",
+      "generatingSummary": "動画を生成中 ({{width}}×{{height}}, {{frames}}フレーム @ {{fps}}fps, {{steps}}ステップ{{turboSuffix}})…",
+      "elapsed": "経過時間: {{seconds}}秒",
+      "metaLine": "{{model}} · {{width}}×{{height}} · {{frames}}f@{{fps}}fps · {{steps}}ステップ{{turboSuffix}}{{audioSuffix}} · {{elapsed}}s",
+      "saveMp4": "MP4 を保存",
+      "refImagesCount": "参照画像 ({{count}}/{{max}})",
+      "refVideosCount": "参照動画 ({{count}}/{{max}})",
+      "refAudioCount": "参照音声 ({{count}}/{{max}})",
+      "stepsLabel": "ステップ",
+      "generate": "生成"
+    }
+  },
+  "media": {
+    "turbo": "Turbo",
+    "turboOn": "Turbo オン",
+    "turboOff": "Turbo オフ",
+    "audio": "音声",
+    "audioOn": "音声 オン",
+    "audioOff": "音声 オフ",
+    "h3Precision": "H3 精度",
+    "h3DitMode": "H3 DiT モード",
+    "h3Backend": "H3 バックエンド",
+    "ditResidency": "DiT 常駐モード",
+    "computeBackend": "演算バックエンド",
+    "backend": "バックエンド",
+    "precisionInt8Stream": "INT8 (W8A8, 約7 GB ストリーム)",
+    "precisionInt8LowRam": "INT8 (W8A8, 省メモリ)",
+    "precisionInt8": "INT8 (W8A8)",
+    "precisionBf16Full": "BF16 (フル)",
+    "precisionBf16": "BF16",
+    "precisionFp16": "FP16",
+    "backendW8a8": "W8A8 (INT8)",
+    "ditStream": "ストリーム (省メモリ)",
+    "ditResident": "常駐 (最速)",
+    "scheduler": "スケジューラー",
+    "flowShift": "フローシフト",
+    "enhancePrompt": "プロンプト強化",
+    "fullPrecisionBf16": "フル精度 (BF16)"
   }
 }

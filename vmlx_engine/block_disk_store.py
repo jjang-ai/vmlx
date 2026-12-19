@@ -1101,14 +1101,18 @@ class BlockDiskStore:
         # bounded by the DELTA being stored, so 4GB holds a whole burst with
         # margin.
         _pending_env = os.environ.get("VMLX_BLOCK_DISK_PENDING_WRITE_BYTES")
-        try:
-            _pending_default = (
-                max(1, int(_pending_env))
-                if _pending_env
-                else 4 * 1024 * 1024 * 1024
-            )
-        except (TypeError, ValueError):
-            _pending_default = 4 * 1024 * 1024 * 1024
+        if _pending_env:
+            try:
+                _pending_default = max(1, int(_pending_env))
+            except (TypeError, ValueError):
+                _pending_default = 4 * 1024 * 1024 * 1024
+        else:
+            try:
+                from .mlx_memory import inflight_disk_write_budget_bytes
+
+                _pending_default = inflight_disk_write_budget_bytes()
+            except Exception:
+                _pending_default = 4 * 1024 * 1024 * 1024
         self._max_pending_write_bytes = (
             max(1, int(max_pending_write_bytes))
             if max_pending_write_bytes is not None
@@ -1256,9 +1260,15 @@ class BlockDiskStore:
         *,
         cleanup_shm: bool = False,
     ) -> None:
-        """Configure SQLite in TRUNCATE mode with mmap_size=0 (prevents macOS WAL -shm SIGBUS)."""
+        """Configure SQLite in TRUNCATE mode with mmap_size=0 and synchronous=NORMAL.
+
+        TRUNCATE + mmap_size=0 prevents macOS WAL -shm SIGBUS; synchronous=NORMAL
+        avoids redundant APFS F_FULLFSYNC flushes on every turn store while
+        remaining crash-atomic.
+        """
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA mmap_size=0")
+        conn.execute("PRAGMA synchronous=NORMAL")
         row = conn.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
         if cleanup_shm and db_path is not None and (not row or str(row[0]).lower() != "wal"):
             shm_path = Path(f"{db_path}-shm")
@@ -1267,6 +1277,25 @@ class BlockDiskStore:
                     shm_path.unlink()
             except OSError:
                 pass
+
+    def protect_restore_blocks(self, block_hashes: List[Any]):
+        """Context manager protecting a block chain from background eviction while restoring."""
+        return self.global_budget.protect_blocks(self._db_path, block_hashes)
+
+    def pin_active_conversation_blocks(
+        self,
+        block_hashes: List[Any],
+        *,
+        owner_key: Optional[str] = None,
+    ) -> None:
+        """Mark a block chain (and its ancestors) as the active conversation's protected prefix."""
+        key = owner_key or f"store:{id(self)}"
+        self.global_budget.pin_active_conversation(key, self._db_path, block_hashes)
+
+    def clear_active_conversation_pins(self, *, owner_key: Optional[str] = None) -> None:
+        """Release active-conversation SSD eviction protection for this store."""
+        key = owner_key or f"store:{id(self)}"
+        self.global_budget.clear_active_conversation(key)
 
     def _init_db(self) -> None:
         """Create SQLite index in TRUNCATE mode with mmap_size=0."""
@@ -4390,6 +4419,11 @@ class BlockDiskStore:
                 # batch converts them to an in-lock protected set so the same
                 # reconciliation can trim unrelated LRU entries and certify
                 # this exact chain without leaving pins after completion.
+                if new_block_hashes or protected_blocks:
+                    _active_hashes = [h.hex() for h in new_block_hashes if h]
+                    _active_hashes.extend(bh for _db, bh in protected_blocks if bh)
+                    if _active_hashes:
+                        self.pin_active_conversation_blocks(_active_hashes)
                 self._release_write_fence_pins_locked(
                     write_conn,
                     set(fences_to_finalize),
@@ -4465,6 +4499,7 @@ class BlockDiskStore:
                         # The protected chain cannot fit.  Keep RAM
                         # authoritative, remove all of this owner's pins, and
                         # restore the physical ceiling without protection.
+                        self.clear_active_conversation_pins()
                         global_result = self.global_budget._enforce_locked()
                         if not (
                             global_result.accounted
@@ -5419,6 +5454,7 @@ class BlockDiskStore:
                         )
                     self._write_lifecycle.wait(timeout=remaining)
 
+            self.clear_active_conversation_pins()
             with self.global_budget.exclusive_mutation_guard() as locked:
                 if not locked:
                     raise OSError(
@@ -5536,6 +5572,7 @@ class BlockDiskStore:
                 self._write_lifecycle.wait()
             self._stop_event.set()
         self._writer_thread.join()
+        self.clear_active_conversation_pins()
         self._finalize_shutdown_after_writer_stop()
 
     def shutdown(self) -> None:
@@ -5579,6 +5616,7 @@ class BlockDiskStore:
                     )
                     self._delayed_shutdown_thread.start()
             return
+        self.clear_active_conversation_pins()
         self._finalize_shutdown_after_writer_stop()
 
 

@@ -119,10 +119,17 @@ class TQSwitchGLU(nn.Module):
             ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3, 4)
         elif (D, I, E) == (3072, 1024, 256):
             ok_geo = x.dtype == mx.bfloat16 and kk == 8 and g.bits in (2, 3) and d.bits in (2, 3)
-        elif (D, I, E) in ((2560, 640, 512), (3072, 1024, 512), (2048, 2048, 512), (1536, 1536, 512)):
-            ok_geo = x.dtype in (mx.float16, mx.bfloat16) and kk in (8, 10, 16) and g.bits in (2, 3, 4, 6) and d.bits in (2, 3, 4, 6)
-        else:
+        elif (D, I) == (3072, 1024) and E == 288:
             ok_geo = False
+        else:
+            ok_geo = (
+                x.dtype in (mx.float16, mx.bfloat16)
+                and kk >= 2
+                and D % 64 == 0
+                and I % 64 == 0
+                and g.bits in (2, 3, 4, 6)
+                and d.bits in (2, 3, 4, 6)
+            )
         return (
             ok_geo and x.shape[-1] == D
             and (u.input_dims, u.output_dims, u.num_experts) == (D, I, E)
@@ -133,40 +140,64 @@ class TQSwitchGLU(nn.Module):
 
     def _prefill(self, x, idx, kk, scores=None):
         g, u, d = self.gate_proj, self.up_proj, self.down_proj
-        order = mx.argsort(idx)
-        inv = K.invert_permutation(order)
-        idx_s = idx[order]
-        xs = rotate_rows(x, g)[order // kk]
-        if self._use_expert_tiles(x, kk):
+        E = g.num_experts
+        use_tiles = self._use_expert_tiles(x, kk)
+        is_real_idx = isinstance(idx, mx.array)
+        if use_tiles:
+            if is_real_idx:
+                from vmlx_engine.metal.affine_moe_expert_tiles import expert_counting_plan
+                order, inv, starts, tiles = expert_counting_plan(idx, E, bm=64)
+                idx_s = idx[order]
+                tok = (order // kk).astype(mx.uint32)
+                plan = (starts, tiles)
+            else:
+                order = mx.argsort(idx)
+                inv = K.invert_permutation(order)
+                idx_s = idx[order]
+                tok = None
+                plan = K.expert_tile_plan(idx_s, E)
             if not _PREFILL_PATH_WITNESSED.get("tiles"):
                 _PREFILL_PATH_WITNESSED["tiles"] = True
                 logger.info("JANGH prefill path witness: expert tiles E=%d bits=%d/%d h32_epilogue=%s (rows=%d)",
-                            g.num_experts, g.bits, d.bits,
+                            E, g.bits, d.bits,
                             (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0, int(x.shape[0]))
-            plan = K.expert_tile_plan(idx_s, g.num_experts)
             y = None
             if (
-                int(xs.shape[0]) >= 4096
+                is_real_idx
+                and int(idx.size) >= 4096
                 and g.bits == u.bits
                 and g.bits in (2, 3, 4)
                 and d.bits in (2, 3, 4)
             ):
                 from . import prefill_int8 as _PI8
                 y = _PI8.project_mlp_int8(
-                    xs,
+                    x,
                     g.tq2_packed, g.tq2_scales,
                     u.tq2_packed, u.tq2_scales, g.bits,
                     d.tq2_packed, d.tq2_scales, d.bits,
-                    idx_s, plan, limit=self.limit, rotate_down=bool(d.rotated), out_dtype=x.dtype,
+                    idx_s, plan,
+                    source_rows=tok,
+                    rotate_input=bool(g.rotated),
+                    limit=self.limit,
+                    rotate_down=bool(d.rotated),
+                    out_dtype=x.dtype,
                 )
             if y is None:
                 # Fused output rotation is separately qualified for GLM only (E=288); the glm5_next
                 # loader opts its modules in (runtime_identity.GLM_FUSED_TILES), env is the diagnostic switch.
                 rotate_output = (GATEUP_H32 == "1" or getattr(self, "use_gateup_h32", False)) and g.output_dims % 64 == 0
-                h = K.gather_qmm_expert_sorted(
-                    xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
-                    packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
-                    rotate_output=rotate_output)
+                if is_real_idx and tok is not None:
+                    xh_u = rotate_rows(x, g)
+                    h = K.gather_qmm_expert_sorted(
+                        xh_u, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
+                        packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
+                        rotate_output=rotate_output, row_idx=tok)
+                else:
+                    xs = rotate_rows(x, g)[order // kk]
+                    h = K.gather_qmm_expert_sorted(
+                        xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan,
+                        packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
+                        rotate_output=rotate_output)
                 down_bn128 = (
                     d.bits >= 4
                     and d.output_dims % 128 == 0
@@ -177,13 +208,48 @@ class TQSwitchGLU(nn.Module):
                 y = K.gather_qmm_expert_sorted(
                     h if rotate_output else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan, **down_kw)
         else:
-            if not _PREFILL_PATH_WITNESSED.get("sorted"):
-                _PREFILL_PATH_WITNESSED["sorted"] = True
-                logger.info("JANGH prefill path witness: generic sorted NAX/steel E=%d bits=%d/%d host_rotation=%s (rows=%d)",
-                            g.num_experts, g.bits, d.bits, bool(d.rotated), int(x.shape[0]))
-            h = K.gather_qmm_sorted(xs, g.tq2_packed, g.tq2_scales, g._cb, idx_s, g.bits,
-                                    packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit)
-            y = K.gather_qmm_sorted(rotate_rows(h, d), d.tq2_packed, d.tq2_scales, d._cb, idx_s, d.bits)
+            use_steel_et = (
+                is_real_idx
+                and not K.nax_available()
+                and x.dtype in (mx.float16, mx.bfloat16)
+                and g.bits == u.bits
+                and g.input_dims % 32 == 0
+                and g.output_dims % 64 == 0
+                and d.input_dims % 32 == 0
+                and d.output_dims % 64 == 0
+                and int(idx.size) >= 256
+            )
+            if use_steel_et:
+                from vmlx_engine.metal.affine_moe_expert_tiles import expert_counting_plan
+                order, inv, starts, tiles = expert_counting_plan(idx, E, bm=32)
+                idx_s = idx[order]
+                xs = rotate_rows(x, g)[order // kk]
+                plan_s = (starts, tiles)
+                ro_s = bool(d.rotated)
+                if not _PREFILL_PATH_WITNESSED.get("steel_tiles"):
+                    _PREFILL_PATH_WITNESSED["steel_tiles"] = True
+                    logger.info("JANGH prefill path witness: Metal 3 128t expert tiles E=%d bits=%d/%d h32=%s (rows=%d)",
+                                E, g.bits, d.bits, ro_s, int(x.shape[0]))
+                h = K.gather_qmm_expert_sorted_steel(
+                    xs, g.tq2_packed, g.tq2_scales, idx_s, g.bits, plan_s,
+                    packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit,
+                    rotate_output=ro_s,
+                )
+                y = K.gather_qmm_expert_sorted_steel(
+                    h if ro_s else rotate_rows(h, d), d.tq2_packed, d.tq2_scales, idx_s, d.bits, plan_s,
+                )
+            else:
+                order = mx.argsort(idx)
+                inv = K.invert_permutation(order)
+                idx_s = idx[order]
+                xs = rotate_rows(x, g)[order // kk]
+                if not _PREFILL_PATH_WITNESSED.get("sorted"):
+                    _PREFILL_PATH_WITNESSED["sorted"] = True
+                    logger.info("JANGH prefill path witness: generic sorted NAX/steel E=%d bits=%d/%d host_rotation=%s (rows=%d)",
+                                E, g.bits, d.bits, bool(d.rotated), int(x.shape[0]))
+                h = K.gather_qmm_sorted(xs, g.tq2_packed, g.tq2_scales, g._cb, idx_s, g.bits,
+                                        packed_u=u.tq2_packed, scales_u=u.tq2_scales, limit=self.limit)
+                y = K.gather_qmm_sorted(rotate_rows(h, d), d.tq2_packed, d.tq2_scales, d._cb, idx_s, d.bits)
         if scores is not None:
             fused = K.prefill_weighted_unsort(y, inv, scores, enabled=PREFILL_REDUCE == "1")
             if fused is not None:

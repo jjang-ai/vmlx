@@ -157,10 +157,68 @@ export function unmountedVolume(p: string, fs: LocalImageModelFs = defaultFs): s
   return fs.isDirectory(`/Volumes/${m[1]}`) ? null : m[1]
 }
 
+function isMiniMaxH3ImageBundleDir(dir: string, fs: LocalImageModelFs): boolean {
+  if (fs.isDirectory(join(dir, 'audio_vae'))) return false
+  const cfg = fs.readJson(join(dir, 'config.json')) as Record<string, unknown> | null
+  if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+    const mt = typeof cfg.model_type === 'string' ? cfg.model_type.trim().toLowerCase() : ''
+    if (
+      mt === 'minimax_h3_image' || mt === 'minimax-h3-image' ||
+      mt === 'minimax_h3_image_turbo' || mt === 'minimax-h3-image-turbo' ||
+      mt === 'h3_image' || mt === 'h3_image_turbo'
+    ) {
+      return true
+    }
+    const partition = typeof cfg.partition === 'string' ? cfg.partition.trim().toLowerCase() : ''
+    if (partition === 'image' && (Array.isArray(cfg.pdd_sigmas) || mt.includes('minimax') || mt.includes('h3'))) {
+      return true
+    }
+    if (partition === 'video') return false
+  }
+  const idx = fs.readJson(join(dir, 'model_index.json')) as Record<string, unknown> | null
+  if (idx && typeof idx === 'object' && !Array.isArray(idx)) {
+    const cn = typeof idx._class_name === 'string' ? idx._class_name : ''
+    if (cn === 'MiniMaxH3ImagePipeline' || cn === 'MiniMaxH3ImageTurboPipeline') return true
+    if (cn === 'MiniMaxH3Pipeline' || cn === 'MiniMaxH3VideoPipeline') return false
+  }
+  if (fs.isDirectory(join(dir, 'diffusion_models')) && fs.isDirectory(join(dir, 'vae'))) {
+    const vaeCfg = fs.readJson(join(dir, 'vae', 'config.json')) as Record<string, unknown> | null
+    if (vaeCfg && typeof vaeCfg === 'object' && !Array.isArray(vaeCfg)) {
+      const cn = typeof vaeCfg._class_name === 'string' ? vaeCfg._class_name.toLowerCase() : ''
+      if (vaeCfg.latent_channels === 24 || cn.includes('minimax')) return true
+    }
+  }
+  return false
+}
+
+function isMiniMaxH3ImageTurboBundle(dir: string, fs: LocalImageModelFs): boolean {
+  for (const rel of ['config.json', 'model_index.json', join('dit', 'config.json'), join('transformer', 'config.json')]) {
+    const doc = fs.readJson(join(dir, rel)) as Record<string, unknown> | null
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue
+    const cn = typeof doc._class_name === 'string' ? doc._class_name : ''
+    const mt = typeof doc.model_type === 'string' ? doc.model_type.trim().toLowerCase() : ''
+    const variant = typeof doc.variant === 'string' ? doc.variant.trim().toLowerCase()
+      : (typeof doc.model === 'string' ? doc.model.trim().toLowerCase() : '')
+    if (
+      cn === 'MiniMaxH3ImageTurboPipeline' ||
+      mt === 'minimax_h3_image_turbo' || mt === 'minimax-h3-image-turbo' || mt === 'h3_image_turbo' ||
+      variant === 'turbo' || variant === 'h3-turbo' || variant === 'h3_turbo' ||
+      doc.turbo === true || doc.is_turbo === true ||
+      (Array.isArray(doc.pdd_sigmas) && doc.pdd_sigmas.length > 0 && doc.pdd_sigmas.length <= 8)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function isModelDirectory(dir: string, fs: LocalImageModelFs): boolean {
+  if (isMiniMaxH3ImageBundleDir(dir, fs)) return true
   if (fs.existsSync(join(dir, 'model_index.json'))) return true
   // Native SeedVR2 has no text encoder or diffusers index. Require both real payload roles.
   if (fs.existsSync(join(dir, 'seedvr2_ema_3b_fp16.safetensors')) && fs.existsSync(join(dir, 'ema_vae_fp16.safetensors'))) return true
+  // Ideogram 4 layout: unconditional_transformer/ + transformer/
+  if (fs.isDirectory(join(dir, 'unconditional_transformer')) && fs.isDirectory(join(dir, 'transformer'))) return true
   return fs.isDirectory(join(dir, 'transformer')) && (fs.isDirectory(join(dir, 'text_encoder')) || fs.isDirectory(join(dir, 'vae')))
 }
 
@@ -300,21 +358,47 @@ export function editPrecisionAlternative(res: Extract<LocalImageModelResolution,
  * "Use q8" action started `…/Qwen-Image-Edit-mflux/q8` without a class and the
  * engine refused with "Cannot determine mflux class".
  */
-export function resolveImageModelForLocalDirectory(path: string): ImageModelDef | undefined {
-  if (defaultFs.existsSync(join(path, 'seedvr2_ema_3b_fp16.safetensors')) && defaultFs.existsSync(join(path, 'ema_vae_fp16.safetensors'))) return getImageModel('seedvr2-3b')
+export function resolveImageModelForLocalDirectory(path: string, fs: LocalImageModelFs = defaultFs): ImageModelDef | undefined {
+  if (fs.existsSync(join(path, 'seedvr2_ema_3b_fp16.safetensors')) && fs.existsSync(join(path, 'ema_vae_fp16.safetensors'))) return getImageModel('seedvr2-3b')
+  if (isMiniMaxH3ImageBundleDir(path, fs)) {
+    return getImageModel(isMiniMaxH3ImageTurboBundle(path, fs) ? 'minimax-h3-image-turbo' : 'minimax-h3-image')
+  }
   // A declared pipeline takes precedence over a directory label. Do not infer
-  // an ambiguous Flux variant from the pipeline class alone.
-  const index = defaultFs.readJson(join(path, 'model_index.json')) as { _class_name?: string; sample_sigmas?: unknown } | null
-  const config = defaultFs.readJson(join(path, 'config.json')) as { _class_name?: string; original_model?: string } | null
+  // an ambiguous Flux variant from the pipeline class alone unless transformer
+  // config (`guidance_embeds`) or `original_model` disambiguates it.
+  const index = fs.readJson(join(path, 'model_index.json')) as Record<string, unknown> | null
+  const config = fs.readJson(join(path, 'config.json')) as Record<string, unknown> | null
+  const trConfig = fs.readJson(join(path, 'transformer', 'config.json')) as Record<string, unknown> | null
   const pipelines: Record<string, string> = {
     FIBOPipeline: 'fibo',
+    FIBOEditPipeline: 'fibo-edit',
+    Fibo2Pipeline: 'fibo2',
+    Fibo2EditPipeline: 'fibo2-edit-turbo',
     QwenImagePipeline: 'qwen-image',
     QwenImageEditPipeline: 'qwen-image-edit',
+    ZImagePipeline: 'z-image-turbo',
     ZImageTurboPipeline: 'z-image-turbo',
     FluxKontextPipeline: 'kontext',
     FluxFillPipeline: 'fill',
+    Flux2KleinPipeline: 'klein-9b',
+    Flux2KleinBasePipeline: 'klein-base-9b',
+    Flux3KleinPipeline: 'flux3-image-klein',
+    Flux3ImageKleinPipeline: 'flux3-image-klein',
+    Ideogram4Pipeline: 'ideogram-4',
+    Krea2Pipeline: 'krea-2',
+    ErnieImagePipeline: 'ernie-image-turbo',
+    AnimaPipeline: 'anima-turbo',
+    IrisPipeline: 'iris-3b',
+    MOSSImagePipeline: 'moss-image-sft',
+    MingImagePipeline: 'ming-image-design',
+    BooguImagePipeline: 'boogu-image-turbo',
+    LensImagePipeline: 'lens-turbo',
+    SeedVR2Pipeline: 'seedvr2-3b',
+    MiniMaxH3ImagePipeline: 'minimax-h3-image',
+    MiniMaxH3ImageTurboPipeline: 'minimax-h3-image-turbo',
   }
-  const pipeline = index?._class_name || config?._class_name
+  const pipeline = (typeof index?._class_name === 'string' ? index._class_name : undefined)
+    || (typeof config?._class_name === 'string' ? config._class_name : undefined)
   if (pipeline === 'QwenImage21Pipeline') {
     return getImageModel(Array.isArray(index?.sample_sigmas) && index.sample_sigmas.length > 0
       ? 'qwen-image-2.1-turbo' : 'qwen-image-2.1')
@@ -323,8 +407,9 @@ export function resolveImageModelForLocalDirectory(path: string): ImageModelDef 
     return getImageModel(pipelines[pipeline])
   }
   if (pipeline === 'FluxPipeline') {
-    // Older mflux exports carry this in config.json. FluxPipeline alone
-    // cannot distinguish Schnell from Dev, including after a folder rename.
+    if (trConfig && typeof trConfig === 'object' && trConfig.guidance_embeds === false) {
+      return getImageModel('schnell')
+    }
     if (typeof config?.original_model === 'string') {
       const declared = resolveImageModelFromDirectoryName(basename(config.original_model))
       if (declared?.id === 'schnell' || declared?.id === 'dev') return declared
@@ -333,6 +418,36 @@ export function resolveImageModelForLocalDirectory(path: string): ImageModelDef 
     // An unknown declared architecture is stronger evidence than a filename.
     // Leave it unresolved for an explicit supported adapter choice.
     return undefined
+  }
+  // Ideogram 4 unique component layout
+  if (fs.isDirectory(join(path, 'unconditional_transformer')) && fs.isDirectory(join(path, 'transformer'))) {
+    return getImageModel('ideogram-4')
+  }
+  // Check config.json / transformer/config.json model_type / architectures (zero name regex)
+  for (const doc of [config, trConfig]) {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) continue
+    const mt = typeof doc.model_type === 'string' ? doc.model_type.toLowerCase() : ''
+    const archs = Array.isArray(doc.architectures) ? doc.architectures.map(String).join(' ').toLowerCase() : ''
+    const combined = `${mt} ${archs}`
+    if (combined.includes('ideogram')) return getImageModel('ideogram-4')
+    if (combined.includes('z_image') || combined.includes('zimage')) {
+      return getImageModel(doc.turbo === true || doc.is_turbo === true ? 'z-image-turbo' : 'z-image')
+    }
+    if (combined.includes('qwen_image_21') || combined.includes('qwen21')) {
+      return getImageModel(doc.turbo === true || Array.isArray(doc.sample_sigmas) ? 'qwen-image-2.1-turbo' : 'qwen-image-2.1')
+    }
+    if (combined.includes('qwen_image_edit')) return getImageModel('qwen-image-edit')
+    if (combined.includes('qwen_image')) return getImageModel('qwen-image')
+    if (combined.includes('flux3')) return getImageModel('flux3-image-klein')
+    if (combined.includes('flux2')) return getImageModel('klein-9b')
+    if (combined.includes('fluxkontext')) return getImageModel('kontext')
+    if (combined.includes('fluxfill')) return getImageModel('fill')
+    if (combined.includes('fluxtransformer')) {
+      return getImageModel(doc.guidance_embeds === false ? 'schnell' : 'dev')
+    }
+    if (combined.includes('fibo2')) return getImageModel(combined.includes('edit') ? 'fibo2-edit-turbo' : 'fibo2')
+    if (combined.includes('fibo')) return getImageModel(combined.includes('edit') ? 'fibo-edit' : 'fibo')
+    if (combined.includes('seedvr2')) return getImageModel('seedvr2-3b')
   }
   const base = basename(path)
   const direct = resolveImageModelFromDirectoryName(base)

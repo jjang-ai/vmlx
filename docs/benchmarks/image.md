@@ -108,3 +108,22 @@ Same image with same prompt will always hit cache. Different image or different 
 | Time | Generation time |
 | Tokens | Output tokens generated |
 | Speed | Tokens per second (tok/s) |
+
+## Image Diffusion Generation Benchmarks (`vmlx_engine/metal/diffusion_fastpath.py` + M5 NAX INT8)
+
+Subprocess-isolated steady-state (`R1`, `1024×1024`) measurements comparing
+Metal 3 baseline (`MLX_USE_NAX=0 VMLX_DIFFUSION_FASTPATH=0`), M1–M4 Metal 3
+with universal diffusion fastpath (`VMLX_DIFFUSION_FASTPATH=1`), M5 NAX BF16
+baseline, and M5 NAX INT8 + universal diffusion fastpath on Apple M5 Max:
+
+| Model (`1024×1024`) | Steps | Metal 3 Base | M1–M4 Metal 3 + Fastpath | M5 NAX BF16 Base | M5 NAX INT8 + Fastpath | INT8 Linear Hits |
+|---|---|---|---|---|---|---|
+| FLUX.1-schnell (6-bit) | 4 | 28.13s | **16.67s (`1.69×`)** | 13.34s | **8.39s (`1.59×` vs M5, `3.35×` vs M3)** | 912 / 1492 |
+| Z-Image-Turbo (8-bit) | 4 | 9.71s | **6.80s (`1.43×`)** | 9.61s | **5.63s (`1.71×` vs M5, `1.73×` vs M3)** | 128 / 430 |
+| Qwen-Image 2.1 Turbo (6-bit) | 8 | 16.98s | **16.92s (`R0 -0.82s`)** | 17.05s | **14.36s (`1.19×` vs M5)** | 1024 / 1294 |
+| Ideogram 4 (`V4_TURBO_12`, 8-bit) | 12 | 85.52s | **67.40s (`1.27×`)** | 87.69s | **53.26s (`1.65×` vs M5, `-34.4s`)** | 526 / 610 |
+
+All four families preserve photorealistic visual fidelity (`30.3–32.3 dB` PSNR on
+Metal 3 BF16/fused fastpath; verified side-by-side renders on all four models).
+Opt-out switches: `VMLX_DIFFUSION_FASTPATH=0`, `VMLX_AFFINE_PREFILL_INT8=0`,
+`VMLX_FLUX_FP32_DIT=1`, `VMLX_ZIMAGE_FP32_DIT=1`, `VMLX_IDEOGRAM4_FP32_SDPA=1`.

@@ -315,9 +315,15 @@ def _configure_sqlite_connection(
     *,
     cleanup_shm: bool = False,
 ) -> None:
-    """Configure SQLite in TRUNCATE mode with mmap_size=0 (avoids macOS WAL -shm SIGBUS)."""
+    """Configure SQLite in TRUNCATE mode with mmap_size=0 and synchronous=NORMAL.
+
+    TRUNCATE + mmap_size=0 avoids macOS WAL -shm SIGBUS; synchronous=NORMAL
+    eliminates redundant APFS F_FULLFSYNC container flushes on every turn
+    store while preserving crash-atomic SQLite metadata.
+    """
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA mmap_size=0")
+    conn.execute("PRAGMA synchronous=NORMAL")
     row = conn.execute("PRAGMA journal_mode=TRUNCATE").fetchone()
     if cleanup_shm and db_path and (not row or str(row[0]).lower() != "wal"):
         shm_path = f"{db_path}-shm"

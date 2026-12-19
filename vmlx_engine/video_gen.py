@@ -57,6 +57,15 @@ class VideoModelSpec:
     max_reference_images: int = 1
     supports_lora: bool = False
     supports_remote_only: bool = False
+    supports_turbo: bool = False
+    is_turbo_default: bool = False
+    turbo_steps: int | None = None
+    turbo_guidance: float | None = None
+    supports_reference_videos: bool = False
+    max_reference_videos: int = 0
+    supports_reference_audios: bool = False
+    max_reference_audios: int = 0
+    supports_precision_control: bool = False
     quantize_options: tuple[int, ...] = (4, 8, 0)
 
 
@@ -66,81 +75,113 @@ VIDEO_MODELS: dict[str, VideoModelSpec] = {
         id="wan2.2-ti2v-5b", family="wan", name="Wan 2.2 TI2V 5B",
         default_width=1280, default_height=704, default_frames=81, default_fps=24,
         default_steps=50, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "wan2.2-t2v-a14b": VideoModelSpec(
         id="wan2.2-t2v-a14b", family="wan", name="Wan 2.2 T2V A14B",
         default_width=1280, default_height=704, default_frames=81, default_fps=24,
         default_steps=40, default_guidance=4.0, supports_i2v=False, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "wan2.2-i2v-a14b": VideoModelSpec(
         id="wan2.2-i2v-a14b", family="wan", name="Wan 2.2 I2V A14B",
         default_width=1280, default_height=704, default_frames=81, default_fps=24,
         default_steps=40, default_guidance=3.5, supports_i2v=True, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "wan2.1-t2v-1.3b": VideoModelSpec(
         id="wan2.1-t2v-1.3b", family="wan", name="Wan 2.1 T2V 1.3B",
         default_width=832, default_height=480, default_frames=81, default_fps=16,
         default_steps=30, default_guidance=6.0, supports_i2v=False, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "wan2.1-t2v-14b": VideoModelSpec(
         id="wan2.1-t2v-14b", family="wan", name="Wan 2.1 T2V 14B",
         default_width=1280, default_height=720, default_frames=81, default_fps=16,
         default_steps=40, default_guidance=5.0, supports_i2v=False, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "wan2.1-vace-1.3b": VideoModelSpec(
         id="wan2.1-vace-1.3b", family="wan", name="Wan 2.1 VACE 1.3B",
         default_width=832, default_height=480, default_frames=81, default_fps=16,
         default_steps=30, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "bernini-r-1.3b": VideoModelSpec(
         id="bernini-r-1.3b", family="wan", name="Bernini-R 1.3B",
         default_width=832, default_height=480, default_frames=81, default_fps=24,
         default_steps=30, default_guidance=5.0, supports_i2v=True, supports_lora=True,
+        supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     # ── Lightricks LTX-2 / 2.3 / 2.5 (Video + Synchronized Audio) ───────
     "ltx-2": VideoModelSpec(
         id="ltx-2", family="ltx2", name="LTX-2 19B Audio+Video",
         default_width=768, default_height=512, default_frames=97, default_fps=24,
         default_steps=30, default_guidance=3.0, supports_i2v=True, supports_audio=True,
-        supports_lora=True,
+        supports_lora=True, supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "ltx-2.3": VideoModelSpec(
         id="ltx-2.3", family="ltx2", name="LTX-2.3 Audio+Video",
         default_width=768, default_height=512, default_frames=97, default_fps=24,
         default_steps=25, default_guidance=3.0, supports_i2v=True, supports_audio=True,
-        supports_lora=True,
+        supports_lora=True, supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "ltx-2.5": VideoModelSpec(
         id="ltx-2.5", family="ltx2", name="LTX-2.5 Audio+Video",
         default_width=768, default_height=512, default_frames=97, default_fps=24,
         default_steps=20, default_guidance=3.0, supports_i2v=True, supports_audio=True,
-        supports_lora=True,
+        supports_lora=True, supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
     ),
     "ltx-2-turbo": VideoModelSpec(
         id="ltx-2-turbo", family="ltx2", name="LTX-2 Distilled Turbo",
         default_width=768, default_height=512, default_frames=65, default_fps=24,
         default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+        supports_lora=True, supports_turbo=True, is_turbo_default=True,
+        turbo_steps=8, turbo_guidance=1.0,
     ),
-    # ── MiniMax H3 / H3 Turbo (33B Joint Video + Stereo Audio) ──────────
+    # ── MiniMax H3 / H3 Turbo (33B Joint Video + Stereo Audio, Ref2VA/FL2VA) ──
     "minimax-h3": VideoModelSpec(
         id="minimax-h3", family="minimax_h3", name="MiniMax H3 Video+Audio",
         default_width=1280, default_height=736, default_frames=121, default_fps=24,
         default_steps=30, default_guidance=1.0, supports_i2v=True, supports_audio=True,
-        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
-        supports_lora=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=9,
+        supports_reference_videos=True, max_reference_videos=3,
+        supports_reference_audios=True, max_reference_audios=3,
+        supports_lora=True, supports_turbo=True, turbo_steps=8, turbo_guidance=1.0,
+        supports_precision_control=True, quantize_options=(4, 6, 8, 0),
     ),
     "minimax-h3-turbo": VideoModelSpec(
         id="minimax-h3-turbo", family="minimax_h3", name="MiniMax H3 Turbo (8-step)",
         default_width=1280, default_height=736, default_frames=121, default_fps=24,
         default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
-        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
-        supports_lora=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=9,
+        supports_reference_videos=True, max_reference_videos=3,
+        supports_reference_audios=True, max_reference_audios=3,
+        supports_lora=True, supports_turbo=True, is_turbo_default=True,
+        turbo_steps=8, turbo_guidance=1.0, supports_precision_control=True,
+        quantize_options=(4, 6, 8, 0),
+    ),
+    "minimax-h3-turbo-4step": VideoModelSpec(
+        id="minimax-h3-turbo-4step", family="minimax_h3", name="MiniMax H3 Turbo (4-step)",
+        default_width=1280, default_height=736, default_frames=121, default_fps=24,
+        default_steps=4, default_guidance=1.0, supports_i2v=True, supports_audio=True,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=9,
+        supports_reference_videos=True, max_reference_videos=3,
+        supports_reference_audios=True, max_reference_audios=3,
+        supports_lora=True, supports_turbo=True, is_turbo_default=True,
+        turbo_steps=4, turbo_guidance=1.0, supports_precision_control=True,
+        quantize_options=(4, 6, 8, 0),
     ),
     "minimax-h3-turbo-544p": VideoModelSpec(
         id="minimax-h3-turbo-544p", family="minimax_h3", name="MiniMax H3 Turbo 544p",
         default_width=960, default_height=544, default_frames=121, default_fps=24,
         default_steps=8, default_guidance=1.0, supports_i2v=True, supports_audio=True,
-        supports_last_frame=True, supports_reference_images=True, max_reference_images=4,
+        supports_last_frame=True, supports_reference_images=True, max_reference_images=9,
+        supports_reference_videos=True, max_reference_videos=3,
+        supports_reference_audios=True, max_reference_audios=3,
+        supports_lora=True, supports_turbo=True, is_turbo_default=True,
+        turbo_steps=8, turbo_guidance=1.0, supports_precision_control=True,
+        quantize_options=(4, 6, 8, 0),
     ),
     # ── Seedance (Remote OpenAI/BytePlus API or future local MLX bundle) ─
     "seedance-1.0-pro": VideoModelSpec(
@@ -177,7 +218,9 @@ VIDEO_MODEL_ALIASES: dict[str, str] = {
     "ltx2.5": "ltx-2.5",
     "h3": "minimax-h3",
     "h3-turbo": "minimax-h3-turbo",
+    "h3-turbo-4step": "minimax-h3-turbo-4step",
     "minimax-h3-video": "minimax-h3",
+    "minimax-h3-video-turbo": "minimax-h3-turbo",
     "seedance": "seedance-2.0",
     "seedance-1.5": "seedance-1.5-pro",
     "seedance-1.0": "seedance-1.0-pro",
@@ -185,13 +228,17 @@ VIDEO_MODEL_ALIASES: dict[str, str] = {
 
 _DIFFUSERS_CLASS_TO_VIDEO_FAMILY: dict[str, tuple[str, str]] = {
     "WanPipeline": ("wan", "wan2.2-ti2v-5b"),
+    "Wan22Pipeline": ("wan", "wan2.2-ti2v-5b"),
     "WanImageToVideoPipeline": ("wan", "wan2.2-i2v-a14b"),
     "WanVACEPipeline": ("wan", "wan2.1-vace-1.3b"),
     "LTXPipeline": ("ltx2", "ltx-2"),
     "LTX2Pipeline": ("ltx2", "ltx-2.5"),
+    "LTX23Pipeline": ("ltx2", "ltx-2.3"),
+    "LTX2TurboPipeline": ("ltx2", "ltx-2-turbo"),
     "LTXImageToVideoPipeline": ("ltx2", "ltx-2"),
     "MiniMaxH3Pipeline": ("minimax_h3", "minimax-h3"),
     "MiniMaxH3VideoPipeline": ("minimax_h3", "minimax-h3"),
+    "MiniMaxH3TurboPipeline": ("minimax_h3", "minimax-h3-turbo"),
     "SeedancePipeline": ("seedance", "seedance-2.0"),
 }
 
@@ -206,11 +253,25 @@ def resolve_video_model_spec(model_name: str | None) -> VideoModelSpec | None:
     return VIDEO_MODELS.get(key)
 
 
-def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, str] | None:
-    """Detect ``(video_family, default_model_id)`` strictly from JSON metadata.
+def _is_turbo_metadata(data: dict[str, Any]) -> bool:
+    variant = str(data.get("variant") or data.get("model") or "").strip().lower()
+    if variant in {"turbo", "h3-turbo", "h3_turbo", "distilled"}:
+        return True
+    if data.get("turbo") is True or data.get("is_turbo") is True or data.get("distilled") is True:
+        return True
+    default_steps = data.get("default_steps")
+    if isinstance(default_steps, int) and 0 < default_steps <= 8:
+        return True
+    return False
 
-    Never uses regex on directory names. Reads ``model_index.json``,
-    ``config.json``, and ``transformer/config.json``.
+
+def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, str] | None:
+    """Detect ``(video_family, default_model_id)`` strictly from JSON metadata
+    and safetensors headers.
+
+    Never uses regex on directory or file names. Reads ``model_index.json``,
+    ``config.json``, ``transformer/config.json``, ``dit/config.json``,
+    ``vae/config.json``, and safetensors headers.
     """
     if not model_path:
         return None
@@ -218,7 +279,15 @@ def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, s
     if not root.is_dir():
         return None
 
-    for rel in ("model_index.json", "config.json", "transformer/config.json"):
+    # Never misclassify a MiniMax H3 Image-only bundle as MiniMax H3 Video.
+    try:
+        from .image_minimax_h3 import is_minimax_h3_image_bundle
+        if is_minimax_h3_image_bundle(root) and not (root / "audio_vae").is_dir():
+            return None
+    except Exception:
+        pass
+
+    for rel in ("model_index.json", "config.json", "transformer/config.json", "dit/config.json", "vae/config.json"):
         p = root / rel
         if not p.is_file():
             continue
@@ -231,14 +300,23 @@ def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, s
 
         cls_name = data.get("_class_name")
         if isinstance(cls_name, str) and cls_name in _DIFFUSERS_CLASS_TO_VIDEO_FAMILY:
-            return _DIFFUSERS_CLASS_TO_VIDEO_FAMILY[cls_name]
+            fam, default_id = _DIFFUSERS_CLASS_TO_VIDEO_FAMILY[cls_name]
+            if fam == "minimax_h3" and _is_turbo_metadata(data):
+                steps_hint = data.get("default_steps") or data.get("num_inference_steps")
+                return ("minimax_h3", "minimax-h3-turbo-4step" if steps_hint == 4 else "minimax-h3-turbo")
+            if fam == "ltx2" and _is_turbo_metadata(data):
+                return ("ltx2", "ltx-2-turbo")
+            return fam, default_id
 
         mt = str(data.get("model_type") or "").strip().lower()
         arch_list = data.get("architectures") or []
         arch_str = " ".join(str(a) for a in arch_list).lower() if isinstance(arch_list, list) else ""
         combined = f"{mt} {arch_str}"
 
-        if "minimax_h3" in combined and str(data.get("partition") or "").lower() != "image":
+        if ("minimax_h3" in combined or "minimax-h3" in combined) and str(data.get("partition") or "").lower() != "image":
+            if _is_turbo_metadata(data):
+                steps_hint = data.get("default_steps") or data.get("num_inference_steps")
+                return "minimax_h3", ("minimax-h3-turbo-4step" if steps_hint == 4 else "minimax-h3-turbo")
             return "minimax_h3", "minimax-h3"
         if "wan" in mt or "wantransformer" in combined:
             return "wan", "wan2.2-ti2v-5b"
@@ -247,12 +325,43 @@ def detect_video_family_from_path(model_path: str | Path | None) -> tuple[str, s
             if mt == "ti2v":
                 return "wan", "wan2.2-ti2v-5b"
             if ver.startswith("2.1"):
-                return "wan", "wan2.1-i2v-14b" if mt == "i2v" else "wan2.1-t2v-14b"
-            return "wan", "wan2.2-i2v-14b" if mt == "i2v" else "wan2.2-t2v-14b"
+                return "wan", "wan2.1-t2v-14b"
+            return "wan", "wan2.2-i2v-a14b" if mt == "i2v" else "wan2.2-t2v-a14b"
         if "ltx" in mt or "ltxvideo" in combined:
-            return "ltx2", "ltx-2.5"
+            return "ltx2", ("ltx-2-turbo" if _is_turbo_metadata(data) else "ltx-2.5")
         if "seedance" in mt or "seedance" in combined:
             return "seedance", "seedance-2.0"
+
+    # Layout check for MiniMax H3 Video+Audio (audio_vae/ + vae/config.json latent_channels=24 or minimax)
+    if (root / "audio_vae").is_dir() and ((root / "vae").is_dir() or (root / "dit").is_dir() or (root / "diffusion_models").is_dir()):
+        return "minimax_h3", "minimax-h3"
+
+    # Safetensors header metadata / tensor-key signature fallback (zero weights loaded, zero filename regex)
+    try:
+        from .image_minimax_h3 import _iter_bundle_safetensors, _read_safetensors_header
+
+        for sf in _iter_bundle_safetensors(root, max_files=3):
+            meta, keys = _read_safetensors_header(sf)
+            meta_blob = " ".join(str(v) for v in meta.values()).lower()
+            is_turbo = (
+                str(meta.get("turbo") or "").lower() == "true"
+                or str(meta.get("variant") or "").lower() in {"turbo", "h3-turbo", "distilled"}
+            )
+            if "minimax_h3" in meta_blob or "minimax-h3" in meta_blob:
+                if "image" not in meta_blob or "video" in meta_blob or "audio" in meta_blob:
+                    return "minimax_h3", ("minimax-h3-turbo" if is_turbo else "minimax-h3")
+            if "wantransformer" in meta_blob or "wan2" in meta_blob:
+                return "wan", "wan2.2-ti2v-5b"
+            if "ltxvideo" in meta_blob or "ltx2" in meta_blob:
+                return "ltx2", ("ltx-2-turbo" if is_turbo else "ltx-2.5")
+            if any("audio_proj" in k or "audio_blocks" in k for k in keys) and any("video" in k or "double_blocks" in k for k in keys):
+                return "minimax_h3", ("minimax-h3-turbo" if is_turbo else "minimax-h3")
+            if any("patch_embedding" in k for k in keys) and any("text_embedding" in k for k in keys) and any("time_projection" in k for k in keys):
+                return "wan", "wan2.2-ti2v-5b"
+            if any("caption_projection" in k for k in keys) and any("transformer_blocks.0.attn1" in k for k in keys):
+                return "ltx2", ("ltx-2-turbo" if is_turbo else "ltx-2.5")
+    except Exception:
+        pass
 
     return None
 
@@ -355,6 +464,10 @@ class VideoGenEngine:
         self._model_path: str | None = None
         self._text_encoder_path: str | None = None
         self._quantize: int | None = None
+        self._turbo: bool = False
+        self._precision: str | None = None
+        self._dit_mode: str | None = None
+        self._backend: str | None = None
         self._loaded: bool = False
         self._cancel_event = threading.Event()
         self._jobs: dict[str, VideoJobRecord] = {}
@@ -389,15 +502,22 @@ class VideoGenEngine:
         video_family: str | None = None,
         text_encoder_path: str | None = None,
         quantize: int | None = None,
+        turbo: bool | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
     ) -> None:
         spec = resolve_video_model_spec(model_name)
         resolved_family = video_family or (spec.family if spec else None)
         resolved_name = spec.id if spec else model_name
 
-        if not resolved_family and model_path:
+        if model_path:
             detected = detect_video_family_from_path(model_path)
             if detected:
-                resolved_family, resolved_name = detected
+                if not resolved_family:
+                    resolved_family, resolved_name = detected
+                elif spec is None:
+                    resolved_name = detected[1]
 
         if not resolved_family:
             raise ValueError(
@@ -406,11 +526,16 @@ class VideoGenEngine:
                 f"or provide a local model_path with config.json / model_index.json."
             )
 
+        resolved_spec = resolve_video_model_spec(resolved_name)
         self._model_name = resolved_name
         self._family = resolved_family
         self._model_path = str(Path(model_path).expanduser().resolve()) if model_path and Path(model_path).expanduser().exists() else model_path
         self._text_encoder_path = text_encoder_path
         self._quantize = quantize
+        self._turbo = bool(turbo) if turbo is not None else bool(resolved_spec.is_turbo_default if resolved_spec else False)
+        self._precision = precision
+        self._dit_mode = dit_mode
+        self._backend = backend
         self._loaded = True
         try:
             from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
@@ -419,8 +544,8 @@ class VideoGenEngine:
         except Exception:
             pass
         logger.info(
-            "VideoGenEngine configured: model=%s family=%s path=%s quantize=%s",
-            self._model_name, self._family, self._model_path, self._quantize,
+            "VideoGenEngine configured: model=%s family=%s path=%s quantize=%s turbo=%s",
+            self._model_name, self._family, self._model_path, self._quantize, self._turbo,
         )
 
     def unload(self) -> None:
@@ -465,17 +590,42 @@ class VideoGenEngine:
 
     def capabilities(self) -> dict[str, Any]:
         spec = resolve_video_model_spec(self._model_name)
+        is_h3 = self._family == "minimax_h3"
         return {
             "loaded": self._loaded,
             "model": self._model_name,
             "family": self._family,
+            "model_path": self._model_path,
+            "text_encoder_path": self._text_encoder_path,
             "quantize": self._quantize,
+            "quantize_options": list(spec.quantize_options) if spec else [4, 8, 0],
+            "default_width": spec.default_width if spec else 1280,
+            "default_height": spec.default_height if spec else 720,
+            "default_frames": spec.default_frames if spec else 81,
+            "default_fps": spec.default_fps if spec else 24,
+            "default_steps": spec.default_steps if spec else 20,
+            "default_guidance": spec.default_guidance if spec else 3.5,
             "supports_i2v": spec.supports_i2v if spec else True,
             "supports_audio": spec.supports_audio if spec else (self._family in {"ltx2", "minimax_h3"}),
             "supports_last_frame": spec.supports_last_frame if spec else (self._family in {"minimax_h3", "seedance"}),
-            "supports_reference_images": spec.supports_reference_images if spec else (self._family == "minimax_h3"),
-            "max_reference_images": spec.max_reference_images if spec else 1,
+            "supports_reference_images": spec.supports_reference_images if spec else is_h3,
+            "max_reference_images": spec.max_reference_images if spec else (9 if is_h3 else 1),
+            "supports_reference_videos": spec.supports_reference_videos if spec else is_h3,
+            "max_reference_videos": spec.max_reference_videos if spec else (3 if is_h3 else 0),
+            "supports_reference_audios": spec.supports_reference_audios if spec else is_h3,
+            "max_reference_audios": spec.max_reference_audios if spec else (3 if is_h3 else 0),
             "supports_lora": spec.supports_lora if spec else (self._family in {"wan", "ltx2", "minimax_h3"}),
+            "supports_remote_only": spec.supports_remote_only if spec else (self._family == "seedance"),
+            "turbo_supported": spec.supports_turbo if spec else (self._family in {"wan", "ltx2", "minimax_h3"}),
+            "turbo_default": bool(self._turbo or (spec.is_turbo_default if spec else False)),
+            "turbo_steps": spec.turbo_steps if spec else 8,
+            "turbo_guidance": spec.turbo_guidance if spec else 1.0,
+            "supports_precision_control": spec.supports_precision_control if spec else is_h3,
+            "precision_options": ["int8", "bf16"] if is_h3 else [],
+            "dit_mode_options": ["auto", "stream", "resident"] if is_h3 else [],
+            "backend_options": ["auto", "w8a8", "fp16", "bf16"] if is_h3 else [],
+            "schedulers": ["unipc", "dpm++", "euler", "flow_match"] if self._family == "wan" else ["default"],
+            "tiling_options": ["auto", "none", "default", "aggressive", "conservative", "spatial", "temporal"],
             "installed_backends": installed_video_backends(),
         }
 
@@ -497,11 +647,19 @@ class VideoGenEngine:
         seed: int | None = None,
         scheduler: str = "unipc",
         audio: bool = True,
+        turbo: bool | None = None,
+        quantize: int | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
         image_path: str | None = None,
         last_frame_path: str | None = None,
         reference_image_paths: list[str] | None = None,
+        reference_video_paths: list[str] | None = None,
+        reference_audio_paths: list[str] | None = None,
         image_strength: float = 1.0,
         lora_paths: list[str] | None = None,
+        lora_scales: list[float] | None = None,
         loras_high: list[str] | None = None,
         loras_low: list[str] | None = None,
         tiling: str = "auto",
@@ -517,20 +675,62 @@ class VideoGenEngine:
                 model_path=model_path or self._model_path,
                 video_family=video_family or self._family,
                 text_encoder_path=text_encoder_path or self._text_encoder_path,
+                quantize=quantize if quantize is not None else self._quantize,
+                turbo=turbo if turbo is not None else None,
+                precision=precision or self._precision,
+                dit_mode=dit_mode or self._dit_mode,
+                backend=backend or self._backend,
             )
 
         spec = resolve_video_model_spec(self._model_name)
+        use_turbo = (
+            bool(turbo)
+            if turbo is not None
+            else bool(self._turbo or (spec.is_turbo_default if spec else False))
+        )
+        max_ref_imgs = spec.max_reference_images if spec else (9 if self._family == "minimax_h3" else 4)
+        max_ref_vids = spec.max_reference_videos if spec else (3 if self._family == "minimax_h3" else 0)
+        max_ref_auds = spec.max_reference_audios if spec else (3 if self._family == "minimax_h3" else 0)
+        if reference_image_paths and len(reference_image_paths) > max_ref_imgs:
+            raise ValueError(
+                f"{self._model_name or self._family} supports at most {max_ref_imgs} reference image(s), got {len(reference_image_paths)}"
+            )
+        if reference_video_paths and len(reference_video_paths) > max_ref_vids:
+            raise ValueError(
+                f"{self._model_name or self._family} supports at most {max_ref_vids} reference video(s), got {len(reference_video_paths)}"
+            )
+        if reference_audio_paths and len(reference_audio_paths) > max_ref_auds:
+            raise ValueError(
+                f"{self._model_name or self._family} supports at most {max_ref_auds} reference audio(s), got {len(reference_audio_paths)}"
+            )
+
         eff_width = int(width or (spec.default_width if spec else 768))
         eff_height = int(height or (spec.default_height if spec else 512))
         eff_frames = int(num_frames or (spec.default_frames if spec else 49))
         eff_fps = int(fps or (spec.default_fps if spec else 24))
-        eff_steps = int(steps or (spec.default_steps if spec else 20))
-        eff_guidance = float(guidance_scale if guidance_scale is not None else (spec.default_guidance if spec else 3.5))
+        if steps is not None:
+            eff_steps = int(steps)
+        elif use_turbo and spec and spec.turbo_steps is not None:
+            eff_steps = int(spec.turbo_steps)
+        elif use_turbo:
+            eff_steps = 8
+        else:
+            eff_steps = int(spec.default_steps if spec else 20)
+        if guidance_scale is not None:
+            eff_guidance = float(guidance_scale)
+        elif use_turbo and spec and spec.turbo_guidance is not None:
+            eff_guidance = float(spec.turbo_guidance)
+        else:
+            eff_guidance = float(spec.default_guidance if spec else 3.5)
         if seed is None or seed < 0:
             import random
             eff_seed = random.randint(0, 2**31 - 1)
         else:
             eff_seed = int(seed)
+        eff_quantize = quantize if quantize is not None else self._quantize
+        eff_precision = precision or self._precision
+        eff_dit_mode = dit_mode or self._dit_mode
+        eff_backend = backend or self._backend
 
         self._output_root.mkdir(parents=True, exist_ok=True)
         video_id = f"vid_{uuid.uuid4().hex[:16]}"
@@ -589,9 +789,12 @@ class VideoGenEngine:
                     scheduler=scheduler,
                     image_path=image_path,
                     loras=lora_paths,
+                    lora_scales=lora_scales,
                     loras_high=loras_high,
                     loras_low=loras_low,
                     tiling=tiling,
+                    turbo=use_turbo,
+                    quantize=eff_quantize,
                     out_mp4=out_mp4,
                 )
             elif self._family == "ltx2":
@@ -606,8 +809,12 @@ class VideoGenEngine:
                     guidance_scale=eff_guidance,
                     seed=eff_seed,
                     audio=audio,
+                    turbo=use_turbo,
+                    quantize=eff_quantize,
                     image_path=image_path,
                     image_strength=image_strength,
+                    lora_paths=lora_paths,
+                    lora_scales=lora_scales,
                     tiling=tiling,
                     enhance_prompt=enhance_prompt,
                     out_mp4=out_mp4,
@@ -615,17 +822,30 @@ class VideoGenEngine:
             elif self._family == "minimax_h3":
                 self._generate_minimax_h3(
                     prompt=prompt,
+                    negative_prompt=negative_prompt,
                     width=eff_width,
                     height=eff_height,
                     num_frames=eff_frames,
                     fps=eff_fps,
                     steps=eff_steps,
+                    guidance_scale=eff_guidance,
+                    shift=shift,
                     seed=eff_seed,
                     audio=audio,
+                    turbo=use_turbo,
+                    quantize=eff_quantize,
+                    precision=eff_precision,
+                    dit_mode=eff_dit_mode,
+                    backend=eff_backend,
+                    tiling=tiling,
+                    enhance_prompt=enhance_prompt,
                     image_path=image_path,
                     last_frame_path=last_frame_path,
                     reference_image_paths=reference_image_paths,
+                    reference_video_paths=reference_video_paths,
+                    reference_audio_paths=reference_audio_paths,
                     lora_paths=lora_paths,
+                    lora_scales=lora_scales,
                     out_mp4=out_mp4,
                 )
             elif self._family == "seedance":
@@ -678,10 +898,13 @@ class VideoGenEngine:
         scheduler: str,
         image_path: str | None,
         loras: list[str] | None,
-        loras_high: list[str] | None,
-        loras_low: list[str] | None,
-        tiling: str,
-        out_mp4: Path,
+        lora_scales: list[float] | None = None,
+        loras_high: list[str] | None = None,
+        loras_low: list[str] | None = None,
+        tiling: str = "auto",
+        turbo: bool = False,
+        quantize: int | None = None,
+        out_mp4: Path = Path("output.mp4"),
     ) -> None:
         if not self._model_path or not Path(self._model_path).is_dir():
             raise RuntimeError(
@@ -711,12 +934,15 @@ class VideoGenEngine:
             "output_path": str(out_mp4),
             "scheduler": scheduler,
             "loras": loras,
+            "lora_scales": lora_scales,
             "loras_high": loras_high,
             "loras_low": loras_low,
             "tiling": tiling,
+            "turbo": turbo,
+            "quantize": quantize,
         }
         sig = inspect.signature(wan_generate)
-        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters and (v is not None or k in {"negative_prompt", "image"})}
         wan_generate(**filtered)
         if not out_mp4.is_file():
             raise RuntimeError(f"Wan generator finished without writing {out_mp4}")
@@ -734,11 +960,15 @@ class VideoGenEngine:
         guidance_scale: float,
         seed: int,
         audio: bool,
+        turbo: bool = False,
+        quantize: int | None = None,
         image_path: str | None,
         image_strength: float,
-        tiling: str,
-        enhance_prompt: bool,
-        out_mp4: Path,
+        lora_paths: list[str] | None = None,
+        lora_scales: list[float] | None = None,
+        tiling: str = "auto",
+        enhance_prompt: bool = False,
+        out_mp4: Path = Path("output.mp4"),
     ) -> None:
         if not self._model_path:
             raise RuntimeError(
@@ -770,6 +1000,11 @@ class VideoGenEngine:
             "num_inference_steps": steps,
             "image": image_path,
             "image_strength": image_strength,
+            "lora_paths": lora_paths,
+            "lora_scales": lora_scales,
+            "turbo": turbo,
+            "distilled": turbo,
+            "quantize": quantize,
             "tiling": tiling,
             "enhance_prompt": enhance_prompt,
             "no_audio": not audio,
@@ -785,23 +1020,73 @@ class VideoGenEngine:
         self,
         *,
         prompt: str,
+        negative_prompt: str | None = None,
         width: int,
         height: int,
         num_frames: int,
         fps: int,
         steps: int,
+        guidance_scale: float = 1.0,
+        shift: float | None = None,
         seed: int,
         audio: bool,
+        turbo: bool = False,
+        quantize: int | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
+        tiling: str = "auto",
+        enhance_prompt: bool = False,
         image_path: str | None,
         last_frame_path: str | None,
         reference_image_paths: list[str] | None,
-        lora_paths: list[str] | None,
-        out_mp4: Path,
+        reference_video_paths: list[str] | None = None,
+        reference_audio_paths: list[str] | None = None,
+        lora_paths: list[str] | None = None,
+        lora_scales: list[float] | None = None,
+        out_mp4: Path = Path("output.mp4"),
     ) -> None:
         if not self._model_path or not Path(self._model_path).is_dir():
             raise RuntimeError(
                 "MiniMax H3 video generation requires a local model directory (`model_path`)."
             )
+        common_kwargs: dict[str, Any] = {
+            "model_dir": self._model_path,
+            "model_path": self._model_path,
+            "models": self._model_path,
+            "model": "h3-turbo" if turbo else "h3",
+            "turbo": turbo,
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
+            "fps": fps,
+            "steps": steps,
+            "num_inference_steps": steps,
+            "guidance_scale": guidance_scale,
+            "cfg_scale": guidance_scale,
+            "shift": shift,
+            "seed": seed,
+            "audio": audio,
+            "quantize": quantize,
+            "precision": precision,
+            "dit_mode": dit_mode,
+            "backend": backend,
+            "tiling": tiling,
+            "enhance_prompt": enhance_prompt,
+            "image": image_path,
+            "first_frame": image_path,
+            "last_frame": last_frame_path,
+            "reference_images": reference_image_paths,
+            "reference_videos": reference_video_paths,
+            "reference_audios": reference_audio_paths,
+            "lora_paths": lora_paths,
+            "loras": lora_paths,
+            "lora_scales": lora_scales,
+            "cancel": self._cancel_event,
+            "output_path": str(out_mp4),
+        }
         # Prefer Apache-2.0 PipeNetwork minimax_h3_mlx if installed, else mlx_h3
         if importlib.util.find_spec("minimax_h3_mlx") is not None:
             mod = importlib.import_module("minimax_h3_mlx")
@@ -809,24 +1094,7 @@ class VideoGenEngine:
             if gen_fn is None:
                 raise RuntimeError("Installed `minimax_h3_mlx` does not expose generate_video/generate")
             sig = inspect.signature(gen_fn)
-            kwargs = {
-                "model_dir": self._model_path,
-                "model_path": self._model_path,
-                "prompt": prompt,
-                "width": width,
-                "height": height,
-                "num_frames": num_frames,
-                "fps": fps,
-                "steps": steps,
-                "seed": seed,
-                "audio": audio,
-                "image": image_path,
-                "last_frame": last_frame_path,
-                "reference_images": reference_image_paths,
-                "lora_paths": lora_paths,
-                "output_path": str(out_mp4),
-            }
-            gen_fn(**{k: v for k, v in kwargs.items() if k in sig.parameters and v is not None})
+            gen_fn(**{k: v for k, v in common_kwargs.items() if k in sig.parameters and v is not None})
             if not out_mp4.is_file():
                 raise RuntimeError(f"MiniMax H3 generator finished without writing {out_mp4}")
             return
@@ -834,17 +1102,7 @@ class VideoGenEngine:
         if importlib.util.find_spec("mlx_h3") is not None:
             from mlx_h3.pipeline import generate as h3_generate
             sig = inspect.signature(h3_generate)
-            kwargs = {
-                "model_dir": self._model_path,
-                "prompt": prompt,
-                "width": width,
-                "height": height,
-                "num_frames": num_frames,
-                "steps": steps,
-                "seed": seed,
-                "output_path": str(out_mp4),
-            }
-            h3_generate(**{k: v for k, v in kwargs.items() if k in sig.parameters})
+            h3_generate(**{k: v for k, v in common_kwargs.items() if k in sig.parameters and v is not None})
             if not out_mp4.is_file():
                 raise RuntimeError(f"mlx-h3 finished without writing {out_mp4}")
             return

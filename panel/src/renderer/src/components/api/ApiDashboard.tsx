@@ -34,6 +34,7 @@ function getModelDisplayName(s: SessionSummary): string {
 function getModelType(s: SessionSummary): string {
   try {
     const cfg = JSON.parse(s.config || "{}");
+    if (cfg.modelType === "video") return "video-gen";
     if (cfg.modelType === "image")
       return cfg.imageMode === "edit" ? "image-edit" : "image-gen";
     if (cfg.isMultimodal || cfg.isMllm) return "vision";
@@ -499,6 +500,7 @@ export function ApiDashboard() {
           modelId={firstModelName}
           isImage={firstModelIsImage}
           isEdit={firstModelType === "image-edit"}
+          isVideo={firstModelType === "video-gen"}
           format={format}
         />
 

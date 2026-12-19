@@ -515,6 +515,24 @@ declare global {
           seed?: number;
           count: number;
           quantize?: number;
+          preset?: string;
+          imageBase64?: string;
+          strength?: number;
+          turbo?: boolean;
+          scheduler?: string;
+          stepCacheRatio?: number;
+          teacacheRatio?: number;
+          cfgEnd?: number;
+          useKvCache?: boolean;
+          pidDecode?: boolean;
+          conditioningSigma?: number;
+          enhancePrompt?: boolean;
+          outputFormat?: 'png' | 'jpeg' | 'webp';
+          outputCompression?: number;
+          shift?: number;
+          precision?: string;
+          ditMode?: string;
+          backend?: string;
           serverPort: number;
         }) => Promise<{
           success: boolean;
@@ -528,6 +546,7 @@ declare global {
           negativePrompt?: string;
           model: string;
           imageBase64: string;
+          referenceImagesBase64?: string[];
           maskBase64?: string;
           width: number;
           height: number;
@@ -538,6 +557,21 @@ declare global {
           resolution?: number | string;
           softness?: number;
           seed?: number;
+          turbo?: boolean;
+          scheduler?: string;
+          stepCacheRatio?: number;
+          teacacheRatio?: number;
+          cfgEnd?: number;
+          useKvCache?: boolean;
+          autoMask?: boolean;
+          outputResolution?: string;
+          enhancePrompt?: boolean;
+          outputFormat?: 'png' | 'jpeg' | 'webp';
+          outputCompression?: number;
+          shift?: number;
+          precision?: string;
+          ditMode?: string;
+          backend?: string;
           serverPort: number;
         }) => Promise<{
           success: boolean;
@@ -554,6 +588,11 @@ declare global {
             port?: number;
             apiKey?: string;
             logLevel?: string;
+            mfluxClass?: string;
+            imageTurbo?: boolean;
+            imagePrecision?: 'int8' | 'bf16';
+            imageDitMode?: 'auto' | 'stream' | 'resident';
+            imageBackend?: 'auto' | 'w8a8' | 'fp16' | 'bf16';
           },
           onProgress?: (event: import("./shared/imageServerStartProgress").ImageServerStartProgress) => void,
         ) => Promise<{
@@ -618,6 +657,45 @@ declare global {
             downloadedAt: number;
           }>
         >;
+      };
+      video: {
+        inspectLocalModel: (path: string) => Promise<ReturnType<typeof import('./shared/videoLocalModel').inspectLocalVideoModel>>;
+        getModels: () => Promise<import('./shared/videoModels').VideoModelDef[]>;
+        getGenerations: () => Promise<any[]>;
+        deleteGeneration: (id: string) => Promise<{ success: boolean; error?: string }>;
+        readFile: (videoPath: string) => Promise<string | null>;
+        saveFile: (videoPath: string) => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>;
+        pickMedia: (kind: 'image' | 'video' | 'audio' | 'lora', multiple?: boolean) => Promise<Array<{ path: string; name: string; dataUrl?: string }>>;
+        getRunningServer: () => Promise<{
+          sessionId: string;
+          modelName: string;
+          modelPath: string;
+          port: number;
+          host: string;
+          status: string;
+          videoFamily?: string;
+          videoQuantize?: number;
+          videoTurbo?: boolean;
+        } | null>;
+        startServer: (modelOrPath: string, settings?: any) => Promise<{
+          success: boolean;
+          sessionId?: string;
+          port?: number;
+          modelName?: string;
+          videoFamily?: string;
+          videoQuantize?: number;
+          videoTurbo?: boolean;
+          error?: string;
+        }>;
+        stopServer: () => Promise<{ success: boolean; error?: string }>;
+        isGenerating: () => Promise<{ generating: boolean; startTime: number | null }>;
+        cancelGeneration: () => Promise<{ success: boolean; error?: string }>;
+        generate: (params: any) => Promise<{
+          success: boolean;
+          generation?: any;
+          cancelled?: boolean;
+          error?: string;
+        }>;
       };
       tools: {
         getCodingToolStatus: () => Promise<

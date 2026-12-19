@@ -80,6 +80,12 @@ class _RootRWLock:
         self._writer_tid: int | None = None
         self._writer_depth = 0
         self._waiting_writers = 0
+        self._waiting_readers = 0
+
+    def has_waiters(self) -> bool:
+        """True if another thread is blocked waiting to acquire shared or exclusive access."""
+        with self._cond:
+            return self._waiting_readers > 0 or self._waiting_writers > 0
 
     def acquire(self, blocking: bool = True) -> bool:
         tid = threading.get_ident()
@@ -128,8 +134,13 @@ class _RootRWLock:
                 reentrant_writer = True
                 self._writer_depth += 1
             else:
-                while self._writer_tid is not None or self._waiting_writers > 0:
-                    self._cond.wait()
+                if self._writer_tid is not None or self._waiting_writers > 0:
+                    self._waiting_readers += 1
+                    try:
+                        while self._writer_tid is not None or self._waiting_writers > 0:
+                            self._cond.wait()
+                    finally:
+                        self._waiting_readers -= 1
                 self._readers += 1
         try:
             yield
@@ -384,6 +395,16 @@ class GlobalDiskCacheBudget:
         self._closed = False
         self._proactive_trim_lock = threading.Lock()
         self._proactive_trim_running = False
+        # Active conversation & in-flight restore protection: prevents background
+        # or rotating SSD eviction from ever dropping the currently restoring or
+        # currently active conversation's prefix chain while old conversations
+        # evict smoothly off the publish path.
+        self._active_pin_lock = threading.Lock()
+        self._active_restore_pins: dict[tuple[Path, str], int] = {}
+        self._active_conversation_pins: dict[str, tuple[float, set[tuple[Path, str]]]] = {}
+        self._active_conversation_ttl_seconds = float(
+            os.environ.get("VMLX_SSD_ACTIVE_CONV_PIN_TTL_S", "900")
+        )
         self._ensure_root_marker()
         self._publish_budget(self._requested_max_size_bytes)
         self._atexit_callback = self.close
@@ -400,6 +421,97 @@ class GlobalDiskCacheBudget:
     @property
     def lease_id(self) -> str:
         return self._lease_id
+
+    @contextmanager
+    def protect_blocks(
+        self,
+        database: Path | str,
+        block_hashes: list[str] | set[str] | tuple[str, ...],
+    ) -> Iterator[None]:
+        """Refcounted in-process protection for blocks currently being restored/read."""
+        db_resolved = Path(database).resolve()
+        keys = [
+            (db_resolved, h.hex() if isinstance(h, (bytes, bytearray)) else str(h))
+            for h in (block_hashes or ())
+            if h
+        ]
+        if not keys:
+            yield
+            return
+        with self._active_pin_lock:
+            for key in keys:
+                self._active_restore_pins[key] = self._active_restore_pins.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._active_pin_lock:
+                for key in keys:
+                    cur = self._active_restore_pins.get(key, 0)
+                    if cur <= 1:
+                        self._active_restore_pins.pop(key, None)
+                    else:
+                        self._active_restore_pins[key] = cur - 1
+
+    def pin_active_conversation(
+        self,
+        owner_key: str,
+        database: Path | str,
+        block_hashes: list[str] | set[str] | tuple[str, ...],
+    ) -> None:
+        """Protect the active conversation's block chain (replaces previous chain for owner_key).
+
+        When a user rotates turns in an active chat at the SSD cap, old inactive
+        conversations remain fully evictable while the active conversation's
+        current chain (and all its ancestors) stays strictly protected.
+        """
+        db_resolved = Path(database).resolve()
+        keys = {
+            (db_resolved, h.hex() if isinstance(h, (bytes, bytearray)) else str(h))
+            for h in (block_hashes or ())
+            if h
+        }
+        now = time.monotonic()
+        with self._active_pin_lock:
+            if not keys:
+                self._active_conversation_pins.pop(str(owner_key), None)
+            else:
+                self._active_conversation_pins[str(owner_key)] = (now, keys)
+
+    def clear_active_conversation(self, owner_key: str | None = None) -> None:
+        """Release active-conversation protection for one owner or all owners."""
+        with self._active_pin_lock:
+            if owner_key is None:
+                self._active_conversation_pins.clear()
+            else:
+                self._active_conversation_pins.pop(str(owner_key), None)
+
+    def _snapshot_restore_protected_blocks(self) -> set[tuple[Path, str]]:
+        """Return currently in-flight restore-pinned block keys (strictly non-evictable)."""
+        with self._active_pin_lock:
+            return set(self._active_restore_pins.keys())
+
+    def _snapshot_active_conversation_blocks(self) -> set[tuple[Path, str]]:
+        """Return active-conversation block keys (protected ahead of all inactive blocks)."""
+        now = time.monotonic()
+        ttl = max(0.0, float(self._active_conversation_ttl_seconds))
+        out: set[tuple[Path, str]] = set()
+        with self._active_pin_lock:
+            expired: list[str] = []
+            for owner_key, (ts, keys) in self._active_conversation_pins.items():
+                if ttl > 0 and (now - ts) > ttl:
+                    expired.append(owner_key)
+                else:
+                    out.update(keys)
+            for owner_key in expired:
+                self._active_conversation_pins.pop(owner_key, None)
+        return out
+
+    def _snapshot_active_protected_blocks(self) -> set[tuple[Path, str]]:
+        """Return all currently restore-pinned and active-conversation-pinned block keys."""
+        return (
+            self._snapshot_restore_protected_blocks()
+            | self._snapshot_active_conversation_blocks()
+        )
 
     def _open_lock(self) -> int:
         flags = os.O_CREAT | os.O_RDWR
@@ -876,25 +988,52 @@ class GlobalDiskCacheBudget:
         )
         # Inline (inside the publication critical section) only when the
         # write cannot be published without it: a strict fence, missing
-        # accounting, or an estimate above the ceiling. A merely interval-due
-        # rescan is deferred to the owner's idle time; publication then costs
-        # one O(1) ledger update instead of a full root scan.
+        # accounting, tiny caps (< 4 MiB), or a hard overage beyond the soft
+        # async burst headroom (default 1.15x cap). Soft overages (1.0x..1.15x)
+        # on real caps (>= 4 MiB) defer eviction to a coalesced background
+        # worker that yields between waves whenever active chat reads/writes
+        # arrive, so rotating multi-turn chats never suffer inline 1-3s stalls.
+        try:
+            async_headroom_ratio = float(
+                os.environ.get("VMLX_BUDGET_ASYNC_EVICT_HEADROOM_RATIO", "1.15")
+            )
+        except (TypeError, ValueError):
+            async_headroom_ratio = 1.15
+        soft_async_overage = (
+            not force_reconcile
+            and maximum >= 4 * 1024 * 1024
+            and async_headroom_ratio > 1.0
+            and estimate > maximum
+            and estimate <= int(maximum * async_headroom_ratio)
+            and os.environ.get("VMLX_BUDGET_PROACTIVE_TRIM", "1") != "0"
+        )
         force_reconcile = bool(
             force_reconcile
-            or (maximum > 0 and estimate > maximum)
+            or (maximum > 0 and estimate > maximum and not soft_async_overage)
         )
         if force_reconcile:
             return self._enforce_locked(protected_blocks=protected_blocks)
-        # Proactive background oldest-block eviction: when a real-sized cap
-        # (>= 128 MiB) crosses the 85% high watermark, trim oldest leaves down
-        # to 75% on a background worker so steady-state agent loops never cross
-        # 100% and never suffer an inline 1-3s writer/admission stall.
-        if (
-            maximum >= 128 * 1024 * 1024
+        if soft_async_overage:
+            self._schedule_proactive_trim(
+                protected_blocks=protected_blocks,
+                target_ratio=0.80,
+                over_cap=True,
+            )
+            self._deferred_reconcile_due = True
+        elif (
+            # Proactive background oldest-block eviction: when a real-sized cap
+            # (>= 4 MiB) crosses the 85% high watermark, trim oldest leaves down
+            # to 75% on a background worker so steady-state agent loops never cross
+            # 100% and never suffer an inline 1-3s writer/admission stall.
+            maximum >= 4 * 1024 * 1024
             and estimate >= int(maximum * 0.85)
             and os.environ.get("VMLX_BUDGET_PROACTIVE_TRIM", "1") != "0"
         ):
-            self._schedule_proactive_trim(protected_blocks=protected_blocks)
+            self._schedule_proactive_trim(
+                protected_blocks=protected_blocks,
+                target_ratio=0.75,
+                over_cap=False,
+            )
         if interval_due:
             self._deferred_reconcile_due = True
         result = GlobalBudgetResult(
@@ -904,7 +1043,7 @@ class GlobalDiskCacheBudget:
             evicted_entries=0,
             evicted_bytes=0,
             protected_recent_orphans=0,
-            compliant=maximum <= 0 or estimate <= maximum,
+            compliant=maximum <= 0 or estimate <= maximum or soft_async_overage,
             scan_performed=False,
             reconciled_at_ns=state["reconciled_at_ns"],
             accounted=True,
@@ -921,8 +1060,10 @@ class GlobalDiskCacheBudget:
         self,
         *,
         protected_blocks: set[tuple[Path, str]] | None = None,
+        target_ratio: float = 0.75,
+        over_cap: bool = False,
     ) -> None:
-        """Kick off a non-blocking background oldest-block trim (85% -> 75%)."""
+        """Kick off a non-blocking, wave-yielding background oldest-block trim."""
         with self._proactive_trim_lock:
             if self._proactive_trim_running or self._closed:
                 return
@@ -931,17 +1072,37 @@ class GlobalDiskCacheBudget:
 
         def _worker() -> None:
             try:
-                if self._closed:
-                    return
-                with self._exclusive_guard():
+                for _attempt in range(16):
                     if self._closed:
                         return
-                    self._enforce_locked(
-                        protected_blocks=snapshot_protected,
-                        proactive_target_ratio=0.75,
+                    with self._exclusive_guard():
+                        if self._closed:
+                            return
+                        res = self._enforce_locked(
+                            protected_blocks=snapshot_protected,
+                            proactive_target_ratio=float(target_ratio),
+                            yield_to_active=True,
+                        )
+                    target_bytes = (
+                        int(res.max_size_bytes * float(target_ratio))
+                        if res.max_size_bytes > 0
+                        else 0
                     )
+                    if (
+                        res.max_size_bytes <= 0
+                        or res.bytes_after <= target_bytes
+                        or res.evicted_entries <= 0
+                    ):
+                        return
+                    # Yielded early to let active conversation reads/writes run;
+                    # pause briefly so they finish cleanly before the next wave.
+                    time.sleep(0.015)
             except Exception as exc:
-                logger.debug("Proactive global SSD budget trim skipped: %s", exc)
+                logger.debug(
+                    "Background global SSD budget trim (over_cap=%s) skipped: %s",
+                    over_cap,
+                    exc,
+                )
             finally:
                 with self._proactive_trim_lock:
                     self._proactive_trim_running = False
@@ -1578,8 +1739,13 @@ class GlobalDiskCacheBudget:
         conn = None if owned else connections.get(candidate.database)
         if conn is None:
             conn = sqlite3.connect(str(candidate.database), timeout=1.0)
+            conn.execute("PRAGMA mmap_size=0")
+            conn.execute("PRAGMA synchronous=NORMAL")
             if not owned:
                 connections[candidate.database] = conn
+        restore_pins = self._snapshot_restore_protected_blocks()
+        if (candidate.database.resolve(), str(candidate.block_hash)) in restore_pins:
+            return 0
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -1705,7 +1871,11 @@ class GlobalDiskCacheBudget:
         conn = connections.get(database)
         if conn is None:
             conn = sqlite3.connect(str(database), timeout=1.0)
+            conn.execute("PRAGMA mmap_size=0")
+            conn.execute("PRAGMA synchronous=NORMAL")
             connections[database] = conn
+        db_resolved = database.resolve()
+        restore_pins = self._snapshot_restore_protected_blocks()
         evicted_candidates: list[_BudgetCandidate] = []
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1753,7 +1923,12 @@ class GlobalDiskCacheBudget:
 
             for candidate in batch:
                 bh = candidate.block_hash
-                if bh is None or bh in pinned_hashes or bh in parents_with_live_children:
+                if (
+                    bh is None
+                    or bh in pinned_hashes
+                    or bh in parents_with_live_children
+                    or (db_resolved, bh) in restore_pins
+                ):
                     continue
                 row = rows_by_hash.get(bh)
                 if row is None:
@@ -2156,18 +2331,29 @@ class GlobalDiskCacheBudget:
         lock_wait_s: float = 0.0,
         clear_eligible: bool = False,
         proactive_target_ratio: float | None = None,
+        yield_to_active: bool = False,
     ) -> GlobalBudgetResult:
         """Reconcile and trim while the root-exclusive lock is held.
 
         Phase timings (lock wait, scan, eviction, rescan, accounting write) are
         logged for every performed reconcile so a slow one is attributable.
+        When ``yield_to_active`` is True (background/proactive eviction),
+        eviction waves run in small batches (64 blocks) and yield briefly if an
+        active conversation reader or writer is waiting on the root lock, so
+        rotating eviction never stalls the live chat.
         """
 
         phase_started = time.perf_counter()
-        protected_keys = {
+        strict_protected_keys = {
             (Path(database).resolve(), str(block_hash))
             for database, block_hash in (protected_blocks or set())
         }
+        if not clear_eligible:
+            strict_protected_keys |= self._snapshot_restore_protected_blocks()
+        active_conv_keys = (
+            set() if clear_eligible else self._snapshot_active_conversation_blocks()
+        )
+        protected_keys = set(strict_protected_keys)
 
         max_size_bytes = self._effective_max_size_bytes_locked()
         stored_accounting = self._read_or_reset_accounting_locked()
@@ -2277,8 +2463,42 @@ class GlobalDiskCacheBudget:
                 if parent_key in known_blocks:
                     child_counts[parent_key] = child_counts.get(parent_key, 0) + 1
 
+            # Protect the complete ancestor chain of every strictly-protected or
+            # active-conversation block.
+            # - strict_protected_keys (in-flight fence / active restore) are
+            #   NEVER evicted.
+            # - active_conv_keys (current conversation's prefix chain) are
+            #   strictly protected ahead of ALL inactive conversations (Tier 0)
+            #   and never trimmed during proactive background trims; only if the
+            #   cache STILL exceeds the hard cap after every inactive block is
+            #   exhausted may active-conversation suffix leaves be trimmed as
+            #   Tier 1 so a single oversized conversation respects the SSD cap.
+            def _expand_ancestors(seeds: set[tuple[Path, str]]) -> set[tuple[Path, str]]:
+                if not seeds:
+                    return set()
+                expanded = set(seeds)
+                for p_db, p_hash in list(seeds):
+                    cur_key = (p_db, p_hash)
+                    seen_anc: set[tuple[Path, str]] = set()
+                    while cur_key in known_blocks and cur_key not in seen_anc:
+                        seen_anc.add(cur_key)
+                        expanded.add(cur_key)
+                        parent_h = known_blocks[cur_key].parent_hash
+                        if parent_h is None:
+                            break
+                        cur_key = (p_db, parent_h)
+                return expanded
+
+            protected_keys = _expand_ancestors(strict_protected_keys)
+            active_conv_keys = _expand_ancestors(active_conv_keys) - protected_keys
+            is_proactive_only = (
+                proactive_target_ratio is not None
+                and not clear_eligible
+                and total <= max_size_bytes
+            )
+
             eligible: list[
-                tuple[int, str, str, int, _BudgetCandidate]
+                tuple[int, int, str, str, int, _BudgetCandidate]
             ] = []
             sequence = 0
 
@@ -2286,20 +2506,23 @@ class GlobalDiskCacheBudget:
                 nonlocal sequence
                 if candidate.publication_pinned:
                     return
+                tier = 0
                 if (
                     candidate.kind == "block"
                     and candidate.database is not None
                     and candidate.block_hash is not None
-                    and (
-                        candidate.database.resolve(),
-                        candidate.block_hash,
-                    )
-                    in protected_keys
                 ):
-                    return
+                    bkey = (candidate.database.resolve(), candidate.block_hash)
+                    if bkey in protected_keys:
+                        return
+                    if bkey in active_conv_keys:
+                        if is_proactive_only:
+                            return
+                        tier = 1
                 heapq.heappush(
                     eligible,
                     (
+                        tier,
                         candidate.last_accessed_ns,
                         candidate.kind,
                         str(candidate.paths[0]),
@@ -2366,28 +2589,42 @@ class GlobalDiskCacheBudget:
             # still its own transaction): see _evict_block_locked.
             eviction_connections: dict[Path, sqlite3.Connection] = {}
             pins_table_cache: dict[Path, bool] = {}
+            wave_limit = 64 if yield_to_active else 256
             try:
                 while total > trim_target and eligible:
+                    # Tier-1 (active conversation) blocks are NEVER evicted once
+                    # total is already at or below the hard ceiling (e.g. proactive
+                    # 85%->75% or 90% hysteresis trim only evicts Tier-0 inactive blocks).
+                    if eligible[0][0] >= 1 and not clear_eligible and total <= max_size_bytes:
+                        break
                     # Wave-batch independent leaf blocks for 1 SQLite commit per DB per wave
                     # (parents are only pushed after their children are removed, so all queued
                     # block leaves in a wave are mutually independent).
-                    if eligible[0][4].kind == "block":
+                    if eligible[0][5].kind == "block":
+                        cur_tier = eligible[0][0]
+                        wave_target = (
+                            max_size_bytes
+                            if (cur_tier >= 1 and not clear_eligible)
+                            else trim_target
+                        )
                         wave_by_db: dict[Path, list[_BudgetCandidate]] = {}
                         est_total = total
                         wave_count = 0
                         while (
-                            est_total > trim_target
+                            est_total > wave_target
                             and eligible
-                            and eligible[0][4].kind == "block"
-                            and wave_count < 256
+                            and eligible[0][0] == cur_tier
+                            and eligible[0][5].kind == "block"
+                            and wave_count < wave_limit
                         ):
-                            _, _, _, _, candidate = heapq.heappop(eligible)
+                            _, _, _, _, _, candidate = heapq.heappop(eligible)
                             assert candidate.database is not None
                             assert candidate.block_hash is not None
                             key = (candidate.database, candidate.block_hash)
                             if (
                                 key not in remaining_blocks
                                 or child_counts.get(key, 0) != 0
+                                or (candidate.database.resolve(), candidate.block_hash) in protected_keys
                             ):
                                 continue
                             wave_by_db.setdefault(candidate.database, []).append(candidate)
@@ -2417,9 +2654,21 @@ class GlobalDiskCacheBudget:
                                 total = max(0, total - freed)
                                 evicted_entries += 1
                                 evicted_bytes += freed
+                        # If an active conversation reader or writer is waiting while
+                        # background eviction is running, stop after this short wave
+                        # and re-schedule a follow-up trim so active turns NEVER stall
+                        # behind multi-hundred-block disk eviction!
+                        if (
+                            yield_to_active
+                            and total > trim_target
+                            and eligible
+                            and self._thread_lock.has_waiters()
+                        ):
+                            self._deferred_reconcile_due = True
+                            break
                         continue
 
-                    _, _, _, _, candidate = heapq.heappop(eligible)
+                    _, _, _, _, _, candidate = heapq.heappop(eligible)
                     if candidate.kind == "invalid_block_set":
                         assert candidate.database is not None
                         removed_count, freed = self._evict_invalid_block_set_locked(

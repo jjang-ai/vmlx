@@ -25,11 +25,30 @@ export interface ImageCapabilities {
   upscale?: boolean
   prompt?: boolean
   steps?: boolean
+  default_steps?: number
+  default_guidance?: number
   max_reference_images?: number
   multi_reference?: boolean
+  max_dimension?: number
+  turbo_supported?: boolean
+  turbo_default?: boolean
+  turbo_steps?: number | null
+  presets?: string[]
+  precision_options?: string[]
+  dit_mode_options?: string[]
+  backend_options?: string[]
+  output_formats?: string[]
   scheduler?: boolean
   step_cache?: boolean
   kv_cache?: boolean
+  supports_cfg_end?: boolean
+  supports_pid_decode?: boolean
+  supports_conditioning_sigma?: boolean
+  supports_auto_mask?: boolean
+  supports_output_resolution?: boolean
+  supports_enhance_prompt?: boolean
+  supports_shift?: boolean
+  supports_lora?: boolean
   error?: string
 }
 

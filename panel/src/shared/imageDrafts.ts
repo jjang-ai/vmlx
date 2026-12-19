@@ -1,6 +1,7 @@
 export interface ImageDraft {
   prompt: string
   sourceImage: { dataUrl: string; name: string } | null
+  referenceImages: Array<{ dataUrl: string; name: string }>
   maskBase64: string | null
   iteratePrompt: string | null
   iterateCounter: number
@@ -14,7 +15,7 @@ export interface ImageDraftSnapshot {
 }
 
 const emptyDraft = (): ImageDraft => ({
-  prompt: '', sourceImage: null, maskBase64: null, iteratePrompt: null, iterateCounter: 0,
+  prompt: '', sourceImage: null, referenceImages: [], maskBase64: null, iteratePrompt: null, iterateCounter: 0,
 })
 
 /** Renderer-lifetime only. No base64 in preferences, no silent eviction of unsent work.

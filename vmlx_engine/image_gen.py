@@ -367,56 +367,180 @@ _DIFFUSERS_CLASS_TO_MFLUX: dict[str, tuple[str, str]] = {
     "LensImagePipeline": ("LensImage", "lens-turbo"),
     "SeedVR2Pipeline": ("SeedVR2", "seedvr2-3b"),
     "MiniMaxH3ImagePipeline": ("MiniMaxH3Image", "minimax-h3-image"),
+    "MiniMaxH3ImageTurboPipeline": ("MiniMaxH3Image", "minimax-h3-image-turbo"),
+}
+
+# Models whose weights are natively distilled / turbo by default.
+_TURBO_NATIVE_MODELS: frozenset[str] = frozenset({
+    "schnell",
+    "z-image-turbo",
+    "flux2-klein-9b-kv",
+    "flux3-image-klein",
+    "qwen-image-2.1-turbo",
+    "fibo2-edit-turbo",
+    "krea-2",
+    "ernie-image-turbo",
+    "anima-turbo",
+    "iris-3b",
+    "boogu-image-turbo",
+    "lens-turbo",
+    "minimax-h3-image-turbo",
+})
+
+# Recommended turbo presets per adapter class when the user enables Turbo mode.
+TURBO_PRESETS: dict[str, dict[str, object]] = {
+    "MiniMaxH3Image": {"steps": 6, "guidance": 0.0, "native_turbo": True},
+    "Ideogram4": {"preset": "V4_TURBO_12", "steps": 12, "native_turbo": True},
+    "QwenImage21Edit": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "Flux1": {"steps": 4, "guidance": 0.0, "native_turbo": False},
+    "ZImage": {"steps": 4, "guidance": 1.0, "native_turbo": False},
+    "Flux2Klein": {"steps": 4, "guidance": 1.0, "native_turbo": False},
+    "Flux2KleinEdit": {"steps": 4, "guidance": 1.0, "native_turbo": False},
+    "Flux3Klein": {"steps": 4, "guidance": 1.0, "native_turbo": False},
+    "Flux3KleinEdit": {"steps": 4, "guidance": 1.0, "native_turbo": False},
+    "Fibo2": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "Fibo2Edit": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "Krea2": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "ErnieImage": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "Anima": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "Iris": {"steps": 8, "guidance": 1.0, "native_turbo": False},
+    "BooguImage": {"steps": 4, "guidance": 0.0, "native_turbo": False},
+    "LensImage": {"steps": 4, "guidance": 0.0, "native_turbo": False},
 }
 
 
 def _detect_class_from_model_index(model_path: str | None) -> tuple[str, str] | None:
-    """Last-resort class resolution for user-renamed model directories.
+    """Zero-regex class resolution from bundle JSON metadata & safetensors headers.
 
-    Read `{model_path}/model_index.json` (standard diffusers metadata) and
-    map its `_class_name` field to an (mflux_class, default_mflux_name) tuple.
-
-    Returns None if model_path is missing, model_index.json is absent, the
-    file is unreadable, or the `_class_name` is not in
-    `_DIFFUSERS_CLASS_TO_MFLUX`. Errors are logged but do not raise.
-
-    Used by ImageGenEngine.load() when name-based resolution cannot find a
-    matching canonical name — covers directory names like
-    `FLUX.2-klien-blah-blah` (typo) or `INT_QIE` (user shortened).
+    Inspects:
+      1. MiniMax H3 Image metadata (``config.json`` / ``vae/config.json`` / safetensors)
+      2. ``model_index.json`` ``_class_name`` + scheduler/transformer config discriminators
+      3. ``config.json`` / ``transformer/config.json`` ``model_type`` & ``architectures``
+      4. Component layout signatures (e.g., ``unconditional_transformer/`` for Ideogram 4)
+         and safetensors ``__metadata__`` (never directory-name regex).
     """
     if not model_path:
         return None
+    root = Path(model_path)
+    if not root.is_dir():
+        return None
     try:
-        from .image_minimax_h3 import is_minimax_h3_image_bundle
-        if is_minimax_h3_image_bundle(model_path):
-            return "MiniMaxH3Image", "minimax-h3-image"
+        from .image_minimax_h3 import detect_minimax_h3_image_variant, is_minimax_h3_image_bundle
+        if is_minimax_h3_image_bundle(root):
+            return "MiniMaxH3Image", detect_minimax_h3_image_variant(root)
     except Exception:
         pass
     try:
         import json
-        idx_path = Path(model_path) / "model_index.json"
-        if not idx_path.exists():
-            return None
-        data = json.loads(idx_path.read_text())
-        class_name = data.get("_class_name")
-        if class_name == "QwenImage21Pipeline" and isinstance(data.get("sample_sigmas"), list) and data["sample_sigmas"]:
-            return "QwenImage21Edit", "qwen-image-2.1-turbo"
-        if not isinstance(class_name, str):
-            return None
-        mapping = _DIFFUSERS_CLASS_TO_MFLUX.get(class_name)
-        if mapping:
-            logger.info(
-                f"mlxstudio#82: model_index.json _class_name='{class_name}' "
-                f"-> mflux_class={mapping[0]}, default mflux_name={mapping[1]} "
-                f"(pass --mflux-name explicitly to override for ambiguous variants)"
-            )
-            return mapping
-        logger.warning(
-            f"mlxstudio#82: model_index.json _class_name='{class_name}' is not "
-            f"in the known mflux-class map. Pass --mflux-class explicitly."
-        )
+
+        idx_path = root / "model_index.json"
+        if idx_path.exists():
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                class_name = data.get("_class_name")
+                if class_name == "QwenImage21Pipeline":
+                    if isinstance(data.get("sample_sigmas"), list) and data["sample_sigmas"]:
+                        return "QwenImage21Edit", "qwen-image-2.1-turbo"
+                    return "QwenImage21Edit", "qwen-image-2.1"
+                if class_name == "FluxPipeline":
+                    # Distinguish schnell vs dev strictly from transformer/config.json guidance_embeds
+                    tr_cfg = root / "transformer" / "config.json"
+                    if tr_cfg.is_file():
+                        try:
+                            tr = json.loads(tr_cfg.read_text(encoding="utf-8"))
+                            if isinstance(tr, dict) and tr.get("guidance_embeds") is False:
+                                return "Flux1", "schnell"
+                        except Exception:
+                            pass
+                    return "Flux1", "dev"
+                if class_name in {"ZImagePipeline", "ZImageTurboPipeline"}:
+                    if class_name == "ZImageTurboPipeline" or data.get("is_turbo") is True or data.get("turbo") is True:
+                        return "ZImage", "z-image-turbo"
+                    cfg_p = root / "config.json"
+                    if cfg_p.is_file():
+                        try:
+                            c = json.loads(cfg_p.read_text(encoding="utf-8"))
+                            if isinstance(c, dict) and (c.get("turbo") is True or c.get("is_turbo") is True or int(c.get("default_steps") or 20) <= 8):
+                                return "ZImage", "z-image-turbo"
+                        except Exception:
+                            pass
+                    return "ZImage", "z-image-turbo"
+                if isinstance(class_name, str):
+                    mapping = _DIFFUSERS_CLASS_TO_MFLUX.get(class_name)
+                    if mapping:
+                        logger.info(
+                            f"mlxstudio#82: model_index.json _class_name='{class_name}' "
+                            f"-> mflux_class={mapping[0]}, default mflux_name={mapping[1]} "
+                            f"(pass --mflux-name explicitly to override for ambiguous variants)"
+                        )
+                        return mapping
+                    logger.warning(
+                        f"mlxstudio#82: model_index.json _class_name='{class_name}' is not "
+                        f"in the known mflux-class map. Pass --mflux-class explicitly."
+                    )
+
+        # Fallback: config.json / transformer/config.json metadata (zero name regex)
+        for rel in ("config.json", "transformer/config.json"):
+            p = root / rel
+            if not p.is_file():
+                continue
+            try:
+                cfg = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            cn = cfg.get("_class_name")
+            if isinstance(cn, str) and cn in _DIFFUSERS_CLASS_TO_MFLUX:
+                return _DIFFUSERS_CLASS_TO_MFLUX[cn]
+            mt = str(cfg.get("model_type") or "").strip().lower()
+            arch_list = cfg.get("architectures") or []
+            arch_str = " ".join(str(a) for a in arch_list).lower() if isinstance(arch_list, list) else ""
+            combined = f"{mt} {arch_str}"
+            if "ideogram" in combined:
+                return "Ideogram4", "ideogram-4-fp8"
+            if "z_image" in combined or "zimage" in combined:
+                return "ZImage", "z-image-turbo" if (cfg.get("turbo") or cfg.get("is_turbo")) else "z-image"
+            if "qwen_image_21" in combined or "qwen21" in combined:
+                return "QwenImage21Edit", "qwen-image-2.1-turbo" if (cfg.get("turbo") or cfg.get("sample_sigmas")) else "qwen-image-2.1"
+            if "qwen_image_edit" in combined:
+                return "QwenImageEdit", "qwen-image-edit"
+            if "qwen_image" in combined:
+                return "QwenImage", "qwen-image"
+            if "flux3" in combined:
+                return "Flux3Klein", "flux3-image-klein"
+            if "flux2" in combined:
+                return "Flux2Klein", "flux2-klein-9b"
+            if "fluxkontext" in combined:
+                return "Flux1Kontext", "dev-kontext"
+            if "fluxfill" in combined:
+                return "Flux1Fill", "dev-fill"
+            if "fluxtransformer" in combined:
+                return ("Flux1", "schnell") if cfg.get("guidance_embeds") is False else ("Flux1", "dev")
+            if "fibo2" in combined:
+                return "Fibo2Edit" if "edit" in combined else "Fibo2", "fibo2-edit-turbo" if "edit" in combined else "fibo2"
+            if "fibo" in combined:
+                return "FIBOEdit" if "edit" in combined else "FIBO", "fibo-edit" if "edit" in combined else "fibo"
+            if "seedvr2" in combined:
+                return "SeedVR2", "seedvr2-3b"
+
+        # Ideogram 4 unique component layout: unconditional_transformer/ + transformer/
+        if (root / "unconditional_transformer").is_dir() and (root / "transformer").is_dir():
+            return "Ideogram4", "ideogram-4-fp8"
+
+        # Safetensors __metadata__ fallback (reads only JSON header, zero weights loaded)
+        from .image_minimax_h3 import _iter_bundle_safetensors, _read_safetensors_header
+        for sf in _iter_bundle_safetensors(root, max_files=2):
+            meta, _ = _read_safetensors_header(sf)
+            mc = meta.get("mflux_class")
+            mn = meta.get("mflux_model") or meta.get("mflux_name")
+            if isinstance(mc, str) and mc in MODEL_CLASS_MAP:
+                default_name = str(mn) if isinstance(mn, str) and mn else next(
+                    (k for k, v in _NAME_TO_CLASS.items() if v == mc), "dev"
+                )
+                return mc, default_name
     except Exception as e:
-        logger.warning(f"mlxstudio#82: failed to read model_index.json at {model_path}: {e}")
+        logger.warning(f"mlxstudio#82: failed to inspect metadata at {model_path}: {e}")
     return None
 
 
@@ -592,6 +716,10 @@ class ImageGenEngine:
         self._quantize: int | None = None
         self._lora_paths: list[str] | None = None
         self._lora_scales: list[float] | None = None
+        self._turbo: bool = False
+        self._precision: str | None = None
+        self._dit_mode: str | None = None
+        self._backend: str | None = None
         self._loaded = False
         # vmlx#100 / mlxstudio#100 — cooperative cancellation. mflux's
         # `generate_image` is synchronous and not preemptible from outside,
@@ -646,6 +774,7 @@ class ImageGenEngine:
         precision: str | None = None,
         dit_mode: str | None = None,
         backend: str | None = None,
+        turbo: bool | None = None,
     ) -> None:
         """Load any image model (generation or editing).
 
@@ -713,6 +842,10 @@ class ImageGenEngine:
             if resolved_class and resolved_class != declared[0]:
                 raise ValueError("The selected runtime conflicts with the Qwen Image 2.1 bundle metadata")
             resolved_class, resolved_name = declared
+        elif declared and declared[0] == "MiniMaxH3Image" and not resolved_class:
+            resolved_class, detected_h3_name = declared
+            if resolved_name not in {"minimax-h3-image", "minimax-h3-image-turbo"}:
+                resolved_name = detected_h3_name
         if not resolved_class:
             resolved_class = (
                 _NAME_TO_CLASS.get(resolved_name)
@@ -851,6 +984,8 @@ class ImageGenEngine:
                 ("precision", precision),
                 ("dit_mode", dit_mode),
                 ("backend", backend),
+                ("turbo", turbo if turbo is not None else (True if resolved_name == "minimax-h3-image-turbo" else None)),
+                ("model_variant", resolved_name if resolved_class == "MiniMaxH3Image" else None),
             ):
                 if opt_val is not None and (accepts_kwargs or opt_key in params):
                     model_kwargs[opt_key] = opt_val
@@ -912,11 +1047,17 @@ class ImageGenEngine:
             fixed = _fix_quantized_layers(self._model)
             if fixed:
                 logger.info(f"Fixed {fixed} non-quantized embedding layers")
-        # Enable M5+ NAX INT8 prefill hook for qualifying quantized diffusion linears
+        # Enable M5+ NAX INT8 prefill hook + universal M1-M5 diffusion fastpath
         try:
             from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
 
             install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
+        try:
+            from .metal.diffusion_fastpath import optimize_diffusion_model
+
+            optimize_diffusion_model(self._model, model_class=resolved_class)
         except Exception:
             pass
 
@@ -927,6 +1068,10 @@ class ImageGenEngine:
         self._quantize = quantize
         self._lora_paths = list(lora_paths) if lora_paths is not None else None
         self._lora_scales = list(lora_scales) if lora_scales is not None else None
+        self._turbo = bool(turbo) if turbo is not None else (resolved_name in _TURBO_NATIVE_MODELS)
+        self._precision = precision
+        self._dit_mode = dit_mode
+        self._backend = backend
         self._loaded = True
         logger.info(f"Image model loaded in {elapsed:.1f}s: {resolved_name} ({resolved_class})")
 
@@ -985,6 +1130,12 @@ class ImageGenEngine:
         strict_caption_validation: bool | None = None,
         output_format: str = "png",
         output_compression: int | None = None,
+        turbo: bool | None = None,
+        shift: float | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
+        enhance_prompt: bool | None = None,
     ) -> ImageGenResult:
         """Generate an image from a text prompt, optionally using a source image (img2img).
 
@@ -1026,6 +1177,10 @@ class ImageGenEngine:
 
         native_ideogram = self._mflux_class == "Ideogram4"
         ideogram_presets = {"V4_DEFAULT_20": 20, "V4_TURBO_12": 12, "V4_QUALITY_48": 48}
+        use_turbo = self._turbo if turbo is None else bool(turbo)
+        turbo_cfg = TURBO_PRESETS.get(self._mflux_class or "", {})
+        if use_turbo and native_ideogram and preset is None and steps is None and guidance is None:
+            preset = "V4_TURBO_12"
         if preset is not None:
             if not native_ideogram or preset not in ideogram_presets:
                 raise ValueError("preset must name a supported Ideogram 4 sampler")
@@ -1043,9 +1198,15 @@ class ImageGenEngine:
             if steps is None:
                 steps = ideogram_presets[preset or "V4_DEFAULT_20"]
         if steps is None:
-            steps = DEFAULT_STEPS.get(self._model_name, 20)
+            if use_turbo and isinstance(turbo_cfg.get("steps"), int):
+                steps = int(turbo_cfg["steps"])
+            else:
+                steps = DEFAULT_STEPS.get(self._model_name, 20)
         if guidance is None:
-            guidance = DEFAULT_GUIDANCE.get(self._model_name, 3.5)
+            if use_turbo and isinstance(turbo_cfg.get("guidance"), (int, float)):
+                guidance = float(turbo_cfg["guidance"])
+            else:
+                guidance = DEFAULT_GUIDANCE.get(self._model_name, 3.5)
         if seed is None:
             import random
             seed = random.randint(0, 2**32 - 1)
@@ -1127,6 +1288,12 @@ class ImageGenEngine:
             ("pid_decode", pid_decode),
             ("conditioning_sigma", conditioning_sigma),
             ("strict_caption_validation", strict_caption_validation),
+            ("turbo", use_turbo if (turbo is not None or self._mflux_class == "MiniMaxH3Image") else None),
+            ("shift", shift),
+            ("precision", precision),
+            ("dit_mode", dit_mode),
+            ("backend", backend),
+            ("enhance_prompt", enhance_prompt),
         ):
             if opt_val is not None and (not gen_params or opt_key in gen_params):
                 kwargs[opt_key] = opt_val
@@ -1179,6 +1346,11 @@ class ImageGenEngine:
         enhance_prompt: bool | None = None,
         output_format: str = "png",
         output_compression: int | None = None,
+        turbo: bool | None = None,
+        shift: float | None = None,
+        precision: str | None = None,
+        dit_mode: str | None = None,
+        backend: str | None = None,
     ) -> ImageGenResult:
         """Edit an image using a loaded editing model.
 
@@ -1200,10 +1372,18 @@ class ImageGenEngine:
         if resolution is not None or softness is not None:
             raise ValueError("resolution and softness are supported only by SeedVR2 upscaling")
 
+        use_turbo = self._turbo if turbo is None else bool(turbo)
+        turbo_cfg = TURBO_PRESETS.get(self._mflux_class or "", {})
         if steps is None:
-            steps = DEFAULT_STEPS.get(self._model_name, 20)
+            if use_turbo and isinstance(turbo_cfg.get("steps"), int):
+                steps = int(turbo_cfg["steps"])
+            else:
+                steps = DEFAULT_STEPS.get(self._model_name, 20)
         if guidance is None:
-            guidance = DEFAULT_GUIDANCE.get(self._model_name, 3.5)
+            if use_turbo and isinstance(turbo_cfg.get("guidance"), (int, float)):
+                guidance = float(turbo_cfg["guidance"])
+            else:
+                guidance = DEFAULT_GUIDANCE.get(self._model_name, 3.5)
         if seed is None:
             import random
             seed = random.randint(0, 2**32 - 1)
@@ -1266,6 +1446,11 @@ class ImageGenEngine:
                 ("auto_mask", auto_mask),
                 ("output_resolution", output_resolution),
                 ("enhance_prompt", enhance_prompt),
+                ("turbo", use_turbo if (turbo is not None or mclass == "MiniMaxH3Image") else None),
+                ("shift", shift),
+                ("precision", precision),
+                ("dit_mode", dit_mode),
+                ("backend", backend),
             ):
                 if opt_val is not None and (not gen_params or opt_key in gen_params):
                     target[opt_key] = opt_val
@@ -1300,7 +1485,20 @@ class ImageGenEngine:
                 height=height,
                 width=width,
                 guidance=guidance,
+                turbo=use_turbo,
             )
+            if negative_prompt is not None:
+                h3_kwargs["negative_prompt"] = negative_prompt
+            if shift is not None:
+                h3_kwargs["shift"] = shift
+            if precision is not None:
+                h3_kwargs["precision"] = precision
+            if dit_mode is not None:
+                h3_kwargs["dit_mode"] = dit_mode
+            if backend is not None:
+                h3_kwargs["backend"] = backend
+            if enhance_prompt is not None:
+                h3_kwargs["enhance_prompt"] = enhance_prompt
             generated_image, trace = self._generate_with_trace(**h3_kwargs)
         elif mclass in {"Flux2KleinEdit", "Flux3KleinEdit"}:
             klein_kwargs: dict = dict(
@@ -1499,6 +1697,7 @@ class ImageGenEngine:
             "required" if mclass == "Flux1Fill"
             else ("optional" if mclass in {"QwenImage21Edit", "Fibo2Edit", "FIBOEdit"} else "none")
         )
+        turbo_cfg = TURBO_PRESETS.get(mclass, {})
         return {
             "loaded": bool(self.is_loaded),
             "model": self._model_name,
@@ -1509,6 +1708,8 @@ class ImageGenEngine:
             "prompt": not upscale,
             "prompt_format": "json" if mclass in {"FIBO", "FIBOEdit", "Fibo2", "Fibo2Edit"} else "text",
             "steps": not upscale,
+            "default_steps": DEFAULT_STEPS.get(self._model_name or "", 20),
+            "default_guidance": DEFAULT_GUIDANCE.get(self._model_name or "", 3.5),
             "negative_prompt": self._supports_negative_prompt(),
             "guidance": guidance,
             "variation_strength": (mclass == "QwenImage21Edit") or ((not is_edit) and "image_strength" in params),
@@ -1517,9 +1718,26 @@ class ImageGenEngine:
             "count": dual or not is_edit,
             "max_reference_images": max_refs,
             "multi_reference": max_refs > 1,
+            "max_dimension": 4096 if mclass in {"MiniMaxH3Image", "QwenImage21Edit", "Flux3Klein", "Flux3KleinEdit"} else 2048,
+            "turbo_supported": bool(turbo_cfg) and not upscale,
+            "turbo_default": bool(self._turbo or (self._model_name in _TURBO_NATIVE_MODELS)),
+            "turbo_steps": turbo_cfg.get("steps"),
+            "presets": ["V4_DEFAULT_20", "V4_TURBO_12", "V4_QUALITY_48"] if mclass == "Ideogram4" else [],
+            "precision_options": ["int8", "bf16"] if mclass == "MiniMaxH3Image" else [],
+            "dit_mode_options": ["auto", "stream", "resident"] if mclass == "MiniMaxH3Image" else [],
+            "backend_options": ["auto", "w8a8", "fp16", "bf16"] if mclass == "MiniMaxH3Image" else [],
+            "output_formats": ["png", "jpeg", "webp"],
             "scheduler": "scheduler" in params,
             "step_cache": ("step_cache_ratio" in params) or ("use_step_cache" in params) or ("teacache_ratio" in params),
             "kv_cache": "use_kv_cache" in params,
+            "supports_cfg_end": "cfg_end" in params,
+            "supports_pid_decode": "pid_decode" in params,
+            "supports_conditioning_sigma": "conditioning_sigma" in params,
+            "supports_auto_mask": "auto_mask" in params,
+            "supports_output_resolution": "output_resolution" in params,
+            "supports_enhance_prompt": ("enhance_prompt" in params) or (mclass == "MiniMaxH3Image"),
+            "supports_shift": ("shift" in params) or (mclass == "MiniMaxH3Image"),
+            "supports_lora": bool(mclass and mclass != "SeedVR2"),
         }
 
     def _supports_negative_prompt(self) -> bool:

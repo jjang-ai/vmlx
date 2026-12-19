@@ -61,7 +61,18 @@
       "dark": "Тёмная тема",
       "light": "Светлая тема",
       "system": "Системная тема"
-    }
+    },
+    "settings": "Настройки",
+    "logs": "Логи",
+    "auto": "Авто",
+    "off": "Выкл",
+    "clear": "Очистить",
+    "model": "Модель",
+    "default": "По умолчанию",
+    "high": "Выс.",
+    "low": "Низк.",
+    "random": "Случайный",
+    "modelDefault": "По умолчанию модели"
   },
   "status": {
     "running": "Работает",
@@ -226,7 +237,10 @@
     "showModelEndpoint": "Показать сведения о модели",
     "ollamaEmbeddingsEndpoint": "Генерация эмбеддингов",
     "ollamaEmbedAliasEndpoint": "Генерация эмбеддингов (псевдоним)",
-    "livenessCheckEndpoint": "Проверка работоспособности — возвращает \"vMLX Gateway is running\""
+    "livenessCheckEndpoint": "Проверка работоспособности — возвращает \"vMLX Gateway is running\"",
+    "videoGeneration": "Генерация видео",
+    "images": "Изображения",
+    "video": "Видео"
   },
   "snippets": {
     "quickStart": "Быстрый старт"
@@ -243,7 +257,8 @@
       "server": "Сервер",
       "tools": "Инструменты",
       "image": "Изображения",
-      "api": "API"
+      "api": "API",
+      "video": "Видео"
     },
     "sidebar": {
       "show": "Показать боковую панель",
@@ -1851,7 +1866,12 @@
       "classIris": "Iris",
       "classMing": "Ming",
       "classBoogu": "Boogu",
-      "classLens": "Lens"
+      "classLens": "Lens",
+      "classQwenImage21": "QwenImage21 (Ген.)",
+      "turboDefault": "Запуск в режиме Turbo",
+      "compatHelpBody": "vMLX анализирует model_index.json, config.json, transformer/config.json, vae/config.json и заголовки safetensors (без regex по имени папки). Используйте выбор совместимости только для нестандартных экспортов.",
+      "compatHelpTitle": "Как работает определение архитектуры изображения (без regex по имени)",
+      "compatHelpAria": "Справка по определению архитектуры изображения"
     },
     "prompt": {
       "upscale": "Апскейл",
@@ -1891,7 +1911,10 @@
       "placeholderGenerate": "Опишите изображение, которое хотите сгенерировать...",
       "vary": "Вариация",
       "edit": "Редактировать",
-      "generate": "Сгенерировать"
+      "generate": "Сгенерировать",
+      "removeRefTitle": "Удалить референс-изображение",
+      "addRef": "+ Реф ({{current}}/{{max}})",
+      "toggleTurboTitle": "Переключить дистиллированный режим Turbo"
     },
     "settings": {
       "nativeJsonPromptInvalid": "Введите корректный JSON-промпт.",
@@ -1950,7 +1973,27 @@
       "presetBalanced": "Сбалансированно · 20 шагов",
       "presetQuality": "Качество · 48 шагов",
       "presetGuidance": "Пресет управляет параметром Guidance на протяжении всей генерации.",
-      "ideogramCaption": "Ideogram лучше всего работает со структурированным JSON-описанием; обычный текст также поддерживается."
+      "ideogramCaption": "Ideogram лучше всего работает со структурированным JSON-описанием; обычный текст также поддерживается.",
+      "turboHelpTitle": "Использует дистиллированный Turbo-сэмплинг (MiniMax H3 Image Turbo 6 шагов, Ideogram 4 V4_TURBO_12, Qwen 2.1 Turbo 8 шагов, FLUX/Z-Image 4 шага).",
+      "widthAria": "Ширина",
+      "heightAria": "Высота",
+      "outputFormat": "Формат вывода",
+      "outputFormatTitle": "Формат файла изображения",
+      "formatPng": "PNG (Без потерь)",
+      "formatWebp": "WebP",
+      "formatJpeg": "JPEG",
+      "compressionQuality": "Качество сжатия (1–100)",
+      "schedulerTitle": "Планировщик / солвер диффузии",
+      "stepCacheRatio": "Порог Step/TeaCache",
+      "stepCacheRatioTitle": "Порог Step-cache / TeaCache (0 = выкл., напр. 0.12–0.25)",
+      "cfgEnd": "Окончание CFG (0–1)",
+      "cfgEndTitle": "Отключить CFG после указанной доли шагов",
+      "flowShiftTitle": "Сдвиг временной шкалы flow-matching",
+      "conditioningSigma": "Сигма кондиционирования",
+      "outputResolutionMode": "Режим разрешения вывода",
+      "attentionKvCache": "KV-кэш внимания",
+      "pidDecode": "Декодирование PID",
+      "autoMask": "Автомаска"
     },
     "topbar": {
       "historyTitle": "Показать историю",
@@ -2458,5 +2501,117 @@
     "skip": "Пропустить",
     "download": "Скачать",
     "starting": "Запуск…"
+  },
+  "video": {
+    "picker": {
+      "title": "Генерация видео",
+      "subtitle": "Загрузите локальный пакет MLX MiniMax H3 / H3 Turbo (Видео + Стереоаудио), Wan 2.1/2.2 или LTX-2/2.3/2.5, либо подключите удалённый Seedance API.",
+      "findModelsHelp": "Поиск и загрузка MLX-видеомоделей MiniMax H3, Wan 2.2 и LTX-2 с Hugging Face.",
+      "findVideoModels": "Найти видеомодели",
+      "localBundle": "Локальный MLX пакет",
+      "remoteSeedance": "Seedance / Удалённый API",
+      "folderHeading": "Локальная папка видеомодели",
+      "detectedFrom": "Определено по метаданным {{source}} (без regex имени)",
+      "unknownFamily": "Папка найдена, но метаданные не определяют семейство. Выберите семейство видео ниже.",
+      "familyOverride": "Семейство видео",
+      "turboMode": "Режим Turbo (4–8 шагов)",
+      "familyHelpBody": "vMLX определяет видеомодели строго по JSON-файлам пакета (model_index.json, config.json, dit/config.json, vae/config.json), структуре audio_vae/ и заголовкам safetensors — без regex по имени папки.",
+      "turboHelpBody": "Включает быстрое дистиллированное семплирование по умолчанию (4 или 8 шагов для MiniMax H3 Turbo, 8 шагов для LTX-2 Turbo / Wan Turbo).",
+      "textEncoderOptional": "Отдельная папка текстового энкодера (опционально, например Gemma для LTX-2)",
+      "remoteHeading": "Удалённый сервер Seedance / OpenAI-совместимый API",
+      "remoteDesc": "Запускает лёгкую локальную прокси-сессию. Укажите URL и API-ключ Seedance в настройках видео.",
+      "startRemote": "Подключить Видеостудию",
+      "loadModel": "Загрузить видеомодель",
+      "folderPlaceholder": "/path/to/MiniMax-H3-MLX или Wan2.2-TI2V-5B-mlx или ltx-2.5-mlx",
+      "familyHelpTitle": "Как работает определение семейства видеомодели",
+      "familyHelpAria": "Справка по определению семейства видео",
+      "turboHelpTitle": "О режиме Turbo",
+      "turboHelpAria": "Справка по режиму Turbo",
+      "familyMinimaxH3": "MiniMax H3 / H3 Turbo (Видео + Стереоаудио)",
+      "familyWan": "Wan 2.1 / 2.2 (T2V / I2V / TI2V / VACE)",
+      "familyLtx2": "LTX-2 / 2.3 / 2.5 (Видео + Аудио)",
+      "familySeedance": "Seedance (Удалённый / Локальный)",
+      "textEncoderPlaceholder": "Оставьте пустым, если встроен в папку модели",
+      "seedance20Option": "Seedance 2.0 (Аудио + Ref2V + FL2V)",
+      "seedance15Option": "Seedance 1.5 Pro (Аудио + FL2V)"
+    },
+    "settings": {
+      "title": "Настройки генерации видео",
+      "audio": "Совместное аудио",
+      "enhancePrompt": "Улучшить промпт",
+      "frames": "Кадры",
+      "advanced": "Расширенные настройки семплирования, памяти и бэкенда",
+      "loras": "LoRA-адаптеры (Стиль / LightX2V Turbo)",
+      "widthAria": "Ширина видео",
+      "heightAria": "Высота видео",
+      "fpsLabel": "FPS:",
+      "cfgLabel": "CFG:",
+      "i2vStrengthLabel": "Сила I2V:",
+      "negativePlaceholder": "размытие, искажение движения, мерцание, артефакты, водяной знак",
+      "remoteUrl": "URL удалённого Video API",
+      "remoteUrlPlaceholder": "https://api.example.com/v1/videos/generations",
+      "remoteApiKey": "Удалённый API-ключ",
+      "remoteApiKeyPlaceholder": "sk-...",
+      "schedulerUnipc": "UniPC",
+      "schedulerDpmpp": "DPM++",
+      "schedulerEuler": "Euler",
+      "schedulerFlowMatch": "Flow Match",
+      "vaeTiling": "Тайлинг VAE",
+      "tilingConservative": "Консервативный",
+      "tilingAggressive": "Агрессивный (Мало ОЗУ)",
+      "tilingSpatial": "Пространственный",
+      "tilingTemporal": "Временной",
+      "durationOverride": "Длительность (с)",
+      "fromFramesPlaceholder": "Из числа кадров",
+      "addLora": "Добавить LoRA (.safetensors)",
+      "wanHighLora": "LoRA высокого шума Wan",
+      "wanLowLora": "LoRA низкого шума Wan"
+    },
+    "topbar": {
+      "changeModel": "Сменить модель"
+    },
+    "gallery": {
+      "emptyTitle": "Готово к генерации видео",
+      "emptyBody": "Опишите сцену ниже, добавьте начальный/конечный кадр или референсы Ref2VA, включите Turbo (4–8 шагов) и нажмите Сгенерировать."
+    },
+    "tab": {
+      "startModelForLogs": "Запустите видеомодель для просмотра логов.",
+      "generatingSummary": "Генерация видео ({{width}}×{{height}}, {{frames}} кадров @ {{fps}} fps, {{steps}} шагов{{turboSuffix}})…",
+      "elapsed": "Прошло: {{seconds}}с",
+      "metaLine": "{{model}} · {{width}}×{{height}} · {{frames}}к@{{fps}}fps · {{steps}} шагов{{turboSuffix}}{{audioSuffix}} · {{elapsed}}s",
+      "saveMp4": "Сохранить MP4",
+      "refImagesCount": "Реф-фото ({{count}}/{{max}})",
+      "refVideosCount": "Реф-видео ({{count}}/{{max}})",
+      "refAudioCount": "Реф-аудио ({{count}}/{{max}})",
+      "stepsLabel": "Шаги",
+      "generate": "Создать"
+    }
+  },
+  "media": {
+    "turbo": "Turbo",
+    "turboOn": "Turbo ВКЛ",
+    "turboOff": "Turbo ВЫКЛ",
+    "audio": "Аудио",
+    "audioOn": "Аудио ВКЛ",
+    "audioOff": "Аудио ВЫКЛ",
+    "h3Precision": "Точность H3",
+    "h3DitMode": "Режим DiT H3",
+    "h3Backend": "Бэкенд H3",
+    "ditResidency": "Резидентность DiT",
+    "computeBackend": "Вычислительный бэкенд",
+    "backend": "Бэкенд",
+    "precisionInt8Stream": "INT8 (W8A8, ~7 ГБ поток)",
+    "precisionInt8LowRam": "INT8 (W8A8, мало ОЗУ)",
+    "precisionInt8": "INT8 (W8A8)",
+    "precisionBf16Full": "BF16 (Полная)",
+    "precisionBf16": "BF16",
+    "precisionFp16": "FP16",
+    "backendW8a8": "W8A8 (INT8)",
+    "ditStream": "Поток (Мало ОЗУ)",
+    "ditResident": "Резидентный (Быстрее)",
+    "scheduler": "Планировщик",
+    "flowShift": "Сдвиг потока",
+    "enhancePrompt": "Улучшить промпт",
+    "fullPrecisionBf16": "Полная точность (BF16)"
   }
 }

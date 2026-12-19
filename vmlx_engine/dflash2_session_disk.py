@@ -110,6 +110,17 @@ def _hard_limit(kind) -> int:
     return MAX_CHAIN_HARD + 1 if kind == "turn" else MAX_CHAIN_HARD
 
 
+def _iter_state_arrays(state):
+    """Yield every non-None mx.array inside a flat or nested (e.g. QuantizedKVCache) cache state."""
+    if state is None:
+        return
+    if isinstance(state, (list, tuple)):
+        for item in state:
+            yield from _iter_state_arrays(item)
+    else:
+        yield state
+
+
 def _whole_bytes(entry: dict) -> int:
     """Size of this entry's target state written whole (array metadata only: nothing is evaluated)."""
     total = 0
@@ -118,7 +129,7 @@ def _whole_bytes(entry: dict) -> int:
             state = c.state
         except Exception:  # noqa: BLE001 - an empty layer has no state
             continue
-        for a in state if isinstance(state, (list, tuple)) else [state]:
+        for a in _iter_state_arrays(state):
             total += int(getattr(a, "nbytes", 0) or 0)
     return total
 
@@ -133,7 +144,7 @@ def _delta_allowed(kind, depth_next: int, chain_bytes, whole_bytes: int) -> bool
         # 65K and 128K). It stays a delta; the following boundary entry, which nothing waits on, sees the spent budget.
         return True
     return int(chain_bytes) < int(whole_bytes)
-_DELTA_CLASSES = ("KVCache", "Fp8KVCache", "MiniMaxM3SparseCache")   # append-only caches whose state has the token axis at dim 2
+_DELTA_CLASSES = ("KVCache", "Fp8KVCache", "QuantizedKVCache", "MiniMaxM3SparseCache")   # append-only caches whose state has the token axis at dim 2
 
 
 def _token_digest(tokens: list[int]) -> str:
@@ -203,9 +214,31 @@ def _detached(a):
     return mx.logical_and(a, True) if a.dtype == mx.bool_ else a * 1
 
 
+def _flatten_cache_state(c) -> tuple[list, bool]:
+    """Return ``(flat_arrays, is_tuple_state)`` for ``c.state``.
+
+    Flattens nested 3-tuples used by ``QuantizedKVCache`` (``((k_q, k_s, k_b), (v_q, v_s, v_b))``)
+    into a 6-element flat array list so ``mx.save_safetensors`` and delta slicing handle Q4/Q8 KV
+    natively without ``std::bad_cast``.
+    """
+    raw = c.state
+    is_tup = isinstance(raw, (list, tuple))
+    if (
+        type(c).__name__ == "QuantizedKVCache"
+        and is_tup
+        and len(raw) == 2
+        and isinstance(raw[0], (list, tuple))
+        and isinstance(raw[1], (list, tuple))
+        and len(raw[0]) == 3
+        and len(raw[1]) == 3
+    ):
+        return [raw[0][0], raw[0][1], raw[0][2], raw[1][0], raw[1][1], raw[1][2]], True
+    return (list(raw) if is_tup else [raw]), is_tup
+
+
 def _delta_layer(c, state, base: int) -> bool:
-    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) in (2, 3, 4)
-            and all(a is not None and a.ndim in (3, 4) for a in state) and int(state[0].shape[2]) > base
+    return (base > 0 and type(c).__name__ in _DELTA_CLASSES and isinstance(state, (list, tuple)) and len(state) in (2, 3, 4, 6)
+            and all(a is not None and hasattr(a, "ndim") and a.ndim in (3, 4) for a in state) and int(state[0].shape[2]) > base
             and int(getattr(c, "offset", -1)) == int(state[0].shape[2]))
 
 
@@ -237,7 +270,7 @@ def _pack(prefix: str, caches: list, arrays: dict, layers: list, base: int = 0) 
 
     compact_ssm = int8_ssm_compaction_enabled()
     for i, c in enumerate(caches):
-        state = list(c.state) if isinstance(c.state, (list, tuple)) else [c.state]
+        state, is_tuple = _flatten_cache_state(c)
         nones = []
         int8_slots = []
         delta = _delta_layer(c, state, base)
@@ -266,7 +299,7 @@ def _pack(prefix: str, caches: list, arrays: dict, layers: list, base: int = 0) 
             m = c.meta_state
             meta = list(m) if isinstance(m, (list, tuple)) else m
         info = {"cls": type(c).__name__, "n": len(state), "none": nones,
-                "tuple": isinstance(c.state, (list, tuple)), "meta": meta}
+                "tuple": is_tuple, "meta": meta}
         if int8_slots:
             info["int8_ssm"] = int8_slots
         if delta:
@@ -285,6 +318,15 @@ def _restore_slot(arrays: dict, prefix: str, i: int, j: int, int8_set: set[int])
     return arrays[f"{prefix}{i}.{j}"]
 
 
+def _apply_unpacked_state(dst: Any, state: list, info: dict) -> None:
+    if info["cls"] == "QuantizedKVCache" and len(state) == 6 and not info["none"]:
+        dst.state = ((state[0], state[1], state[2]), (state[3], state[4], state[5]))
+    else:
+        dst.state = state if info["tuple"] else state[0]
+    if info["meta"] is not None:
+        dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
+
+
 def _unpack(prefix: str, factory: Callable[[], list], arrays: dict, layers: list) -> Optional[list]:
     fresh = factory()
     if len(fresh) != len(layers):
@@ -294,9 +336,7 @@ def _unpack(prefix: str, factory: Callable[[], list], arrays: dict, layers: list
             return None
         int8_set = set(info.get("int8_ssm") or ())
         state = [None if j in info["none"] else _restore_slot(arrays, prefix, i, j, int8_set) for j in range(info["n"])]
-        dst.state = state if info["tuple"] else state[0]
-        if info["meta"] is not None:
-            dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
+        _apply_unpacked_state(dst, state, info)
     return fresh
 
 
@@ -343,7 +383,7 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
         if type(dst).__name__ != info["cls"]:
             return None
         cls_name = type(dst).__name__
-        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 3, 4) and not info["none"]
+        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 3, 4, 6) and not info["none"]
         if kv_layer:
             n_comp = int(info["n"])
             comp_pieces: list[list] = [[] for _ in range(n_comp)]
@@ -363,7 +403,13 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
             assembled = [_assemble_kv(comp_pieces[j], step) for j in range(n_comp)]
             del comp_pieces
             n = assembled[0][1]
-            if cls_name == "Fp8KVCache" and n_comp == 4:
+            if cls_name == "QuantizedKVCache" and n_comp == 6:
+                dst.keys = (assembled[0][0], assembled[1][0], assembled[2][0])
+                dst.values = (assembled[3][0], assembled[4][0], assembled[5][0])
+                if info.get("meta") is not None:
+                    dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
+                dst.offset = n
+            elif cls_name == "Fp8KVCache" and n_comp == 4:
                 dst.k_u8, dst.k_scales, dst.v_u8, dst.v_scales = (a[0] for a in assembled)
                 dst.offset = n
             elif cls_name == "MiniMaxM3SparseCache" and n_comp == 3:
@@ -408,9 +454,7 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
             continue
         int8_set = set(info.get("int8_ssm") or ())
         state = [None if j in info["none"] else _restore_slot(leaf_arrays, prefix, i, j, int8_set) for j in range(info["n"])]
-        dst.state = state if info["tuple"] else state[0]
-        if info["meta"] is not None:
-            dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
+        _apply_unpacked_state(dst, state, info)
     return fresh
 
 

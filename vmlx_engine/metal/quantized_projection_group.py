@@ -94,6 +94,20 @@ class QuantizedProjectionGroup(nn.Module):
                 )
                 if fast_q8 is not None:
                     return fast_q8
+        from vmlx_engine.metal.affine_prefill_int8_nax import maybe_matmul as _aff_i8_maybe
+
+        y_i8 = _aff_i8_maybe(
+            x,
+            self.weight,
+            self.scales,
+            self.biases,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+            outlier_guard=True,
+        )
+        if y_i8 is not None:
+            return y_i8
         return lazy_matched_quantized_matmul(
             x,
             self.weight,

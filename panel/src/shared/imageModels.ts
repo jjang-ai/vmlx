@@ -54,6 +54,14 @@ export interface ImageModelDef {
   mfluxName: string
   /** Whether this model supports img2img (source image + strength) */
   supportsImg2Img: boolean
+  /** Whether this model is a distilled/turbo variant by default */
+  turbo?: boolean
+  /** Whether a Turbo speed toggle can be enabled for this adapter */
+  supportsTurbo?: boolean
+  /** Max reference images accepted in edit/dual mode */
+  maxReferenceImages?: number
+  /** Maximum output width/height supported */
+  maxDimension?: number
 }
 
 /**
@@ -77,7 +85,7 @@ export const IMAGE_MODELS: ImageModelDef[] = [
 
   {
     id: 'ideogram-4', name: 'Ideogram 4',
-    desc: 'Typography and structured JSON captions; native sampler presets',
+    desc: 'Typography and structured JSON captions; native sampler presets (Default/Turbo/Quality)',
     category: 'generate', steps: 20, guidance: 7.0, size: '~10-28 GB',
     quantizeOptions: [4, 8, 0],
     repoMap: {
@@ -86,7 +94,7 @@ export const IMAGE_MODELS: ImageModelDef[] = [
       0: 'ideogram-ai/ideogram-4-fp8',
     },
     tier: 'medium', mfluxClass: 'Ideogram4', mfluxName: 'ideogram-4-fp8',
-    supportsImg2Img: false,
+    supportsImg2Img: false, supportsTurbo: true, maxDimension: 2048,
   },
   {
     id: 'minimax-h3-image', name: 'MiniMax H3 Image',
@@ -99,7 +107,20 @@ export const IMAGE_MODELS: ImageModelDef[] = [
       0: 'MiniMaxAI/MiniMax-H3-Image',
     },
     tier: 'large', mfluxClass: 'MiniMaxH3Image', mfluxName: 'minimax-h3-image',
-    supportsImg2Img: true,
+    supportsImg2Img: true, supportsTurbo: true, maxReferenceImages: 16, maxDimension: 4096,
+  },
+  {
+    id: 'minimax-h3-image-turbo', name: 'MiniMax H3 Image Turbo',
+    desc: 'Distilled 6-step 4K generation & up to 16-reference editing (pure MLX Turbo)',
+    category: 'generate', supportedModes: ['generate', 'edit'],
+    steps: 6, guidance: 0.0, size: '~7-37 GB', quantizeOptions: [4, 8, 0],
+    repoMap: {
+      4: 'ddalcu/MiniMax-H3-Image-MLX-Serve-4bit',
+      8: 'ddalcu/MiniMax-H3-Image-MLX-Serve-8bit',
+      0: 'MiniMaxAI/MiniMax-H3-Image',
+    },
+    tier: 'large', mfluxClass: 'MiniMaxH3Image', mfluxName: 'minimax-h3-image-turbo',
+    supportsImg2Img: true, turbo: true, supportsTurbo: true, maxReferenceImages: 16, maxDimension: 4096,
   },
   {
     id: 'qwen-image-2.1', name: 'Qwen Image 2.1',
@@ -445,6 +466,30 @@ export const IMAGE_MODELS: ImageModelDef[] = [
     quantizeOptions: [4, 8, 0], repoMap: {},
     tier: 'small', mfluxClass: 'Iris', mfluxName: 'iris-3b',
     supportsImg2Img: false,
+  },
+  {
+    id: 'ming-image-design', name: 'Ming Image Design',
+    desc: 'Graphic design & layout generation (20 steps)',
+    category: 'generate', steps: 20, guidance: 3.5, size: '~8-16 GB',
+    quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'medium', mfluxClass: 'MingImage', mfluxName: 'ming-image-design',
+    supportsImg2Img: false,
+  },
+  {
+    id: 'boogu-image-turbo', name: 'Boogu Image Turbo',
+    desc: 'Ultra-fast 4-step distilled generator',
+    category: 'generate', steps: 4, guidance: 0.0, size: '~4-8 GB',
+    quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'small', mfluxClass: 'BooguImage', mfluxName: 'boogu-image-turbo',
+    supportsImg2Img: false, turbo: true, supportsTurbo: true,
+  },
+  {
+    id: 'lens-turbo', name: 'Lens Image Turbo',
+    desc: 'Fast photographic 4-step generator',
+    category: 'generate', steps: 4, guidance: 0.0, size: '~4-8 GB',
+    quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'small', mfluxClass: 'LensImage', mfluxName: 'lens-turbo',
+    supportsImg2Img: false, turbo: true, supportsTurbo: true,
   },
   {
     id: 'seedvr2-7b', name: 'SeedVR2 7B',

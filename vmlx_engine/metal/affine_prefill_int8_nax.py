@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import threading
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -148,8 +149,10 @@ static inline void aff_dec32_norm_i8(
     const device uint32_t* wrow, uint k_off, float sc, float bi, float inv_rmax,
     threadgroup int8_t* dst
 ) {
-  const float gs = sc * inv_rmax;
-  const float gb = bi * inv_rmax;
+  const half4 hgs = half4(half(sc * inv_rmax));
+  const half4 hgb = half4(half(bi * inv_rmax));
+  const half4 lo_c = half4(-127.0h);
+  const half4 hi_c = half4(127.0h);
   const device uint4* w4 = reinterpret_cast<const device uint4*>(wrow + (k_off >> 3u));
   const uint4 ww = w4[0];
   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst);
@@ -157,10 +160,10 @@ static inline void aff_dec32_norm_i8(
   #pragma clang loop unroll(full)
   for (uint p = 0u; p < 4u; ++p) {
     const uint a = words[p];
-    float4 v0 = fma(float4(a & 15u, (a >> 4u) & 15u, (a >> 8u) & 15u, (a >> 12u) & 15u), gs, gb);
-    float4 v1 = fma(float4((a >> 16u) & 15u, (a >> 20u) & 15u, (a >> 24u) & 15u, (a >> 28u) & 15u), gs, gb);
-    d4[p * 2u + 0u] = char4(clamp(rint(v0), -127.0f, 127.0f));
-    d4[p * 2u + 1u] = char4(clamp(rint(v1), -127.0f, 127.0f));
+    half4 v0 = fma(half4(half(a & 15u), half((a >> 4u) & 15u), half((a >> 8u) & 15u), half((a >> 12u) & 15u)), hgs, hgb);
+    half4 v1 = fma(half4(half((a >> 16u) & 15u), half((a >> 20u) & 15u), half((a >> 24u) & 15u), half((a >> 28u) & 15u)), hgs, hgb);
+    d4[p * 2u + 0u] = char4(clamp(rint(v0), lo_c, hi_c));
+    d4[p * 2u + 1u] = char4(clamp(rint(v1), lo_c, hi_c));
   }
 }
 
@@ -175,21 +178,23 @@ static inline void aff_dec32_norm_i8(
     const device uint32_t* wrow, uint k_off, float sc, float bi, float inv_rmax,
     threadgroup int8_t* dst
 ) {
-  const float gs = sc * inv_rmax;
-  const float gb = bi * inv_rmax;
+  const half4 hgs = half4(half(sc * inv_rmax));
+  const half4 hgb = half4(half(bi * inv_rmax));
+  const half4 lo_c = half4(-127.0h);
+  const half4 hi_c = half4(127.0h);
   const device uint32_t* p = wrow + ((k_off >> 4u) * 3u);
   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst);
   #pragma clang loop unroll(full)
   for (uint h = 0u; h < 2u; ++h) {
     const uint w0 = p[h * 3u + 0u], w1 = p[h * 3u + 1u], w2 = p[h * 3u + 2u];
-    float4 v0 = fma(float4((w0 >> 0u) & 63u, (w0 >> 6u) & 63u, (w0 >> 12u) & 63u, (w0 >> 18u) & 63u), gs, gb);
-    float4 v1 = fma(float4((w0 >> 24u) & 63u, ((w0 >> 30u) | (w1 << 2u)) & 63u, (w1 >> 4u) & 63u, (w1 >> 10u) & 63u), gs, gb);
-    float4 v2 = fma(float4((w1 >> 16u) & 63u, (w1 >> 22u) & 63u, ((w1 >> 28u) | (w2 << 4u)) & 63u, (w2 >> 2u) & 63u), gs, gb);
-    float4 v3 = fma(float4((w2 >> 8u) & 63u, (w2 >> 14u) & 63u, (w2 >> 20u) & 63u, (w2 >> 26u) & 63u), gs, gb);
-    d4[h * 4u + 0u] = char4(clamp(rint(v0), -127.0f, 127.0f));
-    d4[h * 4u + 1u] = char4(clamp(rint(v1), -127.0f, 127.0f));
-    d4[h * 4u + 2u] = char4(clamp(rint(v2), -127.0f, 127.0f));
-    d4[h * 4u + 3u] = char4(clamp(rint(v3), -127.0f, 127.0f));
+    half4 v0 = fma(half4(half((w0 >> 0u) & 63u), half((w0 >> 6u) & 63u), half((w0 >> 12u) & 63u), half((w0 >> 18u) & 63u)), hgs, hgb);
+    half4 v1 = fma(half4(half((w0 >> 24u) & 63u), half(((w0 >> 30u) | (w1 << 2u)) & 63u), half((w1 >> 4u) & 63u), half((w1 >> 10u) & 63u)), hgs, hgb);
+    half4 v2 = fma(half4(half((w1 >> 16u) & 63u), half((w1 >> 22u) & 63u), half(((w1 >> 28u) | (w2 << 4u)) & 63u), half((w2 >> 2u) & 63u)), hgs, hgb);
+    half4 v3 = fma(half4(half((w2 >> 8u) & 63u), half((w2 >> 14u) & 63u), half((w2 >> 20u) & 63u), half((w2 >> 26u) & 63u)), hgs, hgb);
+    d4[h * 4u + 0u] = char4(clamp(rint(v0), lo_c, hi_c));
+    d4[h * 4u + 1u] = char4(clamp(rint(v1), lo_c, hi_c));
+    d4[h * 4u + 2u] = char4(clamp(rint(v2), lo_c, hi_c));
+    d4[h * 4u + 3u] = char4(clamp(rint(v3), lo_c, hi_c));
   }
 }
 
@@ -210,13 +215,15 @@ static inline void aff_dec32_norm_i8(
     const device uint32_t* wrow, uint k_off, float sc, float bi, float inv_rmax,
     threadgroup int8_t* dst
 ) {
-  const float gs = sc * inv_rmax;
-  const float gb = bi * inv_rmax;
+  const half4 hgs = half4(half(sc * inv_rmax));
+  const half4 hgb = half4(half(bi * inv_rmax));
+  const half4 lo_c = half4(-127.0h);
+  const half4 hi_c = half4(127.0h);
   const device uchar4* w4 = reinterpret_cast<const device uchar4*>(wrow + (k_off >> 2u));
   threadgroup char4* d4 = reinterpret_cast<threadgroup char4*>(dst);
   #pragma clang loop unroll(full)
   for (uint p = 0u; p < 8u; ++p) {
-    d4[p] = char4(clamp(rint(fma(float4(w4[p]), gs, gb)), -127.0f, 127.0f));
+    d4[p] = char4(clamp(rint(fma(half4(w4[p]), hgs, hgb)), lo_c, hi_c));
   }
 }
 
@@ -235,7 +242,7 @@ static inline float aff_exact_w(const device uint32_t* wrow, float sc, float bi,
 @functools.lru_cache(maxsize=16)
 def _quant_rows_kl_kernel(in_t: str, outlier_guard: bool):
     if outlier_guard:
-        src = """
+        src = f"""
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = sg * 32u + lane;
@@ -245,89 +252,114 @@ const uint K = (uint)x_shape[1];
 if (r >= ROWS) return;
 
 const size_t row_off = (size_t)r * K;
+const uint K4 = K >> 2u;
 threadgroup float sg_max[4];
 threadgroup uint sg_idx[4];
 threadgroup float sg_sum[4];
 
-float lmax1 = 0.0f;
-uint lidx1 = 0xFFFFu;
+// Single-pass vectorized top-5 scalar register tracker (zero DRAM rescans!).
+float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f, m4 = 0.0f;
+uint i0 = 0xFFFFu, i1 = 0xFFFFu, i2 = 0xFFFFu, i3 = 0xFFFFu, i4 = 0xFFFFu;
 float lsum = 0.0f;
-for (uint c = tid; c < K; c += 128u) {
-  const float af = abs(float(x[row_off + c]));
-  lsum += af;
-  if (af > lmax1) { lmax1 = af; lidx1 = c; }
-}
-const float sm1 = simd_max(lmax1);
-const uint si1 = simd_min((lmax1 == sm1) ? lidx1 : 0xFFFFu);
+
+const device vec<{in_t}, 4>* src4 = reinterpret_cast<const device vec<{in_t}, 4>*>(x + row_off);
+for (uint c4 = tid; c4 < K4; c4 += 128u) {{
+  const uint base = c4 << 2u;
+  const float4 fv = abs(float4(src4[c4]));
+  lsum += (fv.x + fv.y) + (fv.z + fv.w);
+  #pragma clang loop unroll(full)
+  for (uint j = 0u; j < 4u; ++j) {{
+    const float af = fv[j];
+    if (af > m4) {{
+      const uint ci = base + j;
+      if (af > m0) {{
+        m4 = m3; i4 = i3; m3 = m2; i3 = i2; m2 = m1; i2 = i1; m1 = m0; i1 = i0; m0 = af; i0 = ci;
+      }} else if (af > m1) {{
+        m4 = m3; i4 = i3; m3 = m2; i3 = i2; m2 = m1; i2 = i1; m1 = af; i1 = ci;
+      }} else if (af > m2) {{
+        m4 = m3; i4 = i3; m3 = m2; i3 = i2; m2 = af; i2 = ci;
+      }} else if (af > m3) {{
+        m4 = m3; i4 = i3; m3 = af; i3 = ci;
+      }} else {{
+        m4 = af; i4 = ci;
+      }}
+    }}
+  }}
+}}
+
 const float ss1 = simd_sum(lsum);
-if (lane == 0u) { sg_max[sg] = sm1; sg_idx[sg] = si1; sg_sum[sg] = ss1; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u) sg_sum[sg] = ss1;
+
+// Extract exact global top-5 from the per-thread register queues in TG SRAM (zero DRAM traffic!).
+float top_v[5];
+uint top_i[5];
+#pragma clang loop unroll(full)
+for (int k = 0; k < 5; ++k) {{
+  const float sm = simd_max(m0);
+  const uint si = simd_min((m0 == sm) ? i0 : 0xFFFFu);
+  if (lane == 0u) {{ sg_max[sg] = sm; sg_idx[sg] = si; }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float gm = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+  uint gi = 0xFFFFu;
+  #pragma clang loop unroll(full)
+  for (uint s = 0u; s < 4u; ++s) {{
+    if (sg_max[s] == gm) gi = min(gi, sg_idx[s]);
+  }}
+  top_v[k] = gm;
+  top_i[k] = gi;
+  if (i0 == gi && gi != 0xFFFFu) {{
+    m0 = m1; i0 = i1; m1 = m2; i1 = i2; m2 = m3; i2 = i3; m3 = m4; i3 = i4; m4 = 0.0f; i4 = 0xFFFFu;
+  }}
+}}
 
 const float sum_abs = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3];
-uint o_col[4] = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
-float o_val[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+uint o_col[4] = {{ 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu }};
+float o_val[4] = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
 float rem_sum = sum_abs;
-float qmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+float qmax = top_v[0];
 
-for (int slot = 0; slot < 4; ++slot) {
+#pragma clang loop unroll(full)
+for (int slot = 0; slot < 4; ++slot) {{
   if (qmax <= 0.0f || K <= uint(slot + 2)) break;
   const float mean_rest = max(rem_sum - qmax, 0.0f) / float(K - uint(slot + 1));
   if (qmax <= 10.0f * mean_rest) break;
-  uint best = 0xFFFFu;
-  for (uint s = 0u; s < 4u; ++s) {
-    if (sg_max[s] == qmax) best = min(best, sg_idx[s]);
-  }
+  const uint best = top_i[slot];
   o_col[slot] = best;
   o_val[slot] = float(x[row_off + best]);
   rem_sum = max(rem_sum - qmax, 0.0f);
-
-  float lmax_next = 0.0f;
-  uint lidx_next = 0xFFFFu;
-  for (uint c = tid; c < K; c += 128u) {
-    if (c == o_col[0] || c == o_col[1] || c == o_col[2] || c == o_col[3]) continue;
-    const float af = abs(float(x[row_off + c]));
-    if (af > lmax_next) { lmax_next = af; lidx_next = c; }
-  }
-  const float sm_n = simd_max(lmax_next);
-  const uint si_n = simd_min((lmax_next == sm_n) ? lidx_next : 0xFFFFu);
-  if (lane == 0u) { sg_max[sg] = sm_n; sg_idx[sg] = si_n; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  qmax = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
-}
+  qmax = top_v[slot + 1];
+}}
 
 const float safe_max = max(qmax, 1e-8f);
 const float inv_sc = 127.0f / safe_max;
-if (tid == 0u) {
+if (tid == 0u) {{
   xscale[r] = safe_max * (1.0f / 127.0f);
-  for (uint j = 0u; j < 4u; ++j) {
+  for (uint j = 0u; j < 4u; ++j) {{
     out_col[(size_t)r * 4u + j] = ushort(o_col[j]);
     out_val[(size_t)r * 4u + j] = o_val[j];
-  }
-}
-const uint K4 = K >> 2u;
+  }}
+}}
 device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
 const bool has_out = (o_col[0] != 0xFFFFu);
-for (uint c4 = tid; c4 < K4; c4 += 128u) {
+for (uint c4 = tid; c4 < K4; c4 += 128u) {{
   const uint base = c4 << 2u;
-  float4 fv = float4(
-      float(x[row_off + base + 0u]), float(x[row_off + base + 1u]),
-      float(x[row_off + base + 2u]), float(x[row_off + base + 3u]));
-  if (has_out) {
+  float4 fv = float4(src4[c4]);
+  if (has_out) {{
     #pragma clang loop unroll(full)
-    for (uint j = 0u; j < 4u; ++j) {
+    for (uint j = 0u; j < 4u; ++j) {{
       const uint oc = o_col[j];
       if (oc == base + 0u) fv.x = 0.0f;
       if (oc == base + 1u) fv.y = 0.0f;
       if (oc == base + 2u) fv.z = 0.0f;
       if (oc == base + 3u) fv.w = 0.0f;
-    }
-  }
+    }}
+  }}
   dst4[c4] = char4(clamp(rint(fv * inv_sc), -127.0f, 127.0f));
-}
+}}
 """
         outputs = ["xq", "xscale", "out_col", "out_val"]
     else:
-        src = """
+        src = f"""
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = sg * 32u + lane;
@@ -340,15 +372,12 @@ const uint K4 = K >> 2u;
 const size_t row_off = (size_t)r * K;
 threadgroup float sg_max[4];
 
+const device vec<{in_t}, 4>* src4 = reinterpret_cast<const device vec<{in_t}, 4>*>(x + row_off);
 float lmax = 0.0f;
-for (uint c4 = tid; c4 < K4; c4 += 128u) {
-  const uint base = c4 << 2u;
-  const float v0 = abs(float(x[row_off + base + 0u]));
-  const float v1 = abs(float(x[row_off + base + 1u]));
-  const float v2 = abs(float(x[row_off + base + 2u]));
-  const float v3 = abs(float(x[row_off + base + 3u]));
-  lmax = max(lmax, max(max(v0, v1), max(v2, v3)));
-}
+for (uint c4 = tid; c4 < K4; c4 += 128u) {{
+  const float4 av = abs(float4(src4[c4]));
+  lmax = max(lmax, max(max(av.x, av.y), max(av.z, av.w)));
+}}
 const float sm = simd_max(lmax);
 if (lane == 0u) sg_max[sg] = sm;
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -359,17 +388,13 @@ const float inv_sc = 127.0f / safe_max;
 if (tid == 0u) xscale[r] = safe_max * (1.0f / 127.0f);
 
 device char4* dst4 = reinterpret_cast<device char4*>(xq + row_off);
-for (uint c4 = tid; c4 < K4; c4 += 128u) {
-  const uint base = c4 << 2u;
-  float4 fv = float4(
-      float(x[row_off + base + 0u]), float(x[row_off + base + 1u]),
-      float(x[row_off + base + 2u]), float(x[row_off + base + 3u]));
-  dst4[c4] = char4(clamp(rint(fv * inv_sc), -127.0f, 127.0f));
-}
+for (uint c4 = tid; c4 < K4; c4 += 128u) {{
+  dst4[c4] = char4(clamp(rint(float4(src4[c4]) * inv_sc), -127.0f, 127.0f));
+}}
 """
         outputs = ["xq", "xscale"]
     return mx.fast.metal_kernel(
-        name=f"vmlx_aff_i8_qrow_v2_og{int(outlier_guard)}_{in_t}",
+        name=f"vmlx_aff_i8_qrow_v3_1p_og{int(outlier_guard)}_{in_t}",
         input_names=["x"],
         output_names=outputs,
         source=src,
@@ -377,16 +402,37 @@ for (uint c4 = tid; c4 < K4; c4 += 128u) {
     )
 
 
+_QROW_TLS = threading.local()
+
+
+def _clear_qrow_cache() -> None:
+    if hasattr(_QROW_TLS, "entry"):
+        _QROW_TLS.entry = None
+
+
 def quantize_rows_int8_kl_gated(
-    x2: mx.array, *, outlier_guard: bool = True
+    x2: mx.array,
+    *,
+    outlier_guard: bool = True,
+    cache_key_arr: Optional[mx.array] = None,
 ) -> Optional[Tuple[mx.array, mx.array, Optional[mx.array], Optional[mx.array]]]:
     if x2.ndim != 2 or x2.dtype not in _DTYPE_TO_MSL:
         return None
     rows, width = int(x2.shape[0]), int(x2.shape[1])
     if rows <= 0 or width <= 0 or (width % 64) != 0 or width > 65535:
         return None
-    k = _quant_rows_kl_kernel(_DTYPE_TO_MSL[x2.dtype], bool(outlier_guard))
-    if outlier_guard:
+    key_arr = x2 if cache_key_arr is None else cache_key_arr
+    og = bool(outlier_guard)
+    cached = getattr(_QROW_TLS, "entry", None)
+    if (
+        cached is not None
+        and cached[0] is key_arr
+        and cached[1] == og
+        and cached[2] == (rows, width)
+    ):
+        return cached[3]
+    k = _quant_rows_kl_kernel(_DTYPE_TO_MSL[x2.dtype], og)
+    if og:
         xq, xscale, out_col, out_val = k(
             inputs=[x2],
             grid=(128, rows, 1),
@@ -394,15 +440,18 @@ def quantize_rows_int8_kl_gated(
             output_shapes=[(rows, width), (rows,), (rows, 4), (rows, 4)],
             output_dtypes=[mx.int8, mx.float32, mx.uint16, mx.float32],
         )
-        return xq, xscale, out_col, out_val
-    xq, xscale = k(
-        inputs=[x2],
-        grid=(128, rows, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(rows, width), (rows,)],
-        output_dtypes=[mx.int8, mx.float32],
-    )
-    return xq, xscale, None, None
+        res = (xq, xscale, out_col, out_val)
+    else:
+        xq, xscale = k(
+            inputs=[x2],
+            grid=(128, rows, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, width), (rows,)],
+            output_dtypes=[mx.int8, mx.float32],
+        )
+        res = (xq, xscale, None, None)
+    _QROW_TLS.entry = (key_arr, og, (rows, width), res)
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -781,7 +830,250 @@ if (sg_rows > 0) {{
     if outlier_guard:
         inputs.extend(["out_col", "out_val"])
     return mx.fast.metal_kernel(
-        name=f"vmlx_aff_i8_reg16x64_v5_b{bits}_g{group_size}_og{int(outlier_guard)}_{scale_t}_{out_t}",
+        name=f"vmlx_aff_i8_reg16x64_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_{scale_t}_{out_t}",
+        input_names=inputs,
+        output_names=["y"],
+        source=src,
+        header=_MPP_HEADER + _decode_weights_helper(bits),
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _gemm_kernel_bm128(bits: int, group_size: int, scale_t: str, out_t: str, outlier_guard: bool):
+    """High-AI BM=128, BN=64 register-fed INT8xINT8->INT32 NAX GEMM (2x16x64 per SG sharing 10 KB Wsh[2])."""
+    max_q = float((1 << bits) - 1)
+    reg_outlier = (
+        f"""
+        const size_t obase = (size_t)gr * 4u;
+        if (out_col[obase] != 0xFFFFu) {{
+          const device uint32_t* wr = weight + (size_t)gc * row_words;
+          #pragma clang loop unroll(full)
+          for (uint oj = 0u; oj < 4u; ++oj) {{
+            const uint oc = out_col[obase + oj];
+            if (oc == 0xFFFFu) break;
+            const size_t so = (size_t)gc * (size_t)KG + (size_t)(oc / {group_size}u);
+            val = fma(out_val[obase + oj],
+                      aff_exact_w(wr, float(scales[so]), float(biases[so]), oc), val);
+          }}
+        }}
+        """
+        if outlier_guard
+        else ""
+    )
+
+    src = f"""
+constexpr int BM = 128, BN = 64, BK = 64, PAD = 80;
+const int M = (int)x_shape[0], K = (int)x_shape[1], N = (int)weight_shape[0];
+const int KG = K / {group_size};
+const uint3 tid = threadgroup_position_in_grid;
+const uint sgi = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint ltid = sgi * 32u + lane;
+
+const int y_row = int(tid.y) * BM;
+const int y_col = int(tid.x) * BN;
+const int tgp_bm = min(BM, M - y_row);
+const int tgp_bn = min(BN, N - y_col);
+if (tgp_bm <= 0 || tgp_bn <= 0) return;
+
+threadgroup int8_t Wsh[2][BN * PAD];
+threadgroup float w_row_sc[BN];
+
+const uint bi = ltid >> 1u;
+const uint hf = ltid & 1u;
+const bool w_ok = int(bi) < tgp_bn;
+const size_t row_words = ((size_t)K * {bits}u) >> 5u;
+const size_t w_row_idx = (size_t)(y_col + int(bi));
+const device uint32_t* wrow = w_ok ? (weight + w_row_idx * row_words) : weight;
+const size_t s_row_base = w_ok ? (w_row_idx * (size_t)KG) : 0;
+
+float my_rmax = 0.0f;
+if (w_ok) {{
+  for (uint g = hf; g < uint(KG); g += 2u) {{
+    const float s = float(scales[s_row_base + g]);
+    const float b = float(biases[s_row_base + g]);
+    my_rmax = max(my_rmax, max(abs(b), abs(fma({max_q}f, s, b))));
+  }}
+}}
+const float rmax = max(max(my_rmax, simd_shuffle_xor(my_rmax, 1u)), 1e-8f);
+const float inv_rmax = 127.0f / rmax;
+if (hf == 0u) w_row_sc[bi] = rmax * (1.0f / 127.0f);
+
+// Prologue: decode k0 = 0 into Wsh[0]
+{{
+  threadgroup int8_t* dst0 = Wsh[0] + bi * PAD + hf * 32u;
+  if (w_ok) {{
+    const uint k_off = hf * 32u;
+    const uint g = k_off / {group_size}u;
+    aff_dec32_norm_i8(wrow, k_off, float(scales[s_row_base + g]), float(biases[s_row_base + g]), inv_rmax, dst0);
+  }} else {{
+    threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dst0);
+    z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
+  }}
+}}
+
+// 2 vertical 16x64 sub-tiles per SG (32 rows/SG, 128 rows/TG) sharing Wsh[2]
+const int sm0 = int(sgi) * 32;
+const int sm1 = sm0 + 16;
+const int sg_rows0 = min(16, tgp_bm - sm0);
+const int sg_rows1 = min(16, tgp_bm - sm1);
+const ushort qid = lane >> 2u;
+const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+
+const int r0a = min(y_row + sm0 + fm, M - 1);
+const int r1a = min(y_row + sm0 + fm + 8, M - 1);
+const int r0b = min(y_row + sm1 + fm, M - 1);
+const int r1b = min(y_row + sm1 + fm + 8, M - 1);
+const device int8_t* x0a = x + (size_t)r0a * (size_t)K + fn;
+const device int8_t* x1a = x + (size_t)r1a * (size_t)K + fn;
+const device int8_t* x0b = x + (size_t)r0b * (size_t)K + fn;
+const device int8_t* x1b = x + (size_t)r1b * (size_t)K + fn;
+
+uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+uint b_lo0 = 0u, b_hi0 = 0u, b_lo1 = 0u, b_hi1 = 0u;
+if (sg_rows0 > 0) {{
+  a_lo0 = *reinterpret_cast<const device uint*>(x0a);
+  a_hi0 = *reinterpret_cast<const device uint*>(x0a + 16);
+  a_lo1 = *reinterpret_cast<const device uint*>(x1a);
+  a_hi1 = *reinterpret_cast<const device uint*>(x1a + 16);
+}}
+if (sg_rows1 > 0) {{
+  b_lo0 = *reinterpret_cast<const device uint*>(x0b);
+  b_hi0 = *reinterpret_cast<const device uint*>(x0b + 16);
+  b_lo1 = *reinterpret_cast<const device uint*>(x1b);
+  b_hi1 = *reinterpret_cast<const device uint*>(x1b + 16);
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+constexpr auto desc = matmul2d_descriptor(
+    16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroup> gemm_op;
+using b_extents = extents<int, 32, 64>;
+using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+auto ct_a = gemm_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+auto ct_c0 = gemm_op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+auto ct_c1 = gemm_op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+#pragma clang loop unroll(full)
+for (short i = 0; i < 32; ++i) {{ ct_c0[i] = 0; ct_c1[i] = 0; }}
+
+int buf = 0;
+for (int k0 = 0; k0 < K; k0 += BK) {{
+  const int next_k = k0 + BK;
+  const int nbuf = buf ^ 1;
+  if (next_k < K) {{
+    threadgroup int8_t* dstN = Wsh[nbuf] + bi * PAD + hf * 32u;
+    if (w_ok) {{
+      const uint k_off = uint(next_k) + hf * 32u;
+      const uint g = k_off / {group_size}u;
+      aff_dec32_norm_i8(wrow, k_off, float(scales[s_row_base + g]), float(biases[s_row_base + g]), inv_rmax, dstN);
+    }} else {{
+      threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dstN);
+      z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
+    }}
+  }}
+  if (sg_rows0 > 0) {{
+    threadgroup int8_t* ws = Wsh[buf];
+    #pragma clang loop unroll(full)
+    for (short s = 0; s < 2; ++s) {{
+      const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+      const uint na_lo0 = *reinterpret_cast<const device uint*>(x0a + kn);
+      const uint na_hi0 = *reinterpret_cast<const device uint*>(x0a + kn + 16);
+      const uint na_lo1 = *reinterpret_cast<const device uint*>(x1a + kn);
+      const uint na_hi1 = *reinterpret_cast<const device uint*>(x1a + kn + 16);
+      const char4 c_lo0 = as_type<char4>(a_lo0);
+      const char4 c_hi0 = as_type<char4>(a_hi0);
+      const char4 c_lo1 = as_type<char4>(a_lo1);
+      const char4 c_hi1 = as_type<char4>(a_hi1);
+      #pragma clang loop unroll(full)
+      for (short c = 0; c < 4; ++c) {{
+        ct_a[0 + c] = c_lo0[c];
+        ct_a[4 + c] = c_lo1[c];
+        ct_a[8 + c] = c_hi0[c];
+        ct_a[12 + c] = c_hi1[c];
+      }}
+      b_tensor tB(ws + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
+      gemm_op.run(ct_a, tB, ct_c0);
+      a_lo0 = na_lo0; a_hi0 = na_hi0; a_lo1 = na_lo1; a_hi1 = na_hi1;
+      if (sg_rows1 > 0) {{
+        const uint nb_lo0 = *reinterpret_cast<const device uint*>(x0b + kn);
+        const uint nb_hi0 = *reinterpret_cast<const device uint*>(x0b + kn + 16);
+        const uint nb_lo1 = *reinterpret_cast<const device uint*>(x1b + kn);
+        const uint nb_hi1 = *reinterpret_cast<const device uint*>(x1b + kn + 16);
+        const char4 d_lo0 = as_type<char4>(b_lo0);
+        const char4 d_hi0 = as_type<char4>(b_hi0);
+        const char4 d_lo1 = as_type<char4>(b_lo1);
+        const char4 d_hi1 = as_type<char4>(b_hi1);
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {{
+          ct_a[0 + c] = d_lo0[c];
+          ct_a[4 + c] = d_lo1[c];
+          ct_a[8 + c] = d_hi0[c];
+          ct_a[12 + c] = d_hi1[c];
+        }}
+        gemm_op.run(ct_a, tB, ct_c1);
+        b_lo0 = nb_lo0; b_hi0 = nb_hi0; b_lo1 = nb_lo1; b_hi1 = nb_hi1;
+      }}
+    }}
+  }}
+  if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+  buf = nbuf;
+}}
+
+if (sg_rows0 > 0) {{
+  const float xsc0a = xscale[r0a];
+  const float xsc1a = xscale[r1a];
+  const bool v0a = (sm0 + fm) < tgp_bm;
+  const bool v1a = (sm0 + fm + 8) < tgp_bm;
+  const float xsc0b = (sg_rows1 > 0) ? xscale[r0b] : 0.0f;
+  const float xsc1b = (sg_rows1 > 0) ? xscale[r1b] : 0.0f;
+  const bool v0b = (sm1 + fm) < tgp_bm;
+  const bool v1b = (sm1 + fm + 8) < tgp_bm;
+  #pragma clang loop unroll(full)
+  for (int n = 0; n < 4; ++n) {{
+    #pragma clang loop unroll(full)
+    for (int e = 0; e < 4; ++e) {{
+      const int lc = n * 16 + fn + e;
+      if (lc < tgp_bn) {{
+        const int gc = y_col + lc;
+        const float wsc = w_row_sc[lc];
+        if (v0a) {{
+          const int gr = r0a;
+          float val = float(ct_c0[n * 8 + e]) * (xsc0a * wsc);
+{reg_outlier}
+          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+        }}
+        if (v1a) {{
+          const int gr = r1a;
+          float val = float(ct_c0[n * 8 + 4 + e]) * (xsc1a * wsc);
+{reg_outlier}
+          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+        }}
+        if (v0b) {{
+          const int gr = r0b;
+          float val = float(ct_c1[n * 8 + e]) * (xsc0b * wsc);
+{reg_outlier}
+          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+        }}
+        if (v1b) {{
+          const int gr = r1b;
+          float val = float(ct_c1[n * 8 + 4 + e]) * (xsc1b * wsc);
+{reg_outlier}
+          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+    inputs = ["x", "xscale", "weight", "scales", "biases"]
+    if outlier_guard:
+        inputs.extend(["out_col", "out_val"])
+    return mx.fast.metal_kernel(
+        name=f"vmlx_aff_i8_bm128_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_{scale_t}_{out_t}",
         input_names=inputs,
         output_names=["y"],
         source=src,
@@ -828,27 +1120,30 @@ def matmul(
     m = x.size // k
     threshold = min_rows() if min_rows_override is None else int(min_rows_override)
     if m < threshold:
+        _clear_qrow_cache()
         return None
 
     lead = x.shape[:-1]
     x2 = x.reshape(m, k)
-    q = quantize_rows_int8_kl_gated(x2, outlier_guard=outlier_guard)
+    q = quantize_rows_int8_kl_gated(x2, outlier_guard=outlier_guard, cache_key_arr=x)
     if q is None:
         return None
     xq, xscale, out_col, out_val = q
-    kern = _gemm_kernel(
+    use_bm128 = m >= 256
+    kern = (_gemm_kernel_bm128 if use_bm128 else _gemm_kernel)(
         int(bits),
         int(group_size),
         _DTYPE_TO_MSL[scales.dtype],
         _DTYPE_TO_MSL[x.dtype],
         bool(outlier_guard),
     )
+    bm = 128 if use_bm128 else 64
     inputs = [xq, xscale, weight, scales, biases]
     if outlier_guard and out_col is not None and out_val is not None:
         inputs.extend([out_col, out_val])
     y = kern(
         inputs=inputs,
-        grid=(((n + 63) // 64) * 128, (m + 63) // 64, 1),
+        grid=(((n + 63) // 64) * 128, (m + bm - 1) // bm, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(m, n)],
         output_dtypes=[x.dtype],
@@ -890,7 +1185,9 @@ def matmul_bonsai_fwht(
     if q is None:
         return None
     xq, xscale = q
-    kern = _gemm_kernel(
+    use_bm128 = m >= 256
+    bm = 128 if use_bm128 else 64
+    kern = (_gemm_kernel_bm128 if use_bm128 else _gemm_kernel)(
         int(bits),
         int(group_size),
         _DTYPE_TO_MSL[scales.dtype],
@@ -899,12 +1196,63 @@ def matmul_bonsai_fwht(
     )
     y = kern(
         inputs=[xq, xscale, weight, scales, biases],
-        grid=(((n + 63) // 64) * 128, (m + 63) // 64, 1),
+        grid=(((n + 63) // 64) * 128, (m + bm - 1) // bm, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(m, n)],
         output_dtypes=[x.dtype],
     )[0]
     return y.reshape(*lead, n)
+
+
+def maybe_matmul(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: Optional[mx.array],
+    *,
+    group_size: int,
+    bits: int,
+    mode: str = "affine",
+    outlier_guard: bool = True,
+) -> Optional[mx.array]:
+    """Policy-gated M5 NAX INT8 dispatch shared by QuantizedLinear and QuantizedProjectionGroup."""
+    if (
+        mode != "affine"
+        or biases is None
+        or x.ndim < 2
+        or x.dtype not in (mx.bfloat16, mx.float16)
+    ):
+        return None
+    b = int(bits)
+    if b not in _SUPPORTED_BITS:
+        return None
+    all_bits_raw = os.environ.get("VMLX_AFFINE_PREFILL_INT8_ALL_BITS", "1").strip().lower()
+    all_bits = all_bits_raw not in _OFF_VALUES
+    if b not in (2, 3) and not all_bits:
+        return None
+    k = int(x.shape[-1])
+    if k < 64:
+        return None
+    m = x.size // k
+    req_m = min_rows() if b in (2, 3) else max(256, min_rows())
+    if m < req_m:
+        if m < min_rows():
+            _clear_qrow_cache()
+        return None
+    if b not in (2, 3):
+        n = int(weight.shape[0])
+        if k * n < 2048 * 2048:
+            return None
+    return matmul(
+        x,
+        weight,
+        scales,
+        biases,
+        group_size=int(group_size),
+        bits=b,
+        outlier_guard=outlier_guard,
+        min_rows_override=req_m,
+    )
 
 
 _QUANTIZED_LINEAR_HOOKED = False
@@ -921,32 +1269,20 @@ def install_affine_prefill_int8_nax_hook() -> bool:
         return True
 
     def _affine_i8_nax_call(self, x):
-        if (
-            getattr(self, "mode", "affine") == "affine"
-            and getattr(self, "biases", None) is not None
-            and x.ndim >= 2
-            and x.dtype in (mx.bfloat16, mx.float16)
-        ):
-            bits = int(self.bits)
-            all_bits = os.environ.get("VMLX_AFFINE_PREFILL_INT8_ALL_BITS", "0").strip().lower() in {
-                "1", "true", "on", "yes"
-            }
-            if bits in (2, 3) or (all_bits and bits in _SUPPORTED_BITS):
-                k = int(x.shape[-1])
-                if k >= 64 and (x.size // k) >= min_rows():
-                    y = matmul(
-                        x,
-                        self.weight,
-                        self.scales,
-                        self.biases,
-                        group_size=int(self.group_size),
-                        bits=bits,
-                        outlier_guard=True,
-                    )
-                    if y is not None:
-                        if "bias" in self:
-                            y = y + self["bias"]
-                        return y
+        y = maybe_matmul(
+            x,
+            self.weight,
+            self.scales,
+            getattr(self, "biases", None),
+            group_size=int(self.group_size),
+            bits=int(self.bits),
+            mode=getattr(self, "mode", "affine"),
+            outlier_guard=True,
+        )
+        if y is not None:
+            if "bias" in self:
+                y = y + self["bias"]
+            return y
         return orig_call(self, x)
 
     _affine_i8_nax_call._vmlx_affine_i8_nax_wrapped = True  # type: ignore[attr-defined]
@@ -961,6 +1297,7 @@ __all__ = [
     "install_affine_prefill_int8_nax_hook",
     "matmul",
     "matmul_bonsai_fwht",
+    "maybe_matmul",
     "min_rows",
     "quantize_rows_int8_kl_gated",
 ]

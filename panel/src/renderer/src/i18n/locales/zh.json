@@ -61,7 +61,18 @@
       "dark": "深色主题",
       "light": "浅色主题",
       "system": "系统主题"
-    }
+    },
+    "settings": "设置",
+    "logs": "日志",
+    "auto": "自动",
+    "off": "关闭",
+    "clear": "清除",
+    "model": "模型",
+    "default": "默认",
+    "high": "高",
+    "low": "低",
+    "random": "随机",
+    "modelDefault": "模型默认"
   },
   "status": {
     "running": "运行中",
@@ -226,7 +237,10 @@
     "showModelEndpoint": "显示模型详情",
     "ollamaEmbeddingsEndpoint": "生成嵌入",
     "ollamaEmbedAliasEndpoint": "生成嵌入（别名）",
-    "livenessCheckEndpoint": "存活检查 — 返回 \"vMLX Gateway is running\""
+    "livenessCheckEndpoint": "存活检查 — 返回 \"vMLX Gateway is running\"",
+    "videoGeneration": "视频生成",
+    "images": "图像",
+    "video": "视频"
   },
   "snippets": {
     "quickStart": "快速开始"
@@ -243,7 +257,8 @@
       "server": "服务器",
       "tools": "工具",
       "image": "图像",
-      "api": "API"
+      "api": "API",
+      "video": "视频"
     },
     "sidebar": {
       "show": "显示侧边栏",
@@ -1851,7 +1866,12 @@
       "classIris": "Iris",
       "classMing": "Ming",
       "classBoogu": "Boogu",
-      "classLens": "Lens"
+      "classLens": "Lens",
+      "classQwenImage21": "QwenImage21 (生成)",
+      "turboDefault": "以 Turbo 模式启动",
+      "compatHelpBody": "vMLX 通过读取 model_index.json、config.json、transformer/config.json、vae/config.json 以及 safetensors 元数据头（绝不通过文件夹名称正则）自动选择图像运行时。仅在自定义导出缺少标准元数据时手动选择兼容性。",
+      "compatHelpTitle": "图像架构检测方式（不使用目录名正则）",
+      "compatHelpAria": "图像架构检测帮助"
     },
     "prompt": {
       "upscale": "放大",
@@ -1891,7 +1911,10 @@
       "placeholderGenerate": "描述你想生成的图片...",
       "vary": "变体",
       "edit": "编辑",
-      "generate": "生成"
+      "generate": "生成",
+      "removeRefTitle": "移除参考图像",
+      "addRef": "+ 参考图 ({{current}}/{{max}})",
+      "toggleTurboTitle": "切换蒸馏 Turbo 快速采样预设"
     },
     "settings": {
       "nativeJsonPromptInvalid": "请输入有效的JSON提示词。",
@@ -1950,7 +1973,27 @@
       "presetBalanced": "均衡 · 20步",
       "presetQuality": "高质量 · 48步",
       "presetGuidance": "预设控制整个生成过程中的引导强度。",
-      "ideogramCaption": "Ideogram 最适合结构化 JSON 描述，也支持纯文本。"
+      "ideogramCaption": "Ideogram 最适合结构化 JSON 描述，也支持纯文本。",
+      "turboHelpTitle": "启用蒸馏 Turbo 采样（MiniMax H3 Image Turbo 6步、Ideogram 4 V4_TURBO_12、Qwen 2.1 Turbo 8步、FLUX/Z-Image 4步）。",
+      "widthAria": "宽度",
+      "heightAria": "高度",
+      "outputFormat": "输出格式",
+      "outputFormatTitle": "输出图像容器格式",
+      "formatPng": "PNG (无损)",
+      "formatWebp": "WebP",
+      "formatJpeg": "JPEG",
+      "compressionQuality": "压缩质量 (1–100)",
+      "schedulerTitle": "扩散采样调度器",
+      "stepCacheRatio": "Step/TeaCache 阈值",
+      "stepCacheRatioTitle": "步间缓存 / TeaCache 阈值（0 = 关闭，例如 0.12–0.25 加速去噪）",
+      "cfgEnd": "CFG 终止比例 (0–1)",
+      "cfgEndTitle": "在该步数比例之后停止应用 CFG",
+      "flowShiftTitle": "流匹配时间步偏移",
+      "conditioningSigma": "条件 Sigma",
+      "outputResolutionMode": "输出分辨率模式",
+      "attentionKvCache": "注意力 KV 缓存",
+      "pidDecode": "PID 解码",
+      "autoMask": "自动蒙版"
     },
     "topbar": {
       "historyTitle": "显示历史",
@@ -2458,5 +2501,117 @@
     "skip": "跳过",
     "download": "下载",
     "starting": "正在开始…"
+  },
+  "video": {
+    "picker": {
+      "title": "视频生成",
+      "subtitle": "加载本地 MiniMax H3 / H3 Turbo（视频+立体声音频）、Wan 2.1/2.2 或 LTX-2/2.3/2.5 MLX 模型包，或连接远程 Seedance 接口。",
+      "findModelsHelp": "从 Hugging Face 浏览并下载 MiniMax H3、Wan 2.2 和 LTX-2 MLX 视频模型。",
+      "findVideoModels": "查找视频模型",
+      "localBundle": "本地 MLX 模型包",
+      "remoteSeedance": "Seedance / 远程 API",
+      "folderHeading": "本地视频模型目录",
+      "detectedFrom": "已从模型包 {{source}} 元数据识别（无名称正则）",
+      "unknownFamily": "已找到目录，但元数据未识别视频模型家族，请在下方手动选择兼容性覆盖。",
+      "familyOverride": "视频家族",
+      "turboMode": "Turbo 加速模式（4–8 步）",
+      "familyHelpBody": "vMLX 严格通过 JSON 配置（model_index.json、config.json、dit/config.json、vae/config.json）、组件目录（audio_vae/）及 safetensors 头部识别视频模型，从不对目录名做正则匹配。",
+      "turboHelpBody": "默认启用蒸馏加速采样（MiniMax H3 Turbo 4/8 步、LTX-2 Turbo / Wan Turbo 8 步），仍可在生成栏随时开关或修改步数。",
+      "textEncoderOptional": "独立文本编码器目录（可选，如 LTX-2 的 Gemma）",
+      "remoteHeading": "远程 Seedance / OpenAI 兼容视频服务",
+      "remoteDesc": "启动轻量级本地代理会话，并在视频设置中填写远程 Seedance 接口 URL 与 API Key。",
+      "startRemote": "连接视频工作室",
+      "loadModel": "加载视频模型",
+      "folderPlaceholder": "/path/to/MiniMax-H3-MLX 或 Wan2.2-TI2V-5B-mlx 或 ltx-2.5-mlx",
+      "familyHelpTitle": "视频家族兼容性检测方式",
+      "familyHelpAria": "视频家族检测帮助",
+      "turboHelpTitle": "关于 Turbo 模式",
+      "turboHelpAria": "Turbo 模式帮助",
+      "familyMinimaxH3": "MiniMax H3 / H3 Turbo（视频 + 立体声音频）",
+      "familyWan": "Wan 2.1 / 2.2 (T2V / I2V / TI2V / VACE)",
+      "familyLtx2": "LTX-2 / 2.3 / 2.5（视频 + 音频）",
+      "familySeedance": "Seedance（远程 / 本地）",
+      "textEncoderPlaceholder": "如模型目录内已包含则留空",
+      "seedance20Option": "Seedance 2.0 (音频 + Ref2V + FL2V)",
+      "seedance15Option": "Seedance 1.5 Pro (音频 + FL2V)"
+    },
+    "settings": {
+      "title": "视频生成设置",
+      "audio": "联合音频",
+      "enhancePrompt": "增强提示词",
+      "frames": "帧数",
+      "advanced": "高级采样、内存与后端控制",
+      "loras": "LoRA 适配器（风格 / LightX2V Turbo）",
+      "widthAria": "视频宽度",
+      "heightAria": "视频高度",
+      "fpsLabel": "帧率:",
+      "cfgLabel": "CFG:",
+      "i2vStrengthLabel": "图生强度:",
+      "negativePlaceholder": "模糊、动作失真、闪烁、伪影、水印",
+      "remoteUrl": "远程视频 API 地址",
+      "remoteUrlPlaceholder": "https://api.example.com/v1/videos/generations",
+      "remoteApiKey": "远程 API 密钥",
+      "remoteApiKeyPlaceholder": "sk-...",
+      "schedulerUnipc": "UniPC",
+      "schedulerDpmpp": "DPM++",
+      "schedulerEuler": "Euler",
+      "schedulerFlowMatch": "Flow Match",
+      "vaeTiling": "VAE 分块解码",
+      "tilingConservative": "保守",
+      "tilingAggressive": "激进 (低内存)",
+      "tilingSpatial": "空间分块",
+      "tilingTemporal": "时间分块",
+      "durationOverride": "时长覆盖 (秒)",
+      "fromFramesPlaceholder": "按帧数计算",
+      "addLora": "添加 LoRA (.safetensors)",
+      "wanHighLora": "Wan 高噪 LoRA",
+      "wanLowLora": "Wan 低噪 LoRA"
+    },
+    "topbar": {
+      "changeModel": "切换模型"
+    },
+    "gallery": {
+      "emptyTitle": "准备生成视频",
+      "emptyBody": "在下方描述场景，可附加首尾帧或 Ref2VA 多模态参考素材，开启 Turbo 进行 4–8 步快速生成。"
+    },
+    "tab": {
+      "startModelForLogs": "启动视频模型以查看日志。",
+      "generatingSummary": "正在生成视频 ({{width}}×{{height}}，{{frames}} 帧 @ {{fps}} fps，{{steps}} 步{{turboSuffix}})…",
+      "elapsed": "已用时: {{seconds}}秒",
+      "metaLine": "{{model}} · {{width}}×{{height}} · {{frames}}帧@{{fps}}fps · {{steps}} 步{{turboSuffix}}{{audioSuffix}} · {{elapsed}}s",
+      "saveMp4": "保存 MP4",
+      "refImagesCount": "参考图像 ({{count}}/{{max}})",
+      "refVideosCount": "参考视频 ({{count}}/{{max}})",
+      "refAudioCount": "参考音频 ({{count}}/{{max}})",
+      "stepsLabel": "步数",
+      "generate": "生成"
+    }
+  },
+  "media": {
+    "turbo": "极速 Turbo",
+    "turboOn": "Turbo 开",
+    "turboOff": "Turbo 关",
+    "audio": "音频",
+    "audioOn": "音频 开",
+    "audioOff": "音频 关",
+    "h3Precision": "H3 精度",
+    "h3DitMode": "H3 DiT 模式",
+    "h3Backend": "H3 后端",
+    "ditResidency": "DiT 驻留模式",
+    "computeBackend": "计算后端",
+    "backend": "后端",
+    "precisionInt8Stream": "INT8 (W8A8，约 7 GB 流式)",
+    "precisionInt8LowRam": "INT8 (W8A8，低内存)",
+    "precisionInt8": "INT8 (W8A8)",
+    "precisionBf16Full": "BF16 (全精度)",
+    "precisionBf16": "BF16",
+    "precisionFp16": "FP16",
+    "backendW8a8": "W8A8 (INT8)",
+    "ditStream": "流式加载 (低内存)",
+    "ditResident": "常驻内存 (最快)",
+    "scheduler": "调度器",
+    "flowShift": "流偏移 (Shift)",
+    "enhancePrompt": "增强提示词",
+    "fullPrecisionBf16": "全精度 (BF16)"
   }
 }

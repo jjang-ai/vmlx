@@ -8747,6 +8747,18 @@ class BlockAwarePrefixCache:
                     else None
                 )
         _readahead_upto = 0
+        _restore_hashes: List[Any] = [
+            _blk.block_hash
+            for _bid in block_table.block_ids
+            if (_blk := self.paged_cache.allocated_blocks.get(_bid)) is not None
+            and _blk.block_hash is not None
+        ]
+        _restore_protect_ctx = None
+        if _readahead_disk is not None and _restore_hashes:
+            _protect_fn = getattr(_readahead_disk, "protect_restore_blocks", None)
+            if callable(_protect_fn):
+                _restore_protect_ctx = _protect_fn(_restore_hashes)
+                _restore_protect_ctx.__enter__()
         try:
             # Collect cache data from all blocks
             all_block_data = []
@@ -10311,6 +10323,12 @@ class BlockAwarePrefixCache:
                 _tip_block = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
                 if _tip_block is not None and _tip_block.block_hash is not None:
                     self.paged_cache.mark_protected_tip(_tip_block.block_hash)
+                    if _readahead_disk is not None:
+                        _pin_active = getattr(
+                            _readahead_disk, "pin_active_conversation_blocks", None
+                        )
+                        if callable(_pin_active):
+                            _pin_active(_restore_hashes or [_tip_block.block_hash])
             if getattr(self, "_reconstruct_memo_arm", False) and memo_signature:
                 self._reconstruct_memo_arm = False
                 if not self._reconstruct_memo_fits_in_headroom(reconstructed_caches):
@@ -10340,6 +10358,11 @@ class BlockAwarePrefixCache:
             )
             return None
         finally:
+            if _restore_protect_ctx is not None:
+                try:
+                    _restore_protect_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
             # Block group files are read once per reconstruct; the loaded group
             # payloads must not outlive it (RAM stays at the model's size).
             _group_release = getattr(

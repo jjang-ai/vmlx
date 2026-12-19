@@ -866,6 +866,16 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
     if not isinstance(layers, (list, tuple)) or not layers:
         return counts
 
+    # Strict Gemma-4 architecture guard (JSON model_type + structural signature, zero name regex).
+    # Other 4-norm families (e.g. Muse Glimmer 1.5, Gemma 2, Gemma 3) use SiLU / different attention
+    # signatures (no shared_kv/offset return, no layer_scalar) and MUST NEVER be patched as Gemma 4.
+    _allowed_gemma4_types = frozenset({"gemma4", "gemma4_text"})
+    for _obj in (model, lm, inner):
+        _mt = getattr(_obj, "model_type", None) or getattr(getattr(_obj, "config", None), "model_type", None)
+        if isinstance(_mt, str) and _mt.strip():
+            if _mt.strip().lower() not in _allowed_gemma4_types:
+                return counts
+
     from .quantized_projection_group import (
         QuantizedProjectionGroup,
         quantized_projection_group_reason,
@@ -876,7 +886,8 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
     for layer in layers:
         if getattr(layer, "_vmlx_gemma4_fused", False):
             continue
-        # Verify structural Gemma-4 DecoderLayer attributes
+        # Verify structural Gemma-4 DecoderLayer attributes (including Gemma-4-specific
+        # `layer_scalar` / `enable_moe` + `v_norm` so non-Gemma-4 4-norm layers never match).
         if not (
             hasattr(layer, "self_attn")
             and hasattr(layer, "mlp")
@@ -884,6 +895,8 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
             and hasattr(layer, "post_attention_layernorm")
             and hasattr(layer, "pre_feedforward_layernorm")
             and hasattr(layer, "post_feedforward_layernorm")
+            and (hasattr(layer, "layer_scalar") or hasattr(layer, "enable_moe"))
+            and hasattr(layer.self_attn, "v_norm")
         ):
             continue
 
@@ -1173,9 +1186,19 @@ def install_gemma4_megakernels(model) -> dict[str, int]:
                         ) * rtr.per_expert_scale[top_k_indices]
                     h1 = self_l.mlp(h1_in)
                     h2 = None
-                    if h2_in.ndim >= 2 and (h2_in.size // h2_in.shape[-1]) <= 4:
-                        from vmlx_engine.metal.gemma4_moe_decode import gemma4_moe_decode as _moe_dec
-                        h2 = _moe_dec(self_l.experts, h2_in, top_k_indices, top_k_weights, max_rows=4)
+                    if h2_in.ndim >= 2:
+                        _n_rows = int(h2_in.size // h2_in.shape[-1])
+                        if _n_rows <= 4:
+                            from vmlx_engine.metal.gemma4_moe_decode import gemma4_moe_decode as _moe_dec
+                            h2 = _moe_dec(self_l.experts, h2_in, top_k_indices, top_k_weights, max_rows=4)
+                        elif _n_rows >= 33 and hasattr(self_l.experts, "switch_glu"):
+                            from vmlx_engine.metal.affine_moe_expert_tiles import affine_switchglu_prefill
+                            h2 = affine_switchglu_prefill(
+                                self_l.experts.switch_glu,
+                                h2_in,
+                                top_k_indices,
+                                top_k_weights,
+                            )
                     if h2 is None:
                         h2 = self_l.experts(h2_in, top_k_indices, top_k_weights)
                     h_out = gemma4_moe_epilogue(

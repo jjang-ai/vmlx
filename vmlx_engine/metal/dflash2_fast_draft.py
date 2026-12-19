@@ -67,6 +67,185 @@ _GROUPED_DYN_CONV_SRC = r"""
 """
 
 
+_LATTICE_EDGES_SRC = r"""
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint j    = threadgroup_position_in_grid.y;
+    const uint pos  = threadgroup_position_in_grid.z;
+    const uint K    = uint(cands_shape[1]);
+    const uint L    = uint(cands_shape[0]);
+    const uint R    = uint(proj_shape[1]);
+    if (j >= K || pos >= L) return;
+
+    const int c_succ = cands[pos * K + j];
+    const size_t succ_off = size_t(c_succ) * size_t(R);
+    const size_t proj_off = size_t(pos) * size_t(R);
+
+    if (pos == 0u) {
+        const int a = anchor[0];
+        const size_t pred_off = size_t(a) * size_t(R);
+        float acc = 0.0f;
+        for (uint r = lane; r < R; r += 32u) {
+            acc = fma(float(pred_w[pred_off + r]) * float(proj[proj_off + r]),
+                      float(succ_w[succ_off + r]), acc);
+        }
+        const float total = simd_sum(acc);
+        if (lane == 0u) {
+            root_edges[j] = total;
+        }
+        return;
+    }
+
+    // Cache `proj[pos, r] * succ_w[c_succ, r]` in registers (<= 16 floats/lane for R <= 512).
+    float hs[16];
+    uint n_chunks = 0u;
+    for (uint r = lane; r < R && n_chunks < 16u; r += 32u, ++n_chunks) {
+        hs[n_chunks] = float(proj[proj_off + r]) * float(succ_w[succ_off + r]);
+    }
+
+    const uint prev_base = (pos - 1u) * K;
+    const size_t out_base = size_t(pos - 1u) * size_t(K) * size_t(K) + size_t(j);
+    for (uint i = 0u; i < K; ++i) {
+        const int c_pred = cands[prev_base + i];
+        const size_t pred_off = size_t(c_pred) * size_t(R);
+        float acc = 0.0f;
+        uint idx = 0u;
+        for (uint r = lane; r < R; r += 32u, ++idx) {
+            const float hs_val = (idx < 16u)
+                ? hs[idx]
+                : (float(proj[proj_off + r]) * float(succ_w[succ_off + r]));
+            acc = fma(float(pred_w[pred_off + r]), hs_val, acc);
+        }
+        const float total = simd_sum(acc);
+        if (lane == 0u) {
+            edges[out_base + size_t(i) * size_t(K)] = total;
+        }
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _lattice_edges_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dflash2_lattice_edges_v1",
+        input_names=["pred_w", "succ_w", "proj", "cands", "anchor"],
+        output_names=["root_edges", "edges"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=_LATTICE_EDGES_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def dflash2_lattice_edges_fast(
+    pred_weight: mx.array,
+    succ_weight: mx.array,
+    projected: mx.array,
+    candidates: mx.array,
+    anchor_id: mx.array,
+) -> Optional[tuple[mx.array, Optional[mx.array]]]:
+    """Single-dispatch fused DFlash2 Markov lattice edge scorer (pure Metal 3, M1-M5).
+
+    Computes BOTH ``root_edges [K]`` and ``edges [L-1, K, K]`` directly from dense
+    BF16/FP16/FP32 codebook weights with ZERO ``[1, L, K, R]`` embedding gathers.
+    """
+    if (
+        mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or projected.ndim != 2
+        or candidates.ndim != 2
+    ):
+        return None
+    dt = projected.dtype
+    if dt not in (mx.bfloat16, mx.float16, mx.float32):
+        return None
+    if pred_weight.dtype != dt or succ_weight.dtype != dt:
+        return None
+    L, K = int(candidates.shape[0]), int(candidates.shape[1])
+    R = int(projected.shape[1])
+    if (
+        L <= 0
+        or K <= 0
+        or int(projected.shape[0]) != L
+        or int(pred_weight.shape[1]) != R
+        or int(succ_weight.shape[1]) != R
+    ):
+        return None
+    cands_i32 = candidates.astype(mx.int32)
+    anchor_i32 = anchor_id.reshape(1).astype(mx.int32)
+    edge_shape = (max(1, L - 1), K, K)
+    root_edges, edges = _lattice_edges_kernel()(
+        inputs=[pred_weight, succ_weight, projected, cands_i32, anchor_i32],
+        grid=(32, K, L),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(K,), edge_shape],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return root_edges, (edges if L > 1 else None)
+
+
+def _install_fused_candidate_selector(draft: Any) -> bool:
+    """Patch ``draft.candidate_selector.select`` with single-dispatch Metal lattice edges."""
+    selector = getattr(draft, "candidate_selector", None)
+    if selector is None or getattr(selector, "_vmlx_fused_lattice", False):
+        return False
+    pred_cb = getattr(selector, "predecessor_codebook", None)
+    succ_cb = getattr(selector, "successor_codebook", None)
+    if not (isinstance(pred_cb, nn.Embedding) and isinstance(succ_cb, nn.Embedding)):
+        return False
+    if pred_cb.weight.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        return False
+    if succ_cb.weight.dtype != pred_cb.weight.dtype:
+        return False
+
+    orig_select = selector.select
+    cb_dtype = pred_cb.weight.dtype
+
+    def _fast_select(hidden, logits, anchor_ids, temperature):
+        if int(hidden.shape[0]) != 1:
+            return orig_select(hidden, logits, anchor_ids, temperature)
+        top_k = int(selector.top_k)
+        candidates = mx.argpartition(logits, -top_k, axis=-1)[..., -top_k:]
+        unary = mx.take_along_axis(logits, candidates, axis=-1)
+        proj = selector.hidden_projection(hidden)
+        if proj.dtype != cb_dtype:
+            proj = proj.astype(cb_dtype)
+        fused = dflash2_lattice_edges_fast(
+            pred_cb.weight, succ_cb.weight, proj[0], candidates[0], anchor_ids
+        )
+        if fused is None:
+            return orig_select(hidden, logits, anchor_ids, temperature)
+        root_edges, trans_edges = fused
+        L = int(candidates.shape[1])
+        unary_f = unary[0].astype(mx.float32)
+        cands_2d = candidates[0]  # [L, K]
+        path = []
+        q_rows = []
+        selected_idx = None
+        for pos in range(L):
+            if pos == 0:
+                scores = unary_f[0] + root_edges
+            else:
+                scores = unary_f[pos] + trans_edges[pos - 1][selected_idx]
+            if temperature > 0:
+                scaled = scores * (1.0 / float(temperature))
+                q = mx.softmax(scaled, axis=-1)
+                selected_idx = mx.random.categorical(mx.log(mx.maximum(q, 1e-30)))
+                q_rows.append(q[None, :])
+            else:
+                selected_idx = mx.argmax(scores, axis=-1)
+            tok = cands_2d[pos][selected_idx]
+            path.append(tok.reshape(1))
+        return (
+            mx.stack(path, axis=1),
+            candidates,
+            mx.stack(q_rows, axis=1) if q_rows else None,
+        )
+
+    selector._vmlx_orig_select = orig_select
+    selector.select = _fast_select
+    selector._vmlx_fused_lattice = True
+    return True
+
+
 @lru_cache(maxsize=1)
 def _grouped_dyn_conv_kernel():
     return mx.fast.metal_kernel(
@@ -513,5 +692,6 @@ def prepare_dflash2_draft(draft: Any) -> bool:
     draft._vmlx_orig_compute_logits = orig_compute_logits
     draft.hidden_states = _fast_hidden_states
     draft.compute_logits = _fast_compute_logits
+    _install_fused_candidate_selector(draft)
     draft._vmlx_fast_draft_installed = True
     return True

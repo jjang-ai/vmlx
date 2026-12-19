@@ -1041,7 +1041,9 @@ function readJangChatMetadata(
       // Muse spelling. Both name the same fact, so read both here rather than
       // letting one vintage of bundle silently lose its effort list.
       let effortLevels = normalizeReasoningEffortLevels(
-        reasoning.supported_reasoning_efforts ?? reasoning.reasoning_effort_levels,
+        reasoning.supported_reasoning_efforts
+          ?? reasoning.reasoning_effort_levels
+          ?? reasoning.levels,
       )
       if (effortLevels === undefined && modes) {
         const modeEffortLevels = normalizeReasoningEffortLevels(modes)

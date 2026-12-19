@@ -642,6 +642,7 @@ class Model(nn.Module):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
         per_layer_inputs: Optional[mx.array] = None,
+        prefill_last_logits_only: bool = False,
     ):
         out = self.model(
             inputs,
@@ -649,6 +650,8 @@ class Model(nn.Module):
             input_embeddings=input_embeddings,
             per_layer_inputs=per_layer_inputs,
         )
+        if prefill_last_logits_only and out.ndim >= 2 and out.shape[1] > 1:
+            out = out[:, -1:, :]
         if self.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
@@ -656,6 +659,8 @@ class Model(nn.Module):
         if self.final_logit_softcapping is not None:
             out = logit_softcap(self.final_logit_softcapping, out)
         return out
+
+    __call__._vmlx_prefill_last_logits_only = True
 
     def sanitize(self, weights):
         sanitized = {}

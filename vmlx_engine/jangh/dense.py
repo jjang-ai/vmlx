@@ -88,7 +88,6 @@ class TQLinear(nn.Module):
         elif T < SORT_THRESHOLD or exact:
             y = K.gather_qmv(x2, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits, x_per_dispatch=True, rotate=rot)
         else:
-            xr = K.h32_rows_cached(x, x2.dtype) if rot else x2
             if (
                 T >= 64
                 and self.rotation == "hadamard32"
@@ -100,17 +99,25 @@ class TQLinear(nn.Module):
                 from . import prefill_int8 as _PI8
 
                 if _PI8.enabled():
-                    y_i8 = _PI8.project_down_int8(
-                        xr,
-                        self.tq2_packed,
-                        self.tq2_scales,
-                        self.bits,
-                        idx,
-                        K.expert_tile_plan(idx, 1),
-                        out_dtype=x.dtype,
+                    q_in = (
+                        _PI8.h32_quantize_rows_int8(x2, cache_key_arr=x)
+                        if rot
+                        else _PI8.quantize_rows_int8(x2)
                     )
-                    if y_i8 is not None:
-                        return y_i8.reshape(*lead, self.output_dims)
+                    if q_in is not None:
+                        y_i8 = _PI8.project_down_int8(
+                            x2,
+                            self.tq2_packed,
+                            self.tq2_scales,
+                            self.bits,
+                            idx,
+                            K.expert_tile_plan(idx, 1) if T < 256 else None,
+                            out_dtype=x.dtype,
+                            pre_quantized=q_in,
+                        )
+                        if y_i8 is not None:
+                            return y_i8.reshape(*lead, self.output_dims)
+            xr = K.h32_rows_cached(x, x2.dtype) if rot else x2
             y = K.gather_qmm_dense(xr, self.tq2_packed, self.tq2_scales, self._cb, idx, self.bits)
         return y.astype(x.dtype).reshape(*lead, self.output_dims)
 
@@ -158,7 +165,6 @@ class TQLinear(nn.Module):
         default_min_m = "33" if K.nax_available() else "17"
         min_prefill_m = int(os.environ.get("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M", default_min_m) or default_min_m)
         if T >= min_prefill_m and gate.bits in (2, 3, 4, 6):
-            xr = K.h32_rows(x2, x.dtype) if rot_gu else x2
             idx = mx.zeros((T,), dtype=mx.uint32)
             # Note: on NAX with E=1 expert plan, rotate_output=True fuses H32 into gate+up epilogue!
             if K.nax_available() and down.rotation == "hadamard32" and gate.output_dims % 64 == 0:
@@ -166,24 +172,32 @@ class TQLinear(nn.Module):
                 if T >= 64 and gate.bits in (2, 3, 4) and down.bits in (2, 3, 4):
                     from . import prefill_int8 as _PI8
                     y_i8 = _PI8.project_mlp_int8(
-                        xr,
+                        x2,
                         gate.tq2_packed, gate.tq2_scales,
                         up.tq2_packed, up.tq2_scales, gate.bits,
                         down.tq2_packed, down.tq2_scales, down.bits,
-                        idx, plan, limit=limit, rotate_down=True, out_dtype=x.dtype,
+                        idx, plan,
+                        rotate_input=rot_gu,
+                        limit=limit,
+                        rotate_down=True,
+                        out_dtype=x.dtype,
                     )
                     if y_i8 is not None:
                         return y_i8.reshape(*lead, down.output_dims)
+                xr = K.h32_rows(x2, x.dtype) if rot_gu else x2
                 h = K.gather_qmm_expert_sorted(
                     xr, gate.tq2_packed, gate.tq2_scales, idx, gate.bits, plan,
                     packed_u=up.tq2_packed, scales_u=up.tq2_scales, limit=limit, rotate_output=True,
                 )
                 return down(h, pre_rotated=True).reshape(*lead, down.output_dims)
+            xr = K.h32_rows(x2, x.dtype) if rot_gu else x2
+            steel_h32 = bool(down.rotation == "hadamard32" and gate.output_dims % 64 == 0 and T >= 16)
             h = K.gather_qmm_sorted(
                 xr, gate.tq2_packed, gate.tq2_scales, gate._cb, idx, gate.bits,
                 packed_u=up.tq2_packed, scales_u=up.tq2_scales, limit=limit,
+                rotate_output=steel_h32,
             )
-            return down(h).reshape(*lead, down.output_dims)
+            return down(h, pre_rotated=steel_h32).reshape(*lead, down.output_dims)
         return None
 
 

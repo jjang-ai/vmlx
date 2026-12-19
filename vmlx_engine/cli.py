@@ -1295,11 +1295,34 @@ _PAGED_MLLM_EXEMPT_FAMILIES = {
 }
 
 
+def _is_video_serve_request(args) -> bool:
+    """Detect dedicated video generation serve requests strictly from explicit flags,
+    canonical video registry entries, or bundle JSON/safetensors metadata (zero name regex)."""
+    from pathlib import Path
+    from .video_gen import detect_video_family_from_path, resolve_video_model_spec
+
+    if getattr(args, "video_family", None):
+        return True
+    served = getattr(args, "served_model_name", None)
+    if resolve_video_model_spec(getattr(args, "model", None)) is not None:
+        return True
+    if served and resolve_video_model_spec(served) is not None:
+        return True
+    folder = Path(args.model)
+    if folder.is_dir() and detect_video_family_from_path(folder) is not None:
+        return True
+    return False
+
+
 def _is_image_serve_request(args) -> bool:
     """Use the loader's image routing before applying text-only policies."""
     import json
     from pathlib import Path
     from .image_gen import SUPPORTED_MODELS, EDIT_MODELS
+    from .image_minimax_h3 import is_minimax_h3_image_bundle
+
+    if _is_video_serve_request(args):
+        return False
 
     names = set(SUPPORTED_MODELS) | set(EDIT_MODELS) | {
         'krea-dev', 'dev-krea', 'qwen', 'fibo', 'fibo-lite',
@@ -1310,6 +1333,8 @@ def _is_image_serve_request(args) -> bool:
             or (served and served.lower() in names)):
         return True
     folder = Path(args.model)
+    if is_minimax_h3_image_bundle(folder):
+        return True
     if (folder / "model_index.json").exists():
         try:
             return "_diffusers_version" in json.loads(
@@ -1418,7 +1443,9 @@ def serve_command(args):
     from .server import RateLimiter, app, load_model
 
     logger = logging.getLogger(__name__)
+    _is_video = _is_video_serve_request(args)
     _is_image = _is_image_serve_request(args)
+    _is_media_session = _is_image or _is_video
     _is_lyber_dfly = False
 
     # Engine-owned lifecycle progress: one generation per serve attempt. The
@@ -1432,11 +1459,11 @@ def serve_command(args):
 
     encoder_role = getattr(args, "encoder_task", None)
     is_systemone = bool(getattr(args, "systemone", False))
-    if encoder_role and (_is_image or is_systemone or getattr(args, "embedding_model", None)):
+    if encoder_role and (_is_media_session or is_systemone or getattr(args, "embedding_model", None)):
         logger.error("--encoder-task requires a single encoder model")
         sys.exit(2)
-    if is_systemone and (_is_image or getattr(args, "embedding_model", None)):
-        logger.error("--systemone cannot be combined with image or auxiliary --embedding-model sessions")
+    if is_systemone and (_is_media_session or getattr(args, "embedding_model", None)):
+        logger.error("--systemone cannot be combined with image, video, or auxiliary --embedding-model sessions")
         sys.exit(2)
     if getattr(args, "systemone_tokenizer", None) and not is_systemone:
         logger.error("--systemone-tokenizer requires --systemone")
@@ -1769,8 +1796,11 @@ def serve_command(args):
         and not _openpangu_forced_no_kvq
     )
     if _is_image:
-        # Diffusion sessions do not construct the text KV/prefix scheduler.
+        # Image diffusion sessions do not construct the text KV/prefix scheduler.
         # Do not mutate its policy environment or announce an SSD text cache.
+        pass
+    elif _is_video:
+        # Video diffusion sessions do not construct the text KV/prefix scheduler.
         pass
     elif _openpangu_forced_no_kvq:
         args.kv_cache_quantization = "none"
@@ -1958,7 +1988,7 @@ def serve_command(args):
     # Electron preflight so a direct CLI launch cannot bypass bundle integrity.
     _preflight_local_model_bundle(args.model)
 
-    _validate_lora_args_for_model_type(args, is_image=_is_image)
+    _validate_lora_args_for_model_type(args, is_image=_is_media_session)
 
     # Tool-parser plugins load BEFORE the parser is resolved so a plugin may
     # replace a registered name (controlled fault injection in live proofs,
@@ -2357,7 +2387,7 @@ def serve_command(args):
             args, "enable_prefix_cache", True
         ) and not getattr(args, "disable_prefix_cache", False)
         if (
-            not _is_image
+            not _is_media_session
             and getattr(args, "continuous_batching", True)
             and _paged_default_prefix_active
             and (
@@ -2400,7 +2430,7 @@ def serve_command(args):
         # Index size only — resident RAM stays governed by --cache-memory-mb /
         # --cache-memory-percent, and DSV4 keeps its own 4097 lift above.
         if (
-            not _is_image
+            not _is_media_session
             and not getattr(args, "max_cache_blocks_explicit", False)
             and not _is_dsv4_model
         ):
@@ -2954,6 +2984,8 @@ def serve_command(args):
     )
     if _is_image:
         print("Image output is controlled by resolution and diffusion settings, not text token limits.")
+    elif _is_video:
+        print("Video output is controlled by resolution, frames, FPS, and diffusion settings, not text token limits.")
     elif max_tokens_explicit:
         print(f"Default max tokens override: {args.max_tokens}")
     else:
@@ -2963,7 +2995,7 @@ def serve_command(args):
             "(bundle max_new_tokens wins when present; projected Metal guard "
             "may lower the effective per-request cap)"
         )
-    if not _is_image and getattr(args, 'max_prompt_tokens', None):
+    if not _is_media_session and getattr(args, 'max_prompt_tokens', None):
         print(f"Max prompt/context tokens: {args.max_prompt_tokens}")
 
     # Store MCP config path for FastAPI startup
@@ -3092,7 +3124,7 @@ def serve_command(args):
             )
             args.max_num_seqs = 1
 
-    if not _is_image and not _is_specialized_session:
+    if not _is_media_session and not _is_specialized_session:
         _apply_paged_block_disk_default(args, logger)
         _configure_vision_feature_ssd(args, _block_disk_explicit)
 
@@ -3102,6 +3134,9 @@ def serve_command(args):
     if _is_image:
         print("Mode: Image generation/editing (mflux)")
         print("LLM continuous batching and KV/SSD prefix caching do not apply to this image session.")
+    elif _is_video:
+        print("Mode: Video generation (Wan / LTX-2 / MiniMax H3 / Seedance)")
+        print("LLM continuous batching and KV/SSD prefix caching do not apply to this video session.")
     elif _is_specialized_session:
         print(f"Mode: Dedicated {encoder_role or 'decision'} session")
     elif args.continuous_batching:
@@ -3220,7 +3255,7 @@ def serve_command(args):
         if ignored:
             print(f"  NOTE: These settings require --continuous-batching and will be ignored: {', '.join(ignored)}")
 
-    if not _is_image and not _is_specialized_session:
+    if not _is_media_session and not _is_specialized_session:
         export_dspark_choice(args)
         if _is_lyber_dfly:
             if args.dfly2_verify:
@@ -3340,6 +3375,35 @@ def serve_command(args):
         server._model_path = str(model_path)
         server._model_name = model_path.name
         server._served_model_name = app.state.decision_engine.model_name
+    elif _is_video:
+        _suppress_image_resource_tracker_warning()
+        logger.info(f"Detected video model: {args.model}")
+        server._model_type = "video"
+        _served = getattr(args, "served_model_name", None)
+        server._model_name = _served or args.model.rstrip("/").split("/")[-1]
+        server._model_path = args.model
+        server._served_model_name = _served
+
+        try:
+            from .video_gen import VideoGenEngine
+
+            server._video_gen = VideoGenEngine()
+            server._video_gen.load(
+                model_name=server._model_name,
+                model_path=args.model if Path(args.model).expanduser().exists() else None,
+                video_family=getattr(args, "video_family", None),
+                text_encoder_path=getattr(args, "video_text_encoder", None),
+                quantize=getattr(args, "video_quantize", None),
+                turbo=True if getattr(args, "video_turbo", False) else None,
+                precision=getattr(args, "image_precision", None),
+                dit_mode=getattr(args, "image_dit_mode", None),
+                backend=getattr(args, "image_backend", None),
+            )
+        except Exception as e:
+            print(f"Error: Failed to initialize video model: {e}")
+            import traceback
+            traceback.print_exc()
+            sys.exit(1)
     elif _is_image:
         _suppress_image_resource_tracker_warning()
         # Image model path — load via mflux, serve /v1/images/generations only
@@ -3410,6 +3474,10 @@ def serve_command(args):
                 mflux_name=server._model_name,
                 lora_paths=server._image_lora_paths,
                 lora_scales=server._image_lora_scales,
+                precision=getattr(args, "image_precision", None),
+                dit_mode=getattr(args, "image_dit_mode", None),
+                backend=getattr(args, "image_backend", None),
+                turbo=True if getattr(args, "image_turbo", False) else None,
             )
         except Exception as e:
             print(f"Error: Failed to load image model: {e}")
@@ -4181,9 +4249,42 @@ Examples:
     )
     serve_parser.add_argument(
         "--mflux-class", type=str, default=None,
-        help="Explicit mflux model class name (e.g., Flux1, Flux2Klein, ZImage, QwenImageEdit). "
+        help="Explicit mflux model class name (e.g., Flux1, Flux2Klein, ZImage, QwenImageEdit, MiniMaxH3Image). "
              "Used by the image loader to pick the correct Python class. "
-             "If not set, falls back to name-based lookup.",
+             "If not set, falls back to bundle metadata or name lookup.",
+    )
+    serve_parser.add_argument(
+        "--image-turbo", action="store_true", default=False,
+        help="Enable Turbo mode by default for supported image models (MiniMax H3 Image Turbo, Ideogram 4 Turbo, etc.).",
+    )
+    serve_parser.add_argument(
+        "--image-precision", type=str, default=None, choices=["int8", "bf16"],
+        help="Weight precision for native pure-MLX diffusion adapters such as MiniMax H3 (int8 or bf16).",
+    )
+    serve_parser.add_argument(
+        "--image-dit-mode", type=str, default=None, choices=["auto", "stream", "resident"],
+        help="DiT residency mode for MiniMax H3 (auto, stream for low RAM, or resident).",
+    )
+    serve_parser.add_argument(
+        "--image-backend", type=str, default=None, choices=["auto", "w8a8", "fp16", "bf16"],
+        help="Compute backend for MiniMax H3 (auto, w8a8, fp16, bf16).",
+    )
+    serve_parser.add_argument(
+        "--video-family", type=str, default=None, choices=["wan", "ltx2", "minimax_h3", "seedance"],
+        help="Explicit video generation family override (wan, ltx2, minimax_h3, seedance). "
+             "If not set, auto-detected from bundle config.json / model_index.json / safetensors metadata.",
+    )
+    serve_parser.add_argument(
+        "--video-quantize", type=int, default=None, choices=[0, 4, 6, 8],
+        help="Quantization bits for video generation models (0=full precision, 4, 6, 8).",
+    )
+    serve_parser.add_argument(
+        "--video-text-encoder", type=str, default=None,
+        help="Optional separate text encoder directory for video models (e.g., Gemma for LTX-2).",
+    )
+    serve_parser.add_argument(
+        "--video-turbo", action="store_true", default=False,
+        help="Enable Turbo mode by default for supported video models (MiniMax H3 Turbo 4/8-step, LTX-2 Turbo, Wan Turbo).",
     )
     serve_parser.add_argument(
         "--lora-paths",

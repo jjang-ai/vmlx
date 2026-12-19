@@ -1106,7 +1106,7 @@ export class ApiGateway extends EventEmitter {
       );
     }
 
-    const session = this.resolveSession(modelName, method === "POST" ? pathname : undefined);
+    const session = this.resolveSession(modelName, pathname);
     if (!session) {
       const available = this.getAvailableModelNames();
       return this.sendProtocolError(
@@ -1303,12 +1303,29 @@ export class ApiGateway extends EventEmitter {
     });
 
     // No model specified — prefer a compatible running/standby session so a
-    // dedicated encoder/decision session never hijacks default chat traffic.
+    // dedicated media/encoder/decision session never hijacks default chat traffic,
+    // and /v1/videos/* or /v1/images/* prefer their dedicated media session.
     if (!modelName) {
+      const wantsVideo = typeof allowedSpecializedEndpoint === "string" && allowedSpecializedEndpoint.startsWith("/v1/videos/");
+      const wantsImage = typeof allowedSpecializedEndpoint === "string" && allowedSpecializedEndpoint.startsWith("/v1/images/");
+      const isMediaType = (c: ResolvedSession, kind: "image" | "video") => {
+        try { return JSON.parse(c.config || "{}").modelType === kind; } catch { return false; }
+      };
+      if (wantsVideo) {
+        const videoCandidates = candidates.filter((c) => isMediaType(c, "video"));
+        const vHit = videoCandidates.find((c) => c.status === "running") || videoCandidates.find((c) => c.status === "standby") || videoCandidates[0];
+        if (vHit) return vHit;
+      }
+      if (wantsImage) {
+        const imageCandidates = candidates.filter((c) => isMediaType(c, "image"));
+        const iHit = imageCandidates.find((c) => c.status === "running") || imageCandidates.find((c) => c.status === "standby") || imageCandidates[0];
+        if (iHit) return iHit;
+      }
       const eligible = candidates.filter(
         (c) =>
-          !c.specializedEndpoint ||
-          c.specializedEndpoint === allowedSpecializedEndpoint,
+          (!c.specializedEndpoint || c.specializedEndpoint === allowedSpecializedEndpoint) &&
+          (wantsVideo || !isMediaType(c, "video")) &&
+          (wantsImage || !isMediaType(c, "image")),
       );
       const pool = eligible.length > 0 ? eligible : candidates;
       return (

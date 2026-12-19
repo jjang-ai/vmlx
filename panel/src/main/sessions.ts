@@ -3938,7 +3938,8 @@ export class SessionManager extends EventEmitter {
     'enableAutoToolChoice', 'chatTemplate',
     'logLevel', 'corsOrigins',
     'enableJit',
-    'imageMode', 'imageQuantize',
+    'imageMode', 'imageQuantize', 'imageTurbo', 'imagePrecision', 'imageDitMode', 'imageBackend',
+    'videoFamily', 'videoQuantize', 'videoTextEncoder', 'videoTurbo',
     // VLM video sampling (Qwen 3.6 / Qwen3.5-VL) — no CLI-restart needed.
     // chat.ts reads sessionConfig.videoFps / videoMaxFrames and forwards as
     // video_fps / video_max_frames on each request body.
@@ -5261,13 +5262,9 @@ export class SessionManager extends EventEmitter {
   buildArgs(config: ServerConfig): string[] {
     const args = ['serve', config.modelPath]
     const isImage = config.modelType === 'image'
-    const detected = detectModelConfigFromDir(config.modelPath)
-    const detectedFamily = normalizeDetectedFamilyName(detected.family)
-    const effectiveFamily = normalizeDetectedFamilyName(
-      resolveEffectiveModelFamily(config.modelFamily, detectedFamily),
-    )
+    const isVideo = config.modelType === 'video'
 
-    // Server settings — always pass explicitly (both text and image)
+    // Server settings — always pass explicitly (both text and media)
     args.push('--host', config.host)
     args.push('--port', config.port.toString())
     args.push('--timeout', resolvedEngineTimeoutSeconds(config).toString())
@@ -5275,6 +5272,28 @@ export class SessionManager extends EventEmitter {
     const rateLimit = finitePositiveInteger(config.rateLimit)
     if (rateLimit != null) args.push('--rate-limit', rateLimit.toString())
     // API key passed via VLLM_API_KEY env var in spawn (not CLI arg) to avoid exposure in ps aux
+
+    // Video models: skip all text/image flags and pass explicit video CLI flags
+    if (isVideo) {
+      if (config.videoFamily) args.push('--video-family', config.videoFamily)
+      const videoQuantize = config.videoQuantize
+      if (typeof videoQuantize === 'number' && [0, 4, 6, 8].includes(videoQuantize)) {
+        args.push('--video-quantize', videoQuantize.toString())
+      }
+      if (config.videoTextEncoder?.trim()) args.push('--video-text-encoder', config.videoTextEncoder.trim())
+      if (config.videoTurbo) args.push('--video-turbo')
+      if (config.imagePrecision) args.push('--image-precision', config.imagePrecision)
+      if (config.imageDitMode) args.push('--image-dit-mode', config.imageDitMode)
+      if (config.imageBackend) args.push('--image-backend', config.imageBackend)
+      if (config.servedModelName) args.push('--served-model-name', config.servedModelName)
+      if (config.logLevel && config.logLevel !== 'INFO') args.push('--log-level', config.logLevel)
+      if (config.corsOrigins && config.corsOrigins !== '*') args.push('--allowed-origins', config.corsOrigins)
+      if (config.additionalArgs?.trim()) {
+        const filtered = filterAdditionalArgs(config.additionalArgs, IMAGE_ADDITIONAL_ARG_BLOCKLIST)
+        if (filtered.length) args.push(...filtered)
+      }
+      return args
+    }
 
     // Image models: skip all text-specific flags (parsers, batching, cache, etc.)
     // The Python server auto-detects image vs text from the model directory
@@ -5302,6 +5321,10 @@ export class SessionManager extends EventEmitter {
       if (imageQuantize != null) args.push('--image-quantize', imageQuantize.toString())
       if (effectiveServedName) args.push('--served-model-name', effectiveServedName)
       if (effectiveMfluxClass) args.push('--mflux-class', effectiveMfluxClass)
+      if (config.imageTurbo) args.push('--image-turbo')
+      if (config.imagePrecision) args.push('--image-precision', config.imagePrecision)
+      if (config.imageDitMode) args.push('--image-dit-mode', config.imageDitMode)
+      if (config.imageBackend) args.push('--image-backend', config.imageBackend)
       // Logging + CORS still apply to image servers
       if (config.logLevel && config.logLevel !== 'INFO') args.push('--log-level', config.logLevel)
       if (config.corsOrigins && config.corsOrigins !== '*') args.push('--allowed-origins', config.corsOrigins)
@@ -5315,6 +5338,11 @@ export class SessionManager extends EventEmitter {
     }
 
     // === Text model flags below ===
+    const detected = detectModelConfigFromDir(config.modelPath)
+    const detectedFamily = normalizeDetectedFamilyName(detected.family)
+    const effectiveFamily = normalizeDetectedFamilyName(
+      resolveEffectiveModelFamily(config.modelFamily, detectedFamily),
+    )
 
     // Auto-detect tool/reasoning/cache behavior from config.json. This must
     // happen before concurrency flags because DSV4's custom generator is

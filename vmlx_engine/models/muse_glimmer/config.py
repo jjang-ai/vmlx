@@ -125,6 +125,8 @@ class VisionConfig(BaseModelConfig):
     hidden_act: str = "gelu"
     rope_theta: float = 10000.0
     layer_types: List[str] = field(default_factory=list)
+    use_ij_pos_encoding: bool = False
+    video_compression_ratio: int = 1
 
     @classmethod
     def from_dict(cls, params):

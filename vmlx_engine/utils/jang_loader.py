@@ -867,6 +867,17 @@ def _vlm_quant_module_path_candidates(module_path: str, model_type: str = "") ->
         if module_path.startswith("vision_tower."):
             candidates.add(module_path.replace("vision_tower.", "visual.", 1))
 
+    if str(model_type or "").lower() == "muse_glimmer":
+        # Muse Glimmer 1.5 Slim v2 stores 303 vision linears under model.vision_*
+        # in safetensors while config.json["quantization"] and runtime module paths
+        # strip the leading "model." prefix.
+        if module_path.startswith("vision_tower."):
+            candidates.add(f"model.{module_path}")
+        elif module_path.startswith("vision_adapter."):
+            candidates.add(f"model.{module_path}")
+        elif module_path == "vision_projection":
+            candidates.add("model.vision_projection")
+
     if str(model_type or "").lower() == "dots3_note":
         # dots3 sidecar keys are BARE model.-rooted (model.embed_tokens,
         # model.layers.N..., lm_head, vision_encoder..., audio_encoder...)
@@ -1660,6 +1671,21 @@ def _load_jang_vlm_processor(
         processor.image_processor = image_processor
     if processor_temp_dir is not None:
         processor._vmlx_processor_config_temp_dir = processor_temp_dir
+    if eos_token_ids:
+        _tok_obj = getattr(processor, "tokenizer", None)
+        if _tok_obj is not None:
+            _existing = getattr(_tok_obj, "eos_token_ids", None)
+            if isinstance(_existing, int):
+                _merged = {int(_existing)}
+            elif isinstance(_existing, (list, tuple, set)):
+                _merged = {int(x) for x in _existing}
+            else:
+                _merged = set()
+            _merged.update(int(x) for x in eos_token_ids)
+            try:
+                _tok_obj.eos_token_ids = _merged
+            except Exception:
+                pass
 
     # The jang_tools fallback rewrites failed video calls into Qwen grid_thw
     # tensors. MiniCPM-V-4.7's native processor emits pixel_values_videos +
@@ -4936,6 +4962,8 @@ def _load_jang_v2_vlm(
         return None
 
     def get_class_predicate(p, m):
+        if getattr(m, "is_jangtq2_dense", False):
+            return False
         if not hasattr(m, "to_quantized"):
             return False
         # Path matches: same logic as before for "should this module be quantized?"
@@ -5822,8 +5850,10 @@ def load_jang_vlm_model(
     Returns:
         Tuple of (model, processor) compatible with mlx-vlm.generate()
     """
+    from .. import _install_mlx_vlm_registry_patches
     from ..model_bundle_integrity import prepare_model_bundle_for_load
 
+    _install_mlx_vlm_registry_patches()
     resolved_path, _integrity_report = prepare_model_bundle_for_load(
         model_path,
         allow_download=True,
@@ -5936,8 +5966,10 @@ def load_jang_model(
     Returns:
         Tuple of (model, tokenizer) compatible with mlx-lm
     """
+    from .. import _install_mlx_vlm_registry_patches
     from ..model_bundle_integrity import prepare_model_bundle_for_load
 
+    _install_mlx_vlm_registry_patches()
     resolved_path, _integrity_report = prepare_model_bundle_for_load(
         model_path,
         allow_download=True,

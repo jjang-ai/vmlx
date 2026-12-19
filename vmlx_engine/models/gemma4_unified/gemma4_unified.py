@@ -386,6 +386,10 @@ class Model(nn.Module):
             )
             if k in kwargs
         }
+        if kwargs.get("prefill_last_logits_only", False) and not lm_kwargs.get("return_hidden", False):
+            lm_call = getattr(type(self.language_model), "__call__", None)
+            if getattr(lm_call, "_vmlx_prefill_last_logits_only", False):
+                lm_kwargs["prefill_last_logits_only"] = True
 
         return self.language_model(
             None,
@@ -395,6 +399,8 @@ class Model(nn.Module):
             per_layer_inputs=input_embeddings_features.per_layer_inputs,
             **lm_kwargs,
         )
+
+    __call__._vmlx_prefill_last_logits_only = True
 
     def sanitize(self, weights):
         sanitized = {}

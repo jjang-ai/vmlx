@@ -22,7 +22,16 @@ export interface VideoModelDef {
   supportsLastFrame?: boolean
   supportsReferenceImages?: boolean
   maxReferenceImages?: number
+  supportsReferenceVideos?: boolean
+  maxReferenceVideos?: number
+  supportsReferenceAudios?: boolean
+  maxReferenceAudios?: number
   supportsLora?: boolean
+  supportsTurbo?: boolean
+  isTurboDefault?: boolean
+  turboSteps?: number
+  turboGuidance?: number
+  supportsPrecisionControl?: boolean
   remoteOnly?: boolean
   quantizeOptions: number[]
   repoMap: Record<number, string>
@@ -31,11 +40,76 @@ export interface VideoModelDef {
 
 export const VIDEO_MODELS: VideoModelDef[] = [
   {
+    id: 'minimax-h3-turbo', family: 'minimax_h3', name: 'MiniMax H3 Turbo (8-step)',
+    desc: 'Fast 8-step distilled MiniMax H3 Video + Stereo 32 kHz Audio (T2V, I2V, FL2VA, Ref2VA)',
+    defaultWidth: 1280, defaultHeight: 736, defaultFrames: 121, defaultFps: 24,
+    defaultSteps: 8, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
+    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 9,
+    supportsReferenceVideos: true, maxReferenceVideos: 3,
+    supportsReferenceAudios: true, maxReferenceAudios: 3,
+    supportsLora: true, supportsTurbo: true, isTurboDefault: true,
+    turboSteps: 8, turboGuidance: 1.0, supportsPrecisionControl: true,
+    quantizeOptions: [4, 6, 8, 0],
+    repoMap: {
+      4: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit',
+      8: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit',
+    },
+    tier: 'large',
+  },
+  {
+    id: 'minimax-h3-turbo-4step', family: 'minimax_h3', name: 'MiniMax H3 Turbo (4-step)',
+    desc: 'Ultra-fast 4-step distilled MiniMax H3 Video + Stereo Audio (T2V, I2V, FL2VA, Ref2VA)',
+    defaultWidth: 1280, defaultHeight: 736, defaultFrames: 121, defaultFps: 24,
+    defaultSteps: 4, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
+    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 9,
+    supportsReferenceVideos: true, maxReferenceVideos: 3,
+    supportsReferenceAudios: true, maxReferenceAudios: 3,
+    supportsLora: true, supportsTurbo: true, isTurboDefault: true,
+    turboSteps: 4, turboGuidance: 1.0, supportsPrecisionControl: true,
+    quantizeOptions: [4, 6, 8, 0],
+    repoMap: {
+      4: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit',
+      8: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit',
+    },
+    tier: 'large',
+  },
+  {
+    id: 'minimax-h3', family: 'minimax_h3', name: 'MiniMax H3 Video+Audio',
+    desc: '33B joint video + stereo 32 kHz audio (T2V, I2V, Ref2VA, FL2VA, optional Turbo)',
+    defaultWidth: 1280, defaultHeight: 736, defaultFrames: 121, defaultFps: 24,
+    defaultSteps: 30, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
+    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 9,
+    supportsReferenceVideos: true, maxReferenceVideos: 3,
+    supportsReferenceAudios: true, maxReferenceAudios: 3,
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    supportsPrecisionControl: true, quantizeOptions: [4, 6, 8, 0],
+    repoMap: {
+      4: 'pipenetwork/MiniMax-H3-MLX-4bit',
+      8: 'pipenetwork/MiniMax-H3-MLX-8bit',
+      0: 'pipenetwork/MiniMax-H3-MLX-bf16',
+    },
+    tier: 'large',
+  },
+  {
+    id: 'minimax-h3-turbo-544p', family: 'minimax_h3', name: 'MiniMax H3 Turbo 544p',
+    desc: 'Lower-RAM 544p 8-step MiniMax H3 Video + Stereo Audio',
+    defaultWidth: 960, defaultHeight: 544, defaultFrames: 121, defaultFps: 24,
+    defaultSteps: 8, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
+    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 9,
+    supportsReferenceVideos: true, maxReferenceVideos: 3,
+    supportsReferenceAudios: true, maxReferenceAudios: 3,
+    supportsLora: true, supportsTurbo: true, isTurboDefault: true,
+    turboSteps: 8, turboGuidance: 1.0, supportsPrecisionControl: true,
+    quantizeOptions: [4, 6, 8, 0], repoMap: {},
+    tier: 'medium',
+  },
+  {
     id: 'wan2.2-ti2v-5b', family: 'wan', name: 'Wan 2.2 TI2V 5B',
     desc: 'Fast unified Text-to-Video & Image-to-Video (5B)',
     defaultWidth: 1280, defaultHeight: 704, defaultFrames: 81, defaultFps: 24,
     defaultSteps: 50, defaultGuidance: 5.0, supportsI2V: true, supportsAudio: false,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0],
     repoMap: {
       4: 'goodmai/Wan2.2-TI2V-5B-PV-MACaQ-4bit-MXFP4-MLX',
       8: 'Anes1032/Wan2.2-TI2V-5B-mlx-q8',
@@ -48,7 +122,8 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     desc: 'High-quality MoE Text-to-Video (A14B dual transformer)',
     defaultWidth: 1280, defaultHeight: 704, defaultFrames: 81, defaultFps: 24,
     defaultSteps: 40, defaultGuidance: 4.0, supportsI2V: false, supportsAudio: false,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0],
     repoMap: { 4: 'goodmai/Wan2.2-T2V-A14B-PV-MACaQ-4bit-MXFP4-MLX' },
     tier: 'large',
   },
@@ -57,7 +132,8 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     desc: 'High-quality MoE Image-to-Video (A14B)',
     defaultWidth: 1280, defaultHeight: 704, defaultFrames: 81, defaultFps: 24,
     defaultSteps: 40, defaultGuidance: 3.5, supportsI2V: true, supportsAudio: false,
-    supportsLora: true, quantizeOptions: [8, 0],
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [8, 0],
     repoMap: { 8: 'Anes1032/Wan2.2-I2V-A14B-mlx-q8' },
     tier: 'large',
   },
@@ -66,15 +142,44 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     desc: 'Lightweight 1.3B Text-to-Video for 16-32 GB Macs',
     defaultWidth: 832, defaultHeight: 480, defaultFrames: 81, defaultFps: 16,
     defaultSteps: 30, defaultGuidance: 6.0, supportsI2V: false, supportsAudio: false,
-    supportsLora: true, quantizeOptions: [4, 8, 0], repoMap: {},
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0], repoMap: {},
     tier: 'small',
+  },
+  {
+    id: 'wan2.1-t2v-14b', family: 'wan', name: 'Wan 2.1 T2V 14B',
+    desc: 'High-detail 14B Text-to-Video (Wan 2.1)',
+    defaultWidth: 1280, defaultHeight: 720, defaultFrames: 81, defaultFps: 16,
+    defaultSteps: 40, defaultGuidance: 5.0, supportsI2V: false, supportsAudio: false,
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'large',
+  },
+  {
+    id: 'wan2.1-vace-1.3b', family: 'wan', name: 'Wan 2.1 VACE 1.3B',
+    desc: 'All-in-one video editing & conditioning (1.3B)',
+    defaultWidth: 832, defaultHeight: 480, defaultFrames: 81, defaultFps: 16,
+    defaultSteps: 30, defaultGuidance: 5.0, supportsI2V: true, supportsAudio: false,
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'small',
+  },
+  {
+    id: 'ltx-2-turbo', family: 'ltx2', name: 'LTX-2 Distilled Turbo',
+    desc: 'Fast 8-step distilled Audio + Video generation',
+    defaultWidth: 768, defaultHeight: 512, defaultFrames: 65, defaultFps: 24,
+    defaultSteps: 8, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
+    supportsLora: true, supportsTurbo: true, isTurboDefault: true,
+    turboSteps: 8, turboGuidance: 1.0, quantizeOptions: [4, 8, 0], repoMap: {},
+    tier: 'medium',
   },
   {
     id: 'ltx-2.5', family: 'ltx2', name: 'LTX-2.5 Audio+Video',
     desc: 'Synchronized Audio + Video generation (T2V & I2V)',
     defaultWidth: 768, defaultHeight: 512, defaultFrames: 97, defaultFps: 24,
     defaultSteps: 20, defaultGuidance: 3.0, supportsI2V: true, supportsAudio: true,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0],
     repoMap: {
       4: 'Mrbizarro/ltx-2.5-mlx-q4',
       8: 'MrMofer/ltx-2.5-mlx-q8',
@@ -87,7 +192,8 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     desc: 'Joint Audio + Video diffusion (T2V & I2V)',
     defaultWidth: 768, defaultHeight: 512, defaultFrames: 97, defaultFps: 24,
     defaultSteps: 25, defaultGuidance: 3.0, supportsI2V: true, supportsAudio: true,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0],
     repoMap: {
       4: 'dgrauet/ltx-2.3-mlx-q4',
       8: 'dgrauet/ltx-2.3-mlx-q8',
@@ -95,30 +201,12 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     tier: 'medium',
   },
   {
-    id: 'minimax-h3', family: 'minimax_h3', name: 'MiniMax H3 Video+Audio',
-    desc: '33B joint video + stereo 32 kHz audio (T2V, I2V, Ref2VA, FL2VA)',
-    defaultWidth: 1280, defaultHeight: 736, defaultFrames: 121, defaultFps: 24,
-    defaultSteps: 30, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
-    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 4,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
-    repoMap: {
-      4: 'pipenetwork/MiniMax-H3-MLX-4bit',
-      8: 'pipenetwork/MiniMax-H3-MLX-8bit',
-      0: 'pipenetwork/MiniMax-H3-MLX-bf16',
-    },
-    tier: 'large',
-  },
-  {
-    id: 'minimax-h3-turbo', family: 'minimax_h3', name: 'MiniMax H3 Turbo (8-step)',
-    desc: 'Fast 8-step distilled MiniMax H3 Video + Stereo Audio',
-    defaultWidth: 1280, defaultHeight: 736, defaultFrames: 121, defaultFps: 24,
-    defaultSteps: 8, defaultGuidance: 1.0, supportsI2V: true, supportsAudio: true,
-    supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 4,
-    supportsLora: true, quantizeOptions: [4, 8, 0],
-    repoMap: {
-      4: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-4bit',
-      8: 'ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit',
-    },
+    id: 'ltx-2', family: 'ltx2', name: 'LTX-2 19B Audio+Video',
+    desc: 'Flagship 19B Audio + Video diffusion (T2V & I2V)',
+    defaultWidth: 768, defaultHeight: 512, defaultFrames: 97, defaultFps: 24,
+    defaultSteps: 30, defaultGuidance: 3.0, supportsI2V: true, supportsAudio: true,
+    supportsLora: true, supportsTurbo: true, turboSteps: 8, turboGuidance: 1.0,
+    quantizeOptions: [4, 8, 0], repoMap: {},
     tier: 'large',
   },
   {
@@ -128,6 +216,14 @@ export const VIDEO_MODELS: VideoModelDef[] = [
     defaultSteps: 30, defaultGuidance: 5.0, supportsI2V: true, supportsAudio: true,
     supportsLastFrame: true, supportsReferenceImages: true, maxReferenceImages: 4,
     remoteOnly: true, quantizeOptions: [0], repoMap: {},
+    tier: 'small',
+  },
+  {
+    id: 'seedance-1.5-pro', family: 'seedance', name: 'Seedance 1.5 Pro (Remote API)',
+    desc: 'Remote Seedance 1.5 Pro endpoint with synchronized audio',
+    defaultWidth: 1280, defaultHeight: 720, defaultFrames: 121, defaultFps: 24,
+    defaultSteps: 30, defaultGuidance: 5.0, supportsI2V: true, supportsAudio: true,
+    supportsLastFrame: true, remoteOnly: true, quantizeOptions: [0], repoMap: {},
     tier: 'small',
   },
 ]

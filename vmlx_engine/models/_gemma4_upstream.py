@@ -44,13 +44,17 @@ class Model(nn.Module):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
         per_layer_inputs: Optional[mx.array] = None,
+        prefill_last_logits_only: bool = False,
     ):
         return self.language_model(
             inputs,
             cache=cache,
             input_embeddings=input_embeddings,
             per_layer_inputs=per_layer_inputs,
+            prefill_last_logits_only=prefill_last_logits_only,
         )
+
+    __call__._vmlx_prefill_last_logits_only = True
 
     def sanitize(self, weights):
         new_weights = {}

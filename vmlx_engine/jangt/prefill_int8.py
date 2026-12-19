@@ -236,71 +236,249 @@ def _kernel_source(
     down_outliers: int,
     rotate_h32: bool,
 ) -> str:
+    """4-SG (128-thread) register-fed ct_a double-buffered 1-barrier INT8xINT8->INT32 NAX kernel.
+
+    - Fused Gate+Up: BM=64, BN=32, BK=64, 10 KB Wg[2]+Wu[2], zero Xsh copy, indirect src_rows,
+      zero barrier for SiLU (each SG owns both ct_g & ct_u), optional inline H32 in reused 10 KB smem.
+    - Single Down:   BM=64, BN=64, BK=64, 10 KB Wsh[2], register-prefetched ct_a, TG-hoisted outliers.
+    """
     pl16 = MK._lane_bits(K)
-    row_scale_expr = "xscale[src_rows[y_row + row]]" if has_src_rows else "xscale[y_row + row]"
-    bn = 64
+    bn = 32 if fused else 64
 
     if fused:
-        smem_decl = """\
-  threadgroup uchar smem[16384];
-  threadgroup int8_t* Xsh = reinterpret_cast<threadgroup int8_t*>(smem);
-  threadgroup int8_t* Wg  = Xsh + BM * PAD;
-  threadgroup int8_t* Wu  = Wg  + BN * PAD;"""
-    else:
-        smem_decl = """\
-  threadgroup uchar smem[5120];
-  threadgroup int8_t* Wg = reinterpret_cast<threadgroup int8_t*>(smem);"""
-
-    if has_src_rows:
-        t_a_type = "tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline>"
-        x_prep = """\
-  const int r0 = int(ltid >> 2u);
-  const uint c0 = (ltid & 3u) << 4u;
-  const bool v0 = r0 < tgp_bm;
-  const device int8_t* xp0 = v0 ? (x + size_t(src_rows[y_row + r0]) * K + c0) : x;
-  threadgroup ulong2* xd0 = reinterpret_cast<threadgroup ulong2*>(Xsh + r0 * PAD + c0);"""
-        x_load_in_loop = """\
-    *xd0 = v0 ? *reinterpret_cast<const device ulong2*>(xp0 + k0) : ulong2(0ul);"""
-        t_a_decl = """\
-  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tA(Xsh + tm * PAD, dextents<int32_t, 2>(PAD, 32));"""
-        t_a_in_loop = ""
-    else:
-        t_a_type = "tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>"
-        x_prep = """\
-  const int valid_m = min(32, max(0, M - (y_row + int(tm))));"""
-        x_load_in_loop = ""
-        t_a_decl = ""
-        t_a_in_loop = """\
-      tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
-          const_cast<device int8_t*>(x) + size_t(y_row + tm) * K + k0,
-          dextents<int32_t, 2>(K, valid_m));"""
-
-    if fused and gate_outliers > 0:
-        gate_outl_setup = f"""\
-  threadgroup float tg_xo[64 * {gate_outliers}];
-  for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 256) {{
+        if gate_outliers > 0:
+            gate_outl_setup = f"""\
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + 8192);
+  for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 128) {{
     const int rr = q / {gate_outliers};
     const int oj = q % {gate_outliers};
-    tg_xo[q] = xo[size_t(src_rows[y_row + rr]) * {gate_outliers}u + uint(oj)];
-  }}"""
-        gate_outl_add_gate = f"""\
-        const size_t wb = (size_t(index) * N + (y_col + col)) * {gate_outliers}u;
-        #pragma clang loop unroll(full)
-        for (int oj = 0; oj < {gate_outliers}; ++oj) {{
-          gv = fma(tg_xo[row * {gate_outliers} + oj], float(wog[wb + oj]), gv);
-        }}"""
-        gate_outl_add_up = f"""\
-        const size_t wb = (size_t(index) * N + (y_col + col)) * {gate_outliers}u;
-        #pragma clang loop unroll(full)
-        for (int oj = 0; oj < {gate_outliers}; ++oj) {{
-          uv = fma(tg_xo[row * {gate_outliers} + oj], float(wou[wb + oj]), uv);
-        }}"""
-    else:
-        gate_outl_setup = ""
-        gate_outl_add_gate = ""
-        gate_outl_add_up = ""
+    const size_t sr = {('size_t(src_rows[y_row + rr])' if has_src_rows else 'size_t(y_row + rr)')};
+    tg_xo[q] = xo[sr * {gate_outliers}u + uint(oj)];
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);"""
+            gate_outl_add = f"""\
+          const size_t wb = (size_t(index) * N + size_t(gc)) * {gate_outliers}u;
+          #pragma clang loop unroll(full)
+          for (int oj = 0; oj < {gate_outliers}; ++oj) {{
+            const float xov = tg_xo[lrow * {gate_outliers} + oj];
+            gv = fma(xov, float(wog[wb + oj]), gv);
+            uv = fma(xov, float(wou[wb + oj]), uv);
+          }}"""
+        else:
+            gate_outl_setup = ""
+            gate_outl_add = ""
 
-    if (not fused) and down_outliers > 0:
+        if rotate_h32:
+            # Reuse smem[0..8191] as float H_ep[64 * 32] (does not overlap tg_xo at smem + 8192!).
+            # Only need one pre-write barrier if gate_outliers == 0 (otherwise gate_outl_setup already synced).
+            pre_hep_barrier = "" if gate_outliers > 0 else "  threadgroup_barrier(mem_flags::mem_threadgroup);"
+            store_r0 = "H_ep[lrow * 32 + lc] = jt_act(gv, uv, lim_v);"
+            store_r1 = "H_ep[lrow * 32 + lc] = jt_act(gv, uv, lim_v);"
+            post_hep = f"""\
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {{
+    const int gcol = y_col + int(lane);
+    if (gcol < N) {{
+      for (int r = int(sgi); r < tgp_bm; r += 4) {{
+        float v = H_ep[r * 32 + int(lane)];
+        #pragma clang loop unroll(full)
+        for (ushort st = 1; st < 32; st <<= 1) {{
+          float o = simd_shuffle_xor(v, st);
+          v = (lane & st) ? (o - v) : (v + o);
+        }}
+        y[size_t(y_row + r) * N + size_t(gcol)] = {out_type}(v * 0.17677669529663687f);
+      }}
+    }}
+  }}"""
+        else:
+            pre_hep_barrier = ""
+            store_r0 = f"y[size_t(y_row + lrow) * N + size_t(gc)] = {out_type}(jt_act(gv, uv, lim_v));"
+            store_r1 = f"y[size_t(y_row + lrow) * N + size_t(gc)] = {out_type}(jt_act(gv, uv, lim_v));"
+            post_hep = ""
+
+        src_r0_expr = "size_t(src_rows[y_row + lr0])" if has_src_rows else "size_t(y_row + lr0)"
+        src_r1_expr = "size_t(src_rows[y_row + lr1])" if has_src_rows else "size_t(y_row + lr1)"
+
+        return f"""
+  constexpr int BM = 64, BN = 32, BK = 64, PAD = 80;
+  const int M = meta[0], N = meta[1], K = meta[2], EXPERTS = meta[3], SEGMENTS = meta[4];
+  const uint3 tid = threadgroup_position_in_grid;
+  const uint sgi = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint ltid = sgi * 32u + lane;
+
+  if (int(tid.y) >= tile_offsets[SEGMENTS]) return;
+  int seg_lo = 0, seg_hi = SEGMENTS;
+  while (seg_lo < seg_hi) {{
+    const int mid = (seg_lo + seg_hi) >> 1;
+    if (tile_offsets[mid + 1] <= int(tid.y)) seg_lo = mid + 1; else seg_hi = mid;
+  }}
+  const int y_row = expert_offsets[seg_lo] + (int(tid.y) - tile_offsets[seg_lo]) * BM;
+  const int row_end = expert_offsets[seg_lo + 1];
+  const int y_col = int(tid.x) * BN;
+  const int tgp_bm = min(BM, row_end - y_row);
+  const int tgp_bn = min(BN, N - y_col);
+  const uint index = indices[y_row];
+
+  if (index >= uint(EXPERTS)) {{
+    for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 128) {{
+      y[size_t(y_row + q / tgp_bn) * N + (y_col + q % tgp_bn)] = {out_type}(as_type<float>(0x7fc00000u));
+    }}
+    return;
+  }}
+
+  // 10 KB TG SRAM: Wg[2][32*80] (5 KB) + Wu[2][32*80] (5 KB); reused as H_ep[64*32] + tg_xo[64*4] in epilogue.
+  threadgroup uchar smem[10240] __attribute__((aligned(16)));
+  threadgroup int8_t* Wg0 = reinterpret_cast<threadgroup int8_t*>(smem);
+  threadgroup int8_t* Wu0 = reinterpret_cast<threadgroup int8_t*>(smem + 5120);
+
+  const bool is_wu = (ltid >= 64u);
+  const uint sub = ltid & 63u;
+  const uint bi = sub >> 1u;
+  const uint hf = sub & 1u;
+  const bool w_ok = int(bi) < tgp_bn;
+  const device uint32_t* rw = w_ok ? ((is_wu ? wu : wg) + (size_t(index) * N + (y_col + bi)) * {words}u) : wg;
+  threadgroup int8_t* Wbase = is_wu ? Wu0 : Wg0;
+
+  // Prologue: decode k0 = 0 into buf 0
+  uint bp = hf * {2 * pl16}u;
+  {{
+    threadgroup int8_t* dst0 = Wbase + bi * PAD + hf * 32u;
+    if (w_ok) {{
+      jt_dec16_i8(rw, bp, dst0);
+      jt_dec16_i8(rw, bp + {pl16}u, dst0 + 16u);
+    }} else {{
+      threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dst0);
+      z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
+    }}
+  }}
+  bp += {4 * pl16}u;
+
+  const int sm = int(sgi) * 16;
+  const int sg_rows = min(16, tgp_bm - sm);
+  const ushort qid = lane >> 2u;
+  const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+  const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+  const int lr0 = min(sm + fm, max(0, tgp_bm - 1));
+  const int lr1 = min(sm + fm + 8, max(0, tgp_bm - 1));
+  const size_t sr0 = {src_r0_expr};
+  const size_t sr1 = {src_r1_expr};
+  const device int8_t* x0 = x + sr0 * size_t(K) + fn;
+  const device int8_t* x1 = x + sr1 * size_t(K) + fn;
+
+  uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+  if (sg_rows > 0) {{
+    a_lo0 = *reinterpret_cast<const device uint*>(x0);
+    a_hi0 = *reinterpret_cast<const device uint*>(x0 + 16);
+    a_lo1 = *reinterpret_cast<const device uint*>(x1);
+    a_hi1 = *reinterpret_cast<const device uint*>(x1 + 16);
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(
+      16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  using b_extents = extents<int, 32, 32>;
+  using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+  auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto ct_g = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+  auto ct_u = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+  #pragma clang loop unroll(full)
+  for (short i = 0; i < 16; ++i) {{ ct_g[i] = 0; ct_u[i] = 0; }}
+
+  int buf = 0;
+  for (int k0 = 0; k0 < K; k0 += BK) {{
+    const int next_k = k0 + BK;
+    const int nbuf = buf ^ 1;
+    if (next_k < K) {{
+      threadgroup int8_t* dstN = Wbase + nbuf * (BN * PAD) + bi * PAD + hf * 32u;
+      if (w_ok) {{
+        jt_dec16_i8(rw, bp, dstN);
+        jt_dec16_i8(rw, bp + {pl16}u, dstN + 16u);
+      }} else {{
+        threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dstN);
+        z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
+      }}
+      bp += {4 * pl16}u;
+    }}
+    if (sg_rows > 0) {{
+      threadgroup int8_t* wgs = Wg0 + buf * (BN * PAD);
+      threadgroup int8_t* wus = Wu0 + buf * (BN * PAD);
+      #pragma clang loop unroll(full)
+      for (short s = 0; s < 2; ++s) {{
+        const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+        const uint n_lo0 = *reinterpret_cast<const device uint*>(x0 + kn);
+        const uint n_hi0 = *reinterpret_cast<const device uint*>(x0 + kn + 16);
+        const uint n_lo1 = *reinterpret_cast<const device uint*>(x1 + kn);
+        const uint n_hi1 = *reinterpret_cast<const device uint*>(x1 + kn + 16);
+        const char4 c_lo0 = as_type<char4>(a_lo0);
+        const char4 c_hi0 = as_type<char4>(a_hi0);
+        const char4 c_lo1 = as_type<char4>(a_lo1);
+        const char4 c_hi1 = as_type<char4>(a_hi1);
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {{
+          ct_a[0 + c] = c_lo0[c];
+          ct_a[4 + c] = c_lo1[c];
+          ct_a[8 + c] = c_hi0[c];
+          ct_a[12 + c] = c_hi1[c];
+        }}
+        b_tensor tBg(wgs + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
+        b_tensor tBu(wus + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
+        op.run(ct_a, tBg, ct_g);
+        op.run(ct_a, tBu, ct_u);
+        a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
+      }}
+    }}
+    if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf = nbuf;
+  }}
+
+{gate_outl_setup}
+{pre_hep_barrier}
+  threadgroup float* H_ep = reinterpret_cast<threadgroup float*>(smem);
+  (void)H_ep;
+  if (sg_rows > 0) {{
+    const float lim_v = lim[0];
+    const float xsc0 = xscale[sr0] * {WEIGHT_INV_SCALE}f;
+    const float xsc1 = xscale[sr1] * {WEIGHT_INV_SCALE}f;
+    const bool v0 = (sm + fm) < tgp_bm;
+    const bool v1 = (sm + fm + 8) < tgp_bm;
+    const size_t sc_base = size_t(index) * N;
+    #pragma clang loop unroll(full)
+    for (int n = 0; n < 2; ++n) {{
+      #pragma clang loop unroll(full)
+      for (int e = 0; e < 4; ++e) {{
+        const int lc = n * 16 + fn + e;
+        if (lc < tgp_bn) {{
+          const int gc = y_col + lc;
+          const float gsc = sg[sc_base + size_t(gc)];
+          const float usc = su[sc_base + size_t(gc)];
+          if (v0) {{
+            const int lrow = lr0;
+            float gv = float(ct_g[n * 8 + e]) * (xsc0 * gsc);
+            float uv = float(ct_u[n * 8 + e]) * (xsc0 * usc);
+{gate_outl_add}
+            {store_r0}
+          }}
+          if (v1) {{
+            const int lrow = lr1;
+            float gv = float(ct_g[n * 8 + 4 + e]) * (xsc1 * gsc);
+            float uv = float(ct_u[n * 8 + 4 + e]) * (xsc1 * usc);
+{gate_outl_add}
+            {store_r1}
+          }}
+        }}
+      }}
+    }}
+  }}
+{post_hep}
+"""
+
+    # Single-projection Down: 4-SG Register-Fed ct_a Double-Buffered 1-Barrier (BM=64, BN=64, BK=64, 10 KB Wsh[2]).
+    if down_outliers > 0:
         down_outl_setup = f"""\
   threadgroup_barrier(mem_flags::mem_threadgroup);
   threadgroup int* tg_oc = reinterpret_cast<threadgroup int*>(smem);
@@ -317,150 +495,17 @@ def _kernel_source(
   }}
   threadgroup_barrier(mem_flags::mem_threadgroup);"""
         down_outl_add = f"""\
-        const size_t wb = (size_t(index) * N + (y_col + col)) * {down_outliers}u;
-        #pragma clang loop unroll(full)
-        for (int oj = 0; oj < {down_outliers}; ++oj) {{
-          val = fma(tg_h[row * {down_outliers} + oj], float(wout[wb + oj]), val);
-        }}"""
+          const size_t wb = (size_t(index) * N + size_t(gc)) * {down_outliers}u;
+          #pragma clang loop unroll(full)
+          for (int oj = 0; oj < {down_outliers}; ++oj) {{
+            val = fma(tg_h[lrow * {down_outliers} + oj], float(wout[wb + oj]), val);
+          }}"""
     else:
         down_outl_setup = ""
         down_outl_add = ""
 
-    if fused and rotate_h32:
-        epilogue = f"""\
-  {gate_outl_setup}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
-  if (!is_up && sg_active) {{
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
-      auto idx2 = acc.get_multidimensional_index(i);
-      const int col = int(tn) + int(idx2[0]);
-      const int row = int(tm) + int(idx2[1]);
-      if (row < tgp_bm && col < tgp_bn) {{
-        const float xsc = {row_scale_expr} * {WEIGHT_INV_SCALE}f;
-        float gv = float(acc[i]) * (xsc * sg[size_t(index) * N + (y_col + col)]);
-        {gate_outl_add_gate}
-        G_ep[row * 64 + col] = gv;
-      }}
-    }}
-  }}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (is_up && sg_active) {{
-    const float lim_v = lim[0];
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
-      auto idx2 = acc.get_multidimensional_index(i);
-      const int col = int(tn) + int(idx2[0]);
-      const int row = int(tm) + int(idx2[1]);
-      if (row < tgp_bm && col < tgp_bn) {{
-        const float xsc = {row_scale_expr} * {WEIGHT_INV_SCALE}f;
-        const float gv = G_ep[row * 64 + col];
-        float uv = float(acc[i]) * (xsc * su[size_t(index) * N + (y_col + col)]);
-        {gate_outl_add_up}
-        G_ep[row * 64 + col] = jt_act(gv, uv, lim_v);
-      }}
-    }}
-  }}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  {{
-    const uint col_half = sgi & 1u;
-    const int gcol = y_col + int(col_half * 32u + lane);
-    if (gcol < N) {{
-      for (int r = int(sgi >> 1u); r < tgp_bm; r += 4) {{
-        float v = G_ep[r * 64 + int(col_half * 32u + lane)];
-        #pragma clang loop unroll(full)
-        for (ushort st = 1; st < 32; st <<= 1) {{
-          float o = simd_shuffle_xor(v, st);
-          v = (lane & st) ? (o - v) : (v + o);
-        }}
-        y[size_t(y_row + r) * N + gcol] = {out_type}(v * 0.17677669529663687f);
-      }}
-    }}
-  }}"""
-    elif fused:
-        epilogue = f"""\
-  {gate_outl_setup}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* G_ep = reinterpret_cast<threadgroup float*>(smem);
-  if (!is_up && sg_active) {{
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
-      auto idx2 = acc.get_multidimensional_index(i);
-      const int col = int(tn) + int(idx2[0]);
-      const int row = int(tm) + int(idx2[1]);
-      if (row < tgp_bm && col < tgp_bn) {{
-        const float xsc = {row_scale_expr} * {WEIGHT_INV_SCALE}f;
-        float gv = float(acc[i]) * (xsc * sg[size_t(index) * N + (y_col + col)]);
-        {gate_outl_add_gate}
-        G_ep[row * 64 + col] = gv;
-      }}
-    }}
-  }}
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (is_up && sg_active) {{
-    const float lim_v = lim[0];
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
-      auto idx2 = acc.get_multidimensional_index(i);
-      const int col = int(tn) + int(idx2[0]);
-      const int row = int(tm) + int(idx2[1]);
-      if (row < tgp_bm && col < tgp_bn) {{
-        const float xsc = {row_scale_expr} * {WEIGHT_INV_SCALE}f;
-        const float gv = G_ep[row * 64 + col];
-        float uv = float(acc[i]) * (xsc * su[size_t(index) * N + (y_col + col)]);
-        {gate_outl_add_up}
-        y[size_t(y_row + row) * N + (y_col + col)] = {out_type}(jt_act(gv, uv, lim_v));
-      }}
-    }}
-  }}"""
-    else:
-        epilogue = f"""\
-  {down_outl_setup}
-  if (sg_active) {{
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
-      auto idx2 = acc.get_multidimensional_index(i);
-      const int col = int(tn) + int(idx2[0]);
-      const int row = int(tm) + int(idx2[1]);
-      if (row < tgp_bm && col < tgp_bn) {{
-        const float xsc = {row_scale_expr} * {WEIGHT_INV_SCALE}f;
-        float val = float(acc[i]) * (xsc * sg[size_t(index) * N + (y_col + col)]);
-        {down_outl_add}
-        y[size_t(y_row + row) * N + (y_col + col)] = {out_type}(val);
-      }}
-    }}
-  }}"""
-
-    if fused:
-        decode_setup = f"""\
-  const bool is_up = (sgi >= 4u);
-  const uint sub_tid = ltid & 127u;
-  const uint bi = sub_tid >> 1u;
-  const uint hf = sub_tid & 1u;
-  const bool w_ok = int(bi) < tgp_bn;
-  const device uint32_t* rw = w_ok ? ((is_up ? wu : wg) + (size_t(index) * N + (y_col + bi)) * {words}u) : wg;
-  threadgroup int8_t* W_dst = (is_up ? Wu : Wg) + bi * PAD + hf * 32u;"""
-        sg_mapping = """\
-  const uint sub_sgi = sgi & 3u;
-  const uint tm = (sub_sgi / 2u) * 32u;
-  const uint tn = (sub_sgi % 2u) * 32u;"""
-        tw_expr = "(is_up ? Wu : Wg) + tn * PAD"
-    else:
-        decode_setup = f"""\
-  const uint bi = ltid >> 1u;
-  const uint hf = ltid & 1u;
-  const bool w_ok = int(bi) < tgp_bn;
-  const device uint32_t* rw = w_ok ? (wg + (size_t(index) * N + (y_col + bi)) * {words}u) : wg;
-  threadgroup int8_t* W_dst = Wg + bi * PAD + hf * 32u;"""
-        sg_mapping = """\
-  const uint tm = (sgi / 2u) * 32u;
-  const uint tn = (sgi % 2u) * 32u;"""
-        tw_expr = "Wg + tn * PAD"
-
-    tg_threads = 256 if fused else 128
     return f"""
-  constexpr int BM = 64, BN = {bn}, BK = 64, PAD = 80;
+  constexpr int BM = 64, BN = 64, BK = 64, PAD = 80;
   const int M = meta[0], N = meta[1], K = meta[2], EXPERTS = meta[3], SEGMENTS = meta[4];
   const uint3 tid = threadgroup_position_in_grid;
   const uint sgi = simdgroup_index_in_threadgroup;
@@ -470,7 +515,7 @@ def _kernel_source(
   if (int(tid.y) >= tile_offsets[SEGMENTS]) return;
   int seg_lo = 0, seg_hi = SEGMENTS;
   while (seg_lo < seg_hi) {{
-    const int mid = (seg_lo + seg_hi) / 2;
+    const int mid = (seg_lo + seg_hi) >> 1;
     if (tile_offsets[mid + 1] <= int(tid.y)) seg_lo = mid + 1; else seg_hi = mid;
   }}
   const int y_row = expert_offsets[seg_lo] + (int(tid.y) - tile_offsets[seg_lo]) * BM;
@@ -481,46 +526,140 @@ def _kernel_source(
   const uint index = indices[y_row];
 
   if (index >= uint(EXPERTS)) {{
-    for (int q = int(ltid); q < tgp_bm * tgp_bn; q += {tg_threads}) {{
+    for (int q = int(ltid); q < tgp_bm * tgp_bn; q += 128) {{
       y[size_t(y_row + q / tgp_bn) * N + (y_col + q % tgp_bn)] = {out_type}(as_type<float>(0x7fc00000u));
     }}
     return;
   }}
 
-{smem_decl}
-{decode_setup}
-{sg_mapping}
-  const bool sg_active = (int(tm) < tgp_bm) && (int(tn) < tgp_bn);
-{x_prep}
+  threadgroup uchar smem[10240] __attribute__((aligned(16)));
+  threadgroup int8_t* Wsh0 = reinterpret_cast<threadgroup int8_t*>(smem);
 
-  constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-{t_a_decl}
-  tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> tW({tw_expr}, dextents<int32_t, 2>(PAD, 32));
-  auto acc = op.template get_destination_cooperative_tensor<{t_a_type}, decltype(tW), int32_t>();
-  #pragma clang loop unroll(full)
-  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0;
+  const uint bi = ltid >> 1u;
+  const uint hf = ltid & 1u;
+  const bool w_ok = int(bi) < tgp_bn;
+  const device uint32_t* rw = w_ok ? (wg + (size_t(index) * N + (y_col + bi)) * {words}u) : wg;
 
   uint bp = hf * {2 * pl16}u;
-  for (int k0 = 0; k0 < K; k0 += BK) {{
-{x_load_in_loop}
+  {{
+    threadgroup int8_t* dst0 = Wsh0 + bi * PAD + hf * 32u;
     if (w_ok) {{
-      jt_dec16_i8(rw, bp, W_dst);
-      jt_dec16_i8(rw, bp + {pl16}u, W_dst + 16u);
+      jt_dec16_i8(rw, bp, dst0);
+      jt_dec16_i8(rw, bp + {pl16}u, dst0 + 16u);
     }} else {{
-      threadgroup ulong* w8 = reinterpret_cast<threadgroup ulong*>(W_dst);
-      w8[0] = 0ul; w8[1] = 0ul; w8[2] = 0ul; w8[3] = 0ul;
+      threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dst0);
+      z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_active) {{
-{t_a_in_loop}
-      op.run(tA, tW, acc);
+  }}
+  bp += {4 * pl16}u;
+
+  const int sm = int(sgi) * 16;
+  const int sg_rows = min(16, tgp_bm - sm);
+  const ushort qid = lane >> 2u;
+  const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+  const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+  const int lr0 = min(sm + fm, max(0, tgp_bm - 1));
+  const int lr1 = min(sm + fm + 8, max(0, tgp_bm - 1));
+  const int gr0 = y_row + lr0;
+  const int gr1 = y_row + lr1;
+  const device int8_t* x0 = x + size_t(gr0) * size_t(K) + fn;
+  const device int8_t* x1 = x + size_t(gr1) * size_t(K) + fn;
+
+  uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
+  if (sg_rows > 0) {{
+    a_lo0 = *reinterpret_cast<const device uint*>(x0);
+    a_hi0 = *reinterpret_cast<const device uint*>(x0 + 16);
+    a_lo1 = *reinterpret_cast<const device uint*>(x1);
+    a_hi1 = *reinterpret_cast<const device uint*>(x1 + 16);
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(
+      16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  using b_extents = extents<int, 32, 64>;
+  using b_tensor = tensor<threadgroup int8_t, b_extents, tensor_inline>;
+  auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+  auto ct_c = op.template get_destination_cooperative_tensor<
+      metal::remove_addrspace_t<decltype(ct_a)>, b_tensor, int>();
+  #pragma clang loop unroll(full)
+  for (short i = 0; i < 32; ++i) ct_c[i] = 0;
+
+  int buf = 0;
+  for (int k0 = 0; k0 < K; k0 += BK) {{
+    const int next_k = k0 + BK;
+    const int nbuf = buf ^ 1;
+    if (next_k < K) {{
+      threadgroup int8_t* dstN = Wsh0 + nbuf * (BN * PAD) + bi * PAD + hf * 32u;
+      if (w_ok) {{
+        jt_dec16_i8(rw, bp, dstN);
+        jt_dec16_i8(rw, bp + {pl16}u, dstN + 16u);
+      }} else {{
+        threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dstN);
+        z[0] = 0ul; z[1] = 0ul; z[2] = 0ul; z[3] = 0ul;
+      }}
+      bp += {4 * pl16}u;
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    bp += {4 * pl16}u;
+    if (sg_rows > 0) {{
+      threadgroup int8_t* ws = Wsh0 + buf * (BN * PAD);
+      #pragma clang loop unroll(full)
+      for (short s = 0; s < 2; ++s) {{
+        const int kn = (s == 0) ? (k0 + 32) : (next_k < K ? next_k : k0);
+        const uint n_lo0 = *reinterpret_cast<const device uint*>(x0 + kn);
+        const uint n_hi0 = *reinterpret_cast<const device uint*>(x0 + kn + 16);
+        const uint n_lo1 = *reinterpret_cast<const device uint*>(x1 + kn);
+        const uint n_hi1 = *reinterpret_cast<const device uint*>(x1 + kn + 16);
+        const char4 c_lo0 = as_type<char4>(a_lo0);
+        const char4 c_hi0 = as_type<char4>(a_hi0);
+        const char4 c_lo1 = as_type<char4>(a_lo1);
+        const char4 c_hi1 = as_type<char4>(a_hi1);
+        #pragma clang loop unroll(full)
+        for (short c = 0; c < 4; ++c) {{
+          ct_a[0 + c] = c_lo0[c];
+          ct_a[4 + c] = c_lo1[c];
+          ct_a[8 + c] = c_hi0[c];
+          ct_a[12 + c] = c_hi1[c];
+        }}
+        b_tensor tB(ws + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
+        op.run(ct_a, tB, ct_c);
+        a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
+      }}
+    }}
+    if (next_k < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf = nbuf;
   }}
 
-{epilogue}
+{down_outl_setup}
+  if (sg_rows > 0) {{
+    const float xsc0 = xscale[gr0] * {WEIGHT_INV_SCALE}f;
+    const float xsc1 = xscale[gr1] * {WEIGHT_INV_SCALE}f;
+    const bool v0 = (sm + fm) < tgp_bm;
+    const bool v1 = (sm + fm + 8) < tgp_bm;
+    const size_t sc_base = size_t(index) * N;
+    #pragma clang loop unroll(full)
+    for (int n = 0; n < 4; ++n) {{
+      #pragma clang loop unroll(full)
+      for (int e = 0; e < 4; ++e) {{
+        const int lc = n * 16 + fn + e;
+        if (lc < tgp_bn) {{
+          const int gc = y_col + lc;
+          const float wsc = sg[sc_base + size_t(gc)];
+          if (v0) {{
+            const int lrow = lr0;
+            float val = float(ct_c[n * 8 + e]) * (xsc0 * wsc);
+{down_outl_add}
+            y[size_t(gr0) * N + size_t(gc)] = {out_type}(val);
+          }}
+          if (v1) {{
+            const int lrow = lr1;
+            float val = float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc);
+{down_outl_add}
+            y[size_t(gr1) * N + size_t(gc)] = {out_type}(val);
+          }}
+        }}
+      }}
+    }}
+  }}
 """
 
 
@@ -541,7 +680,7 @@ def _kernel(
     eff_alpha = MK.act_param(eff_act, alpha) if fused else 0.0
     act_sfx = MK.act_tag(eff_act, 0.0, eff_alpha) if fused else ""
     name = (
-        f"vmlx_jt_pf_i8_v3_K{_tag(K)}_w{words}_{out_tname}"
+        f"vmlx_jt_pf_i8_v4reg_K{_tag(K)}_w{words}_{out_tname}"
         f"_f{1 if fused else 0}_sr{1 if has_src_rows else 0}"
         f"_go{gate_outliers}_do{down_outliers}_r{1 if rotate_h32 else 0}{act_sfx}"
     )
@@ -607,10 +746,15 @@ def project_gate_up_int8(
         return None
     xq, xscale = rq
     starts, tiles = plan
+    if int(starts.size) < 8:
+        starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
+    if int(tiles.size) < 8:
+        tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
     M = int(idx_sorted.size)
     segments = int(E)
     meta = mx.array([M, N, Kin, E, segments], dtype=mx.int32)
     idx = _pad_idx(idx_sorted)
+    src_r = _pad_idx(source_rows)
     k = _kernel(
         Pg["K"],
         int(W),
@@ -626,7 +770,7 @@ def project_gate_up_int8(
     inputs = [
         xq, xscale, Pg["packed"], Pg["scale"], Pu["packed"], Pu["scale"],
         idx, meta, mx.array([float(limit)], dtype=mx.float32),
-        starts, tiles, mx.contiguous(source_rows.astype(mx.uint32)),
+        starts, tiles, src_r,
     ]
     if g_out > 0:
         xo = mx.contiguous(x[:, shared_outlier_cols].astype(mx.float32))
@@ -636,8 +780,8 @@ def project_gate_up_int8(
         inputs += [xo, wog, wou]
     return k(
         inputs=inputs,
-        grid=(((N + 63) // 64) * 256, (M + 63) // 64 + segments, 1),
-        threadgroup=(256, 1, 1),
+        grid=(((N + 31) // 32) * 128, (M + 63) // 64 + segments, 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(M, N)],
         output_dtypes=[out_dtype],
     )[0]
@@ -669,6 +813,10 @@ def project_down_int8(
         return None
     xq, xscale = rq
     starts, tiles = plan
+    if int(starts.size) < 8:
+        starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
+    if int(tiles.size) < 8:
+        tiles = mx.concatenate([tiles, mx.broadcast_to(tiles[-1:], (8 - int(tiles.size),))])
     M = int(hidden.shape[0])
     segments = int(E)
     meta = mx.array([M, N, Kin, E, segments], dtype=mx.int32)

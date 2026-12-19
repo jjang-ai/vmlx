@@ -9495,11 +9495,16 @@ class MLLMBatchGenerator:
                     # allocator to release pooled blocks back to Metal.
                     safety_limit = int(free * 0.5)
                     from .mlx_memory import configured_serving_cache_limit_bytes
+                    # On tight-headroom hosts (< 2 GiB free, e.g. 9.5 GB model on a
+                    # 16 GB Mac with ~10.67 GiB wired working set), do NOT force a
+                    # 512 MiB floor that eats half of all remaining wired headroom.
+                    if free < (2 * 1024**3):
+                        tight_cap = max(64 * 1024**2, min(base_limit, free // 8))
+                    else:
+                        tight_cap = max(512 * 1024**2, min(base_limit, safety_limit))
                     cache_limit = configured_serving_cache_limit_bytes(
                         active,
-                        max_default_bytes=max(
-                            512 * 1024 * 1024, min(base_limit, safety_limit)
-                        ),
+                        max_default_bytes=tight_cap,
                     )
                     self._tight_memory_prefill_drain = safety_limit < base_limit
                     if max_ws > 0 and cache_limit is not None:

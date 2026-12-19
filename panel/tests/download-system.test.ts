@@ -7,7 +7,7 @@ describe('Download System', () => {
   describe('Image Model Registry', () => {
     it('all models have required fields', async () => {
       const { IMAGE_MODELS } = await import('../src/shared/imageModels')
-      const localNativeAdapterIds = new Set(['fibo', 'seedvr2-3b', 'seedvr2-7b', 'klein-4b-edit', 'klein-9b-edit', 'flux3-image-klein-edit', 'fibo2', 'fibo2-edit-turbo', 'ernie-image-turbo', 'iris-3b'])
+      const localNativeAdapterIds = new Set(['fibo', 'seedvr2-3b', 'seedvr2-7b', 'klein-4b-edit', 'klein-9b-edit', 'flux3-image-klein-edit', 'fibo2', 'fibo2-edit-turbo', 'ernie-image-turbo', 'iris-3b', 'ming-image-design', 'boogu-image-turbo', 'lens-turbo', 'minimax-h3-image-turbo'])
       for (const m of IMAGE_MODELS) {
         expect(m.id).toBeTruthy()
         expect(m.name).toBeTruthy()

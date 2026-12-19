@@ -7,12 +7,22 @@ export interface ServerConfig {
   modelPath: string
 
   // Model type — auto-detected from directory structure
-  modelType?: 'text' | 'image'
+  modelType?: 'text' | 'image' | 'video'
 
   // Image-specific settings (stored in config, passed as CLI flags)
   imageMode?: 'generate' | 'edit'
   imageQuantize?: number
   mfluxClass?: string
+  imageTurbo?: boolean
+  imagePrecision?: 'int8' | 'bf16'
+  imageDitMode?: 'auto' | 'stream' | 'resident'
+  imageBackend?: 'auto' | 'w8a8' | 'fp16' | 'bf16'
+
+  // Video-specific settings (stored in config, passed as CLI flags)
+  videoFamily?: 'wan' | 'ltx2' | 'minimax_h3' | 'seedance'
+  videoQuantize?: number
+  videoTextEncoder?: string
+  videoTurbo?: boolean
 
   // Server settings
   host: string

@@ -203,10 +203,10 @@ def test_format_completion_logprobs_supports_start_offset():
     }
 
 
-@pytest.mark.asyncio
-async def test_streaming_completions_advances_text_offset_across_chunks_and_resets_per_prompt(
+def test_streaming_completions_advances_text_offset_across_chunks_and_resets_per_prompt(
     monkeypatch,
 ):
+    import asyncio
     import vmlx_engine.server as server
     from vmlx_engine.api.models import CompletionRequest
     from vmlx_engine.engine.base import GenerationOutput
@@ -245,12 +245,16 @@ async def test_streaming_completions_advances_text_offset_across_chunks_and_rese
         logprobs=1,
     )
 
-    chunks = []
-    async for line in server.stream_completions_multi(
-        _Engine(), ["first", "second"], request
-    ):
-        if line.startswith("data: ") and line.strip() != "data: [DONE]":
-            chunks.append(json.loads(line.removeprefix("data: ")))
+    async def _collect():
+        collected = []
+        async for line in server.stream_completions_multi(
+            _Engine(), ["first", "second"], request
+        ):
+            if line.startswith("data: ") and line.strip() != "data: [DONE]":
+                collected.append(json.loads(line.removeprefix("data: ")))
+        return collected
+
+    chunks = asyncio.run(_collect())
 
     by_prompt = {0: [], 1: []}
     for chunk in chunks:

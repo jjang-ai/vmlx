@@ -15,7 +15,10 @@ export function isNativeJsonPrompt(prompt: string): boolean {
 
 export interface ImageEditInputs {
   prompt: string; model: string; imageBase64: string; referenceImagesBase64?: string[]; maskBase64?: string
-  scheduler?: string; stepCacheRatio?: number; cfgEnd?: number; useKvCache?: boolean; autoMask?: boolean; outputFormat?: 'png' | 'jpeg' | 'webp'
+  scheduler?: string; stepCacheRatio?: number; teacacheRatio?: number; cfgEnd?: number
+  useKvCache?: boolean; autoMask?: boolean; outputResolution?: string; enhancePrompt?: boolean
+  outputFormat?: 'png' | 'jpeg' | 'webp'; outputCompression?: number
+  turbo?: boolean; shift?: number; precision?: string; ditMode?: string; backend?: string
   width: number; height: number; steps: number; guidance: number; strength: number
   negativePrompt?: string; seed?: number
   operation?: 'upscale'; resolution?: number | string; softness?: number
@@ -48,10 +51,19 @@ export function imageEditBody(params: ImageEditInputs): Record<string, unknown> 
   }
   if (params.scheduler) body.scheduler = params.scheduler
   if (params.stepCacheRatio != null) body.step_cache_ratio = params.stepCacheRatio
+  if (params.teacacheRatio != null) body.teacache_ratio = params.teacacheRatio
   if (params.cfgEnd != null) body.cfg_end = params.cfgEnd
   if (params.useKvCache != null) body.use_kv_cache = params.useKvCache
   if (params.autoMask != null) body.auto_mask = params.autoMask
+  if (params.outputResolution) body.output_resolution = params.outputResolution
+  if (params.enhancePrompt != null) body.enhance_prompt = params.enhancePrompt
   if (params.outputFormat) body.output_format = params.outputFormat
+  if (params.outputCompression != null) body.output_compression = params.outputCompression
+  if (params.turbo != null) body.turbo = params.turbo
+  if (params.shift != null) body.shift = params.shift
+  if (params.precision) body.precision = params.precision
+  if (params.ditMode) body.dit_mode = params.ditMode
+  if (params.backend) body.backend = params.backend
   return body
 }
 

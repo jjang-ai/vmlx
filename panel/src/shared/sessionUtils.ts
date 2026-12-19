@@ -4,6 +4,21 @@ export function isImageSession(s: { config?: string }): boolean {
   try { return JSON.parse(s.config).modelType === 'image' } catch { return false }
 }
 
+/** Returns true if the session config has modelType === 'video' */
+export function isVideoSession(s: { config?: string }): boolean {
+  if (!s.config) return false
+  try { return JSON.parse(s.config).modelType === 'video' } catch { return false }
+}
+
+/** Returns true if the session is an image or video generation session */
+export function isMediaSession(s: { config?: string }): boolean {
+  if (!s.config) return false
+  try {
+    const mt = JSON.parse(s.config).modelType
+    return mt === 'image' || mt === 'video'
+  } catch { return false }
+}
+
 /**
  * Normalized model identity: the lowercased final path component.
  *

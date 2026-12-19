@@ -33,21 +33,52 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.base import create_attention_mask
 
-# One unit-gain vector per (dim, dtype). Q/K norm runs 2x per layer across 52
-# layers on every token; rebuilding the ones tensor there would add ~104
-# allocations per decode step for a value that never changes.
+# One unit-gain / scaled-gain vector per (dim, scale, dtype). Q/K norm runs 2x
+# per layer across 52 layers on every token; folding qk_scale_factor directly
+# into the RMSNorm gain eliminates 52 full-tensor multiply dispatches per step.
 _UNIT_GAIN: Dict[tuple, mx.array] = {}
 
 
 def _scaleless_rms_norm(x: mx.array, eps: float) -> mx.array:
     """RMSNorm with no learned gain, over the last axis."""
     dim = x.shape[-1]
-    key = (dim, x.dtype)
+    key = (dim, 1.0, x.dtype)
     gain = _UNIT_GAIN.get(key)
     if gain is None:
         gain = mx.ones((dim,), dtype=x.dtype)
         _UNIT_GAIN[key] = gain
     return mx.fast.rms_norm(x, gain, eps)
+
+
+def _scaled_rms_norm(x: mx.array, scale: float, eps: float) -> mx.array:
+    """RMSNorm with a cached constant scalar gain (folds qk_scale_factor into Q-norm)."""
+    dim = x.shape[-1]
+    s = float(scale)
+    key = (dim, s, x.dtype)
+    gain = _UNIT_GAIN.get(key)
+    if gain is None:
+        gain = mx.full((dim,), s, dtype=x.dtype)
+        _UNIT_GAIN[key] = gain
+    return mx.fast.rms_norm(x, gain, eps)
+
+
+def _try_pack_qpair(a: Any, b: Any):
+    """Lazily pack two side-by-side QuantizedLinear projections into one QuantizedProjectionGroup."""
+    if type(a) is not nn.QuantizedLinear or type(b) is not nn.QuantizedLinear:
+        return False
+    try:
+        from vmlx_engine.metal.quantized_projection_group import (
+            QuantizedProjectionGroup,
+            quantized_projection_group_reason,
+        )
+
+        if quantized_projection_group_reason((a, b)) is not None:
+            return False
+        grp = QuantizedProjectionGroup((a, b))
+        mx.eval(grp.weight, grp.scales, grp.biases)
+        return (grp, int(a.weight.shape[0]))
+    except Exception:
+        return False
 
 
 class MuseAttention(nn.Module):
@@ -58,9 +89,8 @@ class MuseAttention(nn.Module):
         self.n_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         # The conventional scale goes to SDPA; qk_scale_factor rides on top of
-        # it, on Q only, after the weightless QK-norm. No single scalar can
-        # reproduce normalize-then-scale, which is why substituting 3.87,
-        # 3.87**-0.5 and 1/sqrt(128) into SDPA all produced identical garbage.
+        # it, on Q only, after the weightless QK-norm. Folding qk_scale_factor
+        # into _scaled_rms_norm keeps the exact math while saving 52 dispatches/step.
         self.scale = float(config.head_dim) ** -0.5
         self.qk_scale_factor = float(getattr(config, "qk_scale_factor", 1.0) or 1.0)
         self.rms_norm_eps = float(config.rms_norm_eps)
@@ -86,6 +116,32 @@ class MuseAttention(nn.Module):
             else None
         )
 
+    def _project_qkv_gate(self, x: mx.array):
+        qg = self.__dict__.get("_vmlx_qg_packed")
+        if qg is None:
+            qg = _try_pack_qpair(self.q_proj, self.gate_proj)
+            self.__dict__["_vmlx_qg_packed"] = qg
+        if qg:
+            grp, split_d = qg
+            raw_qg = grp.raw(x)
+            raw_q, raw_gate = mx.split(raw_qg, [split_d], axis=-1)
+        else:
+            raw_q = self.q_proj(x)
+            raw_gate = self.gate_proj(x)
+
+        kv = self.__dict__.get("_vmlx_kv_packed")
+        if kv is None:
+            kv = _try_pack_qpair(self.k_proj, self.v_proj)
+            self.__dict__["_vmlx_kv_packed"] = kv
+        if kv:
+            grp, split_d = kv
+            raw_kv = grp.raw(x)
+            raw_k, raw_v = mx.split(raw_kv, [split_d], axis=-1)
+        else:
+            raw_k = self.k_proj(x)
+            raw_v = self.v_proj(x)
+        return raw_q, raw_k, raw_v, raw_gate
+
     def __call__(
         self,
         x: mx.array,
@@ -94,13 +150,14 @@ class MuseAttention(nn.Module):
     ) -> mx.array:
         B, L, _ = x.shape
 
-        queries = self.q_proj(x).reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        keys = self.k_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        values = self.v_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        raw_q, raw_k, raw_v, raw_gate = self._project_qkv_gate(x)
+        queries = raw_q.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
+        keys = raw_k.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        values = raw_v.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
-        # Weightless per-head QK-norm, then the asymmetric factor on Q alone.
-        # Both must precede RoPE.
-        queries = _scaleless_rms_norm(queries, self.rms_norm_eps) * self.qk_scale_factor
+        # Weightless per-head QK-norm with qk_scale_factor folded into Q-norm
+        # gain (saves 52 full-tensor multiply dispatches per step). Both precede RoPE.
+        queries = _scaled_rms_norm(queries, self.qk_scale_factor, self.rms_norm_eps)
         keys = _scaleless_rms_norm(keys, self.rms_norm_eps)
 
         if self.rope is not None:
@@ -111,15 +168,32 @@ class MuseAttention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        out = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask=mask
-        )
+        if isinstance(keys, tuple):
+            # QuantizedKVCache (e.g. INT8 Q8 KV on the 13 full-attention layers):
+            # route through quantized_scaled_dot_product_attention which activates
+            # our universal M1-M5 fused Q8-KV simdgroup_half8x8 matrix-core &
+            # Split-KV FlashDecode kernels automatically!
+            from mlx_lm.models.base import quantized_scaled_dot_product_attention
+
+            out = quantized_scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask=mask,
+                group_size=int(getattr(cache, "group_size", 64)),
+                bits=int(getattr(cache, "bits", 8)),
+            )
+        else:
+            out = mx.fast.scaled_dot_product_attention(
+                queries, keys, values, scale=self.scale, mask=mask
+            )
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
         # Elementwise gate on the attention output, before the output
         # projection. Sigmoid gating matches the checkpoint's single
         # (heads*head_dim, hidden) projection with no extra activation weights.
-        out = out * mx.sigmoid(self.gate_proj(x))
+        out = out * mx.sigmoid(raw_gate)
         return self.o_proj(out)
 
 
@@ -132,6 +206,33 @@ class MuseMLP(nn.Module):
         self.down_proj = nn.Linear(hidden, dim, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        # 1. Dense JANGH2 (TQLinear): fused M=1..4 QMV / Split-K / M5 NAX INT8
+        #    prefill (project_mlp_int8) / M1-M4 128-thread Steel + fused H32 ROT_OUT!
+        if getattr(self.gate_proj, "is_jangtq2_dense", False):
+            from vmlx_engine.jangh.dense import TQLinear
+
+            fused = TQLinear.fused_mlp(self.gate_proj, self.up_proj, self.down_proj, x)
+            if fused is not None:
+                return fused
+        # 2. Affine QuantizedLinear (JANG_4M / JANG_6M): fused (gate+up) + SwiGLU!
+        gu = self.__dict__.get("_vmlx_gu_packed")
+        if gu is None:
+            gu = _try_pack_qpair(self.gate_proj, self.up_proj)
+            self.__dict__["_vmlx_gu_packed"] = gu
+        if gu:
+            grp, split_d = gu
+            raw = grp.raw(x)
+            if int(raw.shape[-1]) == 2 * int(split_d):
+                try:
+                    from vmlx_engine.metal.qwen4_moe_epilogue import swiglu_split_fused
+
+                    act = swiglu_split_fused(raw)
+                    if act is not None:
+                        return self.down_proj(act)
+                except Exception:
+                    pass
+            g, u = mx.split(raw, [split_d], axis=-1)
+            return self.down_proj(nn.silu(g) * u)
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -208,10 +309,16 @@ class MuseTextModel(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
         cache: Optional[List[Any]] = None,
+        *,
+        position_ids: Optional[mx.array] = None,
+        gdn_sink: Optional[Any] = None,
+        return_unnormed: bool = False,
     ) -> mx.array:
         # Callers that pass inputs_embeds have already applied the embed norm
         # (see Model.get_input_embeddings); media features scattered into that
         # stream stay raw and must not be normed a second time.
+        # Note: position_ids / gdn_sink are accepted for _TargetAdapter parity
+        # (Muse uses 1D RoPE from cache.offset on sliding layers and NoPE on full).
         h = self.embed(inputs) if inputs_embeds is None else inputs_embeds
         if cache is None:
             cache = [None] * len(self.layers)
@@ -223,7 +330,7 @@ class MuseTextModel(nn.Module):
         layer_masks = self._resolve_layer_masks(h, cache, mask)
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             h = layer(h, mask=layer_masks[index], cache=layer_cache)
-        return self.norm(h)
+        return h if return_unnormed else self.norm(h)
 
     def _resolve_layer_masks(self, h, cache, mask):
         count = len(self.layers)
@@ -260,6 +367,19 @@ class LanguageModel(nn.Module):
         # checkpoint carries its own lm_head tensor.
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
+    def project_logits(self, h: mx.array) -> mx.array:
+        """Project final-normed hidden states to softcapped Muse logits.
+
+        Multiplier lands on the logits, not the hidden state. The scalar
+        commutes through a bias-free lm_head, but the head is quantized here
+        so scaling after it keeps the reference's rounding.
+        """
+        logits = self.lm_head(h) * self.config.output_multiplier
+        cap = float(self.config.final_logit_softcapping or 0.0)
+        if cap > 0:
+            logits = mx.tanh(logits / cap) * cap
+        return logits
+
     def __call__(
         self,
         inputs: Optional[mx.array] = None,
@@ -268,27 +388,35 @@ class LanguageModel(nn.Module):
         cache: Optional[List[Any]] = None,
     ) -> mx.array:
         h = self.model(inputs, inputs_embeds=inputs_embeds, mask=mask, cache=cache)
-        # Multiplier lands on the logits, not the hidden state. The scalar
-        # commutes through a bias-free lm_head, but the head is quantized here
-        # so scaling after it keeps the reference's rounding.
-        logits = self.lm_head(h) * self.config.output_multiplier
-        cap = float(self.config.final_logit_softcapping or 0.0)
-        if cap > 0:
-            logits = mx.tanh(logits / cap) * cap
-        return logits
+        return self.project_logits(h)
 
     def make_cache(self):
         """One cache per text layer, matching each layer's attention type.
 
-        Without this the loader falls back to a plain KVCache for all 52
-        layers. That is not merely wasteful — the 39 sliding layers would grow
-        unbounded instead of ringing at sliding_window — it also makes the
-        mixed-SWA store reject the result, so the family silently gets NO
-        prefix caching at all (observed live: cached=0 on every repeat,
-        "clean mixed_swa_kv_v1 prompt prefill unavailable").
+        - 39 sliding layers: ``RotatingKVCache(max_size=sliding_window, keep=0)``
+          (fixed ~20 MB total even at 1M context, with bit-exact O(1) rollback
+          for DFlash2 speculative verification).
+        - 13 full-attention layers: ``QuantizedKVCache(group_size=64, bits=8)``
+          when Q8 INT8 KV is enabled (default ON via ``VMLX_MUSE_Q8_KV=1``,
+          unlocking 2x smaller RAM/SSD + universal M1-M5 fused Q8-KV
+          ``simdgroup_half8x8`` matrix-core attention), or ``KVCache()`` when
+          ``VMLX_MUSE_Q8_KV=0`` or non-Q8 mode is explicitly requested.
         """
-        from mlx_lm.models.cache import KVCache, RotatingKVCache
+        import os
+        from mlx_lm.models.cache import KVCache, QuantizedKVCache, RotatingKVCache
 
+        use_q8_kv = os.environ.get("VMLX_MUSE_Q8_KV", "1").strip().lower() not in {
+            "0", "false", "off", "no"
+        }
+        if use_q8_kv:
+            try:
+                from vmlx_engine.metal.quantized_flash_decode import (
+                    install_quantized_flash_decode_hook,
+                )
+
+                install_quantized_flash_decode_hook()
+            except Exception:
+                pass
         window = int(getattr(self.config, "sliding_window", 0) or 0)
         caches = []
         for index in range(self.config.num_hidden_layers):
@@ -302,6 +430,8 @@ class LanguageModel(nn.Module):
                 slot = RotatingKVCache(max_size=window, keep=0)
                 slot.step = window
                 caches.append(slot)
+            elif use_q8_kv:
+                caches.append(QuantizedKVCache(group_size=64, bits=8))
             else:
                 caches.append(KVCache())
         return caches

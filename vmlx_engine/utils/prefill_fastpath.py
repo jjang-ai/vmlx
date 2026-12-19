@@ -146,6 +146,7 @@ _ALLOWED_LOGIT_ATTRS = frozenset(
         "final_layernorm",
         "logit_scale",
         "logits_scaling",
+        "final_logit_softcapping",
     }
 )
 

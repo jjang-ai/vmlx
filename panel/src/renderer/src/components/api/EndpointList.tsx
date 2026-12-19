@@ -9,6 +9,7 @@ const CATEGORY_KEYS: Record<string, string> = {
   "Chat & Completions": "endpoints.chatCompletions",
   "Models": "endpoints.models",
   "Image Generation": "endpoints.imageGeneration",
+  "Video Generation": "endpoints.videoGeneration",
   "Embeddings & Reranking": "endpoints.embeddingsReranking",
   "Audio": "endpoints.audio",
   "Cache": "endpoints.cache",
@@ -143,18 +144,54 @@ const OPENAI_GROUPS: EndpointGroup[] = [
   },
   {
     category: "Image Generation",
-    description: "Text-to-image generation and image editing (requires mflux)",
+    description: "Text-to-image generation and multi-reference editing (mflux & MiniMax H3 Image / Turbo)",
     endpoints: [
       {
         method: "POST",
         path: "/v1/images/generations",
-        description: "Generate images from text prompts",
+        description: "Generate images from text prompts (supports turbo, 4K, step/tea cache, output_format)",
         auth: true,
       },
       {
         method: "POST",
         path: "/v1/images/edits",
-        description: "Edit images with text instructions",
+        description: "Edit images with text instructions & multi-reference images (up to 16 on MiniMax H3)",
+        auth: true,
+      },
+    ],
+  },
+  {
+    category: "Video Generation",
+    description: "Local MLX & remote video+audio synthesis (MiniMax H3 / Turbo, Wan 2.1/2.2, LTX-2, Seedance)",
+    endpoints: [
+      {
+        method: "GET",
+        path: "/v1/videos/models",
+        description: "List supported video families, Turbo defaults, and installed backends",
+        auth: true,
+      },
+      {
+        method: "POST",
+        path: "/v1/videos/generations",
+        description: "Generate video+audio (T2V, I2V, FL2VA, Ref2VA, turbo, LoRAs, precision)",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/videos/{video_id}",
+        description: "Fetch metadata and status for a generated video",
+        auth: true,
+      },
+      {
+        method: "GET",
+        path: "/v1/videos/{video_id}/content",
+        description: "Download the generated MP4 video stream",
+        auth: true,
+      },
+      {
+        method: "DELETE",
+        path: "/v1/videos/{video_id}",
+        description: "Delete a generated video and free its temporary artifact",
         auth: true,
       },
     ],
@@ -279,6 +316,11 @@ const OPENAI_GROUPS: EndpointGroup[] = [
         method: "POST",
         path: "/v1/images/cancel",
         description: "Cancel an in-flight image generation request",
+      },
+      {
+        method: "POST",
+        path: "/v1/videos/cancel",
+        description: "Cancel an in-flight video generation request",
       },
     ],
   },
