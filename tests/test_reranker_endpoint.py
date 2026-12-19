@@ -7,6 +7,7 @@ and document normalization (string vs dict formats) using FastAPI TestClient.
 
 import platform
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,20 +18,30 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def client():
-    """Create a TestClient with auth disabled and no reranker loaded."""
-    from unittest.mock import patch
+def reranker():
+    ranker = Mock(model_path="some-model")
+    ranker.rerank.return_value = []
+    return ranker
 
-    from vmlx_engine.server import app
 
-    with patch("vmlx_engine.server._api_key", None), \
-         patch("vmlx_engine.server._reranker", None):
-        from starlette.testclient import TestClient
-        yield TestClient(app, raise_server_exceptions=False)
+@pytest.fixture
+def client(monkeypatch, reranker):
+    from starlette.testclient import TestClient
+
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, "_api_key", None)
+    monkeypatch.setattr(server, "_reranker", reranker)
+    return TestClient(server.app, raise_server_exceptions=False)
 
 
 class TestRerankerValidation:
     """Tests for reranker endpoint input validation."""
+
+    def test_rerank_requires_json_object(self, client):
+        resp = client.post("/v1/rerank", json=["one", "two"])
+        assert resp.status_code == 400
+        assert "object" in resp.json()["detail"].lower()
 
     def test_rerank_empty_query_rejected(self, client):
         """Empty query should return 400."""
@@ -52,6 +63,16 @@ class TestRerankerValidation:
         assert resp.status_code == 400
         assert "documents" in resp.json()["detail"].lower()
 
+    @pytest.mark.parametrize("documents", ["one", {"text": "one"}, 42])
+    def test_rerank_requires_document_list(self, client, reranker, documents):
+        resp = client.post("/v1/rerank", json={
+            "query": "test query",
+            "documents": documents,
+        })
+        assert resp.status_code == 400
+        assert "documents" in resp.json()["detail"].lower()
+        reranker.rerank.assert_not_called()
+
     def test_rerank_too_many_documents_rejected(self, client):
         """More than 1000 documents should return 400."""
         resp = client.post("/v1/rerank", json={
@@ -62,33 +83,17 @@ class TestRerankerValidation:
         assert resp.status_code == 400
         assert "1000" in resp.json()["detail"]
 
-    def test_rerank_document_normalization_str(self, client):
-        """String documents should pass validation (fails later at reranker load, not at validation).
-
-        We test that the validation logic accepts string documents — the actual
-        reranker model load will fail since we have no model, but the validation
-        passes (no 400 for the document format).
-        """
+    @pytest.mark.parametrize("documents", [
+        ["one", "two"],
+        [{"text": "one"}, {"text": "two"}],
+        ["one", {"text": "two"}],
+    ])
+    def test_rerank_document_normalization(self, client, reranker, documents):
+        """Normalize each document while preserving the input order."""
         resp = client.post("/v1/rerank", json={
             "query": "test query",
-            "documents": ["document one", "document two"],
-            "model": "nonexistent-model",
+            "documents": documents,
+            "model": "some-model",
         })
-        # Should not be 400 (validation passed) — will be 400 (model required)
-        # or 500 (reranker load fails) but NOT a document format error
-        if resp.status_code == 400:
-            # The only acceptable 400 is "model is required" not a document error
-            detail = resp.json()["detail"].lower()
-            assert "document" not in detail or "model" in detail
-
-    def test_rerank_document_normalization_dict(self, client):
-        """Dict documents with 'text' key should pass validation."""
-        resp = client.post("/v1/rerank", json={
-            "query": "test query",
-            "documents": [{"text": "document one"}, {"text": "document two"}],
-            "model": "nonexistent-model",
-        })
-        # Same as above — validation should pass, may fail at reranker load
-        if resp.status_code == 400:
-            detail = resp.json()["detail"].lower()
-            assert "document" not in detail or "model" in detail
+        assert resp.status_code == 200
+        assert reranker.rerank.call_args.kwargs["documents"] == ["one", "two"]
