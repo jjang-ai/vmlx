@@ -21070,7 +21070,16 @@ async def ollama_embed(fastapi_request: Request):
     else:
         result_dict = dict(result)
     embeddings = [d["embedding"] for d in result_dict.get("data", [])]
-    return {"model": openai_req.model, "embeddings": embeddings}
+    response = {"model": openai_req.model, "embeddings": embeddings}
+    # Legacy Ollama clients read a flat vector for a single prompt.
+    if (
+        fastapi_request.url.path.endswith("/api/embeddings")
+        and body.get("input") is None
+        and isinstance(raw_input, str)
+        and len(embeddings) == 1
+    ):
+        response["embedding"] = embeddings[0]
+    return response
 
 
 # Ollama no-op endpoints (prevent client errors)
