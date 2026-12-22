@@ -1579,6 +1579,19 @@ describe("Ollama gateway request translation behavior", () => {
     expect(chunks[2].prompt_eval_count).toBe(2);
   });
 
+  it("passes the Ollama no-truncation request to the embedding engine", async () => {
+    backend = await startEmbeddingBackend();
+    const started = await startGateway(backend.port);
+    gateway = started.gateway;
+    const url = `http://127.0.0.1:${started.port}/api/embed`;
+    const body = { model: "hy3-model", input: ["one", "two"] };
+
+    await postJson(url, { ...body, truncate: false });
+    await postJson(url, body);
+
+    expect(backend.bodies).toEqual([{ ...body, truncate: false }, body]);
+  });
+
   it("returns the flat vector for legacy Ollama prompts only", async () => {
     backend = await startEmbeddingBackend();
     const started = await startGateway(backend.port);

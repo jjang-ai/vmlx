@@ -1008,6 +1008,8 @@ class EmbeddingRequest(BaseModel):
     input: str | list[str]
     model: str
     encoding_format: Literal["float", "base64"] | None = "float"
+    # The desktop gateway translates Ollama /api/embed to /v1/embeddings.
+    truncate: bool | None = None
 
 
 class EmbeddingData(BaseModel):

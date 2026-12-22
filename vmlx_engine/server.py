@@ -19683,6 +19683,8 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
     - mlx-community/bge-large-en-v1.5-4bit (best for English)
     - Any BERT/XLM-RoBERTa/ModernBERT model from HuggingFace
     """
+    from .encoder_compat import EmbeddingInputTooLong
+
     global _embedding_engine
 
     try:
@@ -19736,12 +19738,16 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
             if model_name != _resolve_model_name():
                 raise HTTPException(status_code=404, detail="Embedding model not found")
             async with _specialized_request():
-                prompt_tokens, embeddings = await app.state.encoder_engine.embed(texts)
+                prompt_tokens, embeddings = await app.state.encoder_engine.embed(
+                    texts, require_fit=request.truncate is False
+                )
         else:
             async with _embedding_lock:
                 load_embedding_model(model_name, lock=False, reuse_existing=True)
                 assert _embedding_engine is not None
-                prompt_tokens = _embedding_engine.count_tokens(texts)
+                prompt_tokens = _embedding_engine.count_tokens(
+                    texts, require_fit=request.truncate is False
+                )
                 embeddings = _embedding_engine.embed(texts)
 
         elapsed = time.perf_counter() - start_time
@@ -19767,6 +19773,8 @@ async def create_embeddings(request: EmbeddingRequest) -> EmbeddingResponse:
             ),
         )
 
+    except EmbeddingInputTooLong as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ImportError:
         raise HTTPException(
             status_code=503,
@@ -21062,6 +21070,7 @@ async def ollama_embed(fastapi_request: Request):
         {
             "model": model_name,
             "input": raw_input,
+            "truncate": body.get("truncate") is not False,
         },
     )
     result = await create_embeddings(openai_req)
