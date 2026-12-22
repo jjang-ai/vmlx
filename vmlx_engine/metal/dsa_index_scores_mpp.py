@@ -588,19 +588,70 @@ _QSA_M3_SOURCE = r"""
   }
 """
 
+_QSA_S1_M3_SOURCE = r"""
+  // Pure Metal 3 (M1-M5) zero-barrier BF16/FP16 QSA decode (S=1, D=128):
+  // 4 SGs (128 threads), each SG owns 4 keys (16 keys/TG); Q[H, 128] stays in registers!
+  // Reads pool_keys ONCE in native BF16/FP16 (2x smaller than FP32) at peak HBM bandwidth.
+  const int P = int(k_shape[1]);
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const int p_base = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+  if (p_base >= P) return;
+
+  const float sc = scale[0];
+  float4 qreg[H];
+  #pragma clang loop unroll(full)
+  for (int h = 0; h < H; ++h) {
+    qreg[h] = float4(*reinterpret_cast<const device vec<ElemT, 4>*>(q + (size_t)h * 128u + lane * 4u));
+  }
+
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < 4; ++j) {
+    const int p = p_base + j;
+    if (p < P) {
+      const float4 kv = float4(*reinterpret_cast<const device vec<ElemT, 4>*>(k + (size_t)p * 128u + lane * 4u));
+      float acc = 0.0f;
+      #pragma clang loop unroll(full)
+      for (int h = 0; h < H; ++h) {
+        const float d = simd_sum(dot(qreg[h], kv));
+        acc += metal::max(d, 0.0f);
+      }
+      if (lane == 0u) {
+        out[p] = acc * sc;
+      }
+    }
+  }
+"""
+
 _QSA_NAX_COMPILED: dict = {}
 _QSA_M3_COMPILED: dict = {}
+_QSA_S1_COMPILED: dict = {}
 
 
-def _qsa_nax_kernel(elem: str, H: int, D: int):
-    key = (elem, H, D)
+def _qsa_s1_kernel(H: int):
+    run = _QSA_S1_COMPILED.get(H)
+    if run is None:
+        source = f"  constexpr int H = {int(H)};\n" + _QSA_S1_M3_SOURCE
+        run = _QSA_S1_COMPILED[H] = mx.fast.metal_kernel(
+            name=f"vmlx_qsa_s1_m3_h{H}_d128",
+            input_names=["q", "k", "scale"],
+            output_names=["out"],
+            source=source,
+            header="#include <metal_stdlib>\nusing namespace metal;\n",
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def _qsa_nax_kernel(elem: str, H: int, D: int, tq: int = TQ):
+    key = (elem, H, D, tq)
     run = _QSA_NAX_COMPILED.get(key)
     if run is None:
         consts = (
             f"  using elem_t = {elem};\n"
             + "".join(
                 f"  constexpr int {n} = {int(v)};\n"
-                for n, v in (("H", H), ("D", D), ("TQ", TQ), ("TK", TK), ("NSG", NSG))
+                for n, v in (("H", H), ("D", D), ("TQ", tq), ("TK", TK), ("NSG", NSG))
             )
         )
         source = consts + _QSA_NAX_SOURCE
@@ -643,8 +694,10 @@ def qsa_index_scores_fused(
 ) -> mx.array | None:
     """Fused QSA Lightning Indexer ``sum_h relu(q . k) * scale`` -> ``[1, S, P]`` fp32.
 
-    Uses Metal 4 NAX ``matmul2d`` on M5+ and ``simdgroup_half8x8`` on M1-M4,
-    eliminating the ``[1, S, H, P]`` FP32 DRAM intermediate completely.
+    Uses zero-barrier register-resident Metal 3 for ``S == 1`` (M1-M5),
+    Metal 4 NAX ``matmul2d`` (TQ=16 for S<=16, TQ=32 for S>16) on M5+, and
+    ``simdgroup_half8x8`` on M1-M4 — eliminating the ``[1, S, H, P]`` FP32 DRAM
+    intermediate completely across AR decode, DFlash2 verify, and prefill.
     """
     if not enabled or not mpp_index_requested():
         return None
@@ -664,15 +717,25 @@ def qsa_index_scores_fused(
         return None
 
     sc_arr = mx.array([float(scale)], dtype=mx.float32)
+    if S == 1 and D == 128 and 1 <= H <= 16:
+        return _qsa_s1_kernel(H)(
+            inputs=[q, pool_keys, sc_arr],
+            template=[("ElemT", q.dtype)],
+            grid=(-(-P // 16) * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, 1, P)],
+            output_dtypes=[mx.float32],
+        )[0]
     if available():
-        pad_s, pad_p = max(0, TQ - S), max(0, TK - P)
+        tq_eff = 16 if S <= 16 else TQ
+        pad_s, pad_p = max(0, tq_eff - S), max(0, TK - P)
         qq = mx.pad(q, [(0, 0), (0, pad_s), (0, 0), (0, 0)]) if pad_s else q
         kk = mx.pad(pool_keys, [(0, 0), (0, pad_p), (0, 0)]) if pad_p else pool_keys
         s_eff = S + pad_s
         p_eff = P + pad_p
-        out = _qsa_nax_kernel(_ELEM[q.dtype], H, D)(
+        out = _qsa_nax_kernel(_ELEM[q.dtype], H, D, tq=tq_eff)(
             inputs=[qq, kk, sc_arr],
-            grid=(-(-p_eff // TK) * 32 * NSG, -(-s_eff // TQ), 1),
+            grid=(-(-p_eff // TK) * 32 * NSG, -(-s_eff // tq_eff), 1),
             threadgroup=(32 * NSG, 1, 1),
             output_shapes=[(1, s_eff, p_eff)],
             output_dtypes=[mx.float32],
@@ -688,3 +751,695 @@ def qsa_index_scores_fused(
         output_dtypes=[mx.float32],
     )[0]
     return out
+
+
+# =============================================================================
+# Packed-Q4 -> TG BF16 M5 NAX (and M1-M4 Metal 3) DSA Indexers with Inline
+# Block Maxima (`blk8_max` & `blk16_max`) — eliminates the 1M-context Indexer
+# cliff (+33.7 ms R6 / +10.0 ms R1 -> ~2-3 ms) and 2.05 GB Prefill OOM!
+#   - dsa_decode_index_scores_q4_mpp:  L=1..16 full-T packed-Q4 -> (scores, blk8_max, blk16_max)
+#   - dsa_prefill_index_scores_q4_mpp: S>=16  full-T packed-Q4 -> (scores, blk8_max, blk16_max)
+#   - dsa_prefill_index_scores_q4_cand_mpp: S>=16 O(1)-in-T compact cand_blocks[S, NB_cand]
+# =============================================================================
+_Q4_UNPACK_64x128_HELPER = r"""
+  // Cooperatively unpack 64 packed-4bit keys (D=128, group_size=64 -> 16 uint32 + 2 scales + 2 biases/row)
+  // into k_sh[64 * 128] using 128 threads (2 threads/key = 1 thread per 64-dim group).
+  {
+    const uint ki = tid >> 1u;
+    const uint gi = tid & 1u;
+    const int row = c0 + int(ki);
+    threadgroup elem_t* dst = k_sh + ki * 128u + gi * 64u;
+    if (row < T) {
+      const float sc = float(scales[(size_t)row * 2u + gi]);
+      const float bi = float(biases[(size_t)row * 2u + gi]);
+      const device uint4* wp = reinterpret_cast<const device uint4*>(wq + (size_t)row * 16u + gi * 8u);
+      const uint4 w0 = wp[0];
+      const uint4 w1 = wp[1];
+      const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      #pragma clang loop unroll(full)
+      for (uint wi = 0u; wi < 8u; ++wi) {
+        const uint p = ws[wi];
+        const uint o = wi * 8u;
+        dst[o + 0u] = elem_t(fma(float( p        & 15u), sc, bi));
+        dst[o + 1u] = elem_t(fma(float((p >>  4) & 15u), sc, bi));
+        dst[o + 2u] = elem_t(fma(float((p >>  8) & 15u), sc, bi));
+        dst[o + 3u] = elem_t(fma(float((p >> 12) & 15u), sc, bi));
+        dst[o + 4u] = elem_t(fma(float((p >> 16) & 15u), sc, bi));
+        dst[o + 5u] = elem_t(fma(float((p >> 20) & 15u), sc, bi));
+        dst[o + 6u] = elem_t(fma(float((p >> 24) & 15u), sc, bi));
+        dst[o + 7u] = elem_t(fma(float((p >> 28) & 15u), sc, bi));
+      }
+    } else {
+      threadgroup ulong* zp = reinterpret_cast<threadgroup ulong*>(dst);
+      #pragma clang loop unroll(full)
+      for (uint z = 0u; z < 16u; ++z) zp[z] = 0ul;
+    }
+  }
+"""
+
+_DECODE_Q4_MPP_SOURCE = r"""
+  const int T = meta[0];
+  const int NB8 = meta[1];
+  const int NB16 = meta[2];
+  const int c0 = int(threadgroup_position_in_grid.x) * 64;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint ki = tid >> 1u;
+  const uint hh = tid & 1u;
+  const int g_col = c0 + int(ki);
+
+  int max_len = 0;
+  #pragma clang loop unroll(full)
+  for (int l = 0; l < LQ; ++l) max_len = metal::max(max_len, lens[l]);
+
+  if (c0 >= max_len) {
+    for (int l = 0; l < LQ; ++l) {
+      if (hh == 0u && g_col < T) {
+        out[(size_t)l * (size_t)T + (size_t)g_col] = -INFINITY;
+      }
+      if ((tid & 15u) == 0u && g_col < T) {
+        blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = -INFINITY;
+      }
+      if ((tid & 31u) == 0u && g_col < T) {
+        blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = -INFINITY;
+      }
+    }
+    return;
+  }
+
+  threadgroup elem_t k_sh[64 * 128];
+  threadgroup float tile[TH * 64];
+  threadgroup float w_sh[LQ * H];
+  for (uint i = tid; i < uint(LQ * H); i += 128u) w_sh[i] = float(w[i]);
+""" + _Q4_UNPACK_64x128_HELPER + r"""
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(TH, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+
+  tensor<threadgroup elem_t, dextents<int32_t, 2>, tensor_inline> tK(k_sh, dextents<int32_t, 2>(128, 64));
+  auto b = tK.slice<128, 64>(0, 0);
+
+  for (int l = 0; l < LQ; ++l) {
+    const int len_l = lens[l];
+    if (c0 >= len_l) {
+      if (hh == 0u && g_col < T) out[(size_t)l * (size_t)T + (size_t)g_col] = -INFINITY;
+      if ((tid & 15u) == 0u && g_col < T) blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = -INFINITY;
+      if ((tid & 31u) == 0u && g_col < T) blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = -INFINITY;
+      continue;
+    }
+    float my_sum = 0.0f;
+    for (int h0 = 0; h0 < H; h0 += TH) {
+      tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
+          (device elem_t*)q + (size_t)(l * H + h0) * 128u, dextents<int32_t, 2>(128, TH));
+      auto a = tQ.slice<128, TH>(0, 0);
+      auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+      op.run(a, b, P);
+      #pragma unroll
+      for (uint16_t i = 0; i < P.get_capacity(); ++i) {
+        if (P.is_valid_element(i)) {
+          const auto idx = P.get_multidimensional_index(i);
+          tile[idx[1] * 64 + idx[0]] = metal::max(P[i], 0.0f) * w_sh[l * H + h0 + idx[1]];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint h_lo = hh * (uint(TH) >> 1u);
+      const uint h_hi = h_lo + (uint(TH) >> 1u);
+      for (uint h = h_lo; h < h_hi; ++h) {
+        my_sum += tile[h * 64u + ki];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total = my_sum + simd_shuffle_xor(my_sum, 1u);
+    const float val = (g_col < T && g_col < len_l) ? total : -INFINITY;
+    if (hh == 0u && g_col < T) {
+      out[(size_t)l * (size_t)T + (size_t)g_col] = val;
+    }
+    float m8 = metal::max(val, simd_shuffle_xor(val, 2u));
+    m8 = metal::max(m8, simd_shuffle_xor(m8, 4u));
+    m8 = metal::max(m8, simd_shuffle_xor(m8, 8u));
+    if ((tid & 15u) == 0u && g_col < T) {
+      blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = m8;
+    }
+    float m16 = metal::max(m8, simd_shuffle_xor(m8, 16u));
+    if ((tid & 31u) == 0u && g_col < T) {
+      blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = m16;
+    }
+  }
+"""
+
+_DECODE_Q4_M3_SOURCE = r"""
+  // Metal 3 (M1-M4 / NO_NAX=1) Packed-Q4 -> TG half simdgroup_half8x8 Decode/Verify Indexer + inline blk8/blk16 max.
+  // 4 SGs (128 threads): 2x2 SG grid over (TH=32 heads x TK=64 keys) -> each SG computes 16x32 (2x4 half8x8).
+  const int T = meta[0];
+  const int NB8 = meta[1];
+  const int NB16 = meta[2];
+  const int c0 = int(threadgroup_position_in_grid.x) * 64;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint sg_r = (sg >> 1u) * 16u;
+  const uint sg_c = (sg & 1u) * 32u;
+  const uint ki = tid >> 1u;
+  const uint hh = tid & 1u;
+  const int g_col = c0 + int(ki);
+
+  int max_len = 0;
+  #pragma clang loop unroll(full)
+  for (int l = 0; l < LQ; ++l) max_len = metal::max(max_len, lens[l]);
+
+  if (c0 >= max_len) {
+    for (int l = 0; l < LQ; ++l) {
+      if (hh == 0u && g_col < T) out[(size_t)l * (size_t)T + (size_t)g_col] = -INFINITY;
+      if ((tid & 15u) == 0u && g_col < T) blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = -INFINITY;
+      if ((tid & 31u) == 0u && g_col < T) blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = -INFINITY;
+    }
+    return;
+  }
+
+  constexpr int LD = 136;
+  threadgroup half k_sh[64 * LD];
+  threadgroup union {
+    half q_sh[32 * LD];
+    float tile[32 * 64];
+  } qt_u;
+  threadgroup half* q_sh = qt_u.q_sh;
+  threadgroup float* tile = qt_u.tile;
+  threadgroup float w_sh[LQ * H];
+  for (uint i = tid; i < uint(LQ * H); i += 128u) w_sh[i] = float(w[i]);
+
+  {
+    const uint k_row = tid >> 1u;
+    const uint gi = tid & 1u;
+    const int row = c0 + int(k_row);
+    threadgroup half* dst = k_sh + k_row * LD + gi * 64u;
+    if (row < T) {
+      const float sc = float(scales[(size_t)row * 2u + gi]);
+      const float bi = float(biases[(size_t)row * 2u + gi]);
+      const device uint4* wp = reinterpret_cast<const device uint4*>(wq + (size_t)row * 16u + gi * 8u);
+      const uint4 w0 = wp[0];
+      const uint4 w1 = wp[1];
+      const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      #pragma clang loop unroll(full)
+      for (uint wi = 0u; wi < 8u; ++wi) {
+        const uint p = ws[wi];
+        const uint o = wi * 8u;
+        dst[o + 0u] = half(fma(float( p        & 15u), sc, bi));
+        dst[o + 1u] = half(fma(float((p >>  4) & 15u), sc, bi));
+        dst[o + 2u] = half(fma(float((p >>  8) & 15u), sc, bi));
+        dst[o + 3u] = half(fma(float((p >> 12) & 15u), sc, bi));
+        dst[o + 4u] = half(fma(float((p >> 16) & 15u), sc, bi));
+        dst[o + 5u] = half(fma(float((p >> 20) & 15u), sc, bi));
+        dst[o + 6u] = half(fma(float((p >> 24) & 15u), sc, bi));
+        dst[o + 7u] = half(fma(float((p >> 28) & 15u), sc, bi));
+      }
+    } else {
+      for (uint z = 0u; z < 64u; ++z) dst[z] = half(0.0h);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (int l = 0; l < LQ; ++l) {
+    const int len_l = lens[l];
+    if (c0 >= len_l) {
+      if (hh == 0u && g_col < T) out[(size_t)l * (size_t)T + (size_t)g_col] = -INFINITY;
+      if ((tid & 15u) == 0u && g_col < T) blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = -INFINITY;
+      if ((tid & 31u) == 0u && g_col < T) blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = -INFINITY;
+      continue;
+    }
+    float my_sum = 0.0f;
+    for (int h0 = 0; h0 < H; h0 += 32) {
+      // Load 32 x 128 of Q into q_sh as half (128 threads x 32 elems)
+      for (uint idx4 = tid; idx4 < (32u * 128u) / 4u; idx4 += 128u) {
+        const uint r = idx4 >> 5u;
+        const uint d = (idx4 & 31u) * 4u;
+        const vec<ElemT, 4> qv = *reinterpret_cast<const device vec<ElemT, 4>*>(
+            q + ((size_t)(l * H + h0) + r) * 128u + d);
+        q_sh[r * LD + d + 0u] = half(qv.x);
+        q_sh[r * LD + d + 1u] = half(qv.y);
+        q_sh[r * LD + d + 2u] = half(qv.z);
+        q_sh[r * LD + d + 3u] = half(qv.w);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      simdgroup_float8x8 acc[2][4];
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < 2; ++i)
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+          acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+      for (int d0 = 0; d0 < 128; d0 += 8) {
+        simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+        simdgroup_load(a0, q_sh + (sg_r + 0u) * LD + d0, LD);
+        simdgroup_load(a1, q_sh + (sg_r + 8u) * LD + d0, LD);
+        simdgroup_load(b0, k_sh + (sg_c +  0u) * LD + d0, LD, ulong2(0, 0), true);
+        simdgroup_load(b1, k_sh + (sg_c +  8u) * LD + d0, LD, ulong2(0, 0), true);
+        simdgroup_load(b2, k_sh + (sg_c + 16u) * LD + d0, LD, ulong2(0, 0), true);
+        simdgroup_load(b3, k_sh + (sg_c + 24u) * LD + d0, LD, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+        simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+        simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+        simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma clang loop unroll(full)
+      for (int i = 0; i < 2; ++i)
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 4; ++j)
+          simdgroup_store(acc[i][j], tile + (sg_r + uint(i * 8)) * 64u + sg_c + uint(j * 8), 64);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const uint h_lo = hh * 16u;
+      const uint h_hi = h_lo + 16u;
+      for (uint h = h_lo; h < h_hi; ++h) {
+        my_sum += metal::max(tile[h * 64u + ki], 0.0f) * w_sh[l * H + h0 + int(h)];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total = my_sum + simd_shuffle_xor(my_sum, 1u);
+    const float val = (g_col < T && g_col < len_l) ? total : -INFINITY;
+    if (hh == 0u && g_col < T) out[(size_t)l * (size_t)T + (size_t)g_col] = val;
+    float m8 = metal::max(val, simd_shuffle_xor(val, 2u));
+    m8 = metal::max(m8, simd_shuffle_xor(m8, 4u));
+    m8 = metal::max(m8, simd_shuffle_xor(m8, 8u));
+    if ((tid & 15u) == 0u && g_col < T) blk8_max[(size_t)l * (size_t)NB8 + (size_t)(g_col >> 3)] = m8;
+    float m16 = metal::max(m8, simd_shuffle_xor(m8, 16u));
+    if ((tid & 31u) == 0u && g_col < T) blk16_max[(size_t)l * (size_t)NB16 + (size_t)(g_col >> 4)] = m16;
+  }
+"""
+
+_PREFILL_Q4_MPP_SOURCE = r"""
+  // Prefill Packed-Q4 -> TG BF16 M5 NAX Indexer (TQ=32, TK=64, NSG=4) with inline causal mask + blk8/blk16 max.
+  // Eliminates 256 MB BF16 index_k dequant and 3.6x DRAM traffic at 1M context!
+  const int S_orig = meta[0];
+  const int T = meta[1];
+  const int NB8 = meta[2];
+  const int NB16 = meta[3];
+  const int c_start = meta[4];
+  const int c_ratio = meta[5];
+  const int c0 = int(threadgroup_position_in_grid.x) * 64;
+  const int r0 = int(threadgroup_position_in_grid.y) * 32;
+  const uint tid = thread_position_in_threadgroup.x;
+
+  const int max_r = metal::min(r0 + 31, S_orig - 1);
+  const int max_len = (c_start + max_r + 1) / c_ratio;
+  if (c0 >= max_len) {
+    const int r_loc = int(tid >> 2u);
+    const int b16 = int(tid & 3u);
+    const int gr = r0 + r_loc;
+    if (gr < S_orig) {
+      const int cb = c0 + b16 * 16;
+      for (int j = 0; j < 16; ++j) {
+        if (cb + j < T) out[(size_t)gr * (size_t)T + (size_t)(cb + j)] = -INFINITY;
+      }
+      if (cb < T) {
+        blk8_max[(size_t)gr * (size_t)NB8 + (size_t)(cb >> 3)] = -INFINITY;
+        blk16_max[(size_t)gr * (size_t)NB16 + (size_t)(cb >> 4)] = -INFINITY;
+      }
+      if (cb + 8 < T) {
+        blk8_max[(size_t)gr * (size_t)NB8 + (size_t)((cb + 8) >> 3)] = -INFINITY;
+      }
+    }
+    return;
+  }
+
+  threadgroup union {
+    elem_t k_sh[64 * 128];
+    float out_sh[32 * 64];
+  } smem;
+  threadgroup elem_t* k_sh = smem.k_sh;
+  threadgroup float ws[32 * H];
+  for (uint i = tid; i < uint(32 * H); i += 128u) ws[i] = float(w[(size_t)r0 * H + i]);
+""" + _Q4_UNPACK_64x128_HELPER + r"""
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+
+  tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
+      (device elem_t*)q + (size_t)r0 * (H * 128u), dextents<int32_t, 2>(H * 128, 32));
+  tensor<threadgroup elem_t, dextents<int32_t, 2>, tensor_inline> tK(k_sh, dextents<int32_t, 2>(128, 64));
+  auto b = tK.slice<128, 64>(0, 0);
+  auto a0 = tQ.slice<128, 32>(0, 0);
+  auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b), float>();
+  #pragma unroll
+  for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+  for (int h = 0; h < H; ++h) {
+    auto a = tQ.slice<128, 32>(h * 128, 0);
+    auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    op.run(a, b, P);
+    #pragma unroll
+    for (uint16_t i = 0; i < P.get_capacity(); ++i) {
+      if (P.is_valid_element(i)) {
+        const auto idx = P.get_multidimensional_index(i);
+        acc[i] += metal::max(P[i], 0.0f) * ws[idx[1] * H + h];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tO_sh(smem.out_sh, dextents<int32_t, 2>(64, 32));
+  acc.store(tO_sh);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 128 threads = 32 rows x 4 blk16s: each thread writes 16 scores + 2 blk8_max + 1 blk16_max with ZERO shuffles!
+  const int r_loc = int(tid >> 2u);
+  const int b16 = int(tid & 3u);
+  const int gr = r0 + r_loc;
+  if (gr >= S_orig) return;
+  const int len_r = (c_start + gr + 1) / c_ratio;
+  const int cb = c0 + b16 * 16;
+  const threadgroup float* src = smem.out_sh + (size_t)r_loc * 64u + (size_t)(b16 * 16);
+  device float* dst = out + (size_t)gr * (size_t)T + (size_t)cb;
+
+  float m8_0 = -INFINITY;
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < 8; ++j) {
+    const int gc = cb + j;
+    if (gc < T) {
+      const float v = (gc < len_r) ? src[j] : -INFINITY;
+      dst[j] = v;
+      m8_0 = metal::max(m8_0, v);
+    }
+  }
+  float m8_1 = -INFINITY;
+  #pragma clang loop unroll(full)
+  for (int j = 8; j < 16; ++j) {
+    const int gc = cb + j;
+    if (gc < T) {
+      const float v = (gc < len_r) ? src[j] : -INFINITY;
+      dst[j] = v;
+      m8_1 = metal::max(m8_1, v);
+    }
+  }
+  if (cb < T) {
+    blk8_max[(size_t)gr * (size_t)NB8 + (size_t)(cb >> 3)] = m8_0;
+    blk16_max[(size_t)gr * (size_t)NB16 + (size_t)(cb >> 4)] = metal::max(m8_0, m8_1);
+  }
+  if (cb + 8 < T) {
+    blk8_max[(size_t)gr * (size_t)NB8 + (size_t)((cb + 8) >> 3)] = m8_1;
+  }
+"""
+
+_PREFILL_Q4_CAND_MPP_SOURCE = r"""
+  // O(1)-in-context Candidate-Block Q4 NAX Indexer for uses_candidates layers (L24/28/32/36).
+  // Each TG owns 1 query row `q_row` and 8 candidate blocks (8 * 8 = 64 keys) from cand_blocks[S, NB_cand].
+  // Eliminates the 2.05 GB [2048, 1M] bool mask and makes layers 24/28/32/36 completely O(1) up to 1M ctx!
+  const int T = meta[0];
+  const int NB_cand = meta[1];
+  const int C_tot = NB_cand * 8;
+  const int cb0 = int(threadgroup_position_in_grid.x) * 8;
+  const int q_row = int(threadgroup_position_in_grid.y);
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint ki = tid >> 1u;   // 0..63
+  const uint hh = tid & 1u;    // 0..1
+  const int len_q = lens[q_row];
+
+  threadgroup elem_t k_sh[64 * 128];
+  threadgroup float tile[TH * 64];
+  threadgroup float w_sh[H];
+  threadgroup int row_ids[64];
+  if (tid < uint(H)) w_sh[tid] = float(w[(size_t)q_row * H + tid]);
+
+  {
+    const uint bi = ki >> 3u;           // 0..7 block within this TG
+    const uint off = ki & 7u;           // 0..7 key within block
+    const int blk_id = (cb0 + int(bi) < NB_cand) ? cand_blocks[(size_t)q_row * (size_t)NB_cand + (size_t)(cb0 + int(bi))] : -1;
+    const int row = (blk_id >= 0) ? (blk_id * 8 + int(off)) : -1;
+    if (hh == 0u) row_ids[ki] = row;
+    threadgroup elem_t* dst = k_sh + ki * 128u + hh * 64u;
+    if (row >= 0 && row < T && row < len_q) {
+      const float sc = float(scales[(size_t)row * 2u + hh]);
+      const float bi_v = float(biases[(size_t)row * 2u + hh]);
+      const device uint4* wp = reinterpret_cast<const device uint4*>(wq + (size_t)row * 16u + hh * 8u);
+      const uint4 w0 = wp[0];
+      const uint4 w1 = wp[1];
+      const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      #pragma clang loop unroll(full)
+      for (uint wi = 0u; wi < 8u; ++wi) {
+        const uint p = ws[wi];
+        const uint o = wi * 8u;
+        dst[o + 0u] = elem_t(fma(float( p        & 15u), sc, bi_v));
+        dst[o + 1u] = elem_t(fma(float((p >>  4) & 15u), sc, bi_v));
+        dst[o + 2u] = elem_t(fma(float((p >>  8) & 15u), sc, bi_v));
+        dst[o + 3u] = elem_t(fma(float((p >> 12) & 15u), sc, bi_v));
+        dst[o + 4u] = elem_t(fma(float((p >> 16) & 15u), sc, bi_v));
+        dst[o + 5u] = elem_t(fma(float((p >> 20) & 15u), sc, bi_v));
+        dst[o + 6u] = elem_t(fma(float((p >> 24) & 15u), sc, bi_v));
+        dst[o + 7u] = elem_t(fma(float((p >> 28) & 15u), sc, bi_v));
+      }
+    } else {
+      threadgroup ulong* zp = reinterpret_cast<threadgroup ulong*>(dst);
+      #pragma clang loop unroll(full)
+      for (uint z = 0u; z < 16u; ++z) zp[z] = 0ul;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(TH, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  tensor<threadgroup elem_t, dextents<int32_t, 2>, tensor_inline> tK(k_sh, dextents<int32_t, 2>(128, 64));
+  auto b = tK.slice<128, 64>(0, 0);
+
+  float my_sum = 0.0f;
+  for (int h0 = 0; h0 < H; h0 += TH) {
+    tensor<device elem_t, dextents<int32_t, 2>, tensor_inline> tQ(
+        (device elem_t*)q + (size_t)(q_row * H + h0) * 128u, dextents<int32_t, 2>(128, TH));
+    auto a = tQ.slice<128, TH>(0, 0);
+    auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+    op.run(a, b, P);
+    #pragma unroll
+    for (uint16_t i = 0; i < P.get_capacity(); ++i) {
+      if (P.is_valid_element(i)) {
+        const auto idx = P.get_multidimensional_index(i);
+        tile[idx[1] * 64 + idx[0]] = metal::max(P[i], 0.0f) * w_sh[h0 + idx[1]];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint h_lo = hh * (uint(TH) >> 1u);
+    const uint h_hi = h_lo + (uint(TH) >> 1u);
+    for (uint h = h_lo; h < h_hi; ++h) {
+      my_sum += tile[h * 64u + ki];
+    }
+    if (h0 + TH < H) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float total = my_sum + simd_shuffle_xor(my_sum, 1u);
+  const int ci = cb0 * 8 + int(ki);
+  if (hh == 0u && ci < C_tot) {
+    const int row = row_ids[ki];
+    out[(size_t)q_row * (size_t)C_tot + (size_t)ci] = (row >= 0 && row < T && row < len_q) ? total : -INFINITY;
+  }
+"""
+
+_DECODE_Q4_MPP_COMPILED: dict = {}
+_DECODE_Q4_M3_COMPILED: dict = {}
+_PREFILL_Q4_MPP_COMPILED: dict = {}
+_PREFILL_Q4_CAND_MPP_COMPILED: dict = {}
+
+
+def _decode_q4_mpp_kernel(elem: str, L: int, H: int, TH: int):
+    key = (elem, L, H, TH)
+    run = _DECODE_Q4_MPP_COMPILED.get(key)
+    if run is None:
+        consts = (
+            f"  using elem_t = {elem};\n"
+            f"  constexpr int LQ = {int(L)};\n"
+            f"  constexpr int H = {int(H)};\n"
+            f"  constexpr int TH = {int(TH)};\n"
+        )
+        src = consts + _DECODE_Q4_MPP_SOURCE
+        h = hashlib.sha256((_HEADER + src).encode()).hexdigest()[:16]
+        run = _DECODE_Q4_MPP_COMPILED[key] = mx.fast.metal_kernel(
+            name=f"vmlx_dsa_dec_q4_mpp_{h}",
+            input_names=["q", "wq", "scales", "biases", "w", "lens", "meta"],
+            output_names=["out", "blk8_max", "blk16_max"],
+            header=_HEADER,
+            source=src,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def _decode_q4_m3_kernel(L: int, H: int):
+    key = (L, H)
+    run = _DECODE_Q4_M3_COMPILED.get(key)
+    if run is None:
+        consts = f"  constexpr int LQ = {int(L)};\n  constexpr int H = {int(H)};\n"
+        src = consts + _DECODE_Q4_M3_SOURCE
+        h = hashlib.sha256((_QSA_M3_HEADER + src).encode()).hexdigest()[:16]
+        run = _DECODE_Q4_M3_COMPILED[key] = mx.fast.metal_kernel(
+            name=f"vmlx_dsa_dec_q4_m3_{h}",
+            input_names=["q", "wq", "scales", "biases", "w", "lens", "meta"],
+            output_names=["out", "blk8_max", "blk16_max"],
+            header=_QSA_M3_HEADER,
+            source=src,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def _prefill_q4_mpp_kernel(elem: str, H: int):
+    key = (elem, H)
+    run = _PREFILL_Q4_MPP_COMPILED.get(key)
+    if run is None:
+        consts = f"  using elem_t = {elem};\n  constexpr int H = {int(H)};\n"
+        src = consts + _PREFILL_Q4_MPP_SOURCE
+        h = hashlib.sha256((_HEADER + src).encode()).hexdigest()[:16]
+        run = _PREFILL_Q4_MPP_COMPILED[key] = mx.fast.metal_kernel(
+            name=f"vmlx_dsa_pf_q4_mpp_{h}",
+            input_names=["q", "wq", "scales", "biases", "w", "meta"],
+            output_names=["out", "blk8_max", "blk16_max"],
+            header=_HEADER,
+            source=src,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def _prefill_q4_cand_mpp_kernel(elem: str, H: int, TH: int):
+    key = (elem, H, TH)
+    run = _PREFILL_Q4_CAND_MPP_COMPILED.get(key)
+    if run is None:
+        consts = (
+            f"  using elem_t = {elem};\n"
+            f"  constexpr int H = {int(H)};\n"
+            f"  constexpr int TH = {int(TH)};\n"
+        )
+        src = consts + _PREFILL_Q4_CAND_MPP_SOURCE
+        h = hashlib.sha256((_HEADER + src).encode()).hexdigest()[:16]
+        run = _PREFILL_Q4_CAND_MPP_COMPILED[key] = mx.fast.metal_kernel(
+            name=f"vmlx_dsa_pf_q4_cand_mpp_{h}",
+            input_names=["q", "wq", "scales", "biases", "w", "cand_blocks", "lens", "meta"],
+            output_names=["out"],
+            header=_HEADER,
+            source=src,
+            ensure_row_contiguous=True,
+        )
+    return run
+
+
+def dsa_decode_index_scores_q4_fast(
+    q: mx.array,
+    wq: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    w: mx.array,
+    lens: mx.array,
+    T: int,
+):
+    """Packed-Q4 M5 NAX (or M1-M4 Metal 3) Decode/Verify Indexer returning ``(scores, blk8_max, blk16_max)``."""
+    if not mpp_index_requested() or mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if q.ndim != 4 or int(q.shape[0]) != 1 or int(q.shape[3]) != 128 or q.dtype not in _ELEM:
+        return None
+    L, H = int(q.shape[1]), int(q.shape[2])
+    if not (1 <= L <= 16) or H < 16 or (H % 16) != 0 or H > 64 or L * H > 1024 or T < 1:
+        return None
+    if wq.dtype != mx.uint32 or int(wq.shape[-1]) != 16 or int(scales.shape[-1]) != 2:
+        return None
+    wf = w if w.dtype == mx.float32 else w.astype(mx.float32)
+    lens_i = lens.reshape(-1).astype(mx.int32)
+    nb8 = (T + 7) // 8
+    nb16 = (T + 15) // 16
+    meta = mx.array([T, nb8, nb16], dtype=mx.int32)
+    n_tg = (T + 63) // 64
+    if available():
+        th = 32 if (H % 32 == 0) else 16
+        return _decode_q4_mpp_kernel(_ELEM[q.dtype], L, H, th)(
+            inputs=[q, wq, scales, biases, wf, lens_i, meta],
+            grid=(n_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(L, T), (L, nb8), (L, nb16)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+    if (H % 32) == 0:
+        return _decode_q4_m3_kernel(L, H)(
+            inputs=[q, wq, scales, biases, wf, lens_i, meta],
+            template=[("ElemT", q.dtype)],
+            grid=(n_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(L, T), (L, nb8), (L, nb16)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+    return None
+
+
+def dsa_prefill_index_scores_q4_mpp(
+    q: mx.array,
+    wq: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    w: mx.array,
+    causal_start: int,
+    causal_ratio: int,
+    T: int,
+):
+    """Packed-Q4 M5 NAX Prefill Indexer returning ``(scores[S, T], blk8_max[S, NB8], blk16_max[S, NB16])``."""
+    if not mpp_index_requested() or not available():
+        return None
+    if q.ndim != 4 or int(q.shape[0]) != 1 or int(q.shape[3]) != 128 or q.dtype not in _ELEM:
+        return None
+    S, H = int(q.shape[1]), int(q.shape[2])
+    if S < 1 or H < 16 or (H % 16) != 0 or H > 64 or T < 1 or int(causal_ratio) <= 0:
+        return None
+    if wq.dtype != mx.uint32 or int(wq.shape[-1]) != 16 or int(scales.shape[-1]) != 2:
+        return None
+    if S * T >= 2**31:
+        return None
+    pad_s = (-S) % 32
+    q_in = mx.pad(q, [(0, 0), (0, pad_s), (0, 0), (0, 0)]) if pad_s else q
+    wf = w if w.dtype == mx.float32 else w.astype(mx.float32)
+    w_in = mx.pad(wf, [(0, 0), (0, pad_s), (0, 0)]) if pad_s else wf
+    nb8 = (T + 7) // 8
+    nb16 = (T + 15) // 16
+    meta = mx.array([S, T, nb8, nb16, int(causal_start), int(causal_ratio)], dtype=mx.int32)
+    return _prefill_q4_mpp_kernel(_ELEM[q.dtype], H)(
+        inputs=[q_in, wq, scales, biases, w_in, meta],
+        grid=(((T + 63) // 64) * 128, (S + 31) // 32, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(S, T), (S, nb8), (S, nb16)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+
+
+def dsa_prefill_index_scores_q4_cand_mpp(
+    q: mx.array,
+    wq: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    w: mx.array,
+    cand_blocks: mx.array,
+    lens: mx.array,
+    T: int,
+) -> mx.array | None:
+    """O(1)-in-context Packed-Q4 M5 NAX Candidate-Block Prefill/Decode Indexer -> ``scores[S, NB_cand * 8]``."""
+    if not mpp_index_requested() or not available():
+        return None
+    if q.ndim != 4 or int(q.shape[0]) != 1 or int(q.shape[3]) != 128 or q.dtype not in _ELEM:
+        return None
+    S, H = int(q.shape[1]), int(q.shape[2])
+    if S < 1 or H < 16 or (H % 16) != 0 or H > 64 or T < 1:
+        return None
+    if wq.dtype != mx.uint32 or int(wq.shape[-1]) != 16 or int(scales.shape[-1]) != 2:
+        return None
+    if cand_blocks.ndim != 2 or int(cand_blocks.shape[0]) != S:
+        return None
+    nb_cand = int(cand_blocks.shape[1])
+    if nb_cand < 1:
+        return None
+    wf = w if w.dtype == mx.float32 else w.astype(mx.float32)
+    cb_i = cand_blocks if cand_blocks.dtype == mx.int32 else cand_blocks.astype(mx.int32)
+    lens_i = lens.reshape(S).astype(mx.int32)
+    meta = mx.array([T, nb_cand], dtype=mx.int32)
+    th = 32 if (H % 32 == 0) else 16
+    return _prefill_q4_cand_mpp_kernel(_ELEM[q.dtype], H, th)(
+        inputs=[q, wq, scales, biases, wf, cb_i, lens_i, meta],
+        grid=(((nb_cand + 7) // 8) * 128, S, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(S, nb_cand * 8)],
+        output_dtypes=[mx.float32],
+    )[0]

@@ -58,6 +58,20 @@ MAX_TENSOR_NDIM = 6
 # cap, as in validate_cache_record, instead of the generic 256K axis cap.
 _DSV4_STATE_HEADER_NAME = re.compile(r"^layer_\d+_dsv4_state_\d+$")
 
+# Prompt-cache safetensors headers declare each layer's cache class under
+# "__metadata__"."2.<layer_idx>" and name tensors "<layer_idx>.<field>".
+_DSV4_CACHE_CLASSES = frozenset({
+    "DeepseekV41Cache",
+    "DeepseekV4Cache",
+    "PoolQuantizedV4Cache",
+})
+_LONG_CTX_SEQ_CACHE_CLASSES = frozenset({
+    "KVCache",
+    "QuantizedKVCache",
+    "Fp8KVCache",
+    "MiniMaxM3SparseCache",
+})
+
 _TQ_PACKED_HEADER_NAME = re.compile(
     r"^(?:tq_\d+|cl_\d+_\d+)_(?:ck|cv)_(?:indices_packed|qjl_packed)$"
 )
@@ -1257,7 +1271,10 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
             ("idx_keys", idx_keys),
         ):
             ok, nb, reason = _validate_tensor_tree(
-                value, label=label, layer_idx=layer_idx
+                value,
+                label=label,
+                layer_idx=layer_idx,
+                max_dim=MAX_LIVE_SEQ_DIM,
             )
             if not ok:
                 return False, reason, total_bytes
@@ -1432,8 +1449,17 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
                 state[2],
                 meta=meta,
             )
+        dict_max_dim = (
+            MAX_CACHE_OFFSET
+            if cls_name in _DSV4_CACHE_CLASSES
+            else (
+                MAX_LIVE_SEQ_DIM
+                if cls_name in _LONG_CTX_SEQ_CACHE_CLASSES
+                else MAX_TENSOR_DIM
+            )
+        )
         ok, nb, reason = _validate_tensor_tree(
-            state, label="state", layer_idx=layer_idx
+            state, label="state", layer_idx=layer_idx, max_dim=dict_max_dim
         )
         if not ok:
             return False, reason, total
@@ -1520,15 +1546,28 @@ def _validate_live_single_cache(layer_cache: Any, *, layer_idx: int) -> Tuple[bo
                 return True, "", total
             return False, f"layer {layer_idx}: keys/values are None", total
 
-        # Plain dense live KVCache (not quantized tuple or rotating window) can
-        # legitimately span up to 1M context tokens (e.g. Ergo).
+        # Any non-rotating live KV cache (dense KVCache, Q8/Q4 QuantizedKVCache,
+        # Fp8KVCache) can legitimately span up to 1M context tokens; rotating
+        # window caches stay capped at MAX_TENSOR_DIM. For quantized tuples
+        # (packed, scales[, biases]), require consistent leading/sequence axes
+        # before lifting the sequence limit so mismatched poisoned shapes fail.
+        def _tuple_axes_consistent(val: Any) -> bool:
+            if not isinstance(val, (tuple, list)):
+                return True
+            if len(val) < 2:
+                return False
+            shapes = [getattr(x, "shape", None) for x in val]
+            if any(not isinstance(s, (tuple, list)) or len(s) < 3 for s in shapes):
+                return False
+            lead = shapes[0][:-1]
+            return all(s[:-1] == lead for s in shapes[1:])
+
         live_kv_max_dim = (
             MAX_LIVE_SEQ_DIM
             if (
-                not isinstance(keys, (tuple, list))
-                and not isinstance(values, (tuple, list))
-                and getattr(layer_cache, "bits", None) is None
-                and getattr(layer_cache, "max_size", None) is None
+                getattr(layer_cache, "max_size", None) is None
+                and _tuple_axes_consistent(keys)
+                and _tuple_axes_consistent(values)
             )
             else MAX_TENSOR_DIM
         )
@@ -1760,6 +1799,17 @@ def validate_safetensors_header(
         isinstance(file_metadata, dict)
         and file_metadata.get("__tq_native__") == "true"
     )
+    # Prompt-level safetensors from DiskCacheManager carry layer cache classes
+    # at "__metadata__"."2.<layer_idx>" (e.g. DeepseekV41Cache, QuantizedKVCache).
+    # Only files explicitly declaring those layer classes in metadata may lift
+    # the sequence/pool row limit above MAX_TENSOR_DIM; byte caps still apply.
+    layer_classes: dict[str, str] = {}
+    if isinstance(file_metadata, dict):
+        for mk, mv in file_metadata.items():
+            if isinstance(mk, str) and mk.startswith("2.") and isinstance(mv, str):
+                idx_str = mk[2:]
+                if idx_str.isdigit():
+                    layer_classes[idx_str] = mv
 
     # safetensors keeps optional metadata under "__metadata__" (separate from
     # tensor entries). Skip it during shape validation.
@@ -1791,6 +1841,18 @@ def validate_safetensors_header(
             return False, (
                 f"header entry {name!r}: ndim={len(shape)} > {MAX_TENSOR_NDIM}"
             )
+        # Identify prompt-cache layer class if tensor is "<layer_idx>.<subpath>".
+        dot_pos = name.find(".")
+        layer_cls = (
+            layer_classes.get(name[:dot_pos], "")
+            if dot_pos > 0 and name[:dot_pos].isdigit()
+            else ""
+        )
+        is_dsv4_entry = (
+            _DSV4_STATE_HEADER_NAME.fullmatch(name) is not None
+            or layer_cls in _DSV4_CACHE_CLASSES
+        )
+        is_long_ctx_kv_entry = layer_cls in _LONG_CTX_SEQ_CACHE_CLASSES
         n = 1
         for axis, dim in enumerate(shape):
             if not isinstance(dim, int) or dim < 0:
@@ -1807,7 +1869,12 @@ def validate_safetensors_header(
                 and len(shape) == 1
                 and _TQ_PACKED_HEADER_NAME.fullmatch(name) is not None
             )
-            limit = MAX_CACHE_OFFSET if _DSV4_STATE_HEADER_NAME.fullmatch(name) else MAX_TENSOR_DIM
+            if is_dsv4_entry:
+                limit = MAX_CACHE_OFFSET
+            elif is_long_ctx_kv_entry and len(shape) in (3, 4) and axis == len(shape) - 2:
+                limit = MAX_LIVE_SEQ_DIM
+            else:
+                limit = MAX_TENSOR_DIM
             if dim > limit and not packed_tq_vector:
                 return False, (
                     f"header entry {name!r}: dim[{axis}]={dim} > {limit}"

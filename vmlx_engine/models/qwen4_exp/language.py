@@ -2305,22 +2305,23 @@ class _QSAPooledFrontier:
     def append(self, new_blocks: mx.array, total_blocks: int, max_bytes: int) -> mx.array:
         have = self.blocks
         d = int(new_blocks.shape[-1])
-        if total_blocks * self.batch * d * 4 > max_bytes:
+        elem_sz = int(new_blocks.dtype.size)
+        if total_blocks * self.batch * d * elem_sz > max_bytes:
             self.evicted += 1
             out = (
                 new_blocks
                 if have == 0 or self._buf is None
-                else mx.concatenate([self._buf[:, :have, :], new_blocks], axis=1)
+                else mx.concatenate([self._buf[:, :have, :].astype(new_blocks.dtype), new_blocks], axis=1)
             )
             self._buf = None
             self.blocks = 0
             self.cap = 0
             return out
-        if self._buf is None or total_blocks > self.cap:
+        if self._buf is None or total_blocks > self.cap or self._buf.dtype != new_blocks.dtype:
             new_cap = max(total_blocks, min(max(64, self.cap * 2), self.cap + 4096))
             buf = mx.zeros((self.batch, new_cap, d), dtype=new_blocks.dtype)
             if self._buf is not None and have > 0:
-                buf[:, :have, :] = self._buf[:, :have, :]
+                buf[:, :have, :] = self._buf[:, :have, :].astype(new_blocks.dtype)
             self._buf = buf
             self.cap = new_cap
         self._buf[:, have:total_blocks, :] = new_blocks
@@ -2638,13 +2639,24 @@ class QSAIndexer(nn.Module):
             num_blocks = min(num_blocks, int(tree_prefix_blocks))
         if num_blocks <= self.block_topk:
             return None
-        pooled = self._pooled_block_keys(cache, all_keys, all_positions, num_blocks, B)
+        _store_dt = (
+            q.dtype
+            if (
+                q.dtype in (mx.bfloat16, mx.float16)
+                and os.environ.get("VMLX_QWEN4_QSA_BF16_FRONTIER", "1").strip().lower()
+                not in {"0", "false", "no", "off"}
+            )
+            else None
+        )
+        pooled = self._pooled_block_keys(
+            cache, all_keys, all_positions, num_blocks, B, store_dtype=_store_dt
+        )
 
         # scores: relu(q·k) summed over heads / sqrt(D) → [B, S, NB]
         scores = None
         if (
             B == 1
-            and S > 32
+            and S >= 1
             and q.dtype in (mx.float16, mx.bfloat16)
             and pooled.dtype in (mx.float16, mx.bfloat16, mx.float32)
         ):
@@ -2858,6 +2870,8 @@ class QSAIndexer(nn.Module):
         all_positions: mx.array,
         num_blocks: int,
         B: int,
+        *,
+        store_dtype=None,
     ) -> mx.array:
         """Completed-block pooled keys, reusing the retained frontier when the
         cache is the single-sequence QSA cache (batch caches carry per-row
@@ -2873,7 +2887,8 @@ class QSAIndexer(nn.Module):
                 frontier = _QSAPooledFrontier(self.compress_ratio, B)
                 cache.derived["qsa_pooled"] = frontier
         if frontier is None:
-            return self._pool_blocks(all_keys, all_positions, 0, num_blocks, B)
+            out = self._pool_blocks(all_keys, all_positions, 0, num_blocks, B)
+            return out.astype(store_dtype) if (store_dtype is not None and out.dtype != store_dtype) else out
         have = frontier.blocks if frontier.pooled is not None else 0
         if have > num_blocks:
             # The raw lane shrank without a trim hook firing: never trust the
@@ -2884,6 +2899,8 @@ class QSAIndexer(nn.Module):
             frontier.reused += num_blocks
             return frontier.pooled[:, :have, :]
         new = self._pool_blocks(all_keys, all_positions, have, num_blocks, B)
+        if store_dtype is not None and new.dtype != store_dtype:
+            new = new.astype(store_dtype)
         frontier.recomputed += num_blocks - have
         frontier.reused += have
         return frontier.append(new, num_blocks, _qsa_pool_retention_max_bytes())
@@ -3430,6 +3447,9 @@ class SharedExpertMLP(nn.Module):
                     )
                     if activated is not None:
                         return self.down_proj(activated)
+            fused_i8_gu = self.gate_up_group.gate_up_swiglu(x)
+            if fused_i8_gu is not None:
+                return self.down_proj(fused_i8_gu)
             if fused_moe_epilogue_requested() and x.ndim >= 2 and 1 <= int(x.shape[-2]) <= 65536:
                 activated = swiglu_split_fused(self.gate_up_group.raw(x))
                 if activated is not None:

@@ -152,6 +152,34 @@ _SLICEABLE_DELTA_KV_CLASSES = frozenset({
     "QuantizedKVCache",
     "MiniMaxM3SparseCache",
 })
+_DSV41_DELTA_POOL_NAMES = frozenset({
+    "ck_wq",
+    "ck_s",
+    "ck_b",
+    "ik_wq",
+    "ik_s",
+    "ik_b",
+})
+
+
+def _delta_block_pool_sig(block_hash: str) -> str:
+    return f"delta_blk_v1:{block_hash}"
+
+
+def _slice_axis(arr: Any, axis: int, start: int, end: int) -> Any:
+    """Slice an array along ``axis``."""
+    if axis == 0:
+        return arr[start:end]
+    if axis == 1:
+        return arr[:, start:end]
+    if axis == 2:
+        if arr.ndim == 3:
+            return arr[:, :, start:end]
+        if arr.ndim == 4:
+            return arr[:, :, start:end, :]
+    slices = [slice(None)] * arr.ndim
+    slices[axis] = slice(start, end)
+    return arr[tuple(slices)]
 
 
 def _disk_delta_blocks_enabled() -> bool:
@@ -1319,13 +1347,17 @@ class DiskCacheManager:
         file_metadata: Dict[str, Any],
         delta_manifest: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
-        """Reassemble sliced KV tensors from immutable 4K blocks + manifest tail."""
+        """Reassemble sliced KV / DSV4.1 pool tensors from immutable 4K blocks + manifest tail."""
         import numpy as np
         from .utils.fast_safetensors_reader import fast_load_safetensors
 
         block_hashes = delta_manifest.get("block_hashes")
         sliced_keys = delta_manifest.get("sliced_keys")
         tail_len = int(delta_manifest.get("tail_len", 0) or 0)
+        block_size = int(delta_manifest.get("block_size", 0) or 0)
+        seq_len = int(delta_manifest.get("seq_len", 0) or 0)
+        key_axes_raw = delta_manifest.get("key_axes") or {}
+        key_divs_raw = delta_manifest.get("key_divs") or {}
         if not isinstance(block_hashes, list) or not isinstance(sliced_keys, list) or not block_hashes:
             return None
 
@@ -1352,31 +1384,57 @@ class DiskCacheManager:
                 block_dicts.append(blk_raw)
                 continue
 
-            blk_path = self.blocks_dir / f"blk_{bh_str}.safetensors"
-            if not blk_path.is_file():
-                logger.warning("Disk cache delta block missing: %s", blk_path.name)
-                return None
-            try:
-                from .cache_record_validator import reject_safetensors_or_warn
+            if self._pool_store is not None:
+                def _load_pool_block(path: Path):
+                    try:
+                        from .cache_record_validator import reject_safetensors_or_warn
 
-                if not reject_safetensors_or_warn(
-                    str(blk_path),
-                    source=f"L2-delta-block:{bh_str[:12]}",
-                    delete_on_reject=True,
-                ):
+                        if not reject_safetensors_or_warn(
+                            str(path),
+                            source=f"L2-pool-delta-block:{bh_str[:12]}",
+                            delete_on_reject=False,
+                        ):
+                            return None
+                    except Exception:
+                        pass
+                    return fast_load_safetensors(path)
+
+                loaded_blk = self._pool_store.load(
+                    _delta_block_pool_sig(bh_str), _load_pool_block
+                )
+                if loaded_blk is None:
+                    logger.warning("Disk cache pool delta block missing: %s", bh_str[:12])
                     return None
-            except Exception:
-                pass
-            try:
-                blk_raw, blk_meta = fast_load_safetensors(blk_path)
-            except Exception as exc:
-                logger.warning("Failed loading delta block %s: %s", blk_path.name, exc)
-                return None
+                blk_raw, blk_meta = loaded_blk
+            else:
+                blk_path = self.blocks_dir / f"blk_{bh_str}.safetensors"
+                if not blk_path.is_file():
+                    logger.warning("Disk cache delta block missing: %s", blk_path.name)
+                    return None
+                try:
+                    from .cache_record_validator import reject_safetensors_or_warn
+
+                    if not reject_safetensors_or_warn(
+                        str(blk_path),
+                        source=f"L2-delta-block:{bh_str[:12]}",
+                        delete_on_reject=True,
+                    ):
+                        return None
+                except Exception:
+                    pass
+                try:
+                    blk_raw, blk_meta = fast_load_safetensors(blk_path)
+                except Exception as exc:
+                    logger.warning("Failed loading delta block %s: %s", blk_path.name, exc)
+                    return None
             blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
             blk_raw = _restore_widened_dtypes(blk_raw, blk_meta)
             block_dicts.append(blk_raw)
 
+        n_full_blocks = len(block_hashes)
         for key in sliced_keys:
+            ax = int(key_axes_raw.get(key, 2))
+            div = max(1, int(key_divs_raw.get(key, 1)))
             parts = []
             for blk_d in block_dicts:
                 arr = blk_d.get(key)
@@ -1384,13 +1442,17 @@ class DiskCacheManager:
                     logger.warning("Disk cache delta block missing key %s", key)
                     return None
                 parts.append(arr)
-            if tail_len > 0:
+            if block_size > 0 and seq_len > 0:
+                expected_tail_rows = (seq_len // div) - n_full_blocks * (block_size // div)
+            else:
+                expected_tail_rows = tail_len // div
+            if expected_tail_rows > 0:
                 tail_arr = merged.get(key)
                 if tail_arr is None:
                     logger.warning("Disk cache delta manifest missing tail key %s", key)
                     return None
                 parts.append(tail_arr)
-            merged[key] = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
+            merged[key] = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=ax)
 
         return merged
 
@@ -1803,9 +1865,9 @@ class DiskCacheManager:
                 or "HyV4LayerCache" in cache_classes
             )
             # ─── 4K-Block Content-Addressed Delta Path (eliminates O(N^2) SSD rewrites) ───
+            # Enabled in BOTH standalone mode and managed SSD pool mode (--disk-cache-pool).
             if (
                 _disk_delta_blocks_enabled()
-                and self._pool_store is None
                 and self._delta_block_size > 0
                 and not glm_typed_payload
                 and len(tokens) >= self._delta_block_size
@@ -1969,6 +2031,8 @@ class DiskCacheManager:
         BS = self._delta_block_size
         n_tok = len(tokens)
         sliced_keys: List[str] = []
+        key_axes: Dict[str, int] = {}
+        key_divs: Dict[str, int] = {}
         seq_len: Optional[int] = None
 
         keys_by_layer: Dict[int, List[str]] = {}
@@ -1978,6 +2042,49 @@ class DiskCacheManager:
                 keys_by_layer.setdefault(int(prefix), []).append(k)
 
         for idx, cls_name in enumerate(cache_classes):
+            if cls_name == "DeepseekV41Cache":
+                raw_meta = cache_info[idx] if idx < len(cache_info) else None
+                if isinstance(raw_meta, str):
+                    try:
+                        meta = json.loads(raw_meta)
+                    except (TypeError, ValueError):
+                        continue
+                elif isinstance(raw_meta, dict):
+                    meta = raw_meta
+                else:
+                    continue
+                if int(meta.get("fmt", 0) or 0) != 2:
+                    continue
+                pos = int(meta.get("pos", 0) or 0)
+                if pos < BS or pos not in (n_tok, n_tok - 1):
+                    continue
+                if seq_len is None:
+                    seq_len = pos
+                elif pos != seq_len:
+                    return None
+                order = meta.get("order") or []
+                ratio = int(meta.get("ratio", 0) or 0)
+                for pos_idx, arr_name in enumerate(order):
+                    k = f"{idx}.{pos_idx}"
+                    v = cache_data_flat.get(k)
+                    if not isinstance(v, mx.array):
+                        continue
+                    if arr_name == "hist" and v.ndim == 1 and int(v.shape[0]) == pos:
+                        sliced_keys.append(k)
+                        key_axes[k] = 0
+                        key_divs[k] = 1
+                    elif (
+                        arr_name in _DSV41_DELTA_POOL_NAMES
+                        and ratio >= 1
+                        and BS % ratio == 0
+                        and v.ndim == 3
+                        and int(v.shape[1]) == pos // ratio
+                    ):
+                        sliced_keys.append(k)
+                        key_axes[k] = 1
+                        key_divs[k] = ratio
+                continue
+
             if cls_name not in _SLICEABLE_DELTA_KV_CLASSES:
                 continue
             l_keys = keys_by_layer.get(idx)
@@ -2004,7 +2111,10 @@ class DiskCacheManager:
                 seq_len = layer_seq
             elif layer_seq != seq_len:
                 return None
-            sliced_keys.extend(sorted(l_keys))
+            for k in sorted(l_keys):
+                sliced_keys.append(k)
+                key_axes[k] = 2
+                key_divs[k] = 1
 
         if not sliced_keys or seq_len is None:
             return None
@@ -2014,6 +2124,9 @@ class DiskCacheManager:
             return None
         tail_len = seq_len - n_full_blocks * BS
         sliced_key_set = set(sliced_keys)
+        has_custom_layout = any(
+            key_axes.get(k, 2) != 2 or key_divs.get(k, 1) != 1 for k in sliced_keys
+        )
 
         # Build deterministic Merkle-chained content hashes scoped to runtime + geometry.
         scope_parts = [
@@ -2024,8 +2137,13 @@ class DiskCacheManager:
         ]
         for k in sliced_keys:
             v = cache_data_flat[k]
-            non_seq = tuple(int(d) for ax, d in enumerate(v.shape) if ax != 2)
-            scope_parts.append(f"{k}:{v.dtype}:{non_seq}")
+            ax = key_axes.get(k, 2)
+            div = key_divs.get(k, 1)
+            non_seq = tuple(int(d) for a_i, d in enumerate(v.shape) if a_i != ax)
+            if has_custom_layout:
+                scope_parts.append(f"{k}:{v.dtype}:{non_seq}:ax{ax}:div{div}")
+            else:
+                scope_parts.append(f"{k}:{v.dtype}:{non_seq}")
         prev_digest = hashlib.sha256("|".join(scope_parts).encode("utf-8")).digest()
 
         tok_arr = np.asarray(tokens[: n_full_blocks * BS], dtype=np.int64)
@@ -2043,10 +2161,14 @@ class DiskCacheManager:
         with self._inflight_lock:
             for b, bh in enumerate(block_hashes):
                 self._inflight_block_pins[bh] = self._inflight_block_pins.get(bh, 0) + 1
-                if (
-                    bh not in self._inflight_blocks
-                    and not (self.blocks_dir / f"blk_{bh}.safetensors").is_file()
-                ):
+                if bh in self._inflight_blocks:
+                    continue
+                if self._pool_store is not None:
+                    blk_data, blk_side = self._pool_store.paths(_delta_block_pool_sig(bh))
+                    exists_on_disk = blk_data.is_file() and blk_side.is_file()
+                else:
+                    exists_on_disk = (self.blocks_dir / f"blk_{bh}.safetensors").is_file()
+                if not exists_on_disk:
                     missing_indices.append(b)
 
         registered_new_blocks: List[Tuple[str, Dict[str, Any]]] = []
@@ -2057,13 +2179,16 @@ class DiskCacheManager:
             pending_blocks: List[Tuple[str, List[Tuple[str, Any]], Dict[str, Any], Dict[str, str]]] = []
             for b in missing_indices:
                 bh = block_hashes[b]
-                start = b * BS
-                end = start + BS
                 blk_pending: List[Tuple[str, Any]] = []
                 blk_np: Dict[str, Any] = {}
                 blk_bc: Dict[str, str] = {}
                 for k in sliced_keys:
-                    val = _slice_axis2(cache_data_flat[k], start, end)
+                    ax = key_axes.get(k, 2)
+                    div = key_divs.get(k, 1)
+                    step = BS // div
+                    start = b * step
+                    end = start + step
+                    val = _slice_axis(cache_data_flat[k], ax, start, end)
                     if isinstance(val, mx.array):
                         arr = mx.contiguous(val)
                         if arr.dtype == mx.bfloat16:
@@ -2080,9 +2205,13 @@ class DiskCacheManager:
             tail_bc: Dict[str, str] = {}
             for k, v in cache_data_flat.items():
                 if k in sliced_key_set:
-                    if tail_len <= 0:
+                    ax = key_axes.get(k, 2)
+                    div = key_divs.get(k, 1)
+                    tail_start = n_full_blocks * (BS // div)
+                    cur_rows = int(v.shape[ax])
+                    if cur_rows <= tail_start:
                         continue
-                    val = _slice_axis2(v, n_full_blocks * BS, seq_len)
+                    val = _slice_axis(v, ax, tail_start, cur_rows)
                 else:
                     val = v
                 if isinstance(val, mx.array):
@@ -2127,16 +2256,18 @@ class DiskCacheManager:
                 save_metadata[_BITCAST_DTYPES_META_KEY] = json.dumps(tail_bc)
             else:
                 save_metadata.pop(_BITCAST_DTYPES_META_KEY, None)
-            save_metadata[_DELTA_BLOCKS_META_KEY] = json.dumps(
-                {
-                    "v": 1,
-                    "block_size": BS,
-                    "seq_len": seq_len,
-                    "tail_len": tail_len,
-                    "block_hashes": block_hashes,
-                    "sliced_keys": sliced_keys,
-                }
-            )
+            delta_manifest_obj: Dict[str, Any] = {
+                "v": 1,
+                "block_size": BS,
+                "seq_len": seq_len,
+                "tail_len": tail_len,
+                "block_hashes": block_hashes,
+                "sliced_keys": sliced_keys,
+            }
+            if has_custom_layout:
+                delta_manifest_obj["key_axes"] = key_axes
+                delta_manifest_obj["key_divs"] = key_divs
+            save_metadata[_DELTA_BLOCKS_META_KEY] = json.dumps(delta_manifest_obj)
             cache_metadata_flat = {
                 k: str(v) for k, v in tree_flatten([cache_info, save_metadata, cache_classes])
             }
@@ -2473,7 +2604,8 @@ class DiskCacheManager:
             self._pool.put(conn)
 
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.blocks_dir.mkdir(parents=True, exist_ok=True)
+        if self._pool_store is None:
+            self.blocks_dir.mkdir(parents=True, exist_ok=True)
         file_name = f"cache_{token_hash[:16]}_{len(tokens)}tok.safetensors"
         file_path = self.cache_dir / file_name
         tmp_path = self.cache_dir / f"cache_{token_hash[:16]}_{len(tokens)}tok.tmp.safetensors"
@@ -2482,23 +2614,61 @@ class DiskCacheManager:
         bytes_written_now = 0
         try:
             # 1) Atomically write every new immutable 4K block BEFORE publishing the manifest.
-            for bh, blk_np, blk_meta in new_blocks:
-                blk_final = self.blocks_dir / f"blk_{bh}.safetensors"
-                if blk_final.is_file():
-                    continue
-                blk_tmp = self.blocks_dir / f"blk_{bh}.tmp.safetensors"
-                try:
-                    np_save_file(blk_np, str(blk_tmp), metadata=blk_meta or None)
-                    os.rename(str(blk_tmp), str(blk_final))
+            if self._pool_store is not None:
+                new_hash_set = {bh for bh, _, _ in new_blocks}
+                for bh, blk_np, blk_meta in new_blocks:
+                    sig = _delta_block_pool_sig(bh)
+                    blk_data, blk_side = self._pool_store.paths(sig)
+                    if blk_data.is_file() and blk_side.is_file():
+                        continue
+                    saved_blk = self._pool_store.save(
+                        sig,
+                        lambda temp, _d=blk_np, _m=blk_meta: np_save_file(
+                            _d, str(temp), metadata=_m or None
+                        ),
+                    )
                     blocks_written_now += 1
-                    bytes_written_now += blk_final.stat().st_size
-                except Exception:
-                    blk_tmp.unlink(missing_ok=True)
-                    raise
+                    bytes_written_now += saved_blk.stat().st_size
+                # Keep reused prefix blocks fresh in pool LRU eviction order so active
+                # conversations are never evicted ahead of stale chats.
+                for bh in block_hashes:
+                    if bh in new_hash_set:
+                        continue
+                    blk_data, blk_side = self._pool_store.paths(_delta_block_pool_sig(bh))
+                    try:
+                        if blk_data.is_file():
+                            os.utime(blk_data, None)
+                        if blk_side.is_file():
+                            os.utime(blk_side, None)
+                    except OSError:
+                        pass
+                # 2) Atomically publish the tail + SSM/window manifest into the pool.
+                tmp_path = None
+                file_path = self._pool_store.save(
+                    token_hash,
+                    lambda temp: np_save_file(
+                        tail_np, str(temp), metadata=cache_metadata_flat
+                    ),
+                )
+                file_name = str(file_path)
+            else:
+                for bh, blk_np, blk_meta in new_blocks:
+                    blk_final = self.blocks_dir / f"blk_{bh}.safetensors"
+                    if blk_final.is_file():
+                        continue
+                    blk_tmp = self.blocks_dir / f"blk_{bh}.tmp.safetensors"
+                    try:
+                        np_save_file(blk_np, str(blk_tmp), metadata=blk_meta or None)
+                        os.rename(str(blk_tmp), str(blk_final))
+                        blocks_written_now += 1
+                        bytes_written_now += blk_final.stat().st_size
+                    except Exception:
+                        blk_tmp.unlink(missing_ok=True)
+                        raise
 
-            # 2) Atomically write the tail + SSM/conv manifest file.
-            np_save_file(tail_np, str(tmp_path), metadata=cache_metadata_flat)
-            os.rename(str(tmp_path), str(file_path))
+                # 2) Atomically write the tail + SSM/conv manifest file.
+                np_save_file(tail_np, str(tmp_path), metadata=cache_metadata_flat)
+                os.rename(str(tmp_path), str(file_path))
             file_size = file_path.stat().st_size
             bytes_written_now += file_size
             now = time.time()
@@ -2543,8 +2713,9 @@ class DiskCacheManager:
                 self.delta_bytes_written += bytes_written_now
 
             logger.info(
-                "Disk cache stored (4K-delta): %d tokens, manifest=%.1fMB, "
+                "Disk cache stored (4K-delta%s): %d tokens, manifest=%.1fMB, "
                 "new_blocks=%d/%d, written=%.1fMB → %s",
+                "+pool" if self._pool_store is not None else "",
                 len(tokens),
                 file_size / 1024 / 1024,
                 blocks_written_now,
@@ -2560,11 +2731,14 @@ class DiskCacheManager:
                 self.unprotect_hash(token_hash)
         except Exception as exc:
             logger.warning("Failed to store 4K-delta disk cache: %s", exc)
-            for p in (tmp_path, file_path):
-                try:
-                    p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            if self._pool_store is None:
+                for p in (tmp_path, file_path):
+                    if p is None:
+                        continue
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     def _write_cache(
         self,

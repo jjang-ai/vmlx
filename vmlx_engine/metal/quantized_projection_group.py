@@ -121,6 +121,38 @@ class QuantizedProjectionGroup(nn.Module):
     def __call__(self, x: mx.array) -> tuple[mx.array, ...]:
         return tuple(mx.split(self.raw(x), self.split_indices, axis=-1))
 
+    def gate_up_swiglu(self, x: mx.array) -> mx.array | None:
+        """Single-launch fused Gate+Up+SwiGLU for equal-width 2-way affine groups on M5+ NAX prefill.
+
+        Returns ``silu(gate(x)) * up(x)`` directly without materializing the ``[M, 2N]``
+        concatenated projection buffer in DRAM, or ``None`` when the caller should fall
+        back to ``self.raw(x)`` + SwiGLU.
+        """
+        if len(self.split_indices) != 1:
+            return None
+        split_d = int(self.split_indices[0])
+        if 2 * split_d != int(self.output_dims) or self.biases is None:
+            return None
+        from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
+
+        if row_exact_scope_active():
+            return None
+        from vmlx_engine.metal.affine_prefill_int8_nax import maybe_matmul_gate_up_swiglu
+
+        return maybe_matmul_gate_up_swiglu(
+            x,
+            self.weight[:split_d],
+            self.scales[:split_d],
+            self.biases[:split_d],
+            self.weight[split_d:],
+            self.scales[split_d:],
+            self.biases[split_d:],
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+            outlier_guard=True,
+        )
+
     def project_tail_pair(self, x: mx.array) -> tuple[mx.array, mx.array]:
         """Project only the trailing two grouped members (e.g. K and V of a QKV group)."""
         if len(self.split_indices) == 2:

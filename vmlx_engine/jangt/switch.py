@@ -385,8 +385,19 @@ class JTMixedSwitchGLU(nn.Module):
         # keeping short prompts / small synthetic tests on exact BF16 tiles.
         jt_i8_env = os.environ.get("VMLX_JANGT_PREFILL_INT8", "auto").strip().lower()
         force_jt_i8 = jt_i8_env in ("1", "true", "yes", "on", "force", "always")
-        use_jt_i8 = (jt_i8_env not in ("0", "false", "off", "no")) and (force_jt_i8 or (M >= 4096 and M >= 16 * self.E))
-        bm = 32 if ((not use_nax) or (self.gu_fmt == "jangt" and self.dn_fmt == "jangt" and not use_jt_i8 and M < 40 * self.E)) else 64
+        use_jt_i8 = (jt_i8_env not in ("0", "false", "off", "no")) and (force_jt_i8 or (M >= 3072 and M >= 8 * self.E))
+        jt_i8_bm32 = os.environ.get("VMLX_JANGT_PREFILL_INT8_BM32", "1").strip().lower() not in ("0", "false", "off", "no")
+        bm = 32 if (
+            (not use_nax)
+            or (
+                self.gu_fmt == "jangt"
+                and self.dn_fmt == "jangt"
+                and (
+                    (not use_jt_i8 and M < 40 * self.E)
+                    or (use_jt_i8 and jt_i8_bm32 and M <= 20 * self.E)
+                )
+            )
+        ) else 64
         wm_dn, wn_dn = (2, 2) if bm == 32 else (4, 1)
         wm_gu, wn_gu = (2, 1) if bm == 32 else (4, 1)
         plan = None
@@ -412,13 +423,14 @@ class JTMixedSwitchGLU(nn.Module):
             ro = (plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
             h_s = None
-            if use_nax and plan is not None and bm == 64 and FUSED_GU_PREFILL and use_jt_i8:
+            if use_nax and plan is not None and bm in (32, 64) and FUSED_GU_PREFILL and use_jt_i8:
                 from vmlx_engine.jangt.prefill_int8 import project_gate_up_int8
                 h_s = project_gate_up_int8(
                     x2, U["su_gu"], tok, U["gate"], U["up"], idx_s, plan,
                     shared_outlier_cols=U.get("gu_cols"),
                     limit=self.limit, act=self.act, alpha=self.alpha,
                     rotate_h32=ro, out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
+                    bm=bm,
                 )
                 if h_s is not None:
                     h_rot = ro
@@ -527,11 +539,12 @@ class JTMixedSwitchGLU(nn.Module):
         elif self.dn_fmt == "jangt":
             U = self._unit()
             y_s = None
-            if use_nax and plan is not None and bm == 64 and use_jt_i8:
+            if use_nax and plan is not None and bm in (32, 64) and use_jt_i8:
                 from vmlx_engine.jangt.prefill_int8 import project_down_int8
                 y_s = project_down_int8(
                     h_s, U["sv_dn"], U["down"], idx_s, plan,
                     out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
+                    bm=bm,
                 )
             if y_s is None:
                 if return_unsort_parts and use_nax and U["down"]["n_out"] == 0:

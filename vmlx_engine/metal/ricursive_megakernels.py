@@ -451,8 +451,8 @@ def ring_temporal_sdpa_decode(
     return out
 
 
-@lru_cache(maxsize=16)
-def _sandwich_norm_kernel(D: int, eps: float):
+@lru_cache(maxsize=32)
+def _sandwich_norm_kernel(D: int, eps_post: float, eps_pre: float):
     if not mx.metal.is_available():
         return None
     assert D > 0 and (D % 4) == 0
@@ -460,7 +460,8 @@ def _sandwich_norm_kernel(D: int, eps: float):
     tg = 256
     k_max = (D4 + tg - 1) // tg
     inv_d = 1.0 / float(D)
-    eps_tag = f"{float(eps):.3e}".replace("-", "m").replace("+", "p").replace(".", "d")
+    ep1_tag = f"{float(eps_post):.3e}".replace("-", "m").replace("+", "p").replace(".", "d")
+    ep2_tag = f"{float(eps_pre):.3e}".replace("-", "m").replace("+", "p").replace(".", "d")
     src = f"""
   const uint row = threadgroup_position_in_grid.x;
   const uint tid = thread_index_in_threadgroup;
@@ -489,7 +490,7 @@ def _sandwich_norm_kernel(D: int, eps: float):
   float sum_a = 0.0f;
   #pragma unroll
   for (uint s = 0u; s < 8u; ++s) sum_a += red_a[s];
-  const float inv_a = metal::rsqrt(sum_a * {inv_d!r}f + {float(eps)!r}f);
+  const float inv_a = metal::precise::rsqrt(sum_a * {inv_d!r}f + {float(eps_post)!r}f);
 
   // Pass 2: h = res + rmsnorm(sub, post_w); write h and compute h's RMS sum in registers.
   float ss_h = 0.0f;
@@ -514,7 +515,7 @@ def _sandwich_norm_kernel(D: int, eps: float):
   float sum_h = 0.0f;
   #pragma unroll
   for (uint s = 0u; s < 8u; ++s) sum_h += red_h[s];
-  const float inv_h = metal::rsqrt(sum_h * {inv_d!r}f + {float(eps)!r}f);
+  const float inv_h = metal::precise::rsqrt(sum_h * {inv_d!r}f + {float(eps_pre)!r}f);
 
   // Pass 3: write normed_out = rmsnorm(h, pre_w) directly from registers.
   #pragma unroll
@@ -528,7 +529,7 @@ def _sandwich_norm_kernel(D: int, eps: float):
   }}
 """
     return mx.fast.metal_kernel(
-        name=f"vmlx_ricursive_sandwich_norm_d{D}_e{eps_tag}",
+        name=f"vmlx_ricursive_sandwich_norm_d{D}_e{ep1_tag}_{ep2_tag}",
         input_names=["res", "sub", "post_w", "pre_w"],
         output_names=["h_out", "norm_out"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -543,12 +544,14 @@ def ricursive_sandwich_norm(
     post_weight: mx.array,
     pre_weight: mx.array,
     eps: float,
+    *,
+    eps_pre: float | None = None,
 ) -> tuple[mx.array, mx.array] | None:
     """Fused ``h = residual + rms_norm(sublayer_out, post_weight, eps)`` and
-    ``normed = rms_norm(h, pre_weight, eps)`` in one register-cached Metal pass.
+    ``normed = rms_norm(h, pre_weight, eps_pre or eps)`` in one register-cached Metal pass.
 
     Eliminates 2 intermediate DRAM passes and 2 kernel launches per sublayer
-    boundary (320 fewer dispatches per forward step across 80 layers).
+    boundary (208 fewer dispatches on 52L Muse, 320 on 80L Ripple).
     """
     if (
         residual.shape != sublayer_out.shape
@@ -570,7 +573,8 @@ def ricursive_sandwich_norm(
     rows = int(residual.size) // D
     if rows <= 0:
         return None
-    kern = _sandwich_norm_kernel(D, float(eps))
+    ep2 = float(eps) if eps_pre is None else float(eps_pre)
+    kern = _sandwich_norm_kernel(D, float(eps), ep2)
     if kern is None:
         return None
     h_out, norm_out = kern(
@@ -582,3 +586,101 @@ def ricursive_sandwich_norm(
         output_dtypes=[residual.dtype, residual.dtype],
     )
     return h_out, norm_out
+
+
+@lru_cache(maxsize=16)
+def _post_norm_add_kernel(D: int, eps_post: float):
+    if not mx.metal.is_available():
+        return None
+    assert D > 0 and (D % 4) == 0
+    D4 = D // 4
+    tg = 256
+    k_max = (D4 + tg - 1) // tg
+    inv_d = 1.0 / float(D)
+    ep_tag = f"{float(eps_post):.3e}".replace("-", "m").replace("+", "p").replace(".", "d")
+    src = f"""
+  const uint row = threadgroup_position_in_grid.x;
+  const uint tid = thread_index_in_threadgroup;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const size_t row_off = (size_t)row * {D}u;
+
+  threadgroup float red_a[8];
+  float4 buf[{k_max}];
+
+  float ss_a = 0.0f;
+  #pragma unroll
+  for (uint k = 0u; k < {k_max}u; ++k) {{
+    const uint d4 = tid + k * {tg}u;
+    if (d4 < {D4}u) {{
+      const float4 av = float4(*reinterpret_cast<const device vec<T, 4>*>(sub + row_off + (size_t)(d4 << 2u)));
+      buf[k] = av;
+      ss_a += dot(av, av);
+    }}
+  }}
+  ss_a = simd_sum(ss_a);
+  if (lane == 0u) red_a[sg] = ss_a;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float sum_a = 0.0f;
+  #pragma unroll
+  for (uint s = 0u; s < 8u; ++s) sum_a += red_a[s];
+  const float inv_a = metal::precise::rsqrt(sum_a * {inv_d!r}f + {float(eps_post)!r}f);
+
+  #pragma unroll
+  for (uint k = 0u; k < {k_max}u; ++k) {{
+    const uint d4 = tid + k * {tg}u;
+    if (d4 < {D4}u) {{
+      const uint d0 = d4 << 2u;
+      const float4 xv = float4(*reinterpret_cast<const device vec<T, 4>*>(res + row_off + (size_t)d0));
+      const float4 pw = float4(*reinterpret_cast<const device vec<TW, 4>*>(post_w + d0));
+      const vec<T, 4> na_t = vec<T, 4>(buf[k] * inv_a * pw);
+      *reinterpret_cast<device vec<T, 4>*>(h_out + row_off + (size_t)d0) = vec<T, 4>(xv + float4(na_t));
+    }}
+  }}
+"""
+    return mx.fast.metal_kernel(
+        name=f"vmlx_ricursive_post_norm_add_d{D}_e{ep_tag}",
+        input_names=["res", "sub", "post_w"],
+        output_names=["h_out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def ricursive_post_norm_add(
+    residual: mx.array,
+    sublayer_out: mx.array,
+    post_weight: mx.array,
+    eps: float,
+) -> mx.array | None:
+    """Fused ``residual + rms_norm(sublayer_out, post_weight, eps)`` in one Metal pass."""
+    if (
+        residual.shape != sublayer_out.shape
+        or residual.dtype != sublayer_out.dtype
+        or residual.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or residual.ndim < 2
+        or residual.size == 0
+        or post_weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+    ):
+        return None
+    D = int(residual.shape[-1])
+    if (D % 4) != 0 or D == 0 or D > 16384 or post_weight.shape != (D,):
+        return None
+    rows = int(residual.size) // D
+    if rows <= 0:
+        return None
+    kern = _post_norm_add_kernel(D, float(eps))
+    if kern is None:
+        return None
+    (h_out,) = kern(
+        inputs=[residual, sublayer_out, post_weight],
+        template=[("T", residual.dtype), ("TW", post_weight.dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[residual.shape],
+        output_dtypes=[residual.dtype],
+    )
+    return h_out

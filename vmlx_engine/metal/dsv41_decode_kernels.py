@@ -1382,7 +1382,7 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
   const int base_raw = dims[3];
   const int ratio = dims[4];
   const uint NK = W + KC;
-  const float scale = scl[0];
+  const float scale2 = scl[0] * 1.44269504089f;
 
   const uint per = (NK + uint(SPLIT_K) - 1u) / uint(SPLIT_K);
   const uint k_lo = sp * per;
@@ -1474,10 +1474,10 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
         const float4 k2v = float4(kp[2]);
         const float4 k3v = float4(kp[3]);
         const float dotv = (dot(q0, k0v) + dot(q1, k1v)) + (dot(q2, k2v) + dot(q3, k3v));
-        const float score = simd_sum(dotv) * scale;
+        const float score = simd_sum(dotv) * scale2;
         const float m_new = metal::max(m, score);
-        const float alpha = metal::exp(m - m_new);
-        const float p = metal::exp(score - m_new);
+        const float alpha = metal::fast::exp2(m - m_new);
+        const float p = metal::fast::exp2(score - m_new);
         l = l * alpha + p;
         o0 = fma(k0v, p, o0 * alpha);
         o1 = fma(k1v, p, o1 * alpha);
@@ -1496,7 +1496,7 @@ _DSV41_MLA_DEC_SPLIT_SRC = r"""
   op[2] = o2;
   op[3] = o3;
   if (lane == 0u) {
-    pml[slot * 2u + 0u] = m;
+    pml[slot * 2u + 0u] = (m == -INFINITY) ? -INFINITY : (m * 0.69314718056f);
     pml[slot * 2u + 1u] = l;
   }
 """
@@ -1569,6 +1569,635 @@ def _dsv41_mla_dec_split_kernel():
         source=_DSV41_MLA_DEC_SPLIT_SRC,
         ensure_row_contiguous=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# 8b. M5+ NAXTile Zero-SH_KV 32-Head Split-K MLA Decode/Verify (ZERO MPP!)
+#     8 SGs (256 threads) split D=512 into 8x64 (exact GS=64 group/SG!).
+#     2 TGs cover all 64 heads (4x fewer KV DRAM reads than 8-head scalar!).
+#     Kcache[4] stays 100% in registers and is reused across:
+#       - BOTH 16-head halves (32 heads/TG) AND
+#       - BOTH Q @ K^T and P @ K (since K == V in absorbed MLA)!
+#     Total TG SRAM = 8.3 KB (half s_xchg[8*512] + ix_sh[32]) -> full M5 occupancy!
+# ---------------------------------------------------------------------------
+_DSV41_MLA_DEC_NAX_SRC = r"""
+  constexpr short BK = 32;
+  constexpr short TK = 2;
+  constexpr short kU = 16;
+  constexpr short TD = 4;                  // 64 dims per SG / 16 = 4 tiles
+  constexpr int D_TOT = 512;
+  constexpr int NG = 512 / GS;
+
+  const short sgi = short(simdgroup_index_in_threadgroup);  // 0..7 -> d_slice = sgi * 64
+  const short lane = short(thread_index_in_simdgroup);      // 0..31
+  const uint hblk = threadgroup_position_in_grid.x;         // 0..1 (32 heads per TG)
+  const uint sp = threadgroup_position_in_grid.y;           // 0..SPLIT_K-1
+  const uint s = threadgroup_position_in_grid.z;            // 0..S-1
+
+  const uint W = uint(dims[0]);
+  const uint KC = uint(dims[1]);
+  const int start_pos = dims[2];
+  const int base_raw = dims[3];
+  const int ratio = dims[4];
+  const uint NK = W + KC;
+  const float scale2 = scl[0] * 1.44269504089f;
+
+  const uint per = ((NK + uint(SPLIT_K) - 1u) / uint(SPLIT_K));
+  const uint per_a = ((per + 31u) / 32u) * 32u;
+  const uint k_lo = metal::min(NK, sp * per_a);
+  const uint k_hi = metal::min(NK, k_lo + per_a);
+
+  using T = bfloat16_t;
+  using otile_t = NAXTile<float, 1, TD>;
+  using stile_t = NAXTile<float, 1, TK>;
+  using qtile_t = NAXTile<T, 1, 1>;
+  using ktile_t = NAXTile<T, 2, 1>;
+  using v4t_t = vec<T, 4>;
+  constexpr short kEPF = stile_t::NAXFrag_t::kElemsPerFrag;   // 8
+  constexpr short kRowsPT = otile_t::kRowsPerThread;          // 2
+
+  const short2 simd_coord = otile_t::NAXFrag_t::get_coord();
+  const short sm = simd_coord.y;           // 0..7
+  const short sn = simd_coord.x;           // 0, 4, 8, 12
+  const int d_col_base = int(sgi) * 64;
+  const int h_base = int(hblk) * 32;
+
+  // Load 32 heads (2 x 16-head halves) into register-resident Q0[4], Q1[4]
+  qtile_t Q0[TD];
+  qtile_t Q1[TD];
+  const device T* q0_r0 = Q + ((size_t)s * uint(NH) + uint(h_base + int(sm))) * 512u + (size_t)d_col_base;
+  const device T* q0_r1 = Q + ((size_t)s * uint(NH) + uint(h_base + 8 + int(sm))) * 512u + (size_t)d_col_base;
+  const device T* q1_r0 = Q + ((size_t)s * uint(NH) + uint(h_base + 16 + int(sm))) * 512u + (size_t)d_col_base;
+  const device T* q1_r1 = Q + ((size_t)s * uint(NH) + uint(h_base + 24 + int(sm))) * 512u + (size_t)d_col_base;
+  STEEL_PRAGMA_UNROLL
+  for (short id = 0; id < TD; ++id) {
+    const int col = int(id) * kU + int(sn);
+    thread auto& f0 = Q0[id].frag_at(0, 0);
+    thread auto& f1 = Q1[id].frag_at(0, 0);
+    const v4t_t v0a = *(const device v4t_t*)(q0_r0 + col);
+    const v4t_t v0b = *(const device v4t_t*)(q0_r1 + col);
+    const v4t_t v1a = *(const device v4t_t*)(q1_r0 + col);
+    const v4t_t v1b = *(const device v4t_t*)(q1_r1 + col);
+    STEEL_PRAGMA_UNROLL
+    for (short c = 0; c < 4; ++c) {
+      f0[c] = v0a[c]; f0[4 + c] = v0b[c];
+      f1[c] = v1a[c]; f1[4 + c] = v1b[c];
+    }
+  }
+
+  otile_t O0; O0.clear();
+  otile_t O1; O1.clear();
+  metal::vec<float, kRowsPT> max0 = metal::vec<float, kRowsPT>(-INFINITY);
+  metal::vec<float, kRowsPT> sum0 = metal::vec<float, kRowsPT>(0.0f);
+  metal::vec<float, kRowsPT> max1 = metal::vec<float, kRowsPT>(-INFINITY);
+  metal::vec<float, kRowsPT> sum1 = metal::vec<float, kRowsPT>(0.0f);
+
+  // 8.2 KB total TG SRAM (strictly <= 16 KB -> full 3+ TG/core M5 occupancy!).
+  threadgroup half s_xchg[8 * TK * kEPF * 32];
+  threadgroup uchar k_ok_sh[32];
+
+  const size_t wrow_off = (size_t)s * metal::max(W, 1u);
+  const size_t crow_off = (size_t)s * metal::max(KC, 1u);
+  const int pool_lim = (INLINE_POOL && ratio > 0) ? ((start_pos + int(s) + 1) / ratio) : 0;
+  const short xchg_base = lane * (TK * kEPF);
+  const short r_off[4] = {sm, short(sm + 8), short(16 + sm), short(24 + sm)};
+
+  for (uint k0 = k_lo; k0 < k_hi; k0 += uint(BK)) {
+    if (sgi == 0) {
+      const uint j = k0 + uint(lane);
+      int ix = -1;
+      if (j < k_hi) {
+        if (j < W) {
+          if constexpr (INLINE_WIN) {
+            const int wpos = (start_pos + int(s)) - int(W - 1u) + int(j);
+            ix = (wpos < 0) ? -1 : (wpos - base_raw);
+          } else {
+            ix = widx[wrow_off + j];
+          }
+        } else {
+          if constexpr (INLINE_POOL) {
+            const int cj = int(j - W);
+            ix = (cj < pool_lim) ? cj : -1;
+          } else {
+            ix = cidx[crow_off + (j - W)];
+          }
+        }
+      }
+      k_ok_sh[lane] = (ix >= 0) ? 1u : 0u;
+    }
+
+    int k_ix[4];
+    uchar k_ip[4];
+    float k_sc[4];
+    float k_bi[4];
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 4; ++h) {
+      const uint j = k0 + uint(r_off[h]);
+      int ix = -1;
+      uchar ip = 0u;
+      if (j < k_hi) {
+        if (j < W) {
+          if constexpr (INLINE_WIN) {
+            const int wpos = (start_pos + int(s)) - int(W - 1u) + int(j);
+            ix = (wpos < 0) ? -1 : (wpos - base_raw);
+          } else {
+            ix = widx[wrow_off + j];
+          }
+        } else {
+          ip = 1u;
+          if constexpr (INLINE_POOL) {
+            const int cj = int(j - W);
+            ix = (cj < pool_lim) ? cj : -1;
+          } else {
+            ix = cidx[crow_off + (j - W)];
+          }
+        }
+      }
+      k_ix[h] = ix;
+      k_ip[h] = ip;
+      if (ix >= 0 && ip != 0u && GS == 64) {
+        const size_t sg_idx = (size_t)ix * uint(NG) + uint(sgi);
+        k_sc[h] = float(scales[sg_idx]);
+        k_bi[h] = float(biases[sg_idx]);
+      } else {
+        k_sc[h] = 0.0f;
+        k_bi[h] = 0.0f;
+      }
+    }
+
+    ktile_t Kcache[TD];
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TD; ++id) {
+      const int col = d_col_base + int(id) * kU + int(sn);
+      const size_t w_col = (size_t)(col >> 3);
+      const uint nib_sh = (col & 4) ? 16u : 0u;
+      const uint g_id = uint(col) / uint(GS);
+      thread auto& kf0 = Kcache[id].frag_at(0, 0);
+      thread auto& kf1 = Kcache[id].frag_at(1, 0);
+      v4t_t u[4];
+      STEEL_PRAGMA_UNROLL
+      for (short h = 0; h < 4; ++h) {
+        const int ix = k_ix[h];
+        if (ix >= 0) {
+          if (k_ip[h] == 0u) {
+            u[h] = *(const device v4t_t*)(raw + (size_t)ix * 512u + (size_t)col);
+          } else {
+            const uint word = wq[(size_t)ix * 64u + w_col];
+            const float sc = (GS == 64) ? k_sc[h] : float(scales[(size_t)ix * uint(NG) + g_id]);
+            const float bi = (GS == 64) ? k_bi[h] : float(biases[(size_t)ix * uint(NG) + g_id]);
+            const float4 qv = float4(
+                float((word >> nib_sh) & 15u),
+                float((word >> (nib_sh + 4u)) & 15u),
+                float((word >> (nib_sh + 8u)) & 15u),
+                float((word >> (nib_sh + 12u)) & 15u));
+            u[h] = v4t_t(fma(qv, sc, bi));
+          }
+        } else {
+          u[h] = v4t_t(T(0.0f));
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short c = 0; c < 4; ++c) {
+        kf0[c] = u[0][c];
+        kf0[4 + c] = u[1][c];
+        kf1[c] = u[2][c];
+        kf1[4 + c] = u[3][c];
+      }
+    }
+
+    constexpr int SL_STRIDE = TK * kEPF * 32;
+    // --- Head-half 0 (heads h_base .. h_base + 15) ---
+    {
+      stile_t Stile;
+      Stile.clear();
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TD; ++id) {
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+            Q0[id].frag_at(0, 0), metal::false_type{},
+            Kcache[id].frag_at(0, 0), Kcache[id].frag_at(1, 0), metal::true_type{});
+      }
+      threadgroup half* my_sl = s_xchg + int(sgi) * SL_STRIDE;
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ++ik) {
+        thread auto& sf = Stile.frag_at(0, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; ++i) my_sl[xchg_base + ik * kEPF + i] = half(sf[i] * scale2);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ++ik) {
+        thread auto& sf = Stile.frag_at(0, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < 2; ++ii) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; ++jj) {
+            const short elem = ii * 4 + jj;
+            const int k_loc = int(ik) * kU + int(sn) + int(jj);
+            if (k_ok_sh[k_loc] != 0u) {
+              const short off = xchg_base + ik * kEPF + elem;
+              float acc = 0.0f;
+              STEEL_PRAGMA_UNROLL
+              for (int g = 0; g < 8; ++g) acc += float(s_xchg[g * SL_STRIDE + off]);
+              sf[elem] = acc;
+            } else {
+              sf[elem] = -INFINITY;
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      metal::vec<float, kRowsPT> new_max = max0;
+      metal::vec<float, kRowsPT> safe_m;
+      metal::vec<float, kRowsPT> factor;
+      Stile.template row_reduce<Q8MaxOp>(new_max);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) safe_m[i] = (new_max[i] > -1e30f) ? new_max[i] : 0.0f;
+      Stile.template row_bin_op<Q8ExpSubOp>(safe_m);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        factor[i] = (max0[i] > -1e30f) ? metal::fast::exp2(max0[i] - safe_m[i]) : 0.0f;
+        max0[i] = new_max[i];
+        sum0[i] = sum0[i] * factor[i];
+      }
+      Stile.template row_reduce<Q8SumOp>(sum0);
+      O0.template row_bin_op<Q8MulOp>(factor);
+      simdgroup_barrier(mem_flags::mem_none);
+
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TD; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ++ik) {
+          otile_t::NAXFrag_t::mma(
+              O0.frag_at(0, id), O0.frag_at(0, id + 1),
+              Stile.frag_at(0, ik), metal::false_type{},
+              Kcache[id].frag_at(ik, 0), Kcache[id + 1].frag_at(ik, 0), metal::false_type{});
+        }
+      }
+    }
+
+    // --- Head-half 1 (heads h_base + 16 .. h_base + 31, REUSES Kcache[4] IN REGISTERS!) ---
+    {
+      stile_t Stile;
+      Stile.clear();
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TD; ++id) {
+        stile_t::NAXFrag_t::mma(
+            Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+            Q1[id].frag_at(0, 0), metal::false_type{},
+            Kcache[id].frag_at(0, 0), Kcache[id].frag_at(1, 0), metal::true_type{});
+      }
+      threadgroup half* my_sl = s_xchg + int(sgi) * SL_STRIDE;
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ++ik) {
+        thread auto& sf = Stile.frag_at(0, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < kEPF; ++i) my_sl[xchg_base + ik * kEPF + i] = half(sf[i] * scale2);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      STEEL_PRAGMA_UNROLL
+      for (short ik = 0; ik < TK; ++ik) {
+        thread auto& sf = Stile.frag_at(0, ik);
+        STEEL_PRAGMA_UNROLL
+        for (short ii = 0; ii < 2; ++ii) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; ++jj) {
+            const short elem = ii * 4 + jj;
+            const int k_loc = int(ik) * kU + int(sn) + int(jj);
+            if (k_ok_sh[k_loc] != 0u) {
+              const short off = xchg_base + ik * kEPF + elem;
+              float acc = 0.0f;
+              STEEL_PRAGMA_UNROLL
+              for (int g = 0; g < 8; ++g) acc += float(s_xchg[g * SL_STRIDE + off]);
+              sf[elem] = acc;
+            } else {
+              sf[elem] = -INFINITY;
+            }
+          }
+        }
+      }
+      if (k0 + uint(BK) < k_hi) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      metal::vec<float, kRowsPT> new_max = max1;
+      metal::vec<float, kRowsPT> safe_m;
+      metal::vec<float, kRowsPT> factor;
+      Stile.template row_reduce<Q8MaxOp>(new_max);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) safe_m[i] = (new_max[i] > -1e30f) ? new_max[i] : 0.0f;
+      Stile.template row_bin_op<Q8ExpSubOp>(safe_m);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < kRowsPT; ++i) {
+        factor[i] = (max1[i] > -1e30f) ? metal::fast::exp2(max1[i] - safe_m[i]) : 0.0f;
+        max1[i] = new_max[i];
+        sum1[i] = sum1[i] * factor[i];
+      }
+      Stile.template row_reduce<Q8SumOp>(sum1);
+      O1.template row_bin_op<Q8MulOp>(factor);
+      simdgroup_barrier(mem_flags::mem_none);
+
+      STEEL_PRAGMA_UNROLL
+      for (short id = 0; id < TD; id += 2) {
+        STEEL_PRAGMA_UNROLL
+        for (short ik = 0; ik < TK; ++ik) {
+          otile_t::NAXFrag_t::mma(
+              O1.frag_at(0, id), O1.frag_at(0, id + 1),
+              Stile.frag_at(0, ik), metal::false_type{},
+              Kcache[id].frag_at(ik, 0), Kcache[id + 1].frag_at(ik, 0), metal::false_type{});
+        }
+      }
+    }
+  }
+
+  // Write partial outputs [S * NH * SPLIT_K, 512] & [S * NH * SPLIT_K, 2] for _dsv41_mla_dec_merge_kernel
+  STEEL_PRAGMA_UNROLL
+  for (short ii = 0; ii < 2; ++ii) {
+    const uint h0 = uint(h_base + int(ii) * 8 + int(sm));
+    const size_t slot0 = ((size_t)s * uint(NH) + h0) * uint(SPLIT_K) + sp;
+    if (sgi == 0 && sn == 0) {
+      pml[slot0 * 2u + 0u] = (max0[ii] > -1e30f) ? (max0[ii] * 0.69314718056f) : -INFINITY;
+      pml[slot0 * 2u + 1u] = sum0[ii];
+    }
+    device float* dst0 = po + slot0 * 512u + (size_t)d_col_base;
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TD; ++id) {
+      thread auto& of = O0.frag_at(0, id);
+      *(device float4*)(dst0 + int(id) * kU + int(sn)) =
+          float4(of[ii * 4 + 0], of[ii * 4 + 1], of[ii * 4 + 2], of[ii * 4 + 3]);
+    }
+
+    const uint h1 = uint(h_base + 16 + int(ii) * 8 + int(sm));
+    const size_t slot1 = ((size_t)s * uint(NH) + h1) * uint(SPLIT_K) + sp;
+    if (sgi == 0 && sn == 0) {
+      pml[slot1 * 2u + 0u] = (max1[ii] > -1e30f) ? (max1[ii] * 0.69314718056f) : -INFINITY;
+      pml[slot1 * 2u + 1u] = sum1[ii];
+    }
+    device float* dst1 = po + slot1 * 512u + (size_t)d_col_base;
+    STEEL_PRAGMA_UNROLL
+    for (short id = 0; id < TD; ++id) {
+      thread auto& of = O1.frag_at(0, id);
+      *(device float4*)(dst1 + int(id) * kU + int(sn)) =
+          float4(of[ii * 4 + 0], of[ii * 4 + 1], of[ii * 4 + 2], of[ii * 4 + 3]);
+    }
+  }
+"""
+
+
+@lru_cache(maxsize=4)
+def _dsv41_mla_dec_nax_kernel():
+    from vmlx_engine.metal.q8_kv_nax_attention import _get_nax_header
+
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_mla_dec_nax_v1_h32",
+        input_names=["Q", "raw", "widx", "cidx", "wq", "scales", "biases", "dims", "scl"],
+        output_names=["po", "pml"],
+        header=_get_nax_header(),
+        source=_DSV41_MLA_DEC_NAX_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8a. Pure Metal 3 simdgroup_half8x8 16-Head Split-K MLA Decode/Verify (M1-M5!)
+#     ZERO MPP pipeline switches (works on M1, M2, M3, M4, M5, M5 Max, M5 Ultra!).
+#     8 SGs (256 threads) split D=512 into 8x64 dims; each TG handles 16 heads
+#     sharing padded 8.3 KB kv_sh[8][520] (zero SRAM bank conflicts, total 12.8 KB
+#     <= 16 KB full M5 occupancy). Skips diag(alpha) O-rescale whenever alpha == 1.
+#     40L benchmark (W=4096, KC=2048): S=1 16.0 -> 6.5 ms (2.48x), S=6 35.7 -> 26.5 ms!
+# ---------------------------------------------------------------------------
+_DSV41_MLA_DEC_SGM_SRC = r"""
+  const uint sgi = simdgroup_index_in_threadgroup;  // 0..7 -> d_base = sgi * 64
+  const uint lane = thread_index_in_simdgroup;      // 0..31
+  const uint hblk = threadgroup_position_in_grid.x; // 0..(NH/16-1)
+  const uint sp = threadgroup_position_in_grid.y;
+  const uint s = threadgroup_position_in_grid.z;
+  const uint h_base = hblk * 16u;
+  const uint d_base = sgi * 64u;
+
+  const uint W = uint(dims[0]);
+  const uint KC = uint(dims[1]);
+  const int start_pos = dims[2];
+  const int base_raw = dims[3];
+  const int ratio = dims[4];
+  const uint NK = W + KC;
+  const float scale2 = scl[0] * 1.44269504089f;
+
+  const uint per = (NK + uint(SPLIT_K) - 1u) / uint(SPLIT_K);
+  const uint k_lo = sp * per;
+  const uint k_hi = metal::min(NK, k_lo + per);
+
+  constexpr uint KS = 520u; // +8 half padding eliminates TG SRAM bank conflicts (12.8 KB total <= 16 KB!)
+  threadgroup half kv_sh[8][KS];
+  threadgroup float s_xchg[8][128];
+  threadgroup half p_sh[128];
+  threadgroup float diag_sh[128];
+  threadgroup uchar ok_sh[8];
+  threadgroup uchar resc_sh[2];
+  threadgroup float m_sh[16], l_sh[16];
+
+  // Stage Q[h_base..h_base+15] into kv_sh 8 heads at a time -> load into register-resident Q0[8], Q1[8]
+  simdgroup_half8x8 Q0[8], Q1[8];
+  for (uint half_i = 0u; half_i < 2u; ++half_i) {
+    const uint hr = h_base + half_i * 8u + sgi;
+    const device vec<bfloat16_t, 4>* qp =
+        reinterpret_cast<const device vec<bfloat16_t, 4>*>(Q + ((size_t)s * uint(NH) + hr) * 512u + lane * 16u);
+    threadgroup half4* dp = reinterpret_cast<threadgroup half4*>(&kv_sh[sgi][lane * 16u]);
+    dp[0] = half4(float4(qp[0])); dp[1] = half4(float4(qp[1]));
+    dp[2] = half4(float4(qp[2])); dp[3] = half4(float4(qp[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) {
+      if (half_i == 0u) simdgroup_load(Q0[d], &kv_sh[0][d_base + d * 8u], KS);
+      else              simdgroup_load(Q1[d], &kv_sh[0][d_base + d * 8u], KS);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  simdgroup_float8x8 O0[8], O1[8];
+  #pragma clang loop unroll(full)
+  for (uint d = 0u; d < 8u; ++d) {
+    O0[d] = simdgroup_float8x8(0.0f);
+    O1[d] = simdgroup_float8x8(0.0f);
+  }
+  if (sgi == 0u) {
+    for (uint idx = lane; idx < 128u; idx += 32u) diag_sh[idx] = 0.0f;
+    if (lane < 16u) { m_sh[lane] = -INFINITY; l_sh[lane] = 0.0f; }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const size_t wrow_off = (size_t)s * metal::max(W, 1u);
+  const size_t crow_off = (size_t)s * metal::max(KC, 1u);
+  const int pool_lim = (INLINE_POOL && ratio > 0) ? ((start_pos + int(s) + 1) / ratio) : 0;
+  const uint g_idx = (lane * 16u) / uint(GS);
+  constexpr uint NG = 512u / uint(GS);
+
+  for (uint k0 = k_lo; k0 < k_hi; k0 += 8u) {
+    const uint j = k0 + sgi;
+    uchar ok = 0u;
+    if (j < k_hi) {
+      if (j < W) {
+        int ix;
+        if constexpr (INLINE_WIN) {
+          const int wpos = (start_pos + int(s)) - int(W - 1u) + int(j);
+          ix = (wpos < 0) ? -1 : (wpos - base_raw);
+        } else {
+          ix = widx[wrow_off + j];
+        }
+        if (ix >= 0) {
+          ok = 1u;
+          const device vec<bfloat16_t, 4>* rp =
+              reinterpret_cast<const device vec<bfloat16_t, 4>*>(raw + (size_t)ix * 512u + lane * 16u);
+          threadgroup half4* dp = reinterpret_cast<threadgroup half4*>(&kv_sh[sgi][lane * 16u]);
+          dp[0] = half4(float4(rp[0])); dp[1] = half4(float4(rp[1]));
+          dp[2] = half4(float4(rp[2])); dp[3] = half4(float4(rp[3]));
+        }
+      } else {
+        int ix;
+        if constexpr (INLINE_POOL) {
+          const int cj = int(j - W);
+          ix = (cj < pool_lim) ? cj : -1;
+        } else {
+          ix = cidx[crow_off + (j - W)];
+        }
+        if (ix >= 0) {
+          ok = 1u;
+          const uint2 pk = reinterpret_cast<const device uint2*>(wq + (size_t)ix * 64u)[lane];
+          const float sc = float(scales[(size_t)ix * NG + g_idx]);
+          const float bi = float(biases[(size_t)ix * NG + g_idx]);
+          threadgroup half4* dp = reinterpret_cast<threadgroup half4*>(&kv_sh[sgi][lane * 16u]);
+          dp[0] = half4(fma(float4(float(pk.x & 15u), float((pk.x >> 4) & 15u),
+                                   float((pk.x >> 8) & 15u), float((pk.x >> 12) & 15u)), sc, bi));
+          dp[1] = half4(fma(float4(float((pk.x >> 16) & 15u), float((pk.x >> 20) & 15u),
+                                   float((pk.x >> 24) & 15u), float((pk.x >> 28) & 15u)), sc, bi));
+          dp[2] = half4(fma(float4(float(pk.y & 15u), float((pk.y >> 4) & 15u),
+                                   float((pk.y >> 8) & 15u), float((pk.y >> 12) & 15u)), sc, bi));
+          dp[3] = half4(fma(float4(float((pk.y >> 16) & 15u), float((pk.y >> 20) & 15u),
+                                   float((pk.y >> 24) & 15u), float((pk.y >> 28) & 15u)), sc, bi));
+        }
+      }
+    }
+    if (lane == 0u) ok_sh[sgi] = ok;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 S0 = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 S1 = simdgroup_float8x8(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) {
+      simdgroup_half8x8 Kt;
+      simdgroup_load(Kt, &kv_sh[0][d_base + d * 8u], KS, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(S0, Q0[d], Kt, S0);
+      simdgroup_multiply_accumulate(S1, Q1[d], Kt, S1);
+    }
+    simdgroup_store(S0, &s_xchg[sgi][0], 8u);
+    simdgroup_store(S1, &s_xchg[sgi][64], 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgi == 0u) {
+      uchar need_r = 0u;
+      if (lane < 16u) {
+        const uint hr = lane;
+        float sc8[8];
+        float m_cur = m_sh[hr];
+        float m_new = m_cur;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) {
+          if (ok_sh[k] != 0u) {
+            const uint off = hr * 8u + k;
+            const float v = ((s_xchg[0][off] + s_xchg[1][off]) + (s_xchg[2][off] + s_xchg[3][off]))
+                          + ((s_xchg[4][off] + s_xchg[5][off]) + (s_xchg[6][off] + s_xchg[7][off]));
+            sc8[k] = v * scale2;
+            m_new = metal::max(m_new, sc8[k]);
+          } else {
+            sc8[k] = -INFINITY;
+          }
+        }
+        const float alpha = (m_cur == -INFINITY) ? 0.0f : metal::fast::exp2(m_cur - m_new);
+        need_r = (alpha != 1.0f && m_cur != -INFINITY) ? 1u : 0u;
+        float ls = l_sh[hr] * alpha;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 8u; ++k) {
+          const float p = (ok_sh[k] != 0u && m_new > -1e30f) ? metal::fast::exp2(sc8[k] - m_new) : 0.0f;
+          ls += p;
+          p_sh[hr * 8u + k] = half(p);
+        }
+        m_sh[hr] = m_new;
+        l_sh[hr] = ls;
+        const uint half_i = hr >> 3;
+        const uint r8 = hr & 7u;
+        diag_sh[half_i * 64u + r8 * 9u] = (m_cur == -INFINITY) ? 1.0f : alpha;
+      }
+      const uint mask0 = simd_sum(uint(lane < 8u ? need_r : 0u));
+      const uint mask1 = simd_sum(uint((lane >= 8u && lane < 16u) ? need_r : 0u));
+      if (lane == 0u) { resc_sh[0] = (mask0 > 0u) ? 1u : 0u; resc_sh[1] = (mask1 > 0u) ? 1u : 0u; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 P0, P1;
+    simdgroup_load(P0, p_sh, 8u);
+    simdgroup_load(P1, p_sh + 64u, 8u);
+    const bool r0 = (resc_sh[0] != 0u);
+    const bool r1 = (resc_sh[1] != 0u);
+    simdgroup_float8x8 A0, A1;
+    if (r0) simdgroup_load(A0, diag_sh, 8u);
+    if (r1) simdgroup_load(A1, diag_sh + 64u, 8u);
+
+    #pragma clang loop unroll(full)
+    for (uint d = 0u; d < 8u; ++d) {
+      simdgroup_half8x8 Kv;
+      simdgroup_load(Kv, &kv_sh[0][d_base + d * 8u], KS);
+      if (r0) simdgroup_multiply(O0[d], A0, O0[d]);
+      simdgroup_multiply_accumulate(O0[d], P0, Kv, O0[d]);
+      if (r1) simdgroup_multiply(O1[d], A1, O1[d]);
+      simdgroup_multiply_accumulate(O1[d], P1, Kv, O1[d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint d = 0u; d < 8u; ++d) {
+    simdgroup_store(O0[d], &s_xchg[sgi][0], 8u);
+    simdgroup_store(O1[d], &s_xchg[sgi][64], 8u);
+    for (uint idx = lane; idx < 64u; idx += 32u) {
+      const uint r = idx >> 3;
+      const uint c = idx & 7u;
+      const size_t sl0 = ((size_t)s * uint(NH) + (h_base + r)) * uint(SPLIT_K) + sp;
+      const size_t sl1 = ((size_t)s * uint(NH) + (h_base + 8u + r)) * uint(SPLIT_K) + sp;
+      po[sl0 * 512u + d_base + d * 8u + c] = s_xchg[sgi][idx];
+      po[sl1 * 512u + d_base + d * 8u + c] = s_xchg[sgi][64u + idx];
+    }
+  }
+  if (sgi == 0u && lane < 16u) {
+    const size_t sl = ((size_t)s * uint(NH) + (h_base + lane)) * uint(SPLIT_K) + sp;
+    pml[sl * 2u + 0u] = (m_sh[lane] == -INFINITY) ? -INFINITY : (m_sh[lane] * 0.69314718056f);
+    pml[sl * 2u + 1u] = l_sh[lane];
+  }
+"""
+
+
+@lru_cache(maxsize=16)
+def _dsv41_mla_dec_sgm_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_dsv41_mla_dec_sgm_v2_h16",
+        input_names=["Q", "raw", "widx", "cidx", "wq", "scales", "biases", "dims", "scl"],
+        output_names=["po", "pml"],
+        header="#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        source=_DSV41_MLA_DEC_SGM_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def _dsv41_mla_dec_nax_available() -> bool:
+    # Opt-in diagnostic only: inside the 40-layer pure Metal 3 DSV4.1 decode/verify loop,
+    # switching Metal 3 <-> MPP (NAX) 40 times per forward adds ~4ms pipeline-switch overhead
+    # (live M5 Ultra 16K A/B: pure Metal 3 = 21.64ms / 35.45ms vs NAX = 22.73ms / 36.34ms).
+    if os.environ.get("VMLX_DSV41_DECODE_MLA_NAX", "0").strip().lower() not in ("1", "true", "on", "yes"):
+        return False
+    from vmlx_engine.metal.q8_kv_nax_attention import q8_nax_available
+
+    return q8_nax_available()
 
 
 @lru_cache(maxsize=16)
@@ -1658,7 +2287,29 @@ def dsv41_decode_mla_split_s(
         cidx_in = c_dum[:S]
 
     NK = W + KC
-    if S == 1:
+    use_nax = (H % 32) == 0 and NK >= 64 and _dsv41_mla_dec_nax_available()
+    _sgm_env = os.environ.get("VMLX_DSV41_DECODE_MLA_SGM", "1").strip().lower()
+    # simdgroup_half8x8 beats scalar BH=8 by 2.48x on large windows (NK >= 4096), whereas
+    # on DSV4.1's smaller active sets (NK <= 2304) scalar BH=8 is 0.3-0.5ms faster end-to-end.
+    use_sgm = (
+        not use_nax
+        and (H % 16) == 0
+        and _sgm_env not in _OFF_VALUES
+        and (NK >= 4096 or _sgm_env == "force")
+    )
+    if use_nax:
+        if S == 1:
+            split_k = 16 if NK >= 1024 else (8 if NK >= 256 else 4)
+        else:
+            split_k = 8 if NK >= 1024 else (4 if NK >= 256 else 2)
+    elif use_sgm:
+        if S == 1:
+            split_k = 16 if NK >= 1024 else (8 if NK >= 256 else 4)
+        elif S <= 3:
+            split_k = 8 if NK >= 512 else 4
+        else:
+            split_k = 4 if NK >= 256 else 2
+    elif S == 1:
         split_k = 8 if NK >= 128 else (4 if NK >= 32 else 2)
     else:
         split_k = 4 if NK >= 64 else 2
@@ -1667,20 +2318,51 @@ def dsv41_decode_mla_split_s(
     dims = mx.array([W, KC, start_pos, base_raw, ratio_v], dtype=mx.int32)
     scl = mx.array([float(scale)], dtype=mx.float32)
 
-    po, pml = _dsv41_mla_dec_split_kernel()(
-        inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
-        template=[
-            ("NH", H),
-            ("GS", int(group_size)),
-            ("SPLIT_K", int(split_k)),
-            ("INLINE_WIN", bool(use_inline_win)),
-            ("INLINE_POOL", bool(use_inline_pool)),
-        ],
-        grid=(256 * (H // 8), split_k, S),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
-        output_dtypes=[mx.float32, mx.float32],
-    )
+    if use_nax:
+        po, pml = _dsv41_mla_dec_nax_kernel()(
+            inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
+            template=[
+                ("NH", H),
+                ("GS", int(group_size)),
+                ("SPLIT_K", int(split_k)),
+                ("INLINE_WIN", bool(use_inline_win)),
+                ("INLINE_POOL", bool(use_inline_pool)),
+            ],
+            grid=(256 * (H // 32), split_k, S),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+    elif use_sgm:
+        po, pml = _dsv41_mla_dec_sgm_kernel()(
+            inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
+            template=[
+                ("NH", H),
+                ("GS", int(group_size)),
+                ("SPLIT_K", int(split_k)),
+                ("INLINE_WIN", bool(use_inline_win)),
+                ("INLINE_POOL", bool(use_inline_pool)),
+            ],
+            grid=(256 * (H // 16), split_k, S),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+    else:
+        po, pml = _dsv41_mla_dec_split_kernel()(
+            inputs=[q, raw, widx_in, cidx_in, wq, scales, biases, dims, scl],
+            template=[
+                ("NH", H),
+                ("GS", int(group_size)),
+                ("SPLIT_K", int(split_k)),
+                ("INLINE_WIN", bool(use_inline_win)),
+                ("INLINE_POOL", bool(use_inline_pool)),
+            ],
+            grid=(256 * (H // 8), split_k, S),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(S * H * split_k, D), (S * H * split_k, 2)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
 
     fuse_rope = neg_wavelen is not None
     if fuse_rope:

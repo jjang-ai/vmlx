@@ -773,7 +773,38 @@ def _install_dsv41_fast_hooks(model) -> None:
             dsa_decode_index_scores_q4_cand,
             dsa_pool_index_scores,
         )
-        from vmlx_engine.metal.sparse_topk import metal_radix_topk
+        from vmlx_engine.metal.dsa_index_scores_mpp import (
+            dsa_decode_index_scores_q4_fast,
+            dsa_prefill_index_scores_q4_cand_mpp,
+            dsa_prefill_index_scores_q4_mpp,
+        )
+        from vmlx_engine.metal.sparse_topk import metal_block_pruned_topk, metal_radix_topk
+
+        def _select_cand_blocks_from_bmax(sc_b, compress_lens, topk_blocks, block_size, T_len, need_mask: bool):
+            """Level-one candidate selection directly from precomputed blk8_max (zero full-T rescan!)."""
+            C, nb = sc_b.shape
+            last = (compress_lens - 1) // block_size
+            sc_b = mx.where(mx.arange(nb)[None] == last, mx.inf, sc_b)
+            if topk_blocks >= nb:
+                keep = sc_b > -mx.inf
+                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len] if need_mask else None
+                return mask, None, None
+            top = metal_radix_topk(sc_b, topk_blocks)
+            if top is None:
+                top = mx.argpartition(-sc_b, kth=topk_blocks - 1, axis=-1)[:, :topk_blocks]
+            top_i = top.astype(mx.int32)
+            vals = mx.take_along_axis(sc_b, top_i, axis=-1)
+            valid_top = vals > -mx.inf
+            cand_blocks = mx.where(valid_top, top_i, mx.array(-1, dtype=mx.int32))
+            mask = None
+            if need_mask:
+                keep = mx.put_along_axis(mx.zeros((C, nb), dtype=mx.bool_), top_i, valid_top, axis=-1)
+                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len]
+            base = top_i[:, :, None] * int(block_size) + mx.arange(int(block_size), dtype=mx.int32)[None, None, :]
+            cand_rows = base.reshape(C, -1)
+            valid_b = mx.repeat(valid_top, block_size, axis=-1)
+            cand_rows = mx.where(valid_b & (cand_rows < compress_lens.astype(mx.int32)), cand_rows, mx.array(-1, dtype=mx.int32))
+            return mask, cand_rows, cand_blocks
 
         def _select_cand_blocks_and_rows(logits, compress_lens, topk_blocks, block_size, need_mask: bool):
             """Level-one candidate selection returning (optional_bool_mask, compact_cand_rows[C, K*bs]).
@@ -783,23 +814,9 @@ def _install_dsv41_fast_hooks(model) -> None:
             pad = -T_len % block_size
             sc_p = mx.concatenate([logits, mx.full((C, pad), -mx.inf)], axis=-1) if pad else logits
             sc_b = mx.max(sc_p.reshape(C, -1, block_size), axis=-1)
-            nb = sc_b.shape[-1]
-            last = (compress_lens - 1) // block_size
-            sc_b = mx.where(mx.arange(nb)[None] == last, mx.inf, sc_b)
-            if topk_blocks >= nb:
-                keep = sc_b > -mx.inf
-                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len] if need_mask else None
-                return mask, None
-            top = mx.argpartition(-sc_b, kth=topk_blocks - 1, axis=-1)[:, :topk_blocks]
-            vals = mx.take_along_axis(sc_b, top, axis=-1)
-            mask = None
-            if need_mask:
-                keep = mx.put_along_axis(mx.zeros((C, nb), dtype=mx.bool_), top, vals > -mx.inf, axis=-1)
-                mask = mx.repeat(keep, block_size, axis=-1)[:, :T_len]
-            base = top.astype(mx.int32)[:, :, None] * int(block_size) + mx.arange(int(block_size), dtype=mx.int32)[None, None, :]
-            cand_rows = base.reshape(C, -1)
-            valid_b = mx.repeat(vals > -mx.inf, block_size, axis=-1)
-            cand_rows = mx.where(valid_b & (cand_rows < compress_lens.astype(mx.int32)), cand_rows, mx.array(-1, dtype=mx.int32))
+            mask, cand_rows, _ = _select_cand_blocks_from_bmax(
+                sc_b, compress_lens, topk_blocks, block_size, T_len, need_mask
+            )
             return mask, cand_rows
 
         def _fast_select_body(self, x, qr, start_pos, rope, shared, fallback_fn):
@@ -867,13 +884,15 @@ def _install_dsv41_fast_hooks(model) -> None:
                             idx_i = mx.take_along_axis(cand_rows, idx.astype(mx.int32), axis=-1)
                             return mx.where((idx_i >= 0) & (idx_i < lens_dec), idx_i, mx.array(-1, dtype=mx.int32))[None]
 
-                    # Direct packed-Q4 full-T score kernel at long context (T >= 16384):
-                    # skips allocating & dequantizing a full [1, T, 128] bf16 buffer (256 MB at 1M!)
-                    # AND applies inline causal lens masking inside Metal!
+                    # Direct packed-Q4 full-T NAX/Metal3 score kernel (T >= 2048):
+                    # skips BF16 index_k dequant AND emits inline blk8_max & blk16_max for
+                    # 30x faster exact block-pruned Top-K and zero-rescan candidate selection!
                     sc = None
+                    b8_dec = None
+                    b16_dec = None
                     _q4_premasked = False
-                    if is_q4_buf and T >= 65536:
-                        sc = dsa_decode_index_scores_q4(
+                    if is_q4_buf and T >= 2048:
+                        q4_res = dsa_decode_index_scores_q4_fast(
                             q[None],
                             shared.index_k.wq,
                             shared.index_k.scales,
@@ -882,7 +901,20 @@ def _install_dsv41_fast_hooks(model) -> None:
                             lens_dec,
                             T,
                         )
-                        _q4_premasked = sc is not None
+                        if q4_res is not None:
+                            sc, b8_dec, b16_dec = q4_res
+                            _q4_premasked = True
+                        elif T >= 65536:
+                            sc = dsa_decode_index_scores_q4(
+                                q[None],
+                                shared.index_k.wq,
+                                shared.index_k.scales,
+                                shared.index_k.biases,
+                                w[None],
+                                lens_dec,
+                                T,
+                            )
+                            _q4_premasked = sc is not None
                     if sc is None:
                         index_k = shared.view(shared.index_k, T).reshape(T, -1).astype(mx.bfloat16)
                         sc_fused = dsa_decode_index_scores(q[None], index_k[None], w[None], 1.0)
@@ -895,24 +927,36 @@ def _install_dsv41_fast_hooks(model) -> None:
                             sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
                         if self.is_candidate_source:
                             if is_q4_buf and T > 2 * cand_cap:
-                                mask, cand_rows = _select_cand_blocks_and_rows(
-                                    sc, lens, self.cand_blocks, self.cand_size, need_mask=False
-                                )
+                                if b8_dec is not None and int(self.cand_size) == 8:
+                                    mask, cand_rows, cand_blocks = _select_cand_blocks_from_bmax(
+                                        b8_dec, lens, self.cand_blocks, self.cand_size, T, need_mask=False
+                                    )
+                                else:
+                                    mask, cand_rows = _select_cand_blocks_and_rows(
+                                        sc, lens, self.cand_blocks, self.cand_size, need_mask=False
+                                    )
+                                    cand_blocks = None
                                 shared.candidates = mask
                                 shared._vmlx_cand_rows = cand_rows
+                                shared._vmlx_cand_blocks = cand_blocks
                                 shared._vmlx_cand_rows_key = cand_key
                             else:
                                 shared.candidates = dm.select_candidate_blocks(
                                     sc, lens, self.cand_blocks, self.cand_size
                                 )
                                 shared._vmlx_cand_rows = None
+                                shared._vmlx_cand_blocks = None
                                 shared._vmlx_cand_rows_key = None
                         elif self.uses_candidates:
                             if shared.candidates is not None:
                                 sc = mx.where(shared.candidates, sc, -mx.inf)
+                                b16_dec = None
                         idx = None
                         try:
-                            idx = metal_radix_topk(sc, k)
+                            if b16_dec is not None:
+                                idx = metal_block_pruned_topk(sc, b16_dec, k, 16)
+                            if idx is None:
+                                idx = metal_radix_topk(sc, k)
                         except Exception:
                             idx = None
                         if idx is None:
@@ -924,6 +968,118 @@ def _install_dsv41_fast_hooks(model) -> None:
 
                     q = self.wq_b(qr).reshape(B, S, self.n_heads, self.head_dim)
                     q = rope(q, (start_pos, 1))[0].astype(mx.bfloat16)
+                    w = (self.weights_proj(x) * (self.head_dim ** -0.5 * self.n_heads ** -0.5))[0].astype(mx.bfloat16)
+                    is_q4_buf = (
+                        isinstance(shared.index_k, dm.QuantGrowBuffer)
+                        and int(getattr(shared.index_k, "BITS", 0)) == 4
+                        and int(getattr(dm, "GROUP_SIZE", 0)) == 64
+                        and shared.index_k.wq is not None
+                    )
+                    cand_key = (id(shared.index_k.wq), T, int(start_pos), int(S)) if is_q4_buf else None
+
+                    # O(1)-in-context Candidate-Block Q4 NAX Prefill for layers 24/28/32/36 (uses_candidates=True):
+                    # Eliminates the 2.05 GB [2048, 1M] bool mask OOM and keeps prefill flat up to 1M!
+                    if (
+                        self.uses_candidates
+                        and is_q4_buf
+                        and T > 2 * cand_cap
+                        and int(self.cand_size) == 8
+                        and getattr(shared, "_vmlx_cand_rows_key", None) == cand_key
+                        and getattr(shared, "_vmlx_cand_blocks", None) is not None
+                    ):
+                        cb_all = shared._vmlx_cand_blocks
+                        nb_c = int(cb_all.shape[1])
+                        k = min(self.topk, nb_c * 8)
+                        chunk_c = max(16, min(S, (1 << 24) // max(1, nb_c * 8)))
+                        out_idx = []
+                        ok_cand_pf = True
+                        for c in range(0, S, chunk_c):
+                            c_end = min(S, c + chunk_c)
+                            lens_c = ((start_pos + mx.arange(c, c_end, dtype=mx.int32) + 1) // r)[:, None]
+                            cb_sl = cb_all[c:c_end]
+                            sc_c = dsa_prefill_index_scores_q4_cand_mpp(
+                                q[None, c:c_end],
+                                shared.index_k.wq,
+                                shared.index_k.scales,
+                                shared.index_k.biases,
+                                w[None, c:c_end],
+                                cb_sl,
+                                lens_c,
+                                T,
+                            )
+                            if sc_c is None:
+                                ok_cand_pf = False
+                                break
+                            idx_c = metal_radix_topk(sc_c, k)
+                            if idx_c is None:
+                                idx_c = dm.topk_indices(sc_c, k)
+                            idx_u = idx_c.astype(mx.int32)
+                            blk_pick = mx.take_along_axis(cb_sl, idx_u >> 3, axis=-1)
+                            row_pick = mx.where(blk_pick >= 0, (blk_pick << 3) + (idx_u & 7), mx.array(-1, dtype=mx.int32))
+                            out_idx.append(mx.where((row_pick >= 0) & (row_pick < lens_c), row_pick, mx.array(-1, dtype=mx.int32)))
+                        if ok_cand_pf:
+                            return mx.concatenate(out_idx, axis=0)[None]
+
+                    # Direct Packed-Q4 M5 NAX Prefill for source layers (L2/8/14/20) at long context (T >= 4096):
+                    # Zero 256 MB BF16 dequant, 3.6x less K DRAM, exact block-pruned Top-K, and compact
+                    # 16 MB cand_blocks[S, 2048] instead of 2.05 GB bool mask!
+                    if is_q4_buf and T >= 4096 and not self.uses_candidates:
+                        k = min(self.topk, T)
+                        # Cap per-chunk score scratch to <= 256 MB (safe even on 128 GB M5 Max at 1M!)
+                        chunk_q4 = max(16, min(S, (1 << 26) // max(1, T)))
+                        chunk_q4 = max(32, (chunk_q4 // 32) * 32) if S >= 32 else chunk_q4
+                        out_idx, out_cb, out_cand_m = [], [], []
+                        emit_compact_cb = bool(self.is_candidate_source and T > 2 * cand_cap and int(self.cand_size) == 8)
+                        ok_q4_pf = True
+                        for c in range(0, S, chunk_q4):
+                            c_end = min(S, c + chunk_q4)
+                            pf_res = dsa_prefill_index_scores_q4_mpp(
+                                q[None, c:c_end],
+                                shared.index_k.wq,
+                                shared.index_k.scales,
+                                shared.index_k.biases,
+                                w[None, c:c_end],
+                                int(start_pos + c),
+                                int(r),
+                                T,
+                            )
+                            if pf_res is None:
+                                ok_q4_pf = False
+                                break
+                            sc, b8_pf, b16_pf = pf_res
+                            lens = ((start_pos + mx.arange(c, c_end, dtype=mx.int32) + 1) // r)[:, None]
+                            if self.is_candidate_source:
+                                if emit_compact_cb:
+                                    _, _, cb_sl = _select_cand_blocks_from_bmax(
+                                        b8_pf, lens, self.cand_blocks, self.cand_size, T, need_mask=False
+                                    )
+                                    out_cb.append(cb_sl)
+                                else:
+                                    mask_sl, _, _ = _select_cand_blocks_from_bmax(
+                                        b8_pf, lens, self.cand_blocks, self.cand_size, T, need_mask=True
+                                    )
+                                    out_cand_m.append(mask_sl)
+                            idx = metal_block_pruned_topk(sc, b16_pf, k, 16)
+                            if idx is None:
+                                idx = metal_radix_topk(sc, k)
+                            if idx is None:
+                                idx = dm.topk_indices(sc, k)
+                            idx_i = idx.astype(mx.int32)
+                            out_idx.append(mx.where(idx_i < lens, idx_i, mx.array(-1, dtype=mx.int32)))
+                        if ok_q4_pf:
+                            if self.is_candidate_source:
+                                if emit_compact_cb:
+                                    shared.candidates = None
+                                    shared._vmlx_cand_blocks = mx.concatenate(out_cb, axis=0)
+                                    shared._vmlx_cand_rows = None
+                                    shared._vmlx_cand_rows_key = cand_key
+                                else:
+                                    shared.candidates = mx.concatenate(out_cand_m, axis=0)
+                                    shared._vmlx_cand_blocks = None
+                                    shared._vmlx_cand_rows = None
+                                    shared._vmlx_cand_rows_key = None
+                            return mx.concatenate(out_idx, axis=0)[None]
+
                     # Memoize dequantized index_k across layers sharing shared.index_k
                     # (L20, L24, L28, L32, L36 at ratio=1) -> 1 dequant per chunk instead of 5!
                     _ik_key = (id(shared.index_k.wq) if hasattr(shared.index_k, "wq") else id(shared.index_k), T)
@@ -933,9 +1089,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                     else:
                         index_k = shared.view(shared.index_k, T).reshape(T, -1).astype(mx.bfloat16)
                         shared._vmlx_ik_memo = (_ik_key, index_k)
-                    w = (self.weights_proj(x) * (self.head_dim ** -0.5 * self.n_heads ** -0.5))[0].astype(mx.bfloat16)
                     k = min(self.topk, T)
-                    chunk = max(16, min(S, (1 << 28) // T))
+                    chunk = max(16, min(S, (1 << 26) // max(1, T)))
                     out_idx, out_cand = [], []
                     used_fast = True
                     for c in range(0, S, chunk):
@@ -1161,15 +1316,47 @@ def _install_dsv41_fast_hooks(model) -> None:
                     and q.dtype == mx.bfloat16
                 ):
                     raw_bf = raw[0] if raw.dtype == mx.bfloat16 else raw[0].astype(mx.bfloat16)
-                    if S >= 16 and T <= 16384:
-                        comp_bf = shared.view(shared.compress_kv, T).reshape(T, -1) if T else None
-                        if comp_bf is not None and comp_bf.dtype != mx.bfloat16:
-                            comp_bf = comp_bf.astype(mx.bfloat16)
-                        if T == 0 or getattr(shared, "_vmlx_contig_pool_ok", False):
-                            if _rope_defer is not None:
-                                r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
-                                out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
-                                og_wp = window_pool_mqa_nax_prefill(
+                    if S >= 16:
+                        use_direct_q4_mla = bool(
+                            T > 16384
+                            and not getattr(shared, "_vmlx_contig_pool_ok", False)
+                            and isinstance(shared.compress_kv, dm.QuantGrowBuffer)
+                            and int(getattr(shared.compress_kv, "BITS", 0)) == 4
+                            and int(getattr(dm, "GROUP_SIZE", 0)) == 64
+                            and shared.compress_kv.wq is not None
+                        )
+                        if not use_direct_q4_mla and T <= 16384:
+                            comp_bf = shared.view(shared.compress_kv, T).reshape(T, -1) if T else None
+                            if comp_bf is not None and comp_bf.dtype != mx.bfloat16:
+                                comp_bf = comp_bf.astype(mx.bfloat16)
+                            if T == 0 or getattr(shared, "_vmlx_contig_pool_ok", False):
+                                if _rope_defer is not None:
+                                    r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
+                                    out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
+                                    og_wp = window_pool_mqa_nax_prefill(
+                                        q[0],
+                                        raw_bf,
+                                        comp_bf,
+                                        self.attn_sink,
+                                        self.scale,
+                                        start=int(start),
+                                        base_raw=int(base),
+                                        window=int(win),
+                                        compress_ratio=int(self.ratio) if T else 0,
+                                        q_wavelen=q_wl,
+                                        o_neg_wavelen=o_nwl,
+                                        rope_start=int(r_start),
+                                        rope_step=int(r_step),
+                                        out_groups=int(out_grp),
+                                        out_int8_g64=out_i8,
+                                    )
+                                    if og_wp is not None:
+                                        if out_i8:
+                                            return ("_vmlx_og_i8", og_wp[0], og_wp[1])
+                                        return ("_vmlx_og_grp", og_wp)
+                                    q = self._rope(q, (int(r_start), int(r_step)))
+                                    _rope_defer = None
+                                o_wp = window_pool_mqa_nax_prefill(
                                     q[0],
                                     raw_bf,
                                     comp_bf,
@@ -1179,6 +1366,52 @@ def _install_dsv41_fast_hooks(model) -> None:
                                     base_raw=int(base),
                                     window=int(win),
                                     compress_ratio=int(self.ratio) if T else 0,
+                                )
+                                if o_wp is not None:
+                                    return o_wp[None]
+                            # Memoize 1-row zero-padded `comp_bf_pad` once per KV-source view across all
+                            # consumer layers for the 2-phase branchless zero-idx_sh Sparse MLA kernel.
+                            comp_pad = None
+                            if comp_bf is not None:
+                                pcache = getattr(shared, "_vmlx_comp_pad_cache", None)
+                                pkey = (id(comp_bf), int(T))
+                                if pcache is not None and pcache[0] == pkey and pcache[1] is comp_bf:
+                                    comp_pad = pcache[2]
+                                else:
+                                    comp_pad = mx.concatenate([comp_bf, _get_zero_row_512_bf16()], axis=0)
+                                    shared._vmlx_comp_pad_cache = (pkey, comp_bf, comp_pad)
+                            comp_q4_arg = None
+                        elif use_direct_q4_mla:
+                            # Direct packed 4-bit compressed pool (zero 1 GB BF16 dequant, keeps fused
+                            # Q-RoPE + O-inv-RoPE + O-INT8 wo_a active all the way to 1M context!).
+                            pool = shared.compress_kv
+                            comp_pad = None
+                            comp_q4_arg = (
+                                pool.wq.reshape(-1, int(pool.wq.shape[-1])),
+                                pool.scales.reshape(-1, int(pool.scales.shape[-1])),
+                                pool.biases.reshape(-1, int(pool.biases.shape[-1])),
+                            )
+                        else:
+                            comp_pad = None
+                            comp_q4_arg = None
+
+                        if comp_pad is not None or comp_q4_arg is not None or T == 0:
+                            if _rope_defer is not None:
+                                r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
+                                out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
+                                og_pf = dsv41_prefill_mla_nax(
+                                    q[0],
+                                    raw_bf,
+                                    None,
+                                    cidx[0] if T else None,
+                                    comp_pad,
+                                    self.attn_sink,
+                                    self.scale,
+                                    start=int(start),
+                                    base_raw=int(base),
+                                    window=int(win),
+                                    comp_padded=True,
+                                    comp_q4=comp_q4_arg,
                                     q_wavelen=q_wl,
                                     o_neg_wavelen=o_nwl,
                                     rope_start=int(r_start),
@@ -1186,40 +1419,13 @@ def _install_dsv41_fast_hooks(model) -> None:
                                     out_groups=int(out_grp),
                                     out_int8_g64=out_i8,
                                 )
-                                if og_wp is not None:
+                                if og_pf is not None:
                                     if out_i8:
-                                        return ("_vmlx_og_i8", og_wp[0], og_wp[1])
-                                    return ("_vmlx_og_grp", og_wp)
+                                        return ("_vmlx_og_i8", og_pf[0], og_pf[1])
+                                    return ("_vmlx_og_grp", og_pf)
                                 q = self._rope(q, (int(r_start), int(r_step)))
                                 _rope_defer = None
-                            o_wp = window_pool_mqa_nax_prefill(
-                                q[0],
-                                raw_bf,
-                                comp_bf,
-                                self.attn_sink,
-                                self.scale,
-                                start=int(start),
-                                base_raw=int(base),
-                                window=int(win),
-                                compress_ratio=int(self.ratio) if T else 0,
-                            )
-                            if o_wp is not None:
-                                return o_wp[None]
-                        # Memoize 1-row zero-padded `comp_bf_pad` once per KV-source view across all
-                        # consumer layers for the 2-phase branchless zero-idx_sh Sparse MLA kernel.
-                        comp_pad = None
-                        if comp_bf is not None:
-                            pcache = getattr(shared, "_vmlx_comp_pad_cache", None)
-                            pkey = (id(comp_bf), int(T))
-                            if pcache is not None and pcache[0] == pkey and pcache[1] is comp_bf:
-                                comp_pad = pcache[2]
-                            else:
-                                comp_pad = mx.concatenate([comp_bf, _get_zero_row_512_bf16()], axis=0)
-                                shared._vmlx_comp_pad_cache = (pkey, comp_bf, comp_pad)
-                        if _rope_defer is not None:
-                            r_start, r_step, q_wl, o_nwl, out_grp = _rope_defer[:5]
-                            out_i8 = bool(len(_rope_defer) > 5 and _rope_defer[5])
-                            og_pf = dsv41_prefill_mla_nax(
+                            o_pf = dsv41_prefill_mla_nax(
                                 q[0],
                                 raw_bf,
                                 None,
@@ -1231,34 +1437,10 @@ def _install_dsv41_fast_hooks(model) -> None:
                                 base_raw=int(base),
                                 window=int(win),
                                 comp_padded=True,
-                                q_wavelen=q_wl,
-                                o_neg_wavelen=o_nwl,
-                                rope_start=int(r_start),
-                                rope_step=int(r_step),
-                                out_groups=int(out_grp),
-                                out_int8_g64=out_i8,
+                                comp_q4=comp_q4_arg,
                             )
-                            if og_pf is not None:
-                                if out_i8:
-                                    return ("_vmlx_og_i8", og_pf[0], og_pf[1])
-                                return ("_vmlx_og_grp", og_pf)
-                            q = self._rope(q, (int(r_start), int(r_step)))
-                            _rope_defer = None
-                        o_pf = dsv41_prefill_mla_nax(
-                            q[0],
-                            raw_bf,
-                            None,
-                            cidx[0] if T else None,
-                            comp_pad,
-                            self.attn_sink,
-                            self.scale,
-                            start=int(start),
-                            base_raw=int(base),
-                            window=int(win),
-                            comp_padded=True,
-                        )
-                        if o_pf is not None:
-                            return o_pf[None]
+                            if o_pf is not None:
+                                return o_pf[None]
                     if _rope_defer is not None:
                         q = self._rope(q, (int(_rope_defer[0]), int(_rope_defer[1])))
                         _rope_defer = None
@@ -2712,13 +2894,17 @@ def _install_dsv41_fast_hooks(model) -> None:
             _lazy_engram_rows._vmlx_lazy_k0 = True
             dm.DSV41._engram_rows = _lazy_engram_rows
 
-        # 8b. F_RDAHEAD=0 32-lane GIL-free pread for cold prefill (>256 unique rows: 1.56x faster than mmap!)
-        #     and direct zero-ThreadPool gather for small decode/verify batches (<=256 rows: 6x faster!).
+        # 8b. F_RDAHEAD=0 32-lane Zero-GIL C batch_pread for cold prefill (>256 unique rows: 1.48x faster
+        #     than Python-loop pread and zero GIL contention during pipelined MLX graph construction!)
+        #     and direct zero-ThreadPool gather for warm small decode/verify batches (<=256 rows: 6x faster!).
         if (
-            os.environ.get("VMLX_DSV41_ENGRAM_PREAD", "1").strip().lower() not in _OFF_VALUES
-            and hasattr(_eng, "DiskEngramTable")
+            hasattr(_eng, "DiskEngramTable")
             and not getattr(_eng.DiskEngramTable._gather, "_vmlx_pread_patched", False)
         ):
+            import shutil
+            import subprocess
+            import tempfile
+
             _libc = ctypes.CDLL("libc.dylib")
             _libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
             _libc.pread.restype = ctypes.c_ssize_t
@@ -2730,6 +2916,56 @@ def _install_dsv41_fast_hooks(model) -> None:
             _PREAD_LANES = 32
             _PREAD_POOL = ThreadPoolExecutor(_PREAD_LANES, thread_name_prefix="engram-pread")
             _orig_gather = _eng.DiskEngramTable._gather
+
+            def _load_batch_pread_fn():
+                """Compile/load a 14-line zero-GIL C batch_pread helper once into ~/.cache/vmlx/."""
+                try:
+                    cache_dir = Path.home() / ".cache" / "vmlx"
+                    so_path = cache_dir / "libvmlx_engram_pread_v1.dylib"
+                    if not so_path.is_file():
+                        clang = shutil.which("clang")
+                        if not clang:
+                            return None
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        c_src = (
+                            "#include <stdint.h>\n"
+                            "#include <unistd.h>\n"
+                            "void vmlx_batch_pread(int fd, const int64_t *ids, int n, "
+                            "uint8_t *dst, int stride, int64_t base_off) {\n"
+                            "  for (int i = 0; i < n; ++i) {\n"
+                            "    (void)pread(fd, dst + (size_t)i * (size_t)stride, "
+                            "(size_t)stride, base_off + ids[i] * (int64_t)stride);\n"
+                            "  }\n"
+                            "}\n"
+                        )
+                        with tempfile.TemporaryDirectory(dir=str(cache_dir)) as td:
+                            c_file = Path(td) / "bp.c"
+                            tmp_so = Path(td) / "bp.dylib"
+                            c_file.write_text(c_src)
+                            subprocess.run(
+                                [clang, "-O3", "-shared", "-fPIC", str(c_file), "-o", str(tmp_so)],
+                                check=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=20,
+                            )
+                            os.replace(str(tmp_so), str(so_path))
+                    lib = ctypes.CDLL(str(so_path))
+                    fn = lib.vmlx_batch_pread
+                    fn.argtypes = [
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int64,
+                    ]
+                    fn.restype = None
+                    return fn
+                except Exception:
+                    return None
+
+            _batch_pread_fn = _load_batch_pread_fn()
 
             def _is_warm_mmap(tbl, uniq):
                 n = len(uniq)
@@ -2768,13 +3004,10 @@ def _install_dsv41_fast_hooks(model) -> None:
                 n = len(uniq)
                 dim = self.dim
                 sdim = self.sdim
-                # Warm OS page cache (>=50% resident via ~0.02-0.08ms mincore probe):
-                #   - Small decode/verify batches (<=256 rows): zero-ThreadPool inline np.take (~0.03ms)!
-                #   - Large prefill batches (>256 rows): stock parallel mmap np.take (~7.8ms @ 4K)!
-                # Cold NVMe/TB SSD (<50% resident):
-                #   - Parallel F_RDAHEAD=0 pread across BOTH decode (eliminates serial page-fault stalls
-                #     on cold 128 GB M5 Max prompts!) and prefill (1.19-1.56x faster than mmap!).
-                if _is_warm_mmap(self, uniq):
+                if (
+                    os.environ.get("VMLX_DSV41_ENGRAM_PREAD", "1").strip().lower() in _OFF_VALUES
+                    or _is_warm_mmap(self, uniq)
+                ):
                     if n <= 256:
                         rows = np.empty((n, dim), np.uint8)
                         scales = np.empty((n, sdim), np.uint8)
@@ -2799,14 +3032,31 @@ def _install_dsv41_fast_hooks(model) -> None:
                 s_off = int(self.scales.offset)
                 lanes = min(_PREAD_LANES, n)
                 step = max(1, -(-n // lanes))
+
+                if _batch_pread_fn is not None:
+                    uniq_c = np.ascontiguousarray(uniq, dtype=np.int64)
+                    u_ptr = uniq_c.ctypes.data
+
+                    def _c_worker(lo):
+                        cnt = min(step, n - lo)
+                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, r_ptr + lo * dim, dim, w_off)
+                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, s_ptr + lo * sdim, sdim, s_off)
+
+                    list(_PREAD_POOL.map(_c_worker, range(0, n, step)))
+                    return rows, scales
+
                 pread_fn = _libc.pread
 
                 def _worker(lo):
                     hi = min(n, lo + step)
                     u_list = uniq[lo:hi].tolist()
+                    # Separate ascending weight-table reads from scale-table reads so
+                    # GB-apart tables do not thrash NVMe queues and 8B scale rows coalesce!
                     for idx_i, row_id in enumerate(u_list):
                         k = lo + idx_i
                         pread_fn(fd, r_ptr + k * dim, dim, w_off + row_id * dim)
+                    for idx_i, row_id in enumerate(u_list):
+                        k = lo + idx_i
                         pread_fn(fd, s_ptr + k * sdim, sdim, s_off + row_id * sdim)
 
                 list(_PREAD_POOL.map(_worker, range(0, n, step)))

@@ -734,6 +734,295 @@ def _mb_finish_kernel(has_valid_end: bool):
     )
 
 
+_GATHER_BLK_TOPK_SRC = r"""
+    // Exact block-max-pruned Top-K: given the top K_blk blocks (each of width B) selected by
+    // block maximum, bitonic-sort those K_blk block IDs ascending in TG SRAM, then run the exact
+    // 3-level single-TG radix selection over ONLY K_blk * B elements (e.g. 4K-8K vs 1M!).
+    // Mathematically 100% bit-identical to full-N metal_radix_topk (including ties & -inf).
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = uint(scores_shape[1]);
+    const uint K = uint(params[0]);
+    const uint B = uint(params[1]);
+    const uint K_blk = uint(params[2]);
+    const uint P2 = uint(params[3]);
+    const uint K_eff = min(K, N);
+
+    const size_t s_base = size_t(row) * size_t(N);
+    const device uint* b_in = top_blocks + size_t(row) * size_t(K_blk);
+    device uint* o_row = out_ids + size_t(row) * size_t(K);
+
+    threadgroup uint blks[1024];
+    threadgroup atomic_uint hist[2048];
+    threadgroup uint sg_totals[8];
+    threadgroup uint meta_thresh;
+    threadgroup uint meta_cum;
+    threadgroup atomic_uint write_pos;
+
+    for (uint i = tid; i < P2; i += 256u) {
+        blks[i] = (i < K_blk) ? b_in[i] : 0xFFFFFFFFu;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&write_pos, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Bitonic sort blks[0..P2-1] ascending so global indices are strictly ascending!
+    for (uint sz = 2u; sz <= P2; sz <<= 1u) {
+        for (uint st = sz >> 1u; st > 0u; st >>= 1u) {
+            for (uint idx = tid; idx < (P2 >> 1u); idx += 256u) {
+                const uint pos = ((idx & ~(st - 1u)) << 1u) | (idx & (st - 1u));
+                const uint partner = pos ^ st;
+                const bool asc = ((pos & sz) == 0u);
+                const uint a = blks[pos];
+                const uint b = blks[partner];
+                if ((a > b) == asc) {
+                    blks[pos] = b;
+                    blks[partner] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const uint M_cand = K_blk * B;
+
+    // --- Level 0: top 11 bits ---
+    for (uint b = tid; b < 2048u; b += 256u) {
+        atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < M_cand; j += 256u) {
+        const uint blk = blks[j / B];
+        const uint g_idx = blk * B + (j % B);
+        if (blk != 0xFFFFFFFFu && g_idx < N) {
+            atomic_fetch_add_explicit(&hist[float_to_ord(scores[s_base + g_idx]) >> 21], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint cum = 0u;
+        uint b0 = 0u;
+        for (int b = 2047; b >= 0; --b) {
+            uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+            if (cum + c >= K_eff) { b0 = uint(b); break; }
+            cum += c;
+        }
+        meta_thresh = b0;
+        meta_cum = cum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint b0 = meta_thresh;
+    const uint cum0 = meta_cum;
+
+    // --- Level 1 ---
+    for (uint b = tid; b < 2048u; b += 256u) {
+        atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = tid; j < M_cand; j += 256u) {
+        const uint blk = blks[j / B];
+        const uint g_idx = blk * B + (j % B);
+        if (blk != 0xFFFFFFFFu && g_idx < N) {
+            const uint u = float_to_ord(scores[s_base + g_idx]);
+            const uint top11 = u >> 21;
+            if (top11 > b0) {
+                const uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+                if (pos < K_eff) o_row[pos] = g_idx;
+            } else if (top11 == b0) {
+                atomic_fetch_add_explicit(&hist[(u >> 10) & 0x7FFu], 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (cum0 < K_eff) {
+        if (tid == 0u) {
+            uint cum = cum0;
+            uint b1 = 0u;
+            for (int b = 2047; b >= 0; --b) {
+                uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (cum + c >= K_eff) { b1 = uint(b); break; }
+                cum += c;
+            }
+            meta_thresh = b1;
+            meta_cum = cum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint b1 = meta_thresh;
+        const uint cum1 = meta_cum;
+        const uint p22 = (b0 << 11) | b1;
+
+        // --- Level 2 ---
+        for (uint b = tid; b < 1024u; b += 256u) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = tid; j < M_cand; j += 256u) {
+            const uint blk = blks[j / B];
+            const uint g_idx = blk * B + (j % B);
+            if (blk != 0xFFFFFFFFu && g_idx < N) {
+                const uint u = float_to_ord(scores[s_base + g_idx]);
+                if ((u >> 21) == b0) {
+                    const uint top22 = u >> 10;
+                    if (top22 > p22) {
+                        const uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+                        if (pos < K_eff) o_row[pos] = g_idx;
+                    } else if (top22 == p22) {
+                        atomic_fetch_add_explicit(&hist[u & 0x3FFu], 1u, memory_order_relaxed);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (cum1 < K_eff) {
+            if (tid == 0u) {
+                uint cum = cum1;
+                uint b2 = 0u;
+                for (int b = 1023; b >= 0; --b) {
+                    uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                    if (cum + c >= K_eff) { b2 = uint(b); break; }
+                    cum += c;
+                }
+                meta_thresh = b2;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint exact_u = (p22 << 10) | meta_thresh;
+            for (uint j = tid; j < M_cand; j += 256u) {
+                const uint blk = blks[j / B];
+                const uint g_idx = blk * B + (j % B);
+                if (blk != 0xFFFFFFFFu && g_idx < N) {
+                    const uint u = float_to_ord(scores[s_base + g_idx]);
+                    if ((u >> 10) == p22 && u > exact_u) {
+                        const uint pos = atomic_fetch_add_explicit(&write_pos, 1u, memory_order_relaxed);
+                        if (pos < K_eff) o_row[pos] = g_idx;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Deterministic ascending-index tie-breaking (blks[] is sorted ascending!).
+            uint emitted = atomic_load_explicit(&write_pos, memory_order_relaxed);
+            const uint sg_id = tid >> 5;
+            const uint lane = tid & 31u;
+            for (uint base = 0u; base < M_cand && emitted < K_eff; base += 256u) {
+                const uint j = base + tid;
+                uint g_idx = 0xFFFFFFFFu;
+                bool match = false;
+                if (j < M_cand) {
+                    const uint blk = blks[j / B];
+                    const uint gi = blk * B + (j % B);
+                    if (blk != 0xFFFFFFFFu && gi < N) {
+                        g_idx = gi;
+                        match = (float_to_ord(scores[s_base + gi]) == exact_u);
+                    }
+                }
+                const uint sg_off = simd_prefix_exclusive_sum(match ? 1u : 0u);
+                const uint sg_cnt = simd_sum(match ? 1u : 0u);
+                if (lane == 0u) sg_totals[sg_id] = sg_cnt;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint blk_off = 0u;
+                for (uint s = 0u; s < sg_id; ++s) blk_off += sg_totals[s];
+                uint blk_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) blk_tot += sg_totals[s];
+                const uint pos = emitted + blk_off + sg_off;
+                if (match && pos < K_eff) o_row[pos] = g_idx;
+                emitted += blk_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    for (uint p = K_eff + tid; p < K; p += 256u) {
+        o_row[p] = 0xFFFFFFFFu;
+    }
+"""
+
+
+@lru_cache(maxsize=2)
+def _gather_blk_topk_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_radix_topk_blk_pruned_v1",
+        input_names=["scores", "top_blocks", "params"],
+        output_names=["out_ids"],
+        header=_RADIX_HEADER,
+        source=_GATHER_BLK_TOPK_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def metal_block_pruned_topk(
+    scores: mx.array,
+    blk_max: mx.array,
+    k: int,
+    block_size: int,
+) -> Optional[mx.array]:
+    """Exact 100%-mathematically-equivalent Top-K pruned by precomputed block maxima.
+
+    Selects the top ``k`` blocks from ``blk_max`` (each covering ``block_size`` elements of
+    ``scores``), then runs exact 3-level single-TG radix Top-K over ONLY those ``k * block_size``
+    elements (e.g. 8,192 elements out of 1,000,000 -> ~30x less DRAM traffic, 100% exact even
+    with arbitrary ties and ``-inf``!).
+    """
+    if os.environ.get("VMLX_SPARSE_RADIX_TOPK", "1").strip().lower() in {
+        "0", "false", "no", "off",
+    }:
+        return None
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    if scores.ndim < 1 or blk_max.ndim != scores.ndim:
+        return None
+    if scores.dtype != mx.float32 or blk_max.dtype != mx.float32:
+        return None
+    lead = scores.shape[:-1]
+    if blk_max.shape[:-1] != lead:
+        return None
+    N = int(scores.shape[-1])
+    NB = int(blk_max.shape[-1])
+    B = int(block_size)
+    k = int(k)
+    R = int(scores.size // N) if N > 0 else 0
+    if (
+        R < 1
+        or R > 65535
+        or k < 1
+        or k > 1024
+        or B < 2
+        or B > 64
+        or NB != (N + B - 1) // B
+        or scores.size >= 2**31
+    ):
+        return None
+    if NB <= k * 2:
+        return metal_radix_topk(scores, k)
+
+    b2 = blk_max.reshape(R, NB)
+    s2 = scores.reshape(R, N)
+    top_blocks = metal_radix_topk(b2, k)
+    if top_blocks is None:
+        return None
+    p2 = 1
+    while p2 < k:
+        p2 <<= 1
+    params = mx.array([k, B, k, p2], dtype=mx.uint32)
+    out_ids = _gather_blk_topk_kernel()(
+        inputs=[s2, top_blocks, params],
+        grid=(256, R, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(R, k)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return out_ids.reshape(*lead, k)
+
+
 def metal_radix_topk(
     scores: mx.array,
     k: int,

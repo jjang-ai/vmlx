@@ -219,8 +219,8 @@ class MuseAttention(nn.Module):
         if isinstance(keys, tuple):
             # QuantizedKVCache (e.g. INT8 Q8 KV on the 13 full-attention layers):
             # route through quantized_scaled_dot_product_attention which activates
-            # our universal M1-M5 fused Q8-KV simdgroup_half8x8 matrix-core &
-            # Split-KV FlashDecode kernels automatically!
+            # our universal M1-M5 fused Q8-KV NAXTile / simdgroup_half8x8 matrix-core
+            # & Split-KV FlashDecode kernels automatically!
             from mlx_lm.models.base import quantized_scaled_dot_product_attention
 
             out = quantized_scaled_dot_product_attention(
@@ -232,6 +232,21 @@ class MuseAttention(nn.Module):
                 group_size=int(getattr(cache, "group_size", 64)),
                 bits=int(getattr(cache, "bits", 8)),
             )
+        elif mask == "swa_nax":
+            from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+
+            out = nax_attention_bdv(
+                queries, keys, values, scale=self.scale, mask="causal", window=self.sliding_window
+            )
+            if out is None:
+                L_q, T_k = int(queries.shape[2]), int(keys.shape[2])
+                off_s = T_k - L_q
+                qi = mx.arange(off_s, T_k)[:, None]
+                ki = mx.arange(0, T_k)[None, :]
+                swa_m = (ki <= qi) & (ki >= qi - (self.sliding_window - 1))
+                out = mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, scale=self.scale, mask=swa_m
+                )
         else:
             out = mx.fast.scaled_dot_product_attention(
                 queries, keys, values, scale=self.scale, mask=mask
@@ -286,6 +301,9 @@ class MuseMLP(nn.Module):
                 return fused
         # 2. Affine QuantizedLinear (JANG_4M / JANG_6M): zero-duplicate fused (gate+up) + SwiGLU!
         if self.gate_up_group is not None:
+            fused_act = self.gate_up_group.gate_up_swiglu(x)
+            if fused_act is not None:
+                return self.down_proj(fused_act)
             raw = self.gate_up_group.raw(x)
             split_d = int(self.gate_up_group.split_indices[0])
             if int(raw.shape[-1]) == 2 * split_d:
@@ -318,13 +336,53 @@ class MuseDecoderLayer(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
-    ) -> mx.array:
-        h = self.post_attention_layernorm(
-            self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+        *,
+        x_normed: Optional[mx.array] = None,
+        next_norm: Optional[nn.Module] = None,
+    ):
+        from vmlx_engine.metal.ricursive_megakernels import (
+            ricursive_post_norm_add,
+            ricursive_sandwich_norm,
         )
-        x = x + h
-        h = self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
-        return x + h
+
+        attn_in = x_normed if x_normed is not None else self.input_layernorm(x)
+        attn_out = self.self_attn(attn_in, mask=mask, cache=cache)
+        mid = ricursive_sandwich_norm(
+            x,
+            attn_out,
+            self.post_attention_layernorm.weight,
+            self.pre_feedforward_layernorm.weight,
+            self.post_attention_layernorm.eps,
+            eps_pre=self.pre_feedforward_layernorm.eps,
+        )
+        if mid is not None:
+            x, mlp_in = mid
+        else:
+            x = x + self.post_attention_layernorm(attn_out)
+            mlp_in = self.pre_feedforward_layernorm(x)
+        mlp_out = self.mlp(mlp_in)
+        if next_norm is not None:
+            tail = ricursive_sandwich_norm(
+                x,
+                mlp_out,
+                self.post_feedforward_layernorm.weight,
+                next_norm.weight,
+                self.post_feedforward_layernorm.eps,
+                eps_pre=next_norm.eps,
+            )
+            if tail is not None:
+                return tail
+            x_next = x + self.post_feedforward_layernorm(mlp_out)
+            return x_next, next_norm(x_next)
+        fused_tail = ricursive_post_norm_add(
+            x,
+            mlp_out,
+            self.post_feedforward_layernorm.weight,
+            self.post_feedforward_layernorm.eps,
+        )
+        if fused_tail is not None:
+            return fused_tail
+        return x + self.post_feedforward_layernorm(mlp_out)
 
 
 class MuseTextModel(nn.Module):
@@ -387,15 +445,44 @@ class MuseTextModel(nn.Module):
         mask on the 39 sliding layers lets them attend past the 2048-token
         window, which only diverges once the context outgrows that window.
         """
+        import os
+
         window = int(getattr(self.config, "sliding_window", 0) or 0)
+        head_dim = int(getattr(self.config, "head_dim", 0) or 0)
+        L = int(h.shape[1]) if h.ndim >= 2 else 0
         built: Dict[bool, Any] = {}
         masks = []
         for index, layer_cache in zip(range(len(self.layers)), cache):
             sliding = window > 0 and self.config.layer_is_sliding(index)
             if sliding not in built:
-                built[sliding] = create_attention_mask(
-                    h, layer_cache, window_size=window if sliding else None
-                )
+                m_val = None
+                if (
+                    sliding
+                    and h.shape[0] == 1
+                    and L > 8
+                    and head_dim == 128
+                    and h.dtype in (mx.bfloat16, mx.float16)
+                    and os.environ.get("VMLX_MUSE_NAX_SWA", "1").strip().lower()
+                    not in ("0", "false", "off", "no")
+                ):
+                    prev_len = (
+                        min(int(layer_cache.offset), window - 1)
+                        if layer_cache is not None
+                        else 0
+                    )
+                    if (prev_len + L) > window:
+                        from vmlx_engine.metal.nax_attention_bdv import (
+                            available as _nax_attn_available,
+                            self_check_passed as _nax_attn_self_check,
+                        )
+
+                        if _nax_attn_available() and _nax_attn_self_check(128, 128):
+                            m_val = "swa_nax"
+                if m_val is None:
+                    m_val = create_attention_mask(
+                        h, layer_cache, window_size=window if sliding else None
+                    )
+                built[sliding] = m_val
             masks.append(built[sliding])
         return masks
 
@@ -418,6 +505,8 @@ class MuseTextModel(nn.Module):
         if not self._runtime_prepared:
             self.prepare_runtime()
         h = self.embed(inputs) if inputs_embeds is None else inputs_embeds
+        if not self.layers:
+            return h if return_unnormed else self.norm(h)
         if cache is None:
             cache = [None] * len(self.layers)
         # A caller-supplied mask is only usable if it already distinguishes the
@@ -440,13 +529,35 @@ class MuseTextModel(nn.Module):
             not in {"0", "false", "no", "off"}
         )
         n_layers = len(self.layers)
+        h_normed = self.layers[0].input_layernorm(h)
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            h = layer(h, mask=layer_masks[index], cache=layer_cache)
-            if _early:
-                early_submit_layer(h)
-            elif _deep_prefill_flush and (index & 7) == 7 and index + 1 < n_layers:
-                early_submit_layer(h)
-        return h if return_unnormed else self.norm(h)
+            next_norm = (
+                self.layers[index + 1].input_layernorm
+                if index + 1 < n_layers
+                else (None if return_unnormed else self.norm)
+            )
+            if next_norm is not None:
+                h, h_normed = layer(
+                    h,
+                    mask=layer_masks[index],
+                    cache=layer_cache,
+                    x_normed=h_normed,
+                    next_norm=next_norm,
+                )
+                if _early:
+                    early_submit_layer(h, h_normed)
+                elif _deep_prefill_flush and (index & 7) == 7 and index + 1 < n_layers:
+                    early_submit_layer(h, h_normed)
+            else:
+                h = layer(
+                    h,
+                    mask=layer_masks[index],
+                    cache=layer_cache,
+                    x_normed=h_normed,
+                )
+                if _early:
+                    early_submit_layer(h)
+        return h if return_unnormed else h_normed
 
     def _resolve_layer_masks(self, h, cache, mask):
         count = len(self.layers)

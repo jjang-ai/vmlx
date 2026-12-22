@@ -1561,7 +1561,9 @@ _DSPLIT_SPARSE_2PHASE_PF_SRC = r"""
     }
   }
 
-  // Phase 1: Branchless sparse compressed pool `cidx` via direct L1 + simd_shuffle + zero-padded row T_pad
+  // Phase 1: Branchless sparse compressed pool `cidx` via direct L1 + simd_shuffle + register Kcache[TDh]
+  // Supports BOTH pre-dequantized BF16 (`DIRECT_Q4 == false`) and direct packed 4-bit QuantGrowBuffer
+  // (`DIRECT_Q4 == true`, zero BF16 pool dequant, works up to 1M context with 0 extra DRAM!).
   if constexpr (HAS_POOL) {
     const device int* crow = cidx + (size_t)s_rg * (size_t)KC;
     const int n_kb1 = (KC + BK - 1) / BK;
@@ -1573,37 +1575,83 @@ _DSPLIT_SPARSE_2PHASE_PF_SRC = r"""
       if (!simd_any(ci_lane >= 0)) continue;
       const bool all_ok = simd_all(ci_lane >= 0);
 
-      const device bfloat16_t* kp[4];
       const short r_off[4] = {sm, short(sm + 8), short(16 + sm), short(24 + sm)};
-      STEEL_PRAGMA_UNROLL
-      for (short h = 0; h < 4; ++h) {
-        const int ci = simd_shuffle(ci_lane, ushort(r_off[h]));
-        const int ci_safe = (ci >= 0) ? ci : T_pad;
-        kp[h] = comp_dg + (size_t)ci_safe * 512u;
-      }
 
       stile_t Stile;
       Stile.clear();
+      NAXTile<bfloat16_t, 2, 1> Kcache[TDh];
 
-      STEEL_PRAGMA_UNROLL
-      for (short id = 0; id < TDh; ++id) {
-        const int col = id * kU + int(sn);
-        NAXTile<bfloat16_t, 2, 1> Ktile;
-        thread auto& kf0 = Ktile.frag_at(0, 0);
-        thread auto& kf1 = Ktile.frag_at(1, 0);
-        const v4bf_t u0 = *(const device v4bf_t*)(kp[0] + col);
-        const v4bf_t u1 = *(const device v4bf_t*)(kp[1] + col);
-        const v4bf_t u2 = *(const device v4bf_t*)(kp[2] + col);
-        const v4bf_t u3 = *(const device v4bf_t*)(kp[3] + col);
+      if constexpr (DIRECT_Q4) {
+        const device uint32_t* wq_p[4];
+        float sc0[4], bi0[4], sc1[4], bi1[4];
         STEEL_PRAGMA_UNROLL
-        for (short c = 0; c < 4; ++c) {
-          kf0[c] = u0[c]; kf0[4 + c] = u1[c];
-          kf1[c] = u2[c]; kf1[4 + c] = u3[c];
+        for (short h = 0; h < 4; ++h) {
+          const int ci = simd_shuffle(ci_lane, ushort(r_off[h]));
+          const bool ok_r = (ci >= 0);
+          const size_t r_idx = ok_r ? size_t(ci) : 0u;
+          wq_p[h] = wq + r_idx * 64u + size_t(d_group * 16);
+          const size_t sb_idx = r_idx * 8u + size_t(d_group * 2);
+          sc0[h] = ok_r ? float(q_scales[sb_idx]) : 0.0f;
+          bi0[h] = ok_r ? float(q_biases[sb_idx]) : 0.0f;
+          sc1[h] = ok_r ? float(q_scales[sb_idx + 1u]) : 0.0f;
+          bi1[h] = ok_r ? float(q_biases[sb_idx + 1u]) : 0.0f;
         }
-        stile_t::NAXFrag_t::mma(
-            Stile.frag_at(0, 0), Stile.frag_at(0, 1),
-            Qtiles[id].frag_at(0, 0), metal::false_type{},
-            kf0, kf1, metal::true_type{});
+        const uint w_sub = uint(sn >> 3);
+        const uint sh = (sn & 4) ? 16u : 0u;
+        STEEL_PRAGMA_UNROLL
+        for (short id = 0; id < TDh; ++id) {
+          const uint w_off = uint(id) * 2u + w_sub;
+          const bool hi_g = (id >= 4);
+          thread auto& kf0 = Kcache[id].frag_at(0, 0);
+          thread auto& kf1 = Kcache[id].frag_at(1, 0);
+          const uint p0 = (wq_p[0][w_off] >> sh) & 0xFFFFu;
+          const uint p1 = (wq_p[1][w_off] >> sh) & 0xFFFFu;
+          const uint p2 = (wq_p[2][w_off] >> sh) & 0xFFFFu;
+          const uint p3 = (wq_p[3][w_off] >> sh) & 0xFFFFu;
+          const float s0 = hi_g ? sc1[0] : sc0[0], b0 = hi_g ? bi1[0] : bi0[0];
+          const float s1 = hi_g ? sc1[1] : sc0[1], b1 = hi_g ? bi1[1] : bi0[1];
+          const float s2 = hi_g ? sc1[2] : sc0[2], b2 = hi_g ? bi1[2] : bi0[2];
+          const float s3 = hi_g ? sc1[3] : sc0[3], b3 = hi_g ? bi1[3] : bi0[3];
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) {
+            const uint nib_sh = uint(c * 4);
+            kf0[c]     = bfloat16_t(fma(float((p0 >> nib_sh) & 15u), s0, b0));
+            kf0[4 + c] = bfloat16_t(fma(float((p1 >> nib_sh) & 15u), s1, b1));
+            kf1[c]     = bfloat16_t(fma(float((p2 >> nib_sh) & 15u), s2, b2));
+            kf1[4 + c] = bfloat16_t(fma(float((p3 >> nib_sh) & 15u), s3, b3));
+          }
+          stile_t::NAXFrag_t::mma(
+              Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+              Qtiles[id].frag_at(0, 0), metal::false_type{},
+              kf0, kf1, metal::true_type{});
+        }
+      } else {
+        const device bfloat16_t* kp[4];
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 4; ++h) {
+          const int ci = simd_shuffle(ci_lane, ushort(r_off[h]));
+          const int ci_safe = (ci >= 0) ? ci : T_pad;
+          kp[h] = comp_dg + (size_t)ci_safe * 512u;
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short id = 0; id < TDh; ++id) {
+          const int col = id * kU + int(sn);
+          thread auto& kf0 = Kcache[id].frag_at(0, 0);
+          thread auto& kf1 = Kcache[id].frag_at(1, 0);
+          const v4bf_t u0 = *(const device v4bf_t*)(kp[0] + col);
+          const v4bf_t u1 = *(const device v4bf_t*)(kp[1] + col);
+          const v4bf_t u2 = *(const device v4bf_t*)(kp[2] + col);
+          const v4bf_t u3 = *(const device v4bf_t*)(kp[3] + col);
+          STEEL_PRAGMA_UNROLL
+          for (short c = 0; c < 4; ++c) {
+            kf0[c] = u0[c]; kf0[4 + c] = u1[c];
+            kf1[c] = u2[c]; kf1[4 + c] = u3[c];
+          }
+          stile_t::NAXFrag_t::mma(
+              Stile.frag_at(0, 0), Stile.frag_at(0, 1),
+              Qtiles[id].frag_at(0, 0), metal::false_type{},
+              kf0, kf1, metal::true_type{});
+        }
       }
 
       threadgroup half* slot = s_xchg[row_group][d_group];
@@ -1664,30 +1712,15 @@ _DSPLIT_SPARSE_2PHASE_PF_SRC = r"""
       Otile.template row_bin_op<WinPoolMulOp>(factor);
       simdgroup_barrier(mem_flags::mem_none);
 
+      // Reuse register-cached Kcache[id] directly for P @ V (ZERO second DRAM load / Q4 dequant!)
       STEEL_PRAGMA_UNROLL
       for (short id = 0; id < TDh; id += 2) {
-        const int col0 = id * kU + int(sn);
-        const int col1 = (id + 1) * kU + int(sn);
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ++ik) {
-          const device bfloat16_t* p_up = kp[ik * 2 + 0];
-          const device bfloat16_t* p_dn = kp[ik * 2 + 1];
-          NAXTile<bfloat16_t, 1, 2> Vtile;
-          thread auto& vf0 = Vtile.frag_at(0, 0);
-          thread auto& vf1 = Vtile.frag_at(0, 1);
-          const v4bf_t a0 = *(const device v4bf_t*)(p_up + col0);
-          const v4bf_t a1 = *(const device v4bf_t*)(p_dn + col0);
-          const v4bf_t b0 = *(const device v4bf_t*)(p_up + col1);
-          const v4bf_t b1 = *(const device v4bf_t*)(p_dn + col1);
-          STEEL_PRAGMA_UNROLL
-          for (short c = 0; c < 4; ++c) {
-            vf0[c] = a0[c]; vf0[4 + c] = a1[c];
-            vf1[c] = b0[c]; vf1[4 + c] = b1[c];
-          }
           otile_t::NAXFrag_t::mma(
               Otile.frag_at(0, id), Otile.frag_at(0, id + 1),
               Stile.frag_at(0, ik), metal::false_type{},
-              vf0, vf1, metal::false_type{});
+              Kcache[id].frag_at(ik, 0), Kcache[id + 1].frag_at(ik, 0), metal::false_type{});
         }
       }
     }
@@ -1729,14 +1762,16 @@ def _dsplit_sparse_2phase_pf_kernel(
     fuse_o_inv_rope: bool,
     out_groups: int,
     out_int8_g64: bool = False,
+    direct_q4: bool = False,
 ):
-    key = (wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64)
+    key = (wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64, direct_q4)
     kern = _COMPILED_PREFILL_2PHASE.get(key)
     if kern is None:
         hdr = _get_naxtile_dsplit_header()
         consts = (
             f"  constexpr int WM = {int(wm)};\n"
             f"  constexpr bool HAS_POOL = {'true' if has_pool else 'false'};\n"
+            f"  constexpr bool DIRECT_Q4 = {'true' if direct_q4 else 'false'};\n"
             f"  constexpr bool FUSE_Q_ROPE = {'true' if fuse_q_rope else 'false'};\n"
             f"  constexpr bool FUSE_O_INV_ROPE = {'true' if fuse_o_inv_rope else 'false'};\n"
             f"  constexpr int OUT_GROUPS = {int(out_groups)};\n"
@@ -1747,7 +1782,7 @@ def _dsplit_sparse_2phase_pf_kernel(
         out_names = ["out", "out_xs"] if out_int8_g64 else ["out"]
         kern = _COMPILED_PREFILL_2PHASE[key] = mx.fast.metal_kernel(
             name=f"vmlx_dsv41_mla_sp2p_{h}",
-            input_names=["Q", "raw", "cidx", "comp", "sink", "wavelen", "neg_wavelen", "dims", "scl"],
+            input_names=["Q", "raw", "cidx", "comp", "wq", "q_scales", "q_biases", "sink", "wavelen", "neg_wavelen", "dims", "scl"],
             output_names=out_names,
             header=hdr,
             source=src,
@@ -1800,6 +1835,7 @@ def dsv41_prefill_mla_nax(
     base_raw: int | None = None,
     window: int | None = None,
     comp_padded: bool = False,
+    comp_q4: tuple[mx.array, mx.array, mx.array] | None = None,
     q_wavelen: mx.array | None = None,
     o_neg_wavelen: mx.array | None = None,
     rope_start: int = 0,
@@ -1810,8 +1846,8 @@ def dsv41_prefill_mla_nax(
     """Register-resident-Q NAXTile dsplit Sparse MLA prefill (S >= 16, H == 64, D == 512).
 
     When ``start``, ``base_raw``, and ``window`` are provided, uses the 2-phase branchless
-    zero-``idx_sh`` kernel (contiguous window load + ``simd_shuffle`` sparse pool with
-    1-row zero-padded ``comp``). Otherwise falls back to the explicit-``widx`` variant.
+    zero-``idx_sh`` kernel with register-cached ``Kcache[TDh]``. Passing ``comp_q4=(wq, scales, biases)``
+    reads packed 4-bit compressed pools directly (zero BF16 pool dequant, works up to 1M context!).
     """
     if not dsv41_mla_nax_requested() or _emulate_no_nax() or not mla_nax_available():
         return None
@@ -1829,36 +1865,55 @@ def dsv41_prefill_mla_nax(
         return None
     if fuse_o_inv_rope and int(o_neg_wavelen.size) != 32:
         return None
-    has_pool = cidx is not None and int(cidx.shape[1]) > 0 and comp_bf16 is not None
+    use_q4 = comp_q4 is not None and cidx is not None and int(cidx.shape[1]) > 0
+    has_pool = cidx is not None and int(cidx.shape[1]) > 0 and (comp_bf16 is not None or use_q4)
     if cidx is not None and int(cidx.shape[1]) > 0 and not has_pool:
         return None
     KC = int(cidx.shape[1]) if has_pool else 0
     use_2phase = start is not None and base_raw is not None and window is not None
+    if use_q4 and not use_2phase:
+        return None
     if not use_2phase:
         if widx is None or widx.ndim != 2:
             return None
         W = int(widx.shape[1])
         if W + KC <= 0:
             return None
+    dum_wq, dum_sc, dum_bi, _ = _get_dummy_pool()
     if has_pool:
-        if comp_bf16.ndim != 2 or int(comp_bf16.shape[1]) != 512 or comp_bf16.dtype != mx.bfloat16:
-            return None
-        if use_2phase:
-            if comp_padded:
-                T_pad = int(comp_bf16.shape[0]) - 1
-                if T_pad < 0:
-                    return None
-                comp_in = comp_bf16
+        cidx_in = cidx if cidx.dtype == mx.int32 else cidx.astype(mx.int32)
+        if use_q4:
+            wq_in, sc_in, bi_in = comp_q4
+            if (
+                wq_in.dtype != mx.uint32
+                or int(wq_in.shape[-1]) != 64
+                or sc_in.dtype != mx.bfloat16
+                or int(sc_in.shape[-1]) != 8
+                or bi_in.dtype != mx.bfloat16
+            ):
+                return None
+            T_pad = 0
+            comp_in, _ = _get_dummy_bf16_comp()
+        else:
+            wq_in, sc_in, bi_in = dum_wq, dum_sc, dum_bi
+            if comp_bf16.ndim != 2 or int(comp_bf16.shape[1]) != 512 or comp_bf16.dtype != mx.bfloat16:
+                return None
+            if use_2phase:
+                if comp_padded:
+                    T_pad = int(comp_bf16.shape[0]) - 1
+                    if T_pad < 0:
+                        return None
+                    comp_in = comp_bf16
+                else:
+                    T_pad = int(comp_bf16.shape[0])
+                    comp_in = mx.concatenate([comp_bf16, _get_zero_row_512_bf16()], axis=0)
             else:
                 T_pad = int(comp_bf16.shape[0])
-                comp_in = mx.concatenate([comp_bf16, _get_zero_row_512_bf16()], axis=0)
-        else:
-            T_pad = int(comp_bf16.shape[0])
-            comp_in = comp_bf16
-        cidx_in = cidx if cidx.dtype == mx.int32 else cidx.astype(mx.int32)
+                comp_in = comp_bf16
     else:
         T_pad = 0
         comp_in, cidx_in = _get_dummy_bf16_comp()
+        wq_in, sc_in, bi_in = dum_wq, dum_sc, dum_bi
     dummy_wl = None
     if not fuse_q_rope or not fuse_o_inv_rope:
         dummy_wl = _get_dummy_rope_wl()
@@ -1881,16 +1936,18 @@ def dsv41_prefill_mla_nax(
         )
         if out_int8_g64 and out_groups == 8:
             return _dsplit_sparse_2phase_pf_kernel(
-                wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64=True
+                wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, out_int8_g64=True, direct_q4=use_q4
             )(
-                inputs=[q, raw, cidx_in, comp_in, sink_f, wl_in, nwl_in, dims, scl],
+                inputs=[q, raw, cidx_in, comp_in, wq_in, sc_in, bi_in, sink_f, wl_in, nwl_in, dims, scl],
                 grid=(tg_threads, S, n_h_tg),
                 threadgroup=(tg_threads, 1, 1),
                 output_shapes=[(8, S, 4096), (8, S, 192)],
                 output_dtypes=[mx.int8, mx.float32],
             )
-        return _dsplit_sparse_2phase_pf_kernel(wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups)(
-            inputs=[q, raw, cidx_in, comp_in, sink_f, wl_in, nwl_in, dims, scl],
+        return _dsplit_sparse_2phase_pf_kernel(
+            wm, has_pool, fuse_q_rope, fuse_o_inv_rope, out_groups, direct_q4=use_q4
+        )(
+            inputs=[q, raw, cidx_in, comp_in, wq_in, sc_in, bi_in, sink_f, wl_in, nwl_in, dims, scl],
             grid=(tg_threads, S, n_h_tg),
             threadgroup=(tg_threads, 1, 1),
             output_shapes=[out_shape],

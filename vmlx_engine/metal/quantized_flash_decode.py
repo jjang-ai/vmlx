@@ -157,14 +157,158 @@ def _v_acc_code(u: int, d_dim: int, bits: int) -> str:
 
 
 @functools.lru_cache(maxsize=64)
-def _stage1_kernel(q_dt: str, s_dt: str, d_dim: int, bits: int, group_size: int, n_sg: int):
+def _stage1_kernel(q_dt: str, s_dt: str, d_dim: int, bits: int, group_size: int, n_sg: int, h_per_sg: int = 1):
     """L1-shared GQA Stage-1 kernel: `n_sg` SIMD groups (up to 8 = 256 threads) per TG.
 
     All `n_sg` SIMD groups in the threadgroup share ONE `(b, h_kv)` KV head in L1
     cache, processing different `(q_head, q_row)` pairs in lockstep over the SAME
     `BK=4` token window with ZERO threadgroup memory and ZERO threadgroup barriers!
+    When ``h_per_sg == 2`` (``L == 1`` and ``gqa > 8``, e.g. Muse ``gqa = 16`` on M1-M4),
+    each SG holds 2 GQA heads in registers so all 16 heads share 1 single KV read (2x fewer DRAM reads!).
     """
     e = d_dim // 32
+
+    if h_per_sg == 2 and bits == 8 and d_dim == 128:
+        src = f"""
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint sg = thread_position_in_threadgroup.y;
+    const uint tg_y = threadgroup_position_in_grid.y;
+    const uint split = threadgroup_position_in_grid.z;
+
+    const uint H_q = params[0];
+    const uint H_kv = params[1];
+    const uint T = params[3];
+    const uint num_splits = params[4];
+    const uint q_tiles = params[6];
+    const float scale_log2e = fparams[0];
+
+    const uint qt = tg_y % q_tiles;
+    const uint bh_kv = tg_y / q_tiles;
+    const uint h_kv = bh_kv % H_kv;
+    const uint b = bh_kv / H_kv;
+    const uint gqa = H_q / H_kv;
+
+    const uint hl0 = (qt * {n_sg}u + sg) * 2u;
+    if (hl0 >= gqa) return;
+    const bool has_h1 = (hl0 + 1u) < gqa;
+    const uint hq0 = h_kv * gqa + hl0;
+    const uint hq1 = has_h1 ? (hq0 + 1u) : hq0;
+
+    const uint chunk = (((T + num_splits - 1u) / num_splits) + 3u) & ~3u;
+    const uint t_start = split * chunk;
+    const uint t_end = metal::min(t_start + chunk, T);
+    const uint g_idx = (lane * 4u) / {group_size}u;
+
+    const size_t qb0 = (size_t)b * q_strides[0] + (size_t)hq0 * q_strides[1] + (size_t)(lane * 4u);
+    const size_t qb1 = (size_t)b * q_strides[0] + (size_t)hq1 * q_strides[1] + (size_t)(lane * 4u);
+    float4 q0_v = float4(float(q[qb0]), float(q[qb0+1]), float(q[qb0+2]), float(q[qb0+3])) * scale_log2e;
+    float4 q1_v = has_h1 ? (float4(float(q[qb1]), float(q[qb1+1]), float(q[qb1+2]), float(q[qb1+3])) * scale_log2e) : float4(0.0f);
+    float qs0 = q0_v.x + q0_v.y + q0_v.z + q0_v.w;
+    float qs1 = q1_v.x + q1_v.y + q1_v.z + q1_v.w;
+
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+    float vb0 = 0.0f, vb1 = 0.0f;
+
+    const size_t kw_bh = (size_t)b * k_w_strides[0] + (size_t)h_kv * k_w_strides[1];
+    const size_t ks_bh = (size_t)b * k_s_strides[0] + (size_t)h_kv * k_s_strides[1];
+    const size_t kb_bh = (size_t)b * k_b_strides[0] + (size_t)h_kv * k_b_strides[1];
+    const size_t vw_bh = (size_t)b * v_w_strides[0] + (size_t)h_kv * v_w_strides[1];
+    const size_t vs_bh = (size_t)b * v_s_strides[0] + (size_t)h_kv * v_s_strides[1];
+    const size_t vb_bh = (size_t)b * v_b_strides[0] + (size_t)h_kv * v_b_strides[1];
+    const size_t kw_ts = k_w_strides[2], ks_ts = k_s_strides[2], kb_ts = k_b_strides[2];
+    const size_t vw_ts = v_w_strides[2], vs_ts = v_s_strides[2], vb_ts = v_b_strides[2];
+
+    uint t = t_start;
+    for (; t + 3u < t_end; t += 4u) {{
+      float4 kf0 = float4(as_type<uchar4>(k_w[kw_bh + (size_t)(t + 0u) * kw_ts + lane]));
+      float4 kf1 = float4(as_type<uchar4>(k_w[kw_bh + (size_t)(t + 1u) * kw_ts + lane]));
+      float4 kf2 = float4(as_type<uchar4>(k_w[kw_bh + (size_t)(t + 2u) * kw_ts + lane]));
+      float4 kf3 = float4(as_type<uchar4>(k_w[kw_bh + (size_t)(t + 3u) * kw_ts + lane]));
+      float ksc0 = float(k_s[ks_bh + (size_t)(t + 0u) * ks_ts + g_idx]), kbi0 = float(k_b[kb_bh + (size_t)(t + 0u) * kb_ts + g_idx]);
+      float ksc1 = float(k_s[ks_bh + (size_t)(t + 1u) * ks_ts + g_idx]), kbi1 = float(k_b[kb_bh + (size_t)(t + 1u) * kb_ts + g_idx]);
+      float ksc2 = float(k_s[ks_bh + (size_t)(t + 2u) * ks_ts + g_idx]), kbi2 = float(k_b[kb_bh + (size_t)(t + 2u) * kb_ts + g_idx]);
+      float ksc3 = float(k_s[ks_bh + (size_t)(t + 3u) * ks_ts + g_idx]), kbi3 = float(k_b[kb_bh + (size_t)(t + 3u) * kb_ts + g_idx]);
+
+      float a0 = simd_sum(metal::fma(dot(q0_v, kf0), ksc0, qs0 * kbi0));
+      float a1 = simd_sum(metal::fma(dot(q0_v, kf1), ksc1, qs0 * kbi1));
+      float a2 = simd_sum(metal::fma(dot(q0_v, kf2), ksc2, qs0 * kbi2));
+      float a3 = simd_sum(metal::fma(dot(q0_v, kf3), ksc3, qs0 * kbi3));
+      float bmax0 = metal::max(metal::max(a0, a1), metal::max(a2, a3));
+      float nm0 = metal::max(m0, bmax0);
+      if (nm0 > m0) {{
+        float al = metal::isfinite(m0) ? metal::fast::exp2(m0 - nm0) : 0.0f;
+        l0 *= al; vb0 *= al; acc0 *= al; m0 = nm0;
+      }}
+      float p00 = metal::fast::exp2(a0 - m0), p01 = metal::fast::exp2(a1 - m0), p02 = metal::fast::exp2(a2 - m0), p03 = metal::fast::exp2(a3 - m0);
+      l0 += (p00 + p01) + (p02 + p03);
+
+      float p10 = 0.0f, p11 = 0.0f, p12 = 0.0f, p13 = 0.0f;
+      if (has_h1) {{
+        float c0 = simd_sum(metal::fma(dot(q1_v, kf0), ksc0, qs1 * kbi0));
+        float c1 = simd_sum(metal::fma(dot(q1_v, kf1), ksc1, qs1 * kbi1));
+        float c2 = simd_sum(metal::fma(dot(q1_v, kf2), ksc2, qs1 * kbi2));
+        float c3 = simd_sum(metal::fma(dot(q1_v, kf3), ksc3, qs1 * kbi3));
+        float bmax1 = metal::max(metal::max(c0, c1), metal::max(c2, c3));
+        float nm1 = metal::max(m1, bmax1);
+        if (nm1 > m1) {{
+          float al = metal::isfinite(m1) ? metal::fast::exp2(m1 - nm1) : 0.0f;
+          l1 *= al; vb1 *= al; acc1 *= al; m1 = nm1;
+        }}
+        p10 = metal::fast::exp2(c0 - m1); p11 = metal::fast::exp2(c1 - m1); p12 = metal::fast::exp2(c2 - m1); p13 = metal::fast::exp2(c3 - m1);
+        l1 += (p10 + p11) + (p12 + p13);
+      }}
+
+      float4 vf0 = float4(as_type<uchar4>(v_w[vw_bh + (size_t)(t + 0u) * vw_ts + lane]));
+      float4 vf1 = float4(as_type<uchar4>(v_w[vw_bh + (size_t)(t + 1u) * vw_ts + lane]));
+      float4 vf2 = float4(as_type<uchar4>(v_w[vw_bh + (size_t)(t + 2u) * vw_ts + lane]));
+      float4 vf3 = float4(as_type<uchar4>(v_w[vw_bh + (size_t)(t + 3u) * vw_ts + lane]));
+      float vsc0 = float(v_s[vs_bh + (size_t)(t + 0u) * vs_ts + g_idx]), vbi0 = float(v_b[vb_bh + (size_t)(t + 0u) * vb_ts + g_idx]);
+      float vsc1 = float(v_s[vs_bh + (size_t)(t + 1u) * vs_ts + g_idx]), vbi1 = float(v_b[vb_bh + (size_t)(t + 1u) * vb_ts + g_idx]);
+      float vsc2 = float(v_s[vs_bh + (size_t)(t + 2u) * vs_ts + g_idx]), vbi2 = float(v_b[vb_bh + (size_t)(t + 2u) * vb_ts + g_idx]);
+      float vsc3 = float(v_s[vs_bh + (size_t)(t + 3u) * vs_ts + g_idx]), vbi3 = float(v_b[vb_bh + (size_t)(t + 3u) * vb_ts + g_idx]);
+      vb0 = metal::fma(p00, vbi0, metal::fma(p01, vbi1, metal::fma(p02, vbi2, metal::fma(p03, vbi3, vb0))));
+      acc0 = metal::fma(p00 * vsc0, vf0, metal::fma(p01 * vsc1, vf1, metal::fma(p02 * vsc2, vf2, metal::fma(p03 * vsc3, vf3, acc0))));
+      if (has_h1) {{
+        vb1 = metal::fma(p10, vbi0, metal::fma(p11, vbi1, metal::fma(p12, vbi2, metal::fma(p13, vbi3, vb1))));
+        acc1 = metal::fma(p10 * vsc0, vf0, metal::fma(p11 * vsc1, vf1, metal::fma(p12 * vsc2, vf2, metal::fma(p13 * vsc3, vf3, acc1))));
+      }}
+    }}
+    for (; t < t_end; t++) {{
+      float4 kf0 = float4(as_type<uchar4>(k_w[kw_bh + (size_t)t * kw_ts + lane]));
+      float ksc0 = float(k_s[ks_bh + (size_t)t * ks_ts + g_idx]), kbi0 = float(k_b[kb_bh + (size_t)t * kb_ts + g_idx]);
+      float4 vf0 = float4(as_type<uchar4>(v_w[vw_bh + (size_t)t * vw_ts + lane]));
+      float vsc0 = float(v_s[vs_bh + (size_t)t * vs_ts + g_idx]), vbi0 = float(v_b[vb_bh + (size_t)t * vb_ts + g_idx]);
+      float a0 = simd_sum(metal::fma(dot(q0_v, kf0), ksc0, qs0 * kbi0));
+      float nm0 = metal::max(m0, a0);
+      if (nm0 > m0) {{ float al = metal::isfinite(m0) ? metal::fast::exp2(m0 - nm0) : 0.0f; l0 *= al; vb0 *= al; acc0 *= al; m0 = nm0; }}
+      float p00 = metal::fast::exp2(a0 - m0); l0 += p00;
+      vb0 = metal::fma(p00, vbi0, vb0); acc0 = metal::fma(p00 * vsc0, vf0, acc0);
+      if (has_h1) {{
+        float c0 = simd_sum(metal::fma(dot(q1_v, kf0), ksc0, qs1 * kbi0));
+        float nm1 = metal::max(m1, c0);
+        if (nm1 > m1) {{ float al = metal::isfinite(m1) ? metal::fast::exp2(m1 - nm1) : 0.0f; l1 *= al; vb1 *= al; acc1 *= al; m1 = nm1; }}
+        float p10 = metal::fast::exp2(c0 - m1); l1 += p10;
+        vb1 = metal::fma(p10, vbi0, vb1); acc1 = metal::fma(p10 * vsc0, vf0, acc1);
+      }}
+    }}
+    const size_t p0 = ((size_t)b * H_q + hq0) * (size_t)num_splits + split;
+    *(device float4*)(partial_o + p0 * 128u + lane * 4u) = acc0 + vb0;
+    if (lane == 0u) {{ partial_m[p0] = m0; partial_l[p0] = l0; }}
+    if (has_h1) {{
+      const size_t p1 = ((size_t)b * H_q + hq1) * (size_t)num_splits + split;
+      *(device float4*)(partial_o + p1 * 128u + lane * 4u) = acc1 + vb1;
+      if (lane == 0u) {{ partial_m[p1] = m1; partial_l[p1] = l1; }}
+    }}
+    """
+        return mx.fast.metal_kernel(
+            name=f"vmlx_qflash_s1_h2_{q_dt}_{s_dt}_d128_b8_g{group_size}_sg{n_sg}",
+            input_names=["q", "k_w", "k_s", "k_b", "v_w", "v_s", "v_b", "params", "fparams"],
+            output_names=["partial_o", "partial_m", "partial_l"],
+            source=src,
+            ensure_row_contiguous=False,
+        )
     packed_d = d_dim // (32 // bits)
     groups_d = d_dim // group_size
 
@@ -1337,7 +1481,40 @@ def quantized_flash_decode(
     is_causal = 1 if (mask == "causal" and L > 1) else 0
     fparams = _get_fparams(float(scale) * _LOG2E)
 
-    # Tier-A fast path for multi-row speculative verify (M1-M5 universal):
+    # Tier-0 Zero-HBM-Dequant M5+ NAXTile Q8-KV Decode & Verify (D in {128, 256}, bits=8):
+    # Measured on M5 Max (4K-262K): beats both Tier-A dequant and Metal 3 FlashDecode by
+    # 1.2x-4.2x on L=1 AR and 2.6x-9.5x on L=2..16 speculative verify with ZERO HBM dequant!
+    _nax_min_t = 8192 if (L == 1 and D == 256) else 2048
+    if (
+        int(bits) == 8
+        and D in (128, 256)
+        and int(group_size) in (32, 64, 128)
+        and T >= _nax_min_t
+        and mask in ("causal", None)
+        and queries.dtype in (mx.bfloat16, mx.float16)
+        and ks.dtype == queries.dtype
+        and kb.dtype == queries.dtype
+        and vs.dtype == queries.dtype
+        and vb.dtype == queries.dtype
+    ):
+        from .row_exact_qmv import row_exact_scope_active
+
+        if not row_exact_scope_active():
+            from .q8_kv_nax_attention import attend_q8_nax_decode_verify
+
+            nax_out = attend_q8_nax_decode_verify(
+                queries,
+                q_keys,
+                q_values,
+                scale=scale,
+                is_causal=bool(is_causal),
+                group_size=int(group_size),
+                sinks=sinks,
+            )
+            if nax_out is not None:
+                return nax_out
+
+    # Tier-A fast path for multi-row speculative verify (M1-M4 Metal 3 & Q4 fallback):
     # Placed AHEAD of attend_q8_matrix_verify because dequantizing compact GQA K/V
     # once + 8-row-padded native SDPA beats both attend_q8_matrix_verify and scalar
     # FlashDecode by 1.4x-4.6x across Muse (32/4/128), Qwen4 (16/2/256), and
@@ -1427,10 +1604,13 @@ def quantized_flash_decode(
 
     if L == 1 and not one_pass:
         # Lean single-row L1-shared BK=4 kernel avoids array indexing overhead on L=1 decode.
-        q_tiles = (gqa + n_sg - 1) // n_sg
+        # On M1-M4 with high GQA (e.g. Muse gqa=16, D=128, Q8), pack 2 heads/SG so all 16
+        # heads share ONE KV HBM read instead of 2x!
+        h_per_sg = 2 if (int(bits) == 8 and D == 128 and gqa > 8 and n_sg == 8) else 1
+        q_tiles = (gqa + n_sg * h_per_sg - 1) // (n_sg * h_per_sg)
         n_tg_y_1 = B * H_kv * q_tiles
         params_1 = _get_params((H_q, H_kv, 1, T, num_splits, 0, q_tiles))
-        k1_single = _stage1_kernel(q_dt, s_dt, D, int(bits), int(group_size), n_sg)
+        k1_single = _stage1_kernel(q_dt, s_dt, D, int(bits), int(group_size), n_sg, h_per_sg)
         partial_o, partial_m, partial_l = k1_single(
             inputs=[queries, kw, ks, kb, vw, vs, vb, params_1, fparams],
             grid=(32, n_tg_y_1 * n_sg, num_splits),
@@ -1537,7 +1717,20 @@ def quantized_flash_prefill(
     if H_kv <= 0 or (H_q % H_kv) != 0 or N < 1024:
         return None
     gqa = H_q // H_kv
-    max_dequant_mb = int(os.environ.get("VMLX_QKV_PREFILL_MAX_DEQUANT_MB", "512") or "512")
+    raw_max_deq = os.environ.get("VMLX_QKV_PREFILL_MAX_DEQUANT_MB")
+    if raw_max_deq is not None and raw_max_deq.strip():
+        max_dequant_mb = int(raw_max_deq.strip())
+    else:
+        # Scale transient BF16 dequant budget safely with unified memory so 16 GB Macs
+        # stay below wired ceilings (256 MB) while 96-256 GB Macs avoid the 262K D=256 cliff (1200 MB).
+        mem_gb = 16.0
+        try:
+            mem_bytes = int(mx.device_info().get("memory_size", 0) or 0)
+            if mem_bytes > 0:
+                mem_gb = mem_bytes / (1024 ** 3)
+        except Exception:
+            pass
+        max_dequant_mb = 1200 if mem_gb >= 96.0 else (512 if mem_gb >= 32.0 else 256)
     elem_bytes = 2 if queries.dtype in (mx.float16, mx.bfloat16) else 4
     dequant_bytes = 2 * B * H_kv * N * D * elem_bytes
 
@@ -1566,6 +1759,34 @@ def quantized_flash_prefill(
         if sinks is not None:
             sdpa_kw["sinks"] = sinks
         return mx.fast.scaled_dot_product_attention(queries, k_deq, v_deq, **sdpa_kw)
+
+    # Tier B-NAX: Zero-HBM-dequant 1-pass M5+ NAXTile Q8-KV FlashPrefill (D in {128, 256},
+    # 3x-6x faster than Python slabs with O(1) transient memory up to 1M context!).
+    if (
+        int(bits) == 8
+        and D in (128, 256)
+        and int(group_size) in (32, 64, 128)
+        and L >= 32
+        and N >= 16384
+        and queries.dtype in (mx.bfloat16, mx.float16)
+        and ks.dtype == queries.dtype
+        and kb.dtype == queries.dtype
+        and vs.dtype == queries.dtype
+        and vb.dtype == queries.dtype
+    ):
+        from .q8_kv_nax_attention import attend_q8_nax_prefill
+
+        nax_pf = attend_q8_nax_prefill(
+            queries,
+            q_keys,
+            q_values,
+            scale=scale,
+            is_causal=(mask == "causal"),
+            group_size=int(group_size),
+            sinks=sinks,
+        )
+        if nax_pf is not None:
+            return nax_pf
 
     # Tier B-fast: Fused Q8-KV `simdgroup_half8x8` matrix-core prefill when BF16 K/V
     # dequantization would exceed `max_dequant_mb` (massive 256K-1M ctx or tight-RAM Mac)

@@ -1086,6 +1086,69 @@ METAL_FUNC void tq_dense_qmm_steel_splitk(
   else mma_op.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));
 }
 
+template <typename T, int bits>
+METAL_FUNC void tq_dense_gu_steel_splitk(
+    const device T* x, const device uint32_t* wg, const device half* sg,
+    const device uint32_t* wu, const device half* su,
+    device float* ypg, device float* ypu,
+    const int M, const int N, const int K, const int SPLITK,
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  // 64-thread M1-M4 Metal 3 Steel Split-K fused Gate+Up (6.4 KB TG SRAM, loads X ONCE for both!).
+  constexpr int BM = 16, BN = 32, BK = 32, WM = 1, WN = 2;
+  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using mma_t = mlx::steel::BlockMMA<T, float, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t = mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+  using loader_w_t = TQBlockLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE, bits>;
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_it = K / BK;
+  const int per = (K_it + SPLITK - 1) / SPLITK;
+  const int it0 = min(K_it, int(tid.z) * per);
+  const int it1 = min(K_it, it0 + per);
+  const int y_row = tid.y * BM; const int y_col = tid.x * BN;
+  const short tgp_bm = short(min(BM, M - y_row));
+  const short tgp_bn = short(min(BN, N - y_col));
+  const size_t yoff = size_t(tid.z) * size_t(M) * size_t(N) + size_t(y_row) * N + y_col;
+  device float* yg = ypg + yoff;
+  device float* yu = ypu + yoff;
+  thread mma_t mma_g(simd_group_id, simd_lane_id);
+  thread mma_t mma_u(simd_group_id, simd_lane_id);
+  const int n_it = max(0, it1 - it0);
+  if (n_it > 0) {
+    const size_t woff = size_t(y_col) * K_w + size_t(it0) * (BK * bytes_per_pack / pack_factor);
+    auto wgl = (const device uint8_t*)wg + woff;
+    auto wul = (const device uint8_t*)wu + woff;
+    x += size_t(y_row) * K + size_t(it0) * BK;
+    thread loader_x_t lx(x, K, Xs, simd_group_id, simd_lane_id);
+    thread loader_w_t lg(wgl, sg + y_col, K, Wg, simd_group_id, simd_lane_id);
+    thread loader_w_t lu(wul, su + y_col, K, Wu, simd_group_id, simd_lane_id);
+    const bool aligned = (tgp_bm == BM && tgp_bn == BN);
+    for (int k = 0; k < n_it; ++k) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (aligned) {
+        lx.load_unsafe(); lg.load_unsafe(); lu.load_unsafe();
+      } else {
+        if (tgp_bm == BM) lx.load_unsafe(); else lx.load_safe(short2(BK, tgp_bm));
+        if (tgp_bn == BN) { lg.load_unsafe(); lu.load_unsafe(); }
+        else { lg.load_safe(short2(BK, tgp_bn)); lu.load_safe(short2(BK, tgp_bn)); }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mma_g.mma(Xs, Wg);
+      mma_u.mma(Xs, Wu);
+      lx.next(); lg.next(); lu.next();
+    }
+  }
+  if (tgp_bm == BM && tgp_bn == BN) {
+    mma_g.store_result(yg, N);
+    mma_u.store_result(yu, N);
+  } else {
+    mma_g.store_result_slice(yg, N, short2(0, 0), short2(tgp_bn, tgp_bm));
+    mma_u.store_result_slice(yu, N, short2(0, 0), short2(tgp_bn, tgp_bm));
+  }
+}
+
 METAL_FUNC float tq_act_steel(float g, float u, float lim) {
   if (lim > 0.0f) { g = metal::min(g, lim); u = metal::clamp(u, -lim, lim); }
   return (g / (1.0f + metal::fast::exp(-g))) * u;
@@ -1344,6 +1407,25 @@ def _steel_splitk_kernel(bits: int, tname: str):
 
 
 @functools.lru_cache(maxsize=None)
+def _steel_gu_splitk_kernel(bits: int, tname: str):
+    src = f'''
+  constexpr int BK_padded = (32 + 16 / sizeof({tname}));
+  threadgroup {tname} Xs[16 * BK_padded];
+  threadgroup {tname} Wg[32 * BK_padded];
+  threadgroup {tname} Wu[32 * BK_padded];
+  tq_dense_gu_steel_splitk<{tname}, {bits}>(x, wg, sg, wu, su, ypg, ypu, meta[0], meta[1], meta[2], meta[3], Xs, Wg, Wu,
+      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+'''
+    return mx.fast.metal_kernel(
+        name=f"jangtq2_dense_gu_splitk_steel_b{bits}_{tname}",
+        input_names=["x", "wg", "sg", "wu", "su", "meta"],
+        output_names=["ypg", "ypu"],
+        header=_steel_header(),
+        source=src,
+    )
+
+
+@functools.lru_cache(maxsize=None)
 def _nax_available_hw() -> bool:
     from .runtime_identity import PREFILL
 
@@ -1583,6 +1665,78 @@ METAL_FUNC void tq_dense_qmm_nax_splitk(
     else Gt.store_slice(y + tm * N + tn, N, short2(0, 0), short2(SN, sgp_sm));
   }
 }
+
+template <typename T, int bits>
+METAL_FUNC void tq_dense_gu_nax_splitk(
+    const device T* x, const device uint32_t* wg, const device half* sg,
+    const device uint32_t* wu, const device half* su,
+    device float* ypg, device float* ypu,
+    const int M, const int N, const int K, const int SPLITK,
+    threadgroup T* Wg, threadgroup T* Wu,
+    uint3 tid, uint simd_group_id, uint simd_lane_id) {
+  // 1-SG (32-thread) BM=16, BN=32, BK=64 fused Gate+Up NAX Split-K (9.2 KB TG SRAM, ZERO inter-SG barriers!).
+  // Reads X ONCE for both Gate & Up and feeds the single-launch splitk_gu_reduce_silu_h32 epilogue.
+  constexpr int BM = 16, BK = 64, BN = 32, WM = 1, WN = 1;
+  constexpr int pack_factor = get_pack_factor<bits, 8>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using loader_w_t = TQBlockLoader<T, BN, BK, BK_padded, WM * WN * SIMD_SIZE, bits>;
+  const int K_w = K * bytes_per_pack / pack_factor;
+  const int K_it = K / BK;
+  const int per = (K_it + SPLITK - 1) / SPLITK;
+  const int it0 = min(K_it, int(tid.z) * per);
+  const int it1 = min(K_it, it0 + per);
+  const int y_row = tid.y * BM; const int y_col = tid.x * BN;
+  const size_t woff = size_t(y_col) * K_w + size_t(it0) * (BK * bytes_per_pack / pack_factor);
+  auto wgl = (const device uint8_t*)wg + woff;
+  auto wul = (const device uint8_t*)wu + woff;
+  const size_t yoff = size_t(tid.z) * size_t(M) * size_t(N) + size_t(y_row) * N + y_col;
+  device float* yg = ypg + yoff;
+  device float* yu = ypu + yoff;
+  constexpr short SM = 16, SN = 32, SK = 32;
+  constexpr short TM = 1, TN = 2, TK = 2;
+  const short sgp_sm = short(min(int(SM), max(0, M - y_row)));
+  NAXTile<float, TM, TN> Gt; Gt.clear();
+  NAXTile<float, TM, TN> Ut; Ut.clear();
+  const device T* xn = x + size_t(y_row) * K + size_t(it0) * BK;
+  thread loader_w_t lg(wgl, sg + y_col, K, Wg, simd_group_id, simd_lane_id);
+  thread loader_w_t lu(wul, su + y_col, K, Wu, simd_group_id, simd_lane_id);
+  const bool sg_active = sgp_sm > 0;
+  dispatch_bool(sgp_sm == SM, [&](auto kAlignedM) {
+    for (int k = it0; k < it1; k++) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      lg.load_unsafe();
+      lu.load_unsafe();
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (sg_active) {
+        STEEL_PRAGMA_NO_UNROLL
+        for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+          NAXTile<T, TM, TK> Atile;
+          NAXTile<T, TN, TK> Bg;
+          NAXTile<T, TN, TK> Bu;
+          volatile int compiler_barrier;
+          if constexpr (kAlignedM.value) Atile.load(xn + kk1, K);
+          else Atile.load_safe(xn + kk1, K, short2(SK, sgp_sm));
+          Bg.template load<T, BK_padded, 1>(Wg + kk1);
+          tile_matmad_nax(Gt, Atile, metal::bool_constant<false>{}, Bg, metal::bool_constant<true>{});
+          Bu.template load<T, BK_padded, 1>(Wu + kk1);
+          tile_matmad_nax(Ut, Atile, metal::bool_constant<false>{}, Bu, metal::bool_constant<true>{});
+          (void)compiler_barrier;
+        }
+      }
+      xn += BK; lg.next(); lu.next();
+    }
+  });
+  if (sg_active) {
+    if (sgp_sm == SM) {
+      Gt.store(yg, N);
+      Ut.store(yu, N);
+    } else {
+      Gt.store_slice(yg, N, short2(0, 0), short2(SN, sgp_sm));
+      Ut.store_slice(yu, N, short2(0, 0), short2(SN, sgp_sm));
+    }
+  }
+}
 """
 SPLITK_MAX_ROWS = 32
 SPLITK_MIN_ROWS = 4     # below this the per-row decode kernel is cheaper (Ripple shapes: 3 rows 0.33 vs 0.38 ms, 5 rows 0.45 vs 0.39)
@@ -1600,6 +1754,136 @@ def _splitk_kernel(bits: int, tname: str, bm: int):
     return mx.fast.metal_kernel(
         name=f"jangh_dense_splitk_b{bits}_{tname}_m{bm}", input_names=["x", "wg", "sg", "meta"], output_names=["yp"],
         header=_nax_header() + _SPLITK_IMPL, source=src, ensure_row_contiguous=False)
+
+
+@functools.lru_cache(maxsize=None)
+def _splitk_gu_kernel(bits: int, tname: str):
+    src = f"""
+  constexpr int PAD = 64 + 16 / sizeof({tname});
+  threadgroup {tname} Wg[32 * PAD];
+  threadgroup {tname} Wu[32 * PAD];
+  tq_dense_gu_nax_splitk<{tname}, {bits}>(
+      x, wg, sg, wu, su, ypg, ypu, meta[0], meta[1], meta[2], meta[3], Wg, Wu,
+      threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+"""
+    return mx.fast.metal_kernel(
+        name=f"jangh_dense_gu_splitk_v1_b{bits}_{tname}",
+        input_names=["x", "wg", "sg", "wu", "su", "meta"],
+        output_names=["ypg", "ypu"],
+        header=_nax_header() + _SPLITK_IMPL,
+        source=src,
+        ensure_row_contiguous=False,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _splitk_gu_epilogue_kernel(oname: str, rotate_h32: bool):
+    """1-SG fused Split-K reduce + SiLU*mul (+ optional clamp) + optional 32-lane H32 butterfly."""
+    h32_block = (
+        """
+  #pragma clang loop unroll(full)
+  for (uint h = 1u; h < 32u; h <<= 1u) {
+    float o = simd_shuffle_xor(v, ushort(h));
+    v = (lane & h) ? (o - v) : (v + o);
+  }
+  v *= 0.17677669529663687f;
+"""
+        if rotate_h32
+        else ""
+    )
+    src = f"""
+  const uint M = meta[0];
+  const uint N = meta[1];
+  const uint SPLITK = meta[2];
+  const uint lane = thread_index_in_simdgroup;
+  const uint col = threadgroup_position_in_grid.y * 32u + lane;
+  const uint row = threadgroup_position_in_grid.z;
+  if (row >= M || col >= N) return;
+  const size_t stride = (size_t)M * (size_t)N;
+  const size_t off = (size_t)row * (size_t)N + (size_t)col;
+  float g = 0.0f;
+  float u = 0.0f;
+  for (uint s = 0u; s < SPLITK; ++s) {{
+    const size_t idx = (size_t)s * stride + off;
+    g += ypg[idx];
+    u += ypu[idx];
+  }}
+  const float l = lim[0];
+  if (l > 0.0f) {{
+    g = metal::min(g, l);
+    u = metal::clamp(u, -l, l);
+  }}
+  float v = (g / (1.0f + metal::fast::exp(-g))) * u;
+{h32_block}
+  out[off] = static_cast<{oname}>(v);
+"""
+    return mx.fast.metal_kernel(
+        name=f"jangh_splitk_gu_epilogue_h{int(rotate_h32)}_{oname}",
+        input_names=["ypg", "ypu", "meta", "lim"],
+        output_names=["out"],
+        header="#include <metal_stdlib>\nusing namespace metal;\n",
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def gather_qmm_dense_gate_up_silu(
+    x,
+    wg,
+    sg,
+    wu,
+    su,
+    bits: int,
+    *,
+    limit: float = 0.0,
+    rotate_output: bool = False,
+):
+    """Fused Split-K Gate+Up + Reduce+SiLU(+H32) for dense JANGH verify windows (M=4..32, NAX & Metal 3)."""
+    M, K = int(x.shape[0]), int(x.shape[1])
+    N = int(wg.shape[1])
+    if (
+        wg.shape[0] != 1
+        or wu.shape != wg.shape
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or (N % 32) != 0
+        or not splitk_eligible(M, K, N, x.dtype)
+    ):
+        return None
+    use_h32 = bool(rotate_output and (N % 32) == 0)
+    if nax_available():
+        tiles, steps, split = N // 32, K // BK, 1
+        while split < 16 and tiles * split < 1024 and steps // (split * 2) >= 8:
+            split *= 2
+        ypg, ypu = _splitk_gu_kernel(bits, _TNAME[x.dtype])(
+            inputs=[x, wg, sg, wu, su, _consts(M, N, K, split, dtype=mx.int32)],
+            grid=(tiles * 32, (M + 15) // 16, split),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(split, M, N), (split, M, N)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+    else:
+        tiles, steps, split = N // 32, K // 32, 1
+        while split < 16 and tiles * split < 1024 and steps // (split * 2) >= 8:
+            split *= 2
+        ypg, ypu = _steel_gu_splitk_kernel(bits, _TNAME[x.dtype])(
+            inputs=[x, wg, sg, wu, su, _consts(M, N, K, split, dtype=mx.int32)],
+            grid=(tiles * 64, (M + 15) // 16, split),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(split, M, N), (split, M, N)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+    return _splitk_gu_epilogue_kernel(_TNAME[x.dtype], use_h32)(
+        inputs=[
+            ypg,
+            ypu,
+            _consts(M, N, split, 0, 0, 0, 0, 0, dtype=mx.uint32),
+            _consts(float(limit), dtype=mx.float32),
+        ],
+        grid=(32, N // 32, M),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 def splitk_slices(k: int, n: int) -> int:
