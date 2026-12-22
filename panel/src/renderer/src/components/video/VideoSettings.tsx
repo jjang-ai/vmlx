@@ -20,6 +20,9 @@ export interface VideoSettingsData {
   imageStrength: number
   tiling: string
   enhancePrompt: boolean
+  teacacheRatio?: number
+  stepCacheRatio?: number
+  cfgEnd?: number
   precision?: string
   ditMode?: string
   backend?: string
@@ -341,6 +344,36 @@ export function VideoSettings({ settings, onChange, capabilities }: VideoSetting
             <input type="number" value={settings.duration ?? ''}
               onChange={(e) => update('duration', e.target.value.trim() ? parseFloat(e.target.value) : undefined)}
               placeholder={t('video.settings.fromFramesPlaceholder')} step={0.5} min={0.5} max={30}
+              className="w-full px-2 py-1 bg-background border border-input rounded text-xs" />
+          </div>
+          <div>
+            <label className="text-xs text-muted-foreground flex items-center gap-1 mb-1">
+              {t('media.teacacheRatio')} <HelpTip tip="TeaCache step-reuse threshold (0.05–0.35). Skips redundant DiT evaluations on slow-changing steps for up to 1.8x faster video generation." />
+            </label>
+            <input type="number" value={settings.teacacheRatio ?? ''}
+              onChange={(e) => update('teacacheRatio', e.target.value.trim() ? parseFloat(e.target.value) : undefined)}
+              placeholder={t('common.auto')} step={0.05} min={0} max={1}
+              data-vmlx-control="video-settings-teacache"
+              className="w-full px-2 py-1 bg-background border border-input rounded text-xs" />
+          </div>
+          <div>
+            <label className="text-xs text-muted-foreground flex items-center gap-1 mb-1">
+              {t('image.settings.stepCacheRatio')} <HelpTip tip="Step-cache residual reuse threshold (0.0–1.0) for supported diffusion backends." />
+            </label>
+            <input type="number" value={settings.stepCacheRatio ?? ''}
+              onChange={(e) => update('stepCacheRatio', e.target.value.trim() ? parseFloat(e.target.value) : undefined)}
+              placeholder={t('common.auto')} step={0.05} min={0} max={1}
+              data-vmlx-control="video-settings-stepcache"
+              className="w-full px-2 py-1 bg-background border border-input rounded text-xs" />
+          </div>
+          <div>
+            <label className="text-xs text-muted-foreground flex items-center gap-1 mb-1">
+              {t('image.settings.cfgEnd')} <HelpTip tip="Stop computing classifier-free guidance after this fraction of denoising steps (e.g. 0.75) to speed up late refinement steps." />
+            </label>
+            <input type="number" value={settings.cfgEnd ?? ''}
+              onChange={(e) => update('cfgEnd', e.target.value.trim() ? parseFloat(e.target.value) : undefined)}
+              placeholder={t('common.auto')} step={0.05} min={0} max={1}
+              data-vmlx-control="video-settings-cfgend"
               className="w-full px-2 py-1 bg-background border border-input rounded text-xs" />
           </div>
 

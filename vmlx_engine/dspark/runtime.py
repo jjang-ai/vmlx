@@ -262,7 +262,7 @@ def load_dspark_runtime(model: Any, model_path: str | Path, *, model_types=None)
     module_name, class_name = TARGETS[model_type]
     target_cls = getattr(importlib.import_module(f"{__package__}.{module_name}"), class_name)
     target = target_cls(model)
-    drafter = load_drafter(drafter_dir)
+    drafter = load_drafter(drafter_dir, optimize=True)
     text_cfg = cfg.get("text_config") or cfg
     dcfg = drafter.cfg
     if int(dcfg["hidden_size"]) != int(text_cfg.get("hidden_size", -1)):

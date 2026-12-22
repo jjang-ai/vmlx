@@ -203,8 +203,20 @@ def _install_fused_candidate_selector(draft: Any) -> bool:
         if int(hidden.shape[0]) != 1:
             return orig_select(hidden, logits, anchor_ids, temperature)
         top_k = int(selector.top_k)
-        candidates = mx.argpartition(logits, -top_k, axis=-1)[..., -top_k:]
-        unary = mx.take_along_axis(logits, candidates, axis=-1)
+        unary = None
+        candidates = None
+        if 1 <= top_k <= 64 and logits.dtype in (mx.float16, mx.bfloat16, mx.float32):
+            try:
+                from ..models.inkling2.dflash2_kernels import dflash2_topk
+
+                tk = dflash2_topk(logits, top_k=top_k)
+                if tk is not None:
+                    unary, candidates = tk[0], tk[1]
+            except Exception:
+                unary, candidates = None, None
+        if unary is None or candidates is None:
+            candidates = mx.argpartition(logits, -top_k, axis=-1)[..., -top_k:]
+            unary = mx.take_along_axis(logits, candidates, axis=-1)
         proj = selector.hidden_projection(hidden)
         if proj.dtype != cb_dtype:
             proj = proj.astype(cb_dtype)

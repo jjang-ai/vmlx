@@ -102,13 +102,15 @@ class Model(nn.Module):
         image_grid_thw: Optional[Any] = None,
         video_grid_thw: Optional[Any] = None,
         **kwargs,
-    ) -> mx.array:
+    ):
+        from mlx_vlm.models.base import InputEmbeddingsFeatures
+
         # Normed lookup (see MuseTextModel.embed). Media features are scattered
         # in AFTER the norm and stay raw, matching the reference's
         # masked_scatter over the normed embedding.
         embeds = self.language_model.model.embed(input_ids)
         if pixel_values is None or self.vision_tower is None:
-            return embeds
+            return InputEmbeddingsFeatures(inputs_embeds=embeds)
 
         # The Muse processor emits one pixel buffer containing every media item
         # in prompt order and a matching unified ``grid_thw``.  Prefer that
@@ -131,7 +133,9 @@ class Model(nn.Module):
         features = self.vision_projection(
             self.vision_adapter(features, grid_thw=grid_thw)
         )
-        return self._scatter_media(input_ids, embeds, features)
+        return InputEmbeddingsFeatures(
+            inputs_embeds=self._scatter_media(input_ids, embeds, features)
+        )
 
     def _scatter_media(
         self,
@@ -182,7 +186,7 @@ class Model(nn.Module):
         **kwargs,
     ) -> mx.array:
         prefill_last_logits_only = bool(kwargs.pop("prefill_last_logits_only", False))
-        inputs_embeds = self.get_input_embeddings(
+        emb_out = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
             position_ids=kwargs.get("vision_position_ids"),
@@ -190,6 +194,7 @@ class Model(nn.Module):
             video_grid_thw=kwargs.get("video_grid_thw"),
             grid_thw=kwargs.get("grid_thw"),
         )
+        inputs_embeds = getattr(emb_out, "inputs_embeds", emb_out)
         return self.language_model(
             inputs=None,
             inputs_embeds=inputs_embeds,

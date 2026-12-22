@@ -2177,6 +2177,28 @@ class BlockDiskStore:
                         self.disk_misses += 1
                         self._note_miss("validation")
                     return None
+            # Reject NaN/Inf poisoned disk blocks (vmlx-swift#440 / osaurus#2652)
+            # and evict them so the engine re-prefills cleanly instead of looping.
+            from .utils.finite_guard import find_non_finite_key
+
+            bad_key = find_non_finite_key(cache_data)
+            if bad_key is not None:
+                logger.warning(
+                    "BlockDiskStore detected non-finite (NaN/Inf) value in disk block %s (%s); evicting poisoned block",
+                    hash_hex[:12],
+                    bad_key,
+                )
+                self._forget_payload_checks(hash_hex)
+                self._queue_index_cleanup(hash_hex)
+                try:
+                    if group_size <= 1:
+                        file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                with self._stats_lock:
+                    self.disk_misses += 1
+                    self._note_miss("validation")
+                return None
             # mx.load is lazy: every unevaluated file-backed array keeps its
             # safetensors reader (and descriptor) alive. Reconstruction holds
             # thousands of block payloads before concatenating them, so leaving
@@ -3489,6 +3511,20 @@ class BlockDiskStore:
         # CPU safetensors encoding runs on the background writer. MLX inputs
         # stay zero-copy here; mutable NumPy inputs are independently snapped.
         try:
+            # Refuse to persist NaN/Inf poisoned KV/SSM state (vmlx-swift#440).
+            from .utils.finite_guard import find_non_finite_key
+
+            bad_key = find_non_finite_key(cache_data)
+            if bad_key is not None:
+                logger.warning(
+                    "BlockDiskStore refusing to persist block %s with non-finite (NaN/Inf) state at %s",
+                    hash_hex[:12],
+                    bad_key,
+                )
+                self._release_pending_write_bytes(reserved_bytes)
+                self._write_fence_queue_result(fence_id, failed=True)
+                return False
+
             tensors, dtype, num_layers = _serialize_block(cache_data)
             if num_layers == 0:
                 self._release_pending_write_bytes(reserved_bytes)

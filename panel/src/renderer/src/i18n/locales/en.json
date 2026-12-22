@@ -2612,6 +2612,7 @@
     "scheduler": "Scheduler",
     "flowShift": "Flow Shift",
     "enhancePrompt": "Enhance Prompt",
-    "fullPrecisionBf16": "Full Precision (BF16)"
+    "fullPrecisionBf16": "Full Precision (BF16)",
+    "teacacheRatio": "TeaCache Ratio"
   }
 }

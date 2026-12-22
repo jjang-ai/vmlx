@@ -55,6 +55,13 @@ class _Attention(nn.Module):
         self.o_proj = nn.Linear(heads * head_dim, hidden, bias=False)
         self.q_norm = _norm(cfg, head_dim)
         self.k_norm = _norm(cfg, head_dim)
+        self._vmlx_kv_group = None
+
+    def project_kv(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        grp = self._vmlx_kv_group
+        if grp is not None:
+            return grp(x)
+        return self.k_proj(x), self.v_proj(x)
 
 
 class _MLP(nn.Module):
@@ -65,8 +72,22 @@ class _MLP(nn.Module):
         self.up_proj = nn.Linear(hidden, inter, bias=False)
         self.down_proj = nn.Linear(inter, hidden, bias=False)
         self._oai = (cfg["swiglu_alpha"], cfg["swiglu_limit"]) if cfg.get("flavor") == "minimax" else None
+        self._vmlx_gu_group = None
 
     def __call__(self, y: mx.array) -> mx.array:
+        grp = self._vmlx_gu_group
+        if grp is not None:
+            if self._oai is None:
+                from ..metal.qwen4_moe_epilogue import swiglu_split_fused
+
+                raw = grp.raw(y) if hasattr(grp, "raw") else grp(y)
+                if isinstance(raw, tuple):
+                    return self.down_proj(nn.silu(raw[0]) * raw[1])
+                return self.down_proj(swiglu_split_fused(raw))
+            from ..models.minimax_m3.minimax_m3 import swiglu
+
+            g, u = grp(y)
+            return self.down_proj(swiglu(u, g, *self._oai))
         if self._oai is None:
             return self.down_proj(nn.silu(self.gate_proj(y)) * self.up_proj(y))
         from ..models.minimax_m3.minimax_m3 import swiglu
@@ -266,6 +287,79 @@ class DSparkDrafter(nn.Module):
             self._vmlx_native_dtype = dt
         return dt
 
+    def pack_fast_projections(self) -> dict[str, int]:
+        """Zero-copy pack per-layer (k_proj, v_proj) and (gate_proj, up_proj) for M1-M5.
+
+        Releases original leaf weights immediately so peak resident RAM does not grow.
+        """
+        from ..metal.dflash2_fast_draft import fast_dflash_draft_enabled
+        from ..metal.quantized_projection_group import (
+            QuantizedProjectionGroup,
+            quantized_projection_group_reason,
+        )
+
+        counts = {"kv_groups": 0, "gu_groups": 0}
+        if not fast_dflash_draft_enabled():
+            return counts
+
+        def _pack_pair(a, b):
+            if a is None or b is None:
+                return None
+            if quantized_projection_group_reason((a, b)) is None:
+                grp = QuantizedProjectionGroup((a, b))
+                mx.eval(grp.weight, grp.scales, grp.biases)
+                return grp
+            if (
+                type(a) is nn.Linear
+                and type(b) is nn.Linear
+                and "bias" not in a
+                and "bias" not in b
+                and a.weight.dtype == b.weight.dtype
+                and a.weight.shape[1] == b.weight.shape[1]
+            ):
+                n0 = int(a.weight.shape[0])
+                n1 = int(b.weight.shape[0])
+                w = mx.concatenate([a.weight, b.weight], axis=0)
+                mx.eval(w)
+
+                class _DensePair(nn.Module):
+                    def __init__(self, weight, s0, s1):
+                        super().__init__()
+                        self.weight = weight
+                        self._s0 = s0
+                        self._s1 = s1
+
+                    def raw(self, x):
+                        return x @ self.weight.T
+
+                    def __call__(self, x):
+                        y = x @ self.weight.T
+                        return y[..., :self._s0], y[..., self._s0:self._s0 + self._s1]
+
+                return _DensePair(w, n0, n1)
+            return None
+
+        for layer in self.layers:
+            attn = layer.self_attn
+            if attn._vmlx_kv_group is None:
+                kv = _pack_pair(getattr(attn, "k_proj", None), getattr(attn, "v_proj", None))
+                if kv is not None:
+                    attn._vmlx_kv_group = kv
+                    attn.k_proj = None
+                    attn.v_proj = None
+                    counts["kv_groups"] += 1
+            mlp = layer.mlp
+            if mlp._vmlx_gu_group is None:
+                gu = _pack_pair(getattr(mlp, "gate_proj", None), getattr(mlp, "up_proj", None))
+                if gu is not None:
+                    mlp._vmlx_gu_group = gu
+                    mlp.gate_proj = None
+                    mlp.up_proj = None
+                    counts["gu_groups"] += 1
+        if counts["kv_groups"] or counts["gu_groups"]:
+            mx.clear_cache()
+        return counts
+
     def add_context(self, features: mx.array) -> None:
         """Append target tap features (1, C, n_taps * H) at positions [ctx_len, ctx_len + C)."""
         count = int(features.shape[1])
@@ -277,9 +371,10 @@ class DSparkDrafter(nn.Module):
         ctx = self.hidden_norm(self.fc(features))
         for li, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k = attn.k_norm(attn.k_proj(ctx).reshape(1, count, attn.kv_heads, attn.head_dim)).transpose(0, 2, 1, 3)
+            k_raw, v_raw = attn.project_kv(ctx)
+            k = attn.k_norm(k_raw.reshape(1, count, attn.kv_heads, attn.head_dim)).transpose(0, 2, 1, 3)
             k = self._rope(k, self.ctx_len)
-            v = attn.v_proj(ctx).reshape(1, count, attn.kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
+            v = v_raw.reshape(1, count, attn.kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
             self._ctx[li].update_and_fetch(k, v)
         self.ctx_len += count
 
@@ -295,8 +390,9 @@ class DSparkDrafter(nn.Module):
             attn = layer.self_attn
             x = layer.input_layernorm(h)
             q = attn.q_norm(attn.q_proj(x).reshape(1, length, attn.heads, attn.head_dim)).transpose(0, 2, 1, 3)
-            k = attn.k_norm(attn.k_proj(x).reshape(1, length, attn.kv_heads, attn.head_dim)).transpose(0, 2, 1, 3)
-            v = attn.v_proj(x).reshape(1, length, attn.kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
+            k_raw, v_raw = attn.project_kv(x)
+            k = attn.k_norm(k_raw.reshape(1, length, attn.kv_heads, attn.head_dim)).transpose(0, 2, 1, 3)
+            v = v_raw.reshape(1, length, attn.kv_heads, attn.head_dim).transpose(0, 2, 1, 3)
             q = self._rope(q, start)
             k = self._rope(k, start)
             # Context + this block: the block rows are written after the context in the cache buffer and trimmed
@@ -505,7 +601,7 @@ def _markov_candidates() -> int:
 QUANT_SKIP = ("markov_head", "confidence_head")
 
 
-def load_drafter(path: str | Path, bits: Optional[int] = None) -> DSparkDrafter:
+def load_drafter(path: str | Path, bits: Optional[int] = None, *, optimize: bool = False) -> DSparkDrafter:
     """Load a DSpark drafter directory.
 
     ``bits``: 8 (default; ``VMLX_DSPARK_DRAFTER_BITS``) quantizes the Linear
@@ -516,7 +612,7 @@ def load_drafter(path: str | Path, bits: Optional[int] = None) -> DSparkDrafter:
     path = Path(path)
     cfg = json.loads((path / "config.json").read_text())
     if is_minimax_config(cfg):
-        return _load_minimax_drafter(path, cfg)
+        return _load_minimax_drafter(path, cfg, optimize=optimize)
     model = DSparkDrafter(cfg)
     weights = mx.load(str(path / "model.safetensors"))
     stored = cfg.get("quantization")
@@ -543,6 +639,8 @@ def load_drafter(path: str | Path, bits: Optional[int] = None) -> DSparkDrafter:
         elif bits != 16:
             raise ValueError(f"DSpark drafter bits={bits}: 8 or 16 are supported")
     mx.eval(model.parameters())
+    if optimize:
+        model.pack_fast_projections()
     return model
 
 
@@ -564,7 +662,7 @@ def _minimax_weights(path: Path) -> dict:
     return {minimax_tensor_name(k): v for k, v in weights.items()}
 
 
-def _load_minimax_drafter(path: Path, raw_cfg: dict) -> DSparkDrafter:
+def _load_minimax_drafter(path: Path, raw_cfg: dict, *, optimize: bool = False) -> DSparkDrafter:
     """A MiniMax-M3.1 ``dspark/`` directory, either
     - as released (no ``quantization`` block): MXFP8 linears (``weight_scale_inv``) kept as stored; fc, Markov and
       confidence heads BF16; or
@@ -595,6 +693,8 @@ def _load_minimax_drafter(path: Path, raw_cfg: dict) -> DSparkDrafter:
         nn.quantize(model, class_predicate=predicate)
     model.load_weights(list(renamed.items()), strict=True)
     mx.eval(model.parameters())
+    if optimize:
+        model.pack_fast_projections()
     return model
 
 
@@ -678,7 +778,7 @@ def write_quantized_minimax_drafter(src: str | Path, dst: str | Path, plan: Opti
     if not is_minimax_config(raw_cfg):
         raise ValueError(f"{src} is not a MiniMax DSpark drafter")
     plan = MINIMAX_DRAFTER_PLAN if plan is None else plan
-    model = _load_minimax_drafter(src, raw_cfg)
+    model = _load_minimax_drafter(src, raw_cfg, optimize=False)
 
     def target(path: str, module) -> Optional[dict]:
         for pattern, spec in plan.items():
@@ -749,7 +849,7 @@ def write_quantized_drafter(src: str | Path, dst: str | Path, *, bits: int = 8, 
     if dst.exists() and any(dst.iterdir()):
         raise FileExistsError(f"{dst} exists and is not empty")
     dst.mkdir(parents=True, exist_ok=True)
-    model = load_drafter(src, bits=16)
+    model = load_drafter(src, bits=16, optimize=False)
     nn.quantize(
         model, group_size=group_size, bits=bits, mode=mode,
         class_predicate=lambda p, m: isinstance(m, nn.Linear) and not p.startswith(QUANT_SKIP)

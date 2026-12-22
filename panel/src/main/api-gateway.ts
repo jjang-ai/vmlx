@@ -1306,8 +1306,14 @@ export class ApiGateway extends EventEmitter {
     // dedicated media/encoder/decision session never hijacks default chat traffic,
     // and /v1/videos/* or /v1/images/* prefer their dedicated media session.
     if (!modelName) {
-      const wantsVideo = typeof allowedSpecializedEndpoint === "string" && allowedSpecializedEndpoint.startsWith("/v1/videos/");
-      const wantsImage = typeof allowedSpecializedEndpoint === "string" && allowedSpecializedEndpoint.startsWith("/v1/images/");
+      const wantsVideo =
+        typeof allowedSpecializedEndpoint === "string" &&
+        (allowedSpecializedEndpoint === "/v1/videos" ||
+          allowedSpecializedEndpoint.startsWith("/v1/videos/"));
+      const wantsImage =
+        typeof allowedSpecializedEndpoint === "string" &&
+        (allowedSpecializedEndpoint === "/v1/images" ||
+          allowedSpecializedEndpoint.startsWith("/v1/images/"));
       const isMediaType = (c: ResolvedSession, kind: "image" | "video") => {
         try { return JSON.parse(c.config || "{}").modelType === kind; } catch { return false; }
       };
@@ -3197,6 +3203,9 @@ export class ApiGateway extends EventEmitter {
     } catch (_) {
       return this.sendJson(res, 400, { error: "Invalid JSON" });
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return this.sendJson(res, 400, { error: "Request body must be a JSON object" });
+    }
 
     const session = this.resolveSession(parsed.name || parsed.model);
     if (!session) return this.sendJson(res, 404, { error: "model not found" });
@@ -3292,6 +3301,9 @@ export class ApiGateway extends EventEmitter {
     } catch (_) {
       return this.sendJson(res, 400, { error: "Invalid JSON" });
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return this.sendJson(res, 400, { error: "Request body must be a JSON object" });
+    }
 
     const session = this.resolveSession(parsed.model, "/v1/embeddings");
     if (
@@ -3340,11 +3352,12 @@ export class ApiGateway extends EventEmitter {
           routedSession.modelName ||
           routedSession.modelPath.split("/").filter(Boolean).pop()
         : parsed.model || routedSession.servedModelName || routedSession.modelName;
+    const hasExplicitInput = parsed.input !== undefined && parsed.input !== null;
     const legacyPrompt =
-      path === "/api/embeddings" && parsed.input == null && typeof parsed.prompt === "string";
+      path === "/api/embeddings" && !hasExplicitInput && typeof parsed.prompt === "string";
     const openaiBody = JSON.stringify({
       model: embedModel,
-      input: parsed.input || parsed.prompt || "",
+      input: hasExplicitInput ? parsed.input : (parsed.prompt ?? ""),
     });
 
     const proxyOpts = {
@@ -3375,8 +3388,14 @@ export class ApiGateway extends EventEmitter {
         }
         try {
           const openai = JSON.parse(data);
+          const rawItems = Array.isArray(openai.data) ? [...openai.data] : [];
+          rawItems.sort((a: any, b: any) => {
+            const ai = typeof a?.index === "number" ? a.index : 0;
+            const bi = typeof b?.index === "number" ? b.index : 0;
+            return ai - bi;
+          });
           // Ollama format: { embeddings: [[...]], model: "...", total_duration: ... }
-          const embeddings = openai.data?.map((d: any) => d.embedding) || [];
+          const embeddings = rawItems.map((d: any) => d.embedding);
           this.sendJson(res, 200, {
             model: embedModel,
             embeddings,

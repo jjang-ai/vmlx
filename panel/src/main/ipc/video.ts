@@ -401,6 +401,9 @@ export function registerVideoHandlers(): void {
     lorasLow?: string[]
     tiling?: string
     enhancePrompt?: boolean
+    teacacheRatio?: number
+    stepCacheRatio?: number
+    cfgEnd?: number
     textEncoderPath?: string
     remoteUrl?: string
     remoteApiKey?: string
@@ -455,6 +458,9 @@ export function registerVideoHandlers(): void {
       if (params.lorasLow?.length) body.loras_low = params.lorasLow
       if (params.tiling) body.tiling = params.tiling
       if (params.enhancePrompt != null) body.enhance_prompt = params.enhancePrompt
+      if (params.teacacheRatio != null) body.teacache_ratio = params.teacacheRatio
+      if (params.stepCacheRatio != null) body.step_cache_ratio = params.stepCacheRatio
+      if (params.cfgEnd != null) body.cfg_end = params.cfgEnd
       if (params.textEncoderPath) body.text_encoder_path = params.textEncoderPath
       if (params.remoteUrl) body.remote_url = params.remoteUrl
       if (params.remoteApiKey) body.remote_api_key = params.remoteApiKey

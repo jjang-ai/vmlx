@@ -37,6 +37,33 @@ def _gpu_ready() -> bool:
     return bool(mx.metal.is_available() and mx.default_device() == mx.gpu)
 
 
+@functools.lru_cache(maxsize=1)
+def _mlx_has_native_033_qmm() -> bool:
+    """True on MLX >= 0.33 where native ``mx.quantized_matmul`` beats the legacy
+    pre-0.33 Metal 3 shader across R=2..64 on M1-M4 (g14c/g16c) AND M5 float16
+    models (1.2x-3.6x faster single projections, 1.35x-4.0x faster SwiGLU).
+
+    Set ``VMLX_METAL3_CUSTOM_KERNEL=1`` to force the custom shader for diagnostics.
+    """
+    if os.environ.get("VMLX_METAL3_CUSTOM_KERNEL", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    ver = str(getattr(mx, "__version__", "") or "")
+    parts = []
+    for tok in ver.split("."):
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+        if len(parts) >= 2:
+            break
+    return len(parts) >= 2 and (parts[0], parts[1]) >= (0, 33)
+
+
 @functools.lru_cache(maxsize=64)
 def _m_buf(m: int) -> mx.array:
     return mx.array([int(m)], dtype=mx.int32)
@@ -563,7 +590,7 @@ def fused_gate_up_swiglu(x: mx.array, gate: nn.Module, up: nn.Module) -> Optiona
 
     if row_exact_scope_active():
         return None
-    if m >= 5 and gate["scales"].dtype == mx.float16:
+    if _mlx_has_native_033_qmm() or (m >= 5 and gate["scales"].dtype == mx.float16):
         g_out = lazy_matched_quantized_matmul(
             x, gate["weight"], gate["scales"], gate["biases"],
             group_size=int(gate.group_size), bits=int(gate.bits), mode=str(gate.mode),
@@ -628,7 +655,7 @@ def fused_dual(x: mx.array, first: nn.Module, second: nn.Module) -> Optional[tup
 
     if row_exact_scope_active():
         return None
-    if m >= 5 and first["scales"].dtype == mx.float16:
+    if _mlx_has_native_033_qmm() or (m >= 5 and first["scales"].dtype == mx.float16):
         y0 = lazy_matched_quantized_matmul(
             x, first["weight"], first["scales"], first["biases"],
             group_size=int(first.group_size), bits=int(first.bits), mode=str(first.mode),
@@ -673,20 +700,19 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
-        if self.bits == 8 and mx.default_device() == mx.gpu:
+        if self.bits == 8 and mx.default_device() == mx.gpu and not _mlx_has_native_033_qmm():
             fast_q8 = q8_multirow_matmul(
                 x, self["weight"], self["scales"], self["biases"],
                 group_size=self.group_size, bits=8, mode=self.mode,
             )
             if fast_q8 is not None:
                 return fast_q8 + self["bias"] if "bias" in self else fast_q8
-        if rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16:
-            y = lazy_matched_quantized_matmul(
-                x, self["weight"], self["scales"], self["biases"],
-                group_size=self.group_size, bits=self.bits, mode=self.mode,
-            )
-            return y + self["bias"] if "bias" in self else y
-        if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
+        if (
+            not _mlx_has_native_033_qmm()
+            and not (rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16)
+            and 2 <= rows <= 64
+            and x.dtype in (mx.bfloat16, mx.float16)
+        ):
             fast = matmul(
                 x,
                 self["weight"],
@@ -734,18 +760,19 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
             rows *= int(d)
         w_s, s_s, b_s = self["weight"][lo:hi], self["scales"][lo:hi], self["biases"][lo:hi]
         y = None
-        if self.bits == 8 and mx.default_device() == mx.gpu:
-            y = q8_multirow_matmul(
-                x, w_s, s_s, b_s,
-                group_size=self.group_size, bits=8, mode=self.mode,
-            )
-        if y is None and rows >= 4 and x.dtype == mx.bfloat16 and s_s.dtype == mx.float16:
-            y = lazy_matched_quantized_matmul(
-                x, w_s, s_s, b_s,
-                group_size=self.group_size, bits=self.bits, mode=self.mode,
-            )
-        if y is None and 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
-            y = matmul(x, w_s, s_s, b_s, bits=self.bits, group_size=self.group_size)
+        if not _mlx_has_native_033_qmm():
+            if self.bits == 8 and mx.default_device() == mx.gpu:
+                y = q8_multirow_matmul(
+                    x, w_s, s_s, b_s,
+                    group_size=self.group_size, bits=8, mode=self.mode,
+                )
+            if y is None and rows >= 4 and x.dtype == mx.bfloat16 and s_s.dtype == mx.float16:
+                y = lazy_matched_quantized_matmul(
+                    x, w_s, s_s, b_s,
+                    group_size=self.group_size, bits=self.bits, mode=self.mode,
+                )
+            if y is None and 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
+                y = matmul(x, w_s, s_s, b_s, bits=self.bits, group_size=self.group_size)
         if y is None:
             y = lazy_matched_quantized_matmul(
                 x, w_s, s_s, b_s,
@@ -765,29 +792,30 @@ class Metal3QuantizedProjectionGroup(QuantizedProjectionGroup):
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
-        if self.bits == 8 and mx.default_device() == mx.gpu:
-            fast_q8 = q8_multirow_matmul(
-                x, self["weight"], self["scales"], self["biases"],
-                group_size=self.group_size, bits=8, mode=self.mode,
-            )
-            if fast_q8 is not None:
-                return fast_q8
-        if rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16:
-            return lazy_matched_quantized_matmul(
-                x, self["weight"], self["scales"], self["biases"],
-                group_size=self.group_size, bits=self.bits, mode=self.mode,
-            )
-        if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
-            fast = matmul(
-                x,
-                self["weight"],
-                self["scales"],
-                self["biases"],
-                bits=self.bits,
-                group_size=self.group_size,
-            )
-            if fast is not None:
-                return fast
+        if not _mlx_has_native_033_qmm():
+            if self.bits == 8 and mx.default_device() == mx.gpu:
+                fast_q8 = q8_multirow_matmul(
+                    x, self["weight"], self["scales"], self["biases"],
+                    group_size=self.group_size, bits=8, mode=self.mode,
+                )
+                if fast_q8 is not None:
+                    return fast_q8
+            if rows >= 4 and x.dtype == mx.bfloat16 and self["scales"].dtype == mx.float16:
+                return lazy_matched_quantized_matmul(
+                    x, self["weight"], self["scales"], self["biases"],
+                    group_size=self.group_size, bits=self.bits, mode=self.mode,
+                )
+            if 2 <= rows <= 64 and x.dtype in (mx.bfloat16, mx.float16):
+                fast = matmul(
+                    x,
+                    self["weight"],
+                    self["scales"],
+                    self["biases"],
+                    bits=self.bits,
+                    group_size=self.group_size,
+                )
+                if fast is not None:
+                    return fast
         if rows >= 64:
             from .affine_prefill_int8_nax import maybe_matmul as _aff_i8_maybe
 

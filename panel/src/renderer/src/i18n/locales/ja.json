@@ -2612,6 +2612,7 @@
     "scheduler": "スケジューラー",
     "flowShift": "フローシフト",
     "enhancePrompt": "プロンプト強化",
-    "fullPrecisionBf16": "フル精度 (BF16)"
+    "fullPrecisionBf16": "フル精度 (BF16)",
+    "teacacheRatio": "TeaCache 比率"
   }
 }

@@ -279,7 +279,7 @@ def load_ergo_drafter(path: str | Path, bits: Optional[int] = None):
                 raise ValueError(f"DSpark drafter bits={bits}: 4, 6, 8, or 16 are supported")
         mx.eval(drafter.parameters())
         return drafter
-    return load_drafter(p, bits=bits)
+    return load_drafter(p, bits=bits, optimize=True)
 
 
 def attach_ergo_dspark(model: Any, model_path: str | Path, *, tap_one_based: bool = False) -> Optional[dict[str, Any]]:

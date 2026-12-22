@@ -2612,6 +2612,7 @@
     "scheduler": "调度器",
     "flowShift": "流偏移 (Shift)",
     "enhancePrompt": "增强提示词",
-    "fullPrecisionBf16": "全精度 (BF16)"
+    "fullPrecisionBf16": "全精度 (BF16)",
+    "teacacheRatio": "TeaCache 比率"
   }
 }

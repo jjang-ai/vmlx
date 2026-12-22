@@ -1951,4 +1951,83 @@ describe("Ollama gateway request translation behavior", () => {
     expect(backend.paths).toEqual([]);
     expect(backend.bodies).toEqual([]);
   });
+
+  it("hardens Ollama /api/embeddings and /api/embed validation, empty input, and index order", async () => {
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (Array.isArray(body.input)) {
+          // Deliberately return out-of-order OpenAI indices to verify sorting
+          res.end(
+            JSON.stringify({
+              object: "list",
+              data: [
+                { object: "embedding", index: 1, embedding: [2.0, 2.5] },
+                { object: "embedding", index: 0, embedding: [1.0, 1.5] },
+              ],
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                object: "embedding",
+                index: 0,
+                embedding: body.input === "" ? [0.0, 0.0] : [0.25, 0.75],
+              },
+            ],
+          }),
+        );
+      });
+    });
+    const backendPort = await listen(server);
+    backend = { server, port: backendPort, bodies: [], paths: [] };
+    const started = await startGateway(backendPort);
+    gateway = started.gateway;
+
+    // Non-object JSON payloads must return 400 (never 404 or 500)
+    for (const raw of ["null", "[]", '"hello"', "123"]) {
+      for (const route of ["/api/embeddings", "/api/embed"]) {
+        const bad = await fetch(`http://127.0.0.1:${started.port}${route}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: raw,
+        });
+        expect(bad.status).toBe(400);
+      }
+    }
+
+    // Explicit empty input "" must NOT fall through to legacy prompt
+    const emptyInput = await postJson(
+      `http://127.0.0.1:${started.port}/api/embeddings`,
+      { model: "hy3-model", input: "", prompt: "fallback-ignored" },
+    );
+    expect(emptyInput.embeddings).toEqual([[0.0, 0.0]]);
+    expect(emptyInput.embedding).toBeUndefined();
+
+    // Legacy prompt on /api/embeddings returns flat embedding alongside embeddings
+    const legacy = await postJson(
+      `http://127.0.0.1:${started.port}/api/embeddings`,
+      { model: "hy3-model", prompt: "hello" },
+    );
+    expect(legacy.embeddings).toEqual([[0.25, 0.75]]);
+    expect(legacy.embedding).toEqual([0.25, 0.75]);
+
+    // Out-of-order backend indices must be sorted deterministically
+    const ordered = await postJson(
+      `http://127.0.0.1:${started.port}/api/embed`,
+      { model: "hy3-model", input: ["first", "second"] },
+    );
+    expect(ordered.embeddings).toEqual([
+      [1.0, 1.5],
+      [2.0, 2.5],
+    ]);
+    expect(ordered.embedding).toBeUndefined();
+  });
 });

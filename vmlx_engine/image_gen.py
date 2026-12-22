@@ -1136,6 +1136,7 @@ class ImageGenEngine:
         dit_mode: str | None = None,
         backend: str | None = None,
         enhance_prompt: bool | None = None,
+        image_paths: list[str] | None = None,
     ) -> ImageGenResult:
         """Generate an image from a text prompt, optionally using a source image (img2img).
 
@@ -1226,7 +1227,8 @@ class ImageGenEngine:
                 f"or load schnell / dev / z-image-turbo for generation."
             )
 
-        is_img2img = image_path is not None and image_strength is not None
+        ref_paths = [str(p) for p in (image_paths or ([image_path] if image_path else [])) if p]
+        is_img2img = bool(ref_paths) and (image_strength is not None or len(ref_paths) > 1 or self._mflux_class in {"QwenImage21Edit", "MiniMaxH3Image"})
         # Say what happens to the negative prompt: the caller sent one and the
         # model takes it (applied), the caller sent none (omitted), or the
         # model's generate signature has no such parameter (unsupported), in
@@ -1268,12 +1270,17 @@ class ImageGenEngine:
             kwargs["negative_prompt"] = ""
         if is_img2img:
             if self._mflux_class in {"QwenImage21Edit", "MiniMaxH3Image"}:
-                kwargs["image_paths"] = [image_path]
-                if self._mflux_class == "QwenImage21Edit":
+                max_refs = MAX_REFERENCE_IMAGES.get(self._mflux_class, 16)
+                if len(ref_paths) > max_refs:
+                    raise ValueError(
+                        f"{self._mflux_class} supports at most {max_refs} reference image(s), got {len(ref_paths)}"
+                    )
+                kwargs["image_paths"] = ref_paths
+                if self._mflux_class == "QwenImage21Edit" and image_strength is not None:
                     kwargs["strength"] = image_strength
             else:
-                kwargs["image_path"] = image_path
-                kwargs["image_strength"] = image_strength
+                kwargs["image_path"] = ref_paths[0]
+                kwargs["image_strength"] = 0.7 if image_strength is None else image_strength
 
         gen_params = self._get_generate_params()
         if self._mflux_class in {"BooguImage", "LensImage"}:
@@ -1339,8 +1346,11 @@ class ImageGenEngine:
         image_paths: list[str] | None = None,
         scheduler: str | None = None,
         step_cache_ratio: float | None = None,
+        teacache_ratio: float | None = None,
         cfg_end: float | None = None,
         use_kv_cache: bool | None = None,
+        pid_decode: bool | None = None,
+        conditioning_sigma: float | None = None,
         auto_mask: bool | None = None,
         output_resolution: str | None = None,
         enhance_prompt: bool | None = None,
@@ -1441,8 +1451,11 @@ class ImageGenEngine:
             for opt_key, opt_val in (
                 ("scheduler", scheduler),
                 ("step_cache_ratio", step_cache_ratio),
+                ("teacache_ratio", teacache_ratio),
                 ("cfg_end", cfg_end),
                 ("use_kv_cache", use_kv_cache),
+                ("pid_decode", pid_decode),
+                ("conditioning_sigma", conditioning_sigma),
                 ("auto_mask", auto_mask),
                 ("output_resolution", output_resolution),
                 ("enhance_prompt", enhance_prompt),

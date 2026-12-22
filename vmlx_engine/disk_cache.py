@@ -1035,6 +1035,28 @@ class DiskCacheManager:
                         raw_arrays = _restore_widened_dtypes(
                             raw_arrays, file_metadata
                         )
+                    # Reject NaN/Inf poisoned disk cache files and auto-delete them (vmlx-swift#440).
+                    from .utils.finite_guard import find_non_finite_key
+
+                    bad_key = find_non_finite_key(raw_arrays)
+                    if bad_key is not None:
+                        logger.warning(
+                            "Disk prompt cache %s contains non-finite (NaN/Inf) state at %s; evicting poisoned file",
+                            file_name,
+                            bad_key,
+                        )
+                        try:
+                            self._discard_record_file(file_path)
+                        except OSError:
+                            pass
+                        conn.execute(
+                            "DELETE FROM cache_entries WHERE token_hash = ?",
+                            (token_hash,),
+                        )
+                        conn.commit()
+                        with self._stats_lock:
+                            self.misses += 1
+                        return None
                     try:
                         # Same construction as mlx-lm's load_prompt_cache, but
                         # from the arrays this function already loaded (and
@@ -1742,6 +1764,16 @@ class DiskCacheManager:
             cache_data = [c.state for c in cache]
             cache_info = [c.meta_state for c in cache]
             cache_data_flat = dict(tree_flatten(cache_data))
+            # Refuse to persist NaN/Inf poisoned prompt cache state (vmlx-swift#440).
+            from .utils.finite_guard import find_non_finite_key
+
+            bad_key = find_non_finite_key(cache_data_flat)
+            if bad_key is not None:
+                logger.warning(
+                    "Refusing disk prompt cache store with non-finite (NaN/Inf) state at %s",
+                    bad_key,
+                )
+                return False
             cache_classes = [type(c).__name__ for c in cache]
             required_classes = set(
                 getattr(self, "_required_cache_classes", ()) or ()

@@ -2612,6 +2612,7 @@
     "scheduler": "Planificador",
     "flowShift": "Desplazamiento de flujo",
     "enhancePrompt": "Mejorar prompt",
-    "fullPrecisionBf16": "Precisión completa (BF16)"
+    "fullPrecisionBf16": "Precisión completa (BF16)",
+    "teacacheRatio": "Proporción TeaCache"
   }
 }

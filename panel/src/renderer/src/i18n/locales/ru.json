@@ -2612,6 +2612,7 @@
     "scheduler": "Планировщик",
     "flowShift": "Сдвиг потока",
     "enhancePrompt": "Улучшить промпт",
-    "fullPrecisionBf16": "Полная точность (BF16)"
+    "fullPrecisionBf16": "Полная точность (BF16)",
+    "teacacheRatio": "Коэффициент TeaCache"
   }
 }

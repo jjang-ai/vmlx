@@ -665,6 +665,26 @@ class DFlash2SessionSSD:
         arrays["tokens"] = mx.array(tokens, dtype=mx.uint32)
         # Evaluate on the generation thread; the writer only copies bytes.
         mx.eval(list(arrays.values()))
+        # Refuse to persist NaN/Inf poisoned speculative/KV/SSM state (vmlx-swift#440).
+        from .utils.finite_guard import find_non_finite_key
+
+        bad_key = find_non_finite_key(arrays)
+        if bad_key is not None:
+            logger.warning(
+                "DFlash2 SSD refusing to persist %s entry (%d tokens) with non-finite state at %s",
+                entry.get("kind", "turn"),
+                len(tokens),
+                bad_key,
+            )
+            self.stats["dropped"] += 1
+            receipt = Future()
+            receipt.set_result({
+                "outcome": "refused",
+                "durable": False,
+                "retained_tokens": 0,
+                "detail": f"Refused non-finite (NaN/Inf) cache tensor at {bad_key}",
+            })
+            return receipt
         depth = int(parent.get("depth", 0)) + 1 if parent else 0
         # Delta bytes since the chain's last whole entry (0 for a whole entry). Unknown for a parent written before this
         # was recorded: the child then falls back to the depth rule.
@@ -827,6 +847,25 @@ class DFlash2SessionSSD:
                         draft = _unpack("d", make_draft, arrays, meta["draft"])
                 del links
                 mx.eval([a for k, a in arrays.items() if not k.startswith("t")])
+                # Reject poisoned NaN/Inf disk entries and delete them cleanly.
+                from .utils.finite_guard import find_non_finite_key
+
+                bad_key = find_non_finite_key(arrays) or find_non_finite_key(
+                    [getattr(c, "state", None) for c in target]
+                )
+                if bad_key is not None:
+                    sig_bad = signature_for(prefix)
+                    logger.warning(
+                        "DFlash2 SSD detected non-finite (NaN/Inf) state in %s (%s); deleting poisoned entry",
+                        sig_bad[:20],
+                        bad_key,
+                    )
+                    try:
+                        for p in self.store.paths(sig_bad):
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
             except Exception:
                 logger.warning("DFlash2 SSD entry unreadable; treating as a miss", exc_info=True)
                 continue

@@ -21069,11 +21069,17 @@ async def ollama_embed(fastapi_request: Request):
         result_dict = result.model_dump(exclude_none=True)
     else:
         result_dict = dict(result)
-    embeddings = [d["embedding"] for d in result_dict.get("data", [])]
+    raw_data = list(result_dict.get("data", []))
+    raw_data.sort(
+        key=lambda item: item.get("index", 0)
+        if isinstance(item, dict) and isinstance(item.get("index"), (int, float))
+        else 0
+    )
+    embeddings = [d["embedding"] for d in raw_data]
     response = {"model": openai_req.model, "embeddings": embeddings}
     # Legacy Ollama clients read a flat vector for a single prompt.
     if (
-        fastapi_request.url.path.endswith("/api/embeddings")
+        fastapi_request.url.path.rstrip("/").endswith("/api/embeddings")
         and body.get("input") is None
         and isinstance(raw_input, str)
         and len(embeddings) == 1
@@ -21244,6 +21250,69 @@ def _image_request_matches_current_model(engine, model, resolved, model_path=Non
     return bool(current_name) and (not model or identity(model) in names or identity(resolved) in names)
 
 
+_IMAGE_ASPECT_RATIOS: dict[str, tuple[int, int]] = {
+    "1:1": (1024, 1024),
+    "16:9": (1344, 768),
+    "9:16": (768, 1344),
+    "4:3": (1152, 896),
+    "3:4": (896, 1152),
+    "3:2": (1216, 832),
+    "2:3": (832, 1216),
+    "21:9": (1536, 640),
+    "9:21": (640, 1536),
+    "4:5": (896, 1120),
+    "5:4": (1120, 896),
+}
+
+_VIDEO_ASPECT_RATIOS: dict[str, tuple[int, int]] = {
+    "16:9": (1280, 736),
+    "9:16": (736, 1280),
+    "1:1": (768, 768),
+    "4:3": (960, 720),
+    "3:4": (720, 960),
+    "3:2": (768, 512),
+    "2:3": (512, 768),
+    "21:9": (1280, 544),
+}
+
+
+def _resolve_image_dimensions(body: dict[str, Any]) -> tuple[int, int]:
+    """Resolve image width/height from size, explicit width/height, or aspect_ratio."""
+    if "size" in body:
+        size = body.get("size")
+        if not isinstance(size, str):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid size format: {size}. Use WxH (e.g., 1024x1024)",
+            )
+        try:
+            parts = size.lower().split("x")
+            if len(parts) != 2:
+                raise ValueError("expected WxH")
+            width, height = int(parts[0]), int(parts[1])
+        except (ValueError, AttributeError):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid size format: {size}. Use WxH (e.g., 1024x1024)",
+            )
+    elif body.get("width") is not None or body.get("height") is not None:
+        w = body.get("width")
+        h = body.get("height")
+        width = int(w) if w is not None else 1024
+        height = int(h) if h is not None else 1024
+    elif body.get("aspect_ratio") is not None:
+        ar = str(body.get("aspect_ratio")).strip()
+        if ar not in _IMAGE_ASPECT_RATIOS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported aspect_ratio '{ar}'. Supported: {sorted(_IMAGE_ASPECT_RATIOS)}",
+            )
+        width, height = _IMAGE_ASPECT_RATIOS[ar]
+    else:
+        width, height = 1024, 1024
+    return width, height
+
+
 def _validate_image_request_parameters(body: Any) -> None:
     """Reject malformed image controls before loading or scheduling GPU work.
 
@@ -21253,13 +21322,18 @@ def _validate_image_request_parameters(body: Any) -> None:
     if not isinstance(body, dict):
         raise HTTPException(400, detail="Invalid request body: object required")
     for key in (
-        "prompt", "model", "size", "image", "mask", "negative_prompt", "model_path",
+        "prompt", "model", "size", "aspect_ratio", "image", "mask", "negative_prompt", "model_path",
         "preset", "scheduler", "output_format", "output_resolution", "precision",
         "dit_mode", "backend",
     ):
         value = body.get(key)
         if value is not None and not isinstance(value, str):
             raise HTTPException(400, detail=f"{key} must be a string")
+    for list_key in ("images", "reference_images"):
+        raw_list = body.get(list_key)
+        if raw_list is not None:
+            if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
+                raise HTTPException(400, detail=f"{list_key} must be a list of base64 image strings")
     for key, allowed in (
         ("precision", {"auto", "int8", "bf16", "fp16", "fp32"}),
         ("dit_mode", {"auto", "stream", "resident"}),
@@ -21268,17 +21342,19 @@ def _validate_image_request_parameters(body: Any) -> None:
         value = body.get(key)
         if value is not None and value.strip().lower() not in allowed:
             raise HTTPException(400, detail=f"{key} must be one of {sorted(allowed)}")
-    for key in ("n", "steps", "seed", "output_compression"):
+    for key in ("n", "steps", "num_inference_steps", "seed", "width", "height", "quantize", "output_compression"):
         value = body.get(key)
         if value is None and key != "n":
             continue
         if key not in body:
             continue
-        if type(value) is not int or (key in ("n", "steps") and value < 1):
-            suffix = "positive integer" if key in ("n", "steps") else "integer"
+        if type(value) is not int or (key in ("n", "steps", "num_inference_steps", "width", "height") and value < 1):
+            suffix = "positive integer" if key in ("n", "steps", "num_inference_steps", "width", "height") else "integer"
             raise HTTPException(400, detail=f"{key} must be a {suffix}")
         if key == "output_compression" and not (1 <= value <= 100):
             raise HTTPException(400, detail="output_compression must be between 1 and 100")
+        if key == "quantize" and value not in (0, 3, 4, 5, 6, 8):
+            raise HTTPException(400, detail="quantize must be one of 0, 3, 4, 5, 6, 8")
     for key in ("turbo", "use_kv_cache", "pid_decode", "auto_mask", "enhance_prompt", "strict_caption_validation"):
         value = body.get(key)
         if value is not None and not isinstance(value, bool):
@@ -21292,7 +21368,8 @@ def _validate_image_request_parameters(body: Any) -> None:
         if not valid_resolution:
             raise HTTPException(400, detail="resolution must be an integer of at least 2 pixels or a positive scale such as '2x'")
     for key in (
-        "guidance", "strength", "softness", "step_cache_ratio", "teacache_ratio",
+        "guidance", "guidance_scale", "cfg_scale", "strength", "image_strength",
+        "softness", "step_cache_ratio", "teacache_ratio",
         "cfg_end", "conditioning_sigma", "shift",
     ):
         value = body.get(key)
@@ -21354,7 +21431,6 @@ async def create_image(request: Request):
     prompt = body.get("prompt", "")
     model = body.get("model")
     n = min(body.get("n", 1), 4)  # Cap at 4 images per request
-    size = body.get("size", "1024x1024")
     quality = body.get("quality", "standard")
     response_format = body.get("response_format", "b64_json")
     seed = body.get("seed")
@@ -21366,15 +21442,13 @@ async def create_image(request: Request):
             status_code=400,
             detail="response_format 'url' is not supported. Use 'b64_json'.",
         )
-
-    # Parse size
-    try:
-        width, height = [int(x) for x in size.split("x")]
-    except (ValueError, AttributeError):
+    if response_format not in ("b64_json",):
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid size format: {size}. Use WxH (e.g., 1024x1024)",
+            detail=f"Unsupported response_format '{response_format}'. Use 'b64_json'.",
         )
+
+    width, height = _resolve_image_dimensions(body)
 
     # Enforce dimension limits (prevent OOM from absurd sizes)
     MAX_DIM = 4096
@@ -21388,8 +21462,10 @@ async def create_image(request: Request):
             detail=f"Maximum dimension is {MAX_DIM}. Got {width}x{height}",
         )
 
-    # Map quality to steps
-    steps = body.get("steps")  # Allow explicit steps override
+    # Map quality to steps (accept both `steps` and `num_inference_steps`)
+    steps = body.get("steps")
+    if steps is None:
+        steps = body.get("num_inference_steps")
     if steps is None:
         if quality == "hd":
             steps = 30
@@ -21403,10 +21479,40 @@ async def create_image(request: Request):
     # Omitted guidance is resolved by the loaded image adapter's canonical
     # product preset, not a universal Flux-like value. Explicit zero survives.
     guidance = body.get("guidance")
+    if guidance is None:
+        guidance = body.get("guidance_scale")
+    if guidance is None:
+        guidance = body.get("cfg_scale")
 
-    # img2img: optional source image + strength for iterative generation
-    source_image_b64 = body.get("image")
+    # img2img / multi-reference: optional source image(s) + strength
+    raw_image_field = body.get("image")
+    raw_images_list = body.get("images") or body.get("reference_images")
+    gen_image_b64_list: list[str] = []
+    if isinstance(raw_images_list, list):
+        gen_image_b64_list.extend(x for x in raw_images_list if isinstance(x, str) and x)
+    if isinstance(raw_image_field, list):
+        for x in raw_image_field:
+            if isinstance(x, str) and x and x not in gen_image_b64_list:
+                gen_image_b64_list.append(x)
+    elif isinstance(raw_image_field, str) and raw_image_field:
+        if raw_image_field not in gen_image_b64_list:
+            gen_image_b64_list.insert(0, raw_image_field)
+    if len(gen_image_b64_list) > 16:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most 16 reference images are supported per request, got {len(gen_image_b64_list)}",
+        )
+    for _img_item in gen_image_b64_list:
+        if _img_item.strip().lower().startswith(("file://", "http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="image must be base64-encoded image data (file:// and remote URLs are not permitted)",
+            )
     image_strength = body.get("strength")
+    if image_strength is None:
+        image_strength = body.get("image_strength")
+    if gen_image_b64_list and image_strength is None:
+        image_strength = 0.7
 
     # Hold the lock for both load AND generate to prevent model-swap races.
     # On a single-GPU Mac, image generation must be serialized anyway.
@@ -21505,22 +21611,26 @@ async def create_image(request: Request):
                 "message": "negative_prompt is not used by the loaded image adapter.",
             })
 
-        # If source image provided (img2img), save to temp file for mflux
-        source_image_path = None
+        # If source/reference image(s) provided (img2img / multi-ref), save to temp files
+        source_image_paths: list[str] = []
         images = []
         _disconnect_watch = None  # Request-owned scope watches both queued and active requests.
         try:
-            if source_image_b64 and image_strength is not None:
+            if gen_image_b64_list:
                 import tempfile
-                from pathlib import Path
 
-                raw_b64 = re.sub(r"^data:image/[^;]+;base64,", "", source_image_b64)
-                img_bytes = base64.b64decode(raw_b64)
-                tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-                tmp.write(img_bytes)
-                tmp.close()
-                source_image_path = tmp.name
+                for _ref_b64 in gen_image_b64_list:
+                    raw_b64 = re.sub(r"^data:image/[^;]+;base64,", "", _ref_b64)
+                    try:
+                        img_bytes = base64.b64decode(raw_b64)
+                    except Exception as dec_err:
+                        raise HTTPException(status_code=400, detail=f"Invalid base64 image: {dec_err}")
+                    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                    tmp.write(img_bytes)
+                    tmp.close()
+                    source_image_paths.append(tmp.name)
 
+            source_image_path = source_image_paths[0] if source_image_paths else None
             # Generate images (inside lock to prevent concurrent model swap)
             for i in range(n):
                 image_request.check()
@@ -21536,6 +21646,8 @@ async def create_image(request: Request):
                         )
                         if body.get(k) is not None
                     }
+                    if len(source_image_paths) > 1:
+                        extra_gen_controls["image_paths"] = list(source_image_paths)
                     result = await _run_image_gen_call(
                         _image_gen.generate,
                         **extra_gen_controls,
@@ -21564,14 +21676,17 @@ async def create_image(request: Request):
                         "b64_json": result.b64_json,
                         "revised_prompt": prompt,
                         "seed": result.seed,
+                        "width": getattr(result, "width", width),
+                        "height": getattr(result, "height", height),
+                        "output_format": str(body.get("output_format") or "png"),
                         "image_job_id": getattr(result, "job_id", None),
                     }
                 )
         finally:
-            # Clean up temp source image
-            if source_image_path:
+            # Clean up temp source image(s)
+            for _sp in source_image_paths:
                 try:
-                    os.unlink(source_image_path)
+                    os.unlink(_sp)
                 except OSError:
                     pass
             await _cancel_image_disconnect_watch(_disconnect_watch)
@@ -21648,11 +21763,18 @@ async def create_image_edit(request: Request):
             image_b64_list.insert(0, raw_image_field)
     image_b64 = image_b64_list[0] if image_b64_list else ""
     mask_b64 = body.get("mask")
-    size = body.get("size", "1024x1024")
     n = min(body.get("n", 1), 4)
     strength = body.get("strength")
+    if strength is None:
+        strength = body.get("image_strength")
     guidance = body.get("guidance")
+    if guidance is None:
+        guidance = body.get("guidance_scale")
+    if guidance is None:
+        guidance = body.get("cfg_scale")
     steps = body.get("steps")
+    if steps is None:
+        steps = body.get("num_inference_steps")
     seed = body.get("seed")
 
     upscale_requested = (
@@ -21683,14 +21805,8 @@ async def create_image_edit(request: Request):
             detail="mask must be base64-encoded image data (file:// and remote URLs are not permitted)",
         )
 
-    # Parse size
-    try:
-        width, height = map(int, size.lower().split("x"))
-    except (ValueError, AttributeError):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid size format: {size}. Use WxH (e.g., 1024x1024)",
-        )
+    # Parse dimensions (size, width/height, or aspect_ratio)
+    width, height = _resolve_image_dimensions(body)
     # Validate dimensions (same limits as image generation)
     if width < 64 or width > 4096:
         raise HTTPException(
@@ -21922,7 +22038,7 @@ async def create_image_edit(request: Request):
             is_upscale = getattr(_image_gen, "_mflux_class", None) == "SeedVR2"
             if not prompt and not is_upscale:
                 raise HTTPException(400, detail="prompt is required")
-            if is_upscale and ("size" in body or n != 1):
+            if is_upscale and (any(k in body for k in ("size", "width", "height", "aspect_ratio")) or n != 1):
                 raise HTTPException(400, detail="SeedVR2 preserves aspect ratio; use resolution instead of size and request one image")
 
             # Normalize for the actual adapter after load, under the model lock.
@@ -21965,7 +22081,8 @@ async def create_image_edit(request: Request):
                 extra_edit_controls = {
                     k: body[k]
                     for k in (
-                        "scheduler", "step_cache_ratio", "cfg_end", "use_kv_cache",
+                        "scheduler", "step_cache_ratio", "teacache_ratio", "cfg_end",
+                        "use_kv_cache", "pid_decode", "conditioning_sigma",
                         "auto_mask", "output_resolution", "enhance_prompt",
                         "output_format", "output_compression",
                         "turbo", "shift", "precision", "dit_mode", "backend",
@@ -22004,6 +22121,9 @@ async def create_image_edit(request: Request):
                     "b64_json": result.b64_json,
                     "revised_prompt": prompt,
                     "seed": result.seed,
+                    "width": getattr(result, "width", width),
+                    "height": getattr(result, "height", height),
+                    "output_format": str(body.get("output_format") or "png"),
                     "image_job_id": getattr(result, "job_id", None),
                 }
                 if is_upscale:
@@ -22061,9 +22181,16 @@ async def _parse_image_edit_request_body(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Invalid multipart body: {e}")
 
     parsed: dict[str, Any] = {}
-    int_fields = {"n", "steps", "seed", "output_compression"}
-    float_fields = {"strength", "guidance", "softness", "step_cache_ratio", "cfg_end"}
-    bool_fields = {"use_kv_cache", "auto_mask", "enhance_prompt"}
+    int_fields = {"n", "steps", "num_inference_steps", "seed", "width", "height", "quantize", "output_compression"}
+    float_fields = {
+        "strength", "image_strength", "guidance", "guidance_scale", "cfg_scale",
+        "softness", "step_cache_ratio", "teacache_ratio", "cfg_end",
+        "conditioning_sigma", "shift",
+    }
+    bool_fields = {
+        "use_kv_cache", "auto_mask", "enhance_prompt",
+        "turbo", "pid_decode", "strict_caption_validation",
+    }
     uploaded_images: list[str] = []
 
     async def _file_to_b64(value: Any) -> str:
@@ -22228,6 +22355,15 @@ def _parse_int_field(name: str, raw: Any, *, min_val: int | None = None, max_val
     return val
 
 
+@app.get("/v1/videos", dependencies=[Depends(verify_api_key)])
+async def list_video_jobs():
+    """List recent generated video jobs newest-first."""
+    return {
+        "object": "list",
+        "data": _get_video_gen().list_jobs(),
+    }
+
+
 @app.post("/v1/videos/cancel", dependencies=[Depends(verify_api_key)])
 async def cancel_video_generation():
     """Cancel an active video generation request."""
@@ -22236,16 +22372,8 @@ async def cancel_video_generation():
     return {"cancelled": True}
 
 
-@app.post(
-    "/v1/videos/generations",
-    dependencies=[
-        Depends(verify_api_key),
-        Depends(check_rate_limit),
-        Depends(check_memory_pressure),
-    ],
-)
-async def create_video_generation(request: Request):
-    """Generate a video using Wan 2.1/2.2, LTX-2/2.3/2.5, MiniMax H3/Turbo, or Seedance remote API."""
+async def _handle_video_request(request: Request, *, require_source_media: bool = False):
+    """Shared parser/validator/executor for /v1/videos/generations and /v1/videos/edits."""
     global _video_gen_lock
     import tempfile
     import shutil
@@ -22267,10 +22395,10 @@ async def create_video_generation(request: Request):
                 if k in {"reference_images", "reference_images[]"}:
                     if b64:
                         ref_b64s.append(b64)
-                elif k in {"reference_videos", "reference_videos[]"}:
+                elif k in {"reference_videos", "reference_videos[]", "video"}:
                     if b64:
                         ref_vid_b64s.append(b64)
-                elif k in {"reference_audios", "reference_audios[]"}:
+                elif k in {"reference_audios", "reference_audios[]", "audio_file"}:
                     if b64:
                         ref_aud_b64s.append(b64)
                 elif k in {"image", "first_frame", "last_frame"}:
@@ -22307,6 +22435,14 @@ async def create_video_generation(request: Request):
             height = int(h_s)
         except ValueError:
             raise HTTPException(400, detail=f"Invalid size format: {size}. Use WxH.")
+    elif width is None and height is None and body.get("aspect_ratio") is not None:
+        ar = str(body.get("aspect_ratio")).strip()
+        if ar not in _VIDEO_ASPECT_RATIOS:
+            raise HTTPException(
+                400,
+                detail=f"Unsupported aspect_ratio '{ar}'. Supported: {sorted(_VIDEO_ASPECT_RATIOS)}",
+            )
+        width, height = _VIDEO_ASPECT_RATIOS[ar]
     width = _parse_int_field("width", width, min_val=64, max_val=4096)
     height = _parse_int_field("height", height, min_val=64, max_val=4096)
 
@@ -22317,13 +22453,22 @@ async def create_video_generation(request: Request):
         eff_fps = fps or 24
         num_frames = max(9, min(1024, int(round(duration * eff_fps)) + 1))
 
-    steps = _parse_int_field("steps", body.get("steps"), min_val=1, max_val=500)
+    steps_raw = body.get("steps")
+    if steps_raw is None:
+        steps_raw = body.get("num_inference_steps")
+    steps = _parse_int_field("steps", steps_raw, min_val=1, max_val=500)
     guidance_raw = body.get("guidance_scale", body.get("cfg_scale", body.get("guidance")))
     guidance_scale = _parse_finite_float_field("guidance_scale", guidance_raw, min_val=0.0, max_val=50.0)
     shift = _parse_finite_float_field("shift", body.get("shift"), min_val=0.0, max_val=50.0)
     seed = _parse_int_field("seed", body.get("seed"))
-    image_strength_parsed = _parse_finite_float_field("image_strength", body.get("image_strength"), min_val=0.0, max_val=1.0)
+    strength_raw = body.get("image_strength")
+    if strength_raw is None:
+        strength_raw = body.get("strength")
+    image_strength_parsed = _parse_finite_float_field("image_strength", strength_raw, min_val=0.0, max_val=1.0)
     image_strength = 1.0 if image_strength_parsed is None else image_strength_parsed
+    teacache_ratio = _parse_finite_float_field("teacache_ratio", body.get("teacache_ratio"), min_val=0.0, max_val=1.0)
+    step_cache_ratio = _parse_finite_float_field("step_cache_ratio", body.get("step_cache_ratio"), min_val=0.0, max_val=1.0)
+    cfg_end = _parse_finite_float_field("cfg_end", body.get("cfg_end"), min_val=0.0, max_val=1.0)
     quantize = _parse_int_field("quantize", body.get("quantize"))
     if quantize is not None and quantize not in (0, 4, 6, 8):
         raise HTTPException(400, detail="quantize must be one of 0, 4, 6, 8")
@@ -22347,6 +22492,8 @@ async def create_video_generation(request: Request):
     if raw_turbo is not None and raw_turbo != "":
         turbo = raw_turbo if isinstance(raw_turbo, bool) else str(raw_turbo).strip().lower() in {"1", "true", "yes", "on"}
     response_format = str(body.get("response_format") or "b64_json").strip().lower()
+    if response_format not in {"b64_json", "url"}:
+        raise HTTPException(400, detail=f"Unsupported response_format '{response_format}'. Use 'b64_json' or 'url'.")
 
     # Reject unsafe file:// or remote URLs in base64 media inputs
     def _decode_b64_media(b64_val: Any, dest: Path, label: str) -> str | None:
@@ -22374,6 +22521,8 @@ async def create_video_generation(request: Request):
                     ref_paths.append(rp)
         ref_vid_paths: list[str] = []
         raw_ref_vids = body.get("reference_videos")
+        if isinstance(body.get("video"), str) and body.get("video"):
+            raw_ref_vids = [body["video"], *(raw_ref_vids if isinstance(raw_ref_vids, list) else [])]
         if isinstance(raw_ref_vids, list):
             for idx, r_b64 in enumerate(raw_ref_vids[:3]):
                 vp = _decode_b64_media(r_b64, tmp_in / f"ref_vid_{idx}.mp4", "Reference video")
@@ -22386,6 +22535,12 @@ async def create_video_generation(request: Request):
                 ap = _decode_b64_media(r_b64, tmp_in / f"ref_aud_{idx}.wav", "Reference audio")
                 if ap:
                     ref_aud_paths.append(ap)
+
+        if require_source_media and not (first_frame or last_frame or ref_paths or ref_vid_paths or ref_aud_paths):
+            raise HTTPException(
+                400,
+                detail="POST /v1/videos/edits requires at least one source media input (image, first_frame, last_frame, video, reference_images, reference_videos, or reference_audios)",
+            )
 
         if _video_gen_lock is None:
             _video_gen_lock = asyncio.Lock()
@@ -22428,6 +22583,9 @@ async def create_video_generation(request: Request):
                     loras_low=body.get("loras_low") if isinstance(body.get("loras_low"), list) else None,
                     tiling=str(body.get("tiling") or "auto"),
                     enhance_prompt=enhance_prompt,
+                    teacache_ratio=teacache_ratio,
+                    step_cache_ratio=step_cache_ratio,
+                    cfg_end=cfg_end,
                     text_encoder_path=body.get("text_encoder_path"),
                     remote_url=body.get("remote_url"),
                     remote_api_key=body.get("remote_api_key"),
@@ -22458,12 +22616,38 @@ async def create_video_generation(request: Request):
             item["b64_json"] = result.b64_json
         return {
             "id": result.video_id,
-            "object": "video.generation",
+            "object": "video.edit" if require_source_media else "video.generation",
             "created": int(time.time()),
             "data": [item],
         }
     finally:
         shutil.rmtree(tmp_in, ignore_errors=True)
+
+
+@app.post(
+    "/v1/videos/generations",
+    dependencies=[
+        Depends(verify_api_key),
+        Depends(check_rate_limit),
+        Depends(check_memory_pressure),
+    ],
+)
+async def create_video_generation(request: Request):
+    """Generate a video using Wan 2.1/2.2, LTX-2/2.3/2.5, MiniMax H3/Turbo, or Seedance remote API."""
+    return await _handle_video_request(request, require_source_media=False)
+
+
+@app.post(
+    "/v1/videos/edits",
+    dependencies=[
+        Depends(verify_api_key),
+        Depends(check_rate_limit),
+        Depends(check_memory_pressure),
+    ],
+)
+async def create_video_edit(request: Request):
+    """Edit or animate a source image/video/audio clip (I2V, FL2VA, Ref2VA, V2V)."""
+    return await _handle_video_request(request, require_source_media=True)
 
 
 @app.get("/v1/videos/{video_id}", dependencies=[Depends(verify_api_key)])

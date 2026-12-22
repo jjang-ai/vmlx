@@ -166,6 +166,12 @@ const OPENAI_GROUPS: EndpointGroup[] = [
     endpoints: [
       {
         method: "GET",
+        path: "/v1/videos",
+        description: "List recent generated video jobs and metadata",
+        auth: true,
+      },
+      {
+        method: "GET",
         path: "/v1/videos/models",
         description: "List supported video families, Turbo defaults, and installed backends",
         auth: true,
@@ -173,7 +179,19 @@ const OPENAI_GROUPS: EndpointGroup[] = [
       {
         method: "POST",
         path: "/v1/videos/generations",
-        description: "Generate video+audio (T2V, I2V, FL2VA, Ref2VA, turbo, LoRAs, precision)",
+        description: "Generate video+audio (T2V, I2V, FL2VA, Ref2VA, turbo, TeaCache, LoRAs, precision)",
+        auth: true,
+      },
+      {
+        method: "POST",
+        path: "/v1/videos/edits",
+        description: "Edit or animate source images/videos/audio (I2V, FL2VA, Ref2VA, V2V)",
+        auth: true,
+      },
+      {
+        method: "POST",
+        path: "/v1/videos/cancel",
+        description: "Cancel an active video generation job",
         auth: true,
       },
       {

@@ -293,12 +293,22 @@ class MiniMaxH3ImageAdapter:
         self.lora_paths = list(lora_paths or [])
         self.lora_scales = list(lora_scales or [])
         self._cancel_event: threading.Event | None = None
-        # Activate universal M5 NAX INT8 affine fastpath for H3 DiT & text encoders
+        # Activate universal M5 NAX INT8 affine fastpath + diffusion fastpath for H3 DiT & text encoders
         # (graceful no-op on M1-M4 Metal 3 where native Metal 3 kernels stay active).
         try:
             from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
 
             install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
+        try:
+            from .metal.diffusion_fastpath import optimize_diffusion_model
+
+            if hasattr(h3_image_mlx, "pipeline") or hasattr(h3_image_mlx, "model"):
+                optimize_diffusion_model(
+                    getattr(h3_image_mlx, "pipeline", None) or getattr(h3_image_mlx, "model", None),
+                    model_class="MiniMaxH3Image",
+                )
         except Exception:
             pass
         logger.info(
@@ -336,6 +346,9 @@ class MiniMaxH3ImageAdapter:
         lora_paths: list[str] | None = None,
         lora_scales: list[float] | None = None,
         enhance_prompt: bool | None = None,
+        teacache_ratio: float | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
         on_progress: Callable[..., Any] | None = None,
         cancel: threading.Event | None = None,
         **_: Any,
@@ -391,6 +404,12 @@ class MiniMaxH3ImageAdapter:
             call_kwargs["lora_scales"] = eff_lora_scales
         if enhance_prompt is not None:
             call_kwargs["enhance_prompt"] = bool(enhance_prompt)
+        if teacache_ratio is not None:
+            call_kwargs["teacache_ratio"] = float(teacache_ratio)
+        if step_cache_ratio is not None:
+            call_kwargs["step_cache_ratio"] = float(step_cache_ratio)
+        if cfg_end is not None:
+            call_kwargs["cfg_end"] = float(cfg_end)
 
         sig = inspect.signature(h3_api.generate_result)
         params = sig.parameters

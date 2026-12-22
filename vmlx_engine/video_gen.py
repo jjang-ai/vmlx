@@ -576,6 +576,29 @@ class VideoGenEngine:
         with self._jobs_lock:
             return self._jobs.get(video_id)
 
+    def list_jobs(self) -> list[dict[str, Any]]:
+        """Return stored video job records newest-first."""
+        with self._jobs_lock:
+            records = list(self._jobs.values())
+        records.sort(key=lambda r: r.created_at, reverse=True)
+        return [r.to_dict() for r in records]
+
+    def _activate_video_fastpath(self, module_obj: Any = None) -> None:
+        """Enable universal M5 NAX INT8 affine & M1-M5 diffusion fastpath kernels (zero-RAM)."""
+        try:
+            from .metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+            install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
+        if module_obj is not None:
+            try:
+                from .metal.diffusion_fastpath import optimize_diffusion_model
+
+                optimize_diffusion_model(module_obj, model_class=self._family or "video")
+            except Exception:
+                pass
+
     def _register_job(self, rec: VideoJobRecord) -> None:
         with self._jobs_lock:
             self._jobs[rec.video_id] = rec
@@ -664,6 +687,9 @@ class VideoGenEngine:
         loras_low: list[str] | None = None,
         tiling: str = "auto",
         enhance_prompt: bool = False,
+        teacache_ratio: float | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
         text_encoder_path: str | None = None,
         remote_url: str | None = None,
         remote_api_key: str | None = None,
@@ -776,6 +802,7 @@ class VideoGenEngine:
                     out_mp4=out_mp4,
                 )
             elif self._family == "wan":
+                self._activate_video_fastpath()
                 self._generate_wan(
                     prompt=prompt,
                     negative_prompt=negative_prompt,
@@ -795,9 +822,13 @@ class VideoGenEngine:
                     tiling=tiling,
                     turbo=use_turbo,
                     quantize=eff_quantize,
+                    teacache_ratio=teacache_ratio,
+                    step_cache_ratio=step_cache_ratio,
+                    cfg_end=cfg_end,
                     out_mp4=out_mp4,
                 )
             elif self._family == "ltx2":
+                self._activate_video_fastpath()
                 self._generate_ltx2(
                     prompt=prompt,
                     negative_prompt=negative_prompt,
@@ -817,9 +848,13 @@ class VideoGenEngine:
                     lora_scales=lora_scales,
                     tiling=tiling,
                     enhance_prompt=enhance_prompt,
+                    teacache_ratio=teacache_ratio,
+                    step_cache_ratio=step_cache_ratio,
+                    cfg_end=cfg_end,
                     out_mp4=out_mp4,
                 )
             elif self._family == "minimax_h3":
+                self._activate_video_fastpath()
                 self._generate_minimax_h3(
                     prompt=prompt,
                     negative_prompt=negative_prompt,
@@ -839,6 +874,9 @@ class VideoGenEngine:
                     backend=eff_backend,
                     tiling=tiling,
                     enhance_prompt=enhance_prompt,
+                    teacache_ratio=teacache_ratio,
+                    step_cache_ratio=step_cache_ratio,
+                    cfg_end=cfg_end,
                     image_path=image_path,
                     last_frame_path=last_frame_path,
                     reference_image_paths=reference_image_paths,
@@ -904,6 +942,9 @@ class VideoGenEngine:
         tiling: str = "auto",
         turbo: bool = False,
         quantize: int | None = None,
+        teacache_ratio: float | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
         out_mp4: Path = Path("output.mp4"),
     ) -> None:
         if not self._model_path or not Path(self._model_path).is_dir():
@@ -940,6 +981,9 @@ class VideoGenEngine:
             "tiling": tiling,
             "turbo": turbo,
             "quantize": quantize,
+            "teacache_ratio": teacache_ratio,
+            "step_cache_ratio": step_cache_ratio,
+            "cfg_end": cfg_end,
         }
         sig = inspect.signature(wan_generate)
         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters and (v is not None or k in {"negative_prompt", "image"})}
@@ -968,6 +1012,9 @@ class VideoGenEngine:
         lora_scales: list[float] | None = None,
         tiling: str = "auto",
         enhance_prompt: bool = False,
+        teacache_ratio: float | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
         out_mp4: Path = Path("output.mp4"),
     ) -> None:
         if not self._model_path:
@@ -1007,6 +1054,9 @@ class VideoGenEngine:
             "quantize": quantize,
             "tiling": tiling,
             "enhance_prompt": enhance_prompt,
+            "teacache_ratio": teacache_ratio,
+            "step_cache_ratio": step_cache_ratio,
+            "cfg_end": cfg_end,
             "no_audio": not audio,
             "verbose": False,
         }
@@ -1037,6 +1087,9 @@ class VideoGenEngine:
         backend: str | None = None,
         tiling: str = "auto",
         enhance_prompt: bool = False,
+        teacache_ratio: float | None = None,
+        step_cache_ratio: float | None = None,
+        cfg_end: float | None = None,
         image_path: str | None,
         last_frame_path: str | None,
         reference_image_paths: list[str] | None,
@@ -1075,6 +1128,9 @@ class VideoGenEngine:
             "backend": backend,
             "tiling": tiling,
             "enhance_prompt": enhance_prompt,
+            "teacache_ratio": teacache_ratio,
+            "step_cache_ratio": step_cache_ratio,
+            "cfg_end": cfg_end,
             "image": image_path,
             "first_frame": image_path,
             "last_frame": last_frame_path,

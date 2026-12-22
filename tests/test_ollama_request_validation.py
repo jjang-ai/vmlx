@@ -392,6 +392,37 @@ def test_ollama_embedding_response_shapes(monkeypatch, path, body, vectors, extr
     assert response.json() == {'model': 'test-embed', 'embeddings': vectors, **extra}
 
 
+def test_ollama_embedding_sorts_by_index_and_respects_empty_input(monkeypatch):
+    from vmlx_engine import server
+
+    monkeypatch.setattr(server, '_api_key', None)
+    monkeypatch.setattr(server, '_standby_state', None)
+    embed = AsyncMock(
+        return_value={
+            'data': [
+                {'index': 1, 'embedding': [0.3, 0.4]},
+                {'index': 0, 'embedding': [0.1, 0.2]},
+            ]
+        }
+    )
+    monkeypatch.setattr(server, 'create_embeddings', embed)
+    with TestClient(server.app) as client:
+        res = client.post('/api/embed', json={'model': 'test-embed', 'input': ['a', 'b']})
+    assert res.status_code == 200, res.text
+    assert res.json() == {'model': 'test-embed', 'embeddings': [[0.1, 0.2], [0.3, 0.4]]}
+
+    embed_single = AsyncMock(return_value={'data': [{'index': 0, 'embedding': [0.0]}]})
+    monkeypatch.setattr(server, 'create_embeddings', embed_single)
+    with TestClient(server.app) as client:
+        res2 = client.post(
+            '/api/embeddings',
+            json={'model': 'test-embed', 'input': '', 'prompt': 'ignored'},
+        )
+    assert res2.status_code == 200, res2.text
+    assert res2.json() == {'model': 'test-embed', 'embeddings': [[0.0]]}
+    assert embed_single.await_args.args[0].input == ''
+
+
 def test_ollama_embed_null_model_and_eof_tool_flush_without_done(monkeypatch):
     from vmlx_engine import server
 

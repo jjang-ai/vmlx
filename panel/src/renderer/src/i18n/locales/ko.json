@@ -2612,6 +2612,7 @@
     "scheduler": "스케줄러",
     "flowShift": "플로우 시프트",
     "enhancePrompt": "프롬프트 강화",
-    "fullPrecisionBf16": "전체 정밀도 (BF16)"
+    "fullPrecisionBf16": "전체 정밀도 (BF16)",
+    "teacacheRatio": "TeaCache 비율"
   }
 }
