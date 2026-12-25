@@ -177,7 +177,7 @@ export function VoiceChat({ onTranscription, endpoint, sessionId, sttModel, disa
         disabled={disabled || state === 'transcribing'}
         className={`px-3 py-3 rounded-lg border transition-colors ${
           state === 'recording'
-            ? 'bg-destructive/20 border-destructive text-destructive animate-pulse'
+            ? 'bg-destructive/20 border-destructive text-destructive'
             : state === 'transcribing'
               ? 'bg-primary/10 border-primary/30 text-primary'
               : 'bg-background border-input text-muted-foreground hover:text-foreground hover:bg-accent'

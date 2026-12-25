@@ -33,7 +33,8 @@ _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 _MAX_HEADER_BYTES = 64 << 20
 _MAX_SPAN_BYTES = 64 << 20
 _PARALLEL_THRESHOLD_BYTES = 8 << 20
-_PARALLEL_WORKERS = 4
+_PARALLEL_WORKERS = 8
+_PAGE_ALIGN_BYTES = 4096
 _READ_POOL = ThreadPoolExecutor(
     max_workers=_PARALLEL_WORKERS,
     thread_name_prefix="vmlx-st-read",
@@ -63,6 +64,19 @@ def _get_st_dtypes(mx_mod: Any = None) -> dict[str, tuple[Any, Any, int, bool]]:
 
 def fast_disk_read_enabled() -> bool:
     return os.environ.get("VMLX_DISK_CACHE_FAST_READ", "1").strip().lower() not in {
+        "", "0", "false", "no", "off",
+    }
+
+
+def ssd_direct_io_enabled() -> bool:
+    """Use macOS F_NOCACHE direct NVMe I/O on SSD cache writes & pure-SSD reads.
+
+    Inspired by MFlashKV's two-tier GPU-SSD hierarchy (no hidden host-DRAM KV
+    shadow tier): bypassing the XNU Unified Buffer Cache keeps macOS unified RAM
+    flat at model size while doubling sequential/parallel NVMe throughput on
+    Apple Silicon APFS. Set ``VMLX_SSD_DIRECT_IO=0`` to disable.
+    """
+    return os.environ.get("VMLX_SSD_DIRECT_IO", "1").strip().lower() not in {
         "", "0", "false", "no", "off",
     }
 
@@ -409,6 +423,68 @@ def fast_read_safetensors_raw(
             os.close(fd)
 
 
+def fast_read_safetensors_batch_raw(
+    paths: list[str | Path],
+    *,
+    nocache: bool = True,
+    max_workers: int = _PARALLEL_WORKERS,
+    exclude_predicates: list[Any] | None = None,
+) -> list[tuple[list[tuple[str, str, tuple[int, ...], memoryview | None]], dict[str, str]]]:
+    """MFlashKV split-issue helper: read multiple safetensors files in parallel across NVMe queues.
+
+    Runs pure OS/NumPy ``fast_read_safetensors_raw`` on ``_READ_POOL`` (zero MLX
+    calls off-thread) and preserves input path order. Optional per-file
+    ``exclude_predicates`` skip dead parent tensors (e.g. non-leaf GDN/SSM
+    states in delta chains) before touching their SSD extents.
+    """
+    if not paths:
+        return []
+    preds = exclude_predicates if exclude_predicates is not None else [None] * len(paths)
+    if len(paths) == 1:
+        return [fast_read_safetensors_raw(paths[0], nocache=nocache, exclude_predicate=preds[0])]
+    futs = [
+        _READ_POOL.submit(
+            fast_read_safetensors_raw, p, nocache=nocache, exclude_predicate=pred
+        )
+        for p, pred in zip(paths, preds)
+    ]
+    return [f.result() for f in futs]
+
+
+def fast_materialize_raw_tensors(
+    raw_tensors: list[tuple[str, str, tuple[int, ...], memoryview | None]],
+    *,
+    check_finite: bool = False,
+    evaluate: bool = True,
+    source_name: str = "safetensors",
+) -> dict[str, Any]:
+    """MFlashKV split-finish helper: convert raw OS buffers to MLX arrays on the main thread."""
+    import mlx.core as mx
+
+    st_dtypes = _get_st_dtypes(mx)
+    arrays: dict[str, Any] = {}
+    for name, dtype_tag, shape, mv_slice in raw_tensors:
+        np_dt, mx_dt, _isz, view_as_mx = st_dtypes[dtype_tag]
+        if mv_slice is None:
+            arr = mx.zeros(shape, dtype=mx_dt)
+        else:
+            raw_np = np.frombuffer(mv_slice, dtype=np_dt).reshape(shape)
+            if check_finite:
+                if dtype_tag in ("F32", "F16"):
+                    if not bool(np.isfinite(raw_np).all()):
+                        raise ValueError(f"Non-finite floating value detected in {source_name} ({name})")
+                elif dtype_tag == "BF16":
+                    if bool(((raw_np & np.uint16(0x7F80)) == np.uint16(0x7F80)).any()):
+                        raise ValueError(f"Non-finite floating value detected in {source_name} ({name})")
+            arr = mx.array(raw_np)
+            if view_as_mx:
+                arr = arr.view(mx_dt)
+        arrays[name] = arr
+    if evaluate and arrays:
+        mx.eval(*arrays.values())
+    return arrays
+
+
 def can_compact_ssm_int8(arr: Any) -> bool:
     """True for FP32 4D GDN/SSM recurrent state tensors eligible for block-32 INT8 compaction."""
     import mlx.core as mx
@@ -455,6 +531,7 @@ def fast_save_safetensors_gathered(
     *,
     nocache: bool = False,
     fsync: bool = True,
+    align_4k: bool = True,
 ) -> int:
     """Write a safetensors file via gathered ``os.writev`` without joining payload buffers.
 
@@ -520,7 +597,9 @@ def fast_save_safetensors_gathered(
     if prepared_mlx:
         mx.eval(*[item[1] for item in prepared_mlx])
         for name, arr, st_tag, shape in prepared_mlx:
-            prepared_np[name] = (np.ascontiguousarray(np.asarray(arr)), st_tag, shape)
+            raw_np = np.asarray(arr)
+            np_arr = raw_np if raw_np.flags.c_contiguous else np.ascontiguousarray(raw_np)
+            prepared_np[name] = (np_arr, st_tag, shape)
 
     header: dict[str, Any] = {}
     if metadata:
@@ -541,8 +620,13 @@ def fast_save_safetensors_gathered(
         offset += nbytes
 
     hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    # Pad header with spaces to 8-byte alignment for aligned NVMe/mmap reads
-    pad = (-len(hdr_bytes)) % 8
+    # Pad header with spaces: align data start (8 + len(hdr_bytes)) to 4 KiB
+    # NVMe page boundary for multi-page payloads (MFlashKV 4 KiB alignment),
+    # or 8-byte alignment for tiny metadata-only payloads.
+    if align_4k and offset >= _PAGE_ALIGN_BYTES:
+        pad = (-(8 + len(hdr_bytes))) % _PAGE_ALIGN_BYTES
+    else:
+        pad = (-len(hdr_bytes)) % 8
     if pad:
         hdr_bytes += b" " * pad
     prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
@@ -600,12 +684,156 @@ def fast_save_safetensors_gathered(
     return total_bytes
 
 
+def fast_serialize_safetensors_bytes(
+    tensors: dict[str, Any],
+    metadata: dict[str, str] | None = None,
+    *,
+    align_4k: bool = True,
+) -> bytes:
+    """Serialize tensors to a 4 KiB-aligned safetensors byte buffer without double copies."""
+    import io
+    import mlx.core as mx
+
+    mlx_to_st = {
+        mx.float32: ("F32", None),
+        mx.float16: ("F16", None),
+        mx.bfloat16: ("BF16", mx.uint16),
+        mx.int8: ("I8", None),
+        mx.uint8: ("U8", None),
+        mx.int16: ("I16", None),
+        mx.uint16: ("U16", None),
+        mx.int32: ("I32", None),
+        mx.uint32: ("U32", None),
+        mx.int64: ("I64", None),
+        mx.uint64: ("U64", None),
+        mx.bool_: ("BOOL", None),
+    }
+    np_to_st = {
+        np.dtype(np.float32): "F32",
+        np.dtype(np.float16): "F16",
+        np.dtype(np.int8): "I8",
+        np.dtype(np.uint8): "U8",
+        np.dtype(np.int16): "I16",
+        np.dtype(np.uint16): "U16",
+        np.dtype(np.int32): "I32",
+        np.dtype(np.uint32): "U32",
+        np.dtype(np.int64): "I64",
+        np.dtype(np.uint64): "U64",
+        np.dtype(np.bool_): "BOOL",
+    }
+
+    ordered_names = sorted(tensors.keys())
+    prepared_mlx: list[tuple[str, Any, str, tuple[int, ...]]] = []
+    prepared_np: dict[str, tuple[np.ndarray, str, tuple[int, ...]]] = {}
+
+    for name in ordered_names:
+        val = tensors[name]
+        if isinstance(val, mx.array):
+            if val.dtype not in mlx_to_st:
+                buf = io.BytesIO()
+                mx.save_safetensors(buf, tensors, metadata or {})
+                return buf.getvalue()
+            st_tag, view_dt = mlx_to_st[val.dtype]
+            shape = tuple(int(d) for d in val.shape)
+            arr = mx.contiguous(val)
+            if view_dt is not None:
+                arr = arr.view(view_dt)
+            prepared_mlx.append((name, arr, st_tag, shape))
+        else:
+            np_arr = np.ascontiguousarray(val)
+            st_tag = np_to_st.get(np_arr.dtype)
+            if st_tag is None:
+                raise TypeError(f"Unsupported numpy dtype for safetensors: {np_arr.dtype}")
+            prepared_np[name] = (np_arr, st_tag, tuple(int(d) for d in np_arr.shape))
+
+    if prepared_mlx:
+        mx.eval(*[item[1] for item in prepared_mlx])
+        for name, arr, st_tag, shape in prepared_mlx:
+            raw_np = np.asarray(arr)
+            np_arr = raw_np if raw_np.flags.c_contiguous else np.ascontiguousarray(raw_np)
+            prepared_np[name] = (np_arr, st_tag, shape)
+
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    views: list[memoryview] = []
+    offset = 0
+    for name in ordered_names:
+        np_arr, st_tag, shape = prepared_np[name]
+        nbytes = int(np_arr.nbytes)
+        header[name] = {
+            "dtype": st_tag,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        if nbytes > 0:
+            views.append(memoryview(np_arr).cast("B"))
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    if align_4k and offset >= _PAGE_ALIGN_BYTES:
+        pad = (-(8 + len(hdr_bytes))) % _PAGE_ALIGN_BYTES
+    else:
+        pad = (-len(hdr_bytes)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
+    out = bytearray(len(prefix) + offset)
+    out[:len(prefix)] = prefix
+    pos = len(prefix)
+    for mv in views:
+        n = len(mv)
+        out[pos : pos + n] = mv
+        pos += n
+    return bytes(out)
+
+
+def fast_write_bytes(
+    path: str | Path,
+    payload: bytes | bytearray | memoryview,
+    *,
+    nocache: bool | None = None,
+    fsync: bool = False,
+) -> int:
+    """Write raw bytes to ``path`` using optional macOS ``F_NOCACHE`` direct I/O."""
+    use_nocache = ssd_direct_io_enabled() if nocache is None else bool(nocache)
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if use_nocache:
+            try:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except OSError:
+                pass
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short direct-IO bytes write")
+            written += n
+        if fsync:
+            os.fsync(fd)
+        return written
+    finally:
+        os.close(fd)
+
+
 __all__ = [
     "can_compact_ssm_int8",
     "dequantize_ssm_state_block32",
     "fast_disk_read_enabled",
     "fast_load_safetensors",
+    "fast_materialize_raw_tensors",
+    "fast_read_safetensors_batch_raw",
+    "fast_read_safetensors_raw",
     "fast_save_safetensors_gathered",
+    "fast_serialize_safetensors_bytes",
+    "fast_write_bytes",
     "int8_ssm_compaction_enabled",
     "quantize_ssm_state_block32",
+    "ssd_direct_io_enabled",
 ]

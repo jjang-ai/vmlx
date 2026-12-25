@@ -180,7 +180,7 @@ export function CodingToolIntegration({ baseUrl, modelName, port }: CodingToolIn
                       <button
                         onClick={() => handleAdd(tool.id)}
                         disabled={isLoading}
-                        className="px-2.5 py-1 text-xs bg-blue-600 text-white rounded flex items-center gap-1 hover:bg-blue-700 disabled:opacity-50"
+                        className="px-2.5 py-1 text-xs bg-primary text-primary-foreground rounded flex items-center gap-1 hover:bg-primary/90 disabled:opacity-50"
                         title={t('api.codingTools.autoConfigureTitle', { tool: tool.name, model: modelName })}
                       >
                         {isLoading ? <RefreshCw className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}

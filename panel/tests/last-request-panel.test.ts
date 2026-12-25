@@ -43,17 +43,17 @@ describe('Perf panel last-request cards (shared engine fixtures)', () => {
     expect(c.ttft).toBe('0.50 s')
     expect(c.prompt).toBe('8192 (4096 block-disk cached)')
     expect(c.speculative).toBe('none')
-    expect(c.request).toBe('batched · llm · stream_chat · stop')
+    expect(c.request).toBe('batched, llm, stream_chat, stop')
   })
 
   it('shows DFlash2 acceptance, emitted per cycle, AR tokens and widths', () => {
-    expect(cards('simple-dflash2-qwen').speculative).toBe('dflash2 (qwen) · accept 23.0% · 3.29/cycle · AR 192 tok · widths 5:11 8:37 16:10')
-    expect(cards('simple-dflash2-glm').speculative).toBe('dflash2 (glm) · accept 27.5% · 2.10/cycle · AR 64 tok · widths 4:40')
-    expect(cards('simple-dflash2-glm').prefill).toBe('231.6 pp/s (359 tok · glm_dflash2)')
+    expect(cards('simple-dflash2-qwen').speculative).toBe('dflash2 (qwen), accept 23.0%, 3.29/cycle, AR 192 tok, widths 5:11 8:37 16:10')
+    expect(cards('simple-dflash2-glm').speculative).toBe('dflash2 (glm), accept 27.5%, 2.10/cycle, AR 64 tok, widths 4:40')
+    expect(cards('simple-dflash2-glm').prefill).toBe('231.6 pp/s (359 tok, glm_dflash2)')
   })
 
   it('shows native MTP acceptance and final depth (Qwen Flash-Next lane; Naive has no MTP)', () => {
-    expect(cards('batched-mllm-mtp').speculative).toBe('mtp · accept 70.0% · D2')
+    expect(cards('batched-mllm-mtp').speculative).toBe('mtp, accept 70.0%, D2')
     expect(cards('batched-llm').speculative).toBe('none')
   })
 

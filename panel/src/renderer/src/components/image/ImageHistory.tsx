@@ -35,7 +35,7 @@ export function ImageHistory({ sessions, currentId, onSelect, onNew, onDelete, o
     <div className="w-56 border-r border-border flex flex-col bg-background/50 flex-shrink-0">
       {/* Header */}
       <div className="p-3 border-b border-border flex items-center justify-between">
-        <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t('image.history.title')}</span>
+        <span className="text-xs font-semibold text-muted-foreground">{t('image.history.title')}</span>
         <div className="flex items-center gap-1">
           <button
             onClick={onNew}

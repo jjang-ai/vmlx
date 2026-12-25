@@ -165,8 +165,13 @@ def test_ollama_embed_rejects_only_overlong_inputs_when_truncation_is_disabled(
     try:
         rejected = client.post("/api/embed", json={**body, "truncate": False})
         assert rejected.status_code == 400
-        assert "index 1" in rejected.text
+        assert "index 1" in rejected.json().get("error", "")
         assert "a b c d" not in rejected.text
+        assert not calls
+
+        bad_type = client.post("/api/embed", json={**body, "truncate": "false"})
+        assert bad_type.status_code == 400
+        assert "truncate" in bad_type.json().get("error", "").lower()
         assert not calls
 
         for options in ({}, {"truncate": True}):
@@ -177,6 +182,22 @@ def test_ollama_embed_rejects_only_overlong_inputs_when_truncation_is_disabled(
         assert client.post("/v1/embeddings", json={**body, "truncate": None}).status_code == 200
     finally:
         asyncio.run(session.unload())
+
+
+def test_embedding_count_tokens_require_fit_handles_2d_input_ids():
+    class BatchTokenizer:
+        model_max_length = 4
+
+        def __call__(self, text, *, truncation):
+            assert truncation is False
+            return {"input_ids": [[101, *range(len(text.split())), 102]]}
+
+    encoder = EmbeddingEngine("test-embed-2d")
+    encoder._model = object()
+    encoder._tokenizer = BatchTokenizer()
+    assert encoder.count_tokens(["a b"], require_fit=True) == 4
+    with pytest.raises(Exception, match="index 0 has 5 tokens"):
+        encoder.count_tokens(["a b c"], require_fit=True)
 
 
 def test_dedicated_embedding_allows_ollama_embed_and_blocks_chat(monkeypatch):

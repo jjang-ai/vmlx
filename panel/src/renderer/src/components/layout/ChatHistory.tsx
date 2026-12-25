@@ -166,25 +166,28 @@ export function ChatHistory({ currentChatId, onChatSelect, searchQuery }: ChatHi
     <div className="flex-1 overflow-y-auto">
       {/* vmlx#70: bulk-delete header — shown when there's at least one chat */}
       {chats.length > 0 && !searchQuery && (
-        <div className="px-3 pt-2 pb-1 flex items-center justify-between border-b border-border/40">
-          <span className="text-[10px] text-muted-foreground/70">
-            {t('layout.chatHistory.chatCountHint', { n: chats.length })}
+        <div className="px-3 pt-2 pb-1.5 flex items-center justify-between gap-2 border-b border-border/40">
+          <span
+            className="text-[11px] text-muted-foreground/75 truncate min-w-0 tabular-nums"
+            title={t('layout.chatHistory.chatCountHint', { n: chats.length })}
+          >
+            {chats.length}
           </span>
           <button
             type="button"
             onClick={handleClearAll}
-            className="text-[10px] text-destructive hover:text-destructive/80 hover:underline flex items-center gap-1"
+            className="text-[11px] text-destructive hover:text-destructive/80 hover:underline flex items-center gap-1 whitespace-nowrap shrink-0"
             aria-label={t('layout.chatHistory.clearAllAria')}
             title={t('layout.chatHistory.clearAllTitle')}
           >
-            <Trash className="h-3 w-3" />
+            <Trash className="h-3 w-3 shrink-0" />
             {t('layout.chatHistory.clearAll')}
           </button>
         </div>
       )}
       {groups.map(group => (
         <div key={group.label}>
-          <div className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <div className="px-3 pt-3 pb-1 text-[10px] font-semibold text-muted-foreground">
             {t(`layout.chatHistory.group${group.label.replace(/\s+/g, '')}`)}
           </div>
           {group.chats.map(chat => (

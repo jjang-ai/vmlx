@@ -126,9 +126,9 @@ export function ToolCallStatus({ statuses, isStreaming }: ToolCallStatusProps) {
   return (
     <div
       data-vmlx-proof-tool-container="legacy"
-      className={`my-2 rounded-lg border overflow-hidden transition-all duration-200 ${
-      isActive ? 'border-warning/40 border-l-warning border-l-2' : 'border-border'
-    } bg-popover`}>
+      className={`my-2 rounded-lg border overflow-hidden ${
+        isActive ? 'border-warning/60' : 'border-border/60'
+      } bg-card`}>
       {/* Compact header — always visible */}
       <button
         onClick={() => setSectionOpen(!sectionOpen)}
@@ -256,7 +256,7 @@ export function ToolCallStatus({ statuses, isStreaming }: ToolCallStatusProps) {
                   <div className="ml-5 mt-1 space-y-1">
                     {callingStatus?.detail && (
                       <div>
-                        <span className="text-muted-foreground text-[10px] uppercase">args</span>
+                        <span className="text-muted-foreground text-[11px]">Arguments</span>
                         <pre className="text-[11px] text-muted-foreground bg-background/50 rounded px-2 py-1 overflow-x-auto max-h-[100px] overflow-y-auto">
                           {formatJson(callingStatus.detail)}
                         </pre>
@@ -264,8 +264,8 @@ export function ToolCallStatus({ statuses, isStreaming }: ToolCallStatusProps) {
                     )}
                     {resultStatus?.detail && (
                       <div>
-                        <span className={`text-[10px] uppercase ${resultStatus.phase === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
-                          {resultStatus.phase === 'error' ? 'error' : 'result'}
+                        <span className={`text-[11px] ${resultStatus.phase === 'error' ? 'text-destructive' : 'text-muted-foreground'}`}>
+                          {resultStatus.phase === 'error' ? 'Error' : 'Result'}
                         </span>
                         <pre className="text-[11px] text-muted-foreground bg-background/50 rounded px-2 py-1 overflow-x-auto max-h-[400px] overflow-y-auto whitespace-pre-wrap break-words">
                           {resultStatus.detail}

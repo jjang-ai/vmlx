@@ -276,7 +276,7 @@ function CheckCard({ check }: { check: CheckResult }) {
       <div className="flex items-center gap-2.5">
         {statusIcon[check.status]}
         <span className="text-sm font-medium">{check.name}</span>
-        <span className="text-xs text-muted-foreground uppercase">
+        <span className="text-xs text-muted-foreground">
           {check.status === 'running' ? t('doctor.checking') : check.status}
         </span>
       </div>

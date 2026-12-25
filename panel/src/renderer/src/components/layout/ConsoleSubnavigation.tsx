@@ -14,16 +14,16 @@ export function ConsoleSubnavigation() {
       : [['tools', t('console.libraryTools')], ['models', t('console.findDownload')]]
   return (
     <nav aria-label={t('console.sections')} data-vmlx-section="console-subnavigation"
-      className="flex shrink-0 items-center border-b border-border/60 px-4 py-1.5 bg-background/95">
-      <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-card border border-border/60">
+      className="flex shrink-0 items-center border-b border-border/60 px-4 py-1.5 bg-background">
+      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-card">
         {items.map(([mode, label]) => {
           const active = state.mode === mode
           return (
             <button key={mode} data-vmlx-control={`section-${mode}`} aria-current={active ? 'page' : undefined}
               onClick={() => setMode(mode)}
-              className={`px-3 py-1 rounded-[6px] text-[12px] transition-all active:scale-[0.98] ${
+              className={`h-7 px-3 rounded-[6px] text-[12px] font-medium ${
                 active
-                  ? 'bg-accent text-foreground font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                  ? 'bg-accent text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
               }`}>
               {label}

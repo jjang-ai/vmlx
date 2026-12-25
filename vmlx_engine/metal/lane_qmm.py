@@ -701,6 +701,96 @@ class LaneQuantizedProjectionGroup(QuantizedProjectionGroup):
             for start, end in zip(boundaries, boundaries[1:])
         )
 
+    def _unpacked_affine_tensors(self) -> tuple[mx.array, mx.array, mx.array | None]:
+        tiled = getattr(self, "_lane_tiled", False)
+        weight = untile_weight(self["weight"], bits=self.bits, group=self.group_size) if tiled else self["weight"]
+        if "scales" in self and "biases" in self:
+            return weight, self["scales"], self["biases"]
+        sbt = self._lane_sbt
+        return weight, mx.contiguous(sbt[..., 0].T), mx.contiguous(sbt[..., 1].T)
+
+    def gate_up_swiglu(self, x: mx.array) -> mx.array | None:
+        """Route prefill Gate+Up+SwiGLU safely after ``lane_qmm`` pops scales/biases or tiles weights."""
+        if len(self.split_indices) != 1:
+            return None
+        split_d = int(self.split_indices[0])
+        if 2 * split_d != int(self.output_dims):
+            return None
+        rows = 1
+        for d in x.shape[:-1]:
+            rows *= int(d)
+        if rows < 64:
+            return None
+        from .row_exact_qmv import row_exact_scope_active
+
+        if row_exact_scope_active():
+            return None
+        weight, scales, biases = self._unpacked_affine_tensors()
+        if biases is None:
+            return None
+        from .affine_prefill_int8_nax import maybe_matmul_gate_up_swiglu
+
+        return maybe_matmul_gate_up_swiglu(
+            x,
+            weight[:split_d],
+            scales[:split_d],
+            biases[:split_d],
+            weight[split_d:],
+            scales[split_d:],
+            biases[split_d:],
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+            outlier_guard=True,
+        )
+
+    def project_tail_pair(self, x: mx.array) -> tuple[mx.array, mx.array]:
+        """Project trailing two grouped members safely even when tiled or packed into ``_lane_sbt``."""
+        if len(self.split_indices) == 2:
+            start = self.split_indices[0]
+            rel_split = (self.split_indices[1] - start,)
+            end = None
+        elif len(self.split_indices) >= 3:
+            start = self.split_indices[0]
+            end = self.split_indices[2]
+            rel_split = (self.split_indices[1] - start,)
+        else:
+            raise ValueError(f"Expected >=3-member group, got split_indices={self.split_indices}")
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul
+
+        weight, scales, biases = self._unpacked_affine_tensors()
+        kv = lazy_matched_quantized_matmul(
+            x,
+            weight[start:end],
+            scales[start:end],
+            biases[start:end] if biases is not None else None,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        k_out, v_out = mx.split(kv, rel_split, axis=-1)
+        return k_out, v_out
+
+    def project_tail_all(self, x: mx.array) -> tuple[mx.array, ...]:
+        """Project all members after the first safely even when tiled or packed into ``_lane_sbt``."""
+        if len(self.split_indices) < 2:
+            raise ValueError(f"Expected >=3-member group, got split_indices={self.split_indices}")
+        start = self.split_indices[0]
+        rel_splits = tuple(s - start for s in self.split_indices[1:])
+        from .q8_multirow_gemv import lazy_matched_quantized_matmul
+
+        weight, scales, biases = self._unpacked_affine_tensors()
+        tail = lazy_matched_quantized_matmul(
+            x,
+            weight[start:],
+            scales[start:],
+            biases[start:] if biases is not None else None,
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
+        return tuple(mx.split(tail, rel_splits, axis=-1))
+
 
 def _eligible(module) -> bool:
     if type(module) not in (nn.QuantizedLinear, QuantizedProjectionGroup):

@@ -522,7 +522,7 @@ function statusToneClass(status: string): string {
       <div className="flex-1 overflow-auto p-4 space-y-5">
         {/* Server Info */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('chat.settings.serverInfo')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('chat.settings.serverInfo')}</h3>
           {(() => {
             const baseUrl = isRemote && session.remoteUrl
               ? remoteServerBaseUrl(session.remoteUrl)
@@ -608,7 +608,7 @@ function statusToneClass(status: string): string {
 
         {isImageModel && (
           <div>
-            <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">{t('chat.settings.imageServer')}</h3>
+            <h3 className="text-xs font-semibold text-muted-foreground mb-3">{t('chat.settings.imageServer')}</h3>
             <p className="text-xs text-muted-foreground">
               {t('chat.settings.imageServerNote')}
             </p>
@@ -631,7 +631,7 @@ function statusToneClass(status: string): string {
         {inferenceReady && <>
         {/* Profiles */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-1">{t('chat.settings.profiles')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-1">{t('chat.settings.profiles')}</h3>
           <p className="text-[10px] text-muted-foreground/70 mb-2">
             {t('chat.settings.profilesInheritHint')}
           </p>
@@ -702,7 +702,7 @@ function statusToneClass(status: string): string {
 
         {/* Inference Settings */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">{t('chat.settings.inference')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-3">{t('chat.settings.inference')}</h3>
           <div className="space-y-4">
             <div className="border-b border-border pb-4">
               <div className="flex items-center justify-between mb-2">
@@ -1042,7 +1042,7 @@ function statusToneClass(status: string): string {
 
         {/* System Prompt with Templates */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('chat.settings.systemPrompt')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('chat.settings.systemPrompt')}</h3>
           <PromptTemplateSelector
             value={overrides.systemPrompt ?? ''}
             onChange={(prompt) => update('systemPrompt', prompt || undefined)}
@@ -1052,7 +1052,7 @@ function statusToneClass(status: string): string {
 
         {/* Stop Sequences */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('chat.settings.stopSequences')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('chat.settings.stopSequences')}</h3>
           <input
             type="text"
             value={overrides.stopSequences ?? ''}
@@ -1067,7 +1067,7 @@ function statusToneClass(status: string): string {
 
         {/* Wire Format */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('chat.settings.wireFormat')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('chat.settings.wireFormat')}</h3>
           <select
             value={effectiveWireApi}
             onChange={e => update('wireApi', e.target.value as 'completions' | 'responses')}
@@ -1083,7 +1083,7 @@ function statusToneClass(status: string): string {
 
         {/* Agentic Settings */}
         <div>
-          <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">{t('chat.settings.agentic')}</h3>
+          <h3 className="text-xs font-semibold text-muted-foreground mb-3">{t('chat.settings.agentic')}</h3>
           <div className="space-y-4">
             <NumberField
               label={t('chat.settings.maxToolIterations')}
@@ -1144,7 +1144,7 @@ function statusToneClass(status: string): string {
                   </p>
 
                   <div className="mt-3 pt-3 border-t border-border space-y-2">
-                    <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{t('chat.settings.toolCategories')}</p>
+                    <p className="text-xs font-medium text-muted-foreground">{t('chat.settings.toolCategories')}</p>
                     <ToolToggle
                       label={t('chat.settings.toolFileIO')}
                       checked={overrides.fileToolsEnabled !== false}

@@ -228,31 +228,31 @@ export function SessionDashboard({ onOpenSession, onConfigureSession, onCreateSe
   return (
     <div className="p-6 overflow-auto h-full">
       {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h1 className="text-2xl font-bold">{title || t('sessions.dashboard.defaultTitle')}</h1>
+      <div className="flex items-center justify-between gap-4 mb-6">
+        <div className="min-w-0">
+          <h1 className="text-xl font-semibold tracking-tight">{title || t('sessions.dashboard.defaultTitle')}</h1>
           {subtitle && <p className="text-sm text-muted-foreground mt-0.5">{subtitle}</p>}
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() => { setShowDirManager(!showDirManager); if (!showDirManager) loadDirectories() }}
-            className={`px-3 py-1.5 text-sm border rounded ${
-              showDirManager ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:bg-accent'
+            className={`h-8 inline-flex items-center gap-1.5 px-3 text-xs font-medium border rounded-md ${
+              showDirManager ? 'border-foreground/30 bg-accent text-foreground' : 'border-border/70 text-muted-foreground hover:text-foreground hover:bg-accent'
             }`}
             title={t('sessions.dashboard.directoriesTitle')}
           >
-            <FolderOpen className="h-4 w-4" /> {t('sessions.dashboard.directories')}
+            <FolderOpen className="h-3.5 w-3.5" /> {t('sessions.dashboard.directories')}
           </button>
           <button
             onClick={handleDetect}
-            className="px-3 py-1.5 text-sm border border-border rounded hover:bg-accent"
+            className="h-8 inline-flex items-center px-3 text-xs font-medium border border-border/70 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent"
           >
             {t('sessions.dashboard.detectProcesses')}
           </button>
           <button
             onClick={onCreateSession}
             data-vmlx-control="session-create"
-            className="px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded hover:bg-primary/90"
+            className="h-8 inline-flex items-center px-3.5 text-xs font-medium bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
           >
             {t('sessions.dashboard.newSession')}
           </button>
@@ -277,24 +277,22 @@ export function SessionDashboard({ onOpenSession, onConfigureSession, onCreateSe
 
       {sessions.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20">
-          <div className="w-14 h-14 rounded-full bg-primary/10 flex items-center justify-center mb-4">
-            <Cpu className="h-7 w-7 text-primary" />
-          </div>
-          <h2 className="text-xl font-semibold mb-2">{t('sessions.dashboard.emptyHeader')}</h2>
-          <p className="text-sm text-muted-foreground text-center mb-6 max-w-sm">
+          <Cpu className="h-7 w-7 text-muted-foreground mb-3" />
+          <h2 className="text-lg font-semibold mb-1.5">{t('sessions.dashboard.emptyHeader')}</h2>
+          <p className="text-sm text-muted-foreground text-center mb-5 max-w-sm">
             {t('sessions.dashboard.emptyBody')}
           </p>
-          <div className="flex gap-3">
+          <div className="flex items-center gap-2.5">
             <button
               onClick={onCreateSession}
-            data-vmlx-control="session-create"
-              className="px-5 py-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 font-medium text-sm transition-colors"
+              data-vmlx-control="session-create"
+              className="h-9 px-4 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 font-medium text-sm"
             >
               {t('sessions.dashboard.createSession')}
             </button>
             <button
               onClick={handleDetect}
-              className="px-5 py-2.5 border border-border rounded-xl hover:bg-accent text-sm transition-colors"
+              className="h-9 px-4 border border-border/70 rounded-md hover:bg-accent font-medium text-sm"
             >
               {t('sessions.dashboard.detectRunning')}
             </button>
@@ -305,7 +303,7 @@ export function SessionDashboard({ onOpenSession, onConfigureSession, onCreateSe
           {/* Sessions whose persisted local model directory is unavailable */}
           {missingSessions.length > 0 && (
             <div className="mb-6">
-              <h2 className="text-sm font-semibold text-amber-400 uppercase tracking-wider mb-3">
+              <h2 className="text-sm font-semibold text-amber-400 mb-3">
                 {t('sessions.dashboard.missing', { n: missingSessions.length })}
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -330,7 +328,7 @@ export function SessionDashboard({ onOpenSession, onConfigureSession, onCreateSe
           {/* Running Sessions */}
           {runningSessions.length > 0 && (
             <div className="mb-6">
-              <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3">
+              <h2 className="text-sm font-semibold text-muted-foreground mb-3">
                 {t('sessions.dashboard.active', { n: runningSessions.length })}
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -355,7 +353,7 @@ export function SessionDashboard({ onOpenSession, onConfigureSession, onCreateSe
           {/* Stopped Sessions */}
           {stoppedSessions.length > 0 && (
             <div>
-              <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-3">
+              <h2 className="text-sm font-semibold text-muted-foreground mb-3">
                 {t('sessions.dashboard.inactive', { n: stoppedSessions.length })}
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">

@@ -93,37 +93,27 @@ export function ReasoningBox({ content, isStreaming, isDone }: ReasoningBoxProps
     <div
       data-vmlx-proof-reasoning-rail="true"
       data-vmlx-proof-reasoning-state={isStreaming && !isDone ? 'streaming' : 'complete'}
-      className={`mb-3 rounded-xl border overflow-hidden transition-all duration-200 ${
-      isStreaming && !isDone
-        ? 'border-primary/35 shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]'
-        : 'border-border/70'
-    } bg-card/85`}
+      className={`mb-3 rounded-lg border overflow-hidden ${
+        isStreaming && !isDone ? 'border-border' : 'border-border/60'
+      } bg-card`}
     >
       <div className="w-full px-3 py-2 flex items-center gap-2 text-xs text-muted-foreground">
         <button
           onClick={() => { userToggledRef.current = true; setIsCollapsed(!isCollapsed) }}
-          className="flex items-center gap-2 hover:text-foreground transition-colors"
+          className="flex-1 min-w-0 flex items-center gap-2 text-left hover:text-foreground"
         >
-          <ChevronRight className={`h-3.5 w-3.5 transition-transform duration-150 ${isCollapsed ? '' : 'rotate-90'}`} />
-          <span className={`font-medium ${isStreaming && !isDone ? 'vmlx-shimmer-text' : ''}`}>
+          <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${isCollapsed ? '' : 'rotate-90'}`} />
+          <span className={`font-medium ${isStreaming && !isDone ? 'text-foreground' : 'text-muted-foreground'}`}>
             {label}
-            {isStreaming && !isDone && (
-              <span className="inline-flex ml-1">
-                <span className="animate-pulse">...</span>
-              </span>
-            )}
           </span>
         </button>
-        <span className="ml-auto flex items-center gap-2">
-          <span className="text-[10px] opacity-60">{t('chat.reasoning.charsSuffix', { n: content.length })}</span>
-          <button
-            onClick={() => setIsMaximized(!isMaximized)}
-            className="text-[10px] opacity-40 hover:opacity-80 transition-opacity"
-            title={isMaximized ? t('chat.reasoning.restoreTitle') : t('chat.reasoning.maximizeTitle')}
-          >
-            {isMaximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
-          </button>
-        </span>
+        <button
+          onClick={() => setIsMaximized(!isMaximized)}
+          className="p-0.5 text-muted-foreground hover:text-foreground shrink-0"
+          title={isMaximized ? t('chat.reasoning.restoreTitle') : t('chat.reasoning.maximizeTitle')}
+        >
+          {isMaximized ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
+        </button>
       </div>
 
       {!isCollapsed && (

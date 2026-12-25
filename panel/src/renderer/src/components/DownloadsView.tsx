@@ -146,7 +146,7 @@ export function DownloadsView() {
         <h1 className="text-sm font-semibold">{t('downloads.view.header')}</h1>
         <span className="ml-auto text-xs text-muted-foreground">
           {activeDownloads.length > 0 ? t('downloads.view.activeCount', { n: activeDownloads.length }) : t('downloads.view.empty')}
-          {queue.length > 0 && ` · ${t('downloads.view.queuedCount', { n: queue.length })}`}
+          {queue.length > 0 && `, ${t('downloads.view.queuedCount', { n: queue.length })}`}
         </span>
       </div>
 
@@ -218,7 +218,7 @@ export function DownloadsView() {
         {/* Paused */}
         {paused.length > 0 && (
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">{t('downloads.view.paused', { n: paused.length })}</h3>
+            <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('downloads.view.paused', { n: paused.length })}</h3>
             {paused.map((item) => (
               <div key={item.jobId} className="py-2 px-3 border border-yellow-500/30 bg-yellow-500/5 rounded mb-1">
                 <div className="flex items-center justify-between">
@@ -227,7 +227,7 @@ export function DownloadsView() {
                     <span className="text-sm truncate">{item.repoId}</span>
                     {item.progress && (
                       <span className="text-xs text-yellow-600 flex-shrink-0">
-                        {item.progress.percent}% · {item.progress.downloaded} / {item.progress.total}
+                        {item.progress.percent}%, {item.progress.downloaded} / {item.progress.total}
                       </span>
                     )}
                   </div>
@@ -267,7 +267,7 @@ export function DownloadsView() {
         {/* Queued */}
         {queue.length > 0 && (
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">{t('downloads.view.queued', { n: queue.length })}</h3>
+            <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('downloads.view.queued', { n: queue.length })}</h3>
             {queue.map((item, i) => (
               <div key={item.jobId || i} className="flex items-center justify-between py-2 px-3 border border-border rounded mb-1">
                 <div className="flex items-center gap-2">
@@ -285,7 +285,7 @@ export function DownloadsView() {
         {/* Completed */}
         {completed.length > 0 && (
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">{t('downloads.view.completed')}</h3>
+            <h3 className="text-xs font-semibold text-muted-foreground mb-2">{t('downloads.view.completed')}</h3>
             {completed.map((item) => (
               <div key={item.jobId} className="flex flex-wrap items-center gap-2 py-2 px-3 border border-border rounded mb-1" data-vmlx-download-status={item.status}>
                 {item.status === 'complete' ? (

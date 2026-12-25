@@ -458,13 +458,25 @@ class SSMCompanionDiskStore:
     def _freeze_safetensors_bytes(
         flat: Dict[str, mx.array], record_id: str
     ) -> bytes:
-        buffer = io.BytesIO()
-        mx.save_safetensors(
-            buffer,
-            flat,
-            {_RECORD_ID_METADATA_KEY: record_id},
-        )
-        return buffer.getvalue()
+        try:
+            from .fast_safetensors_reader import (
+                fast_serialize_safetensors_bytes,
+                ssd_direct_io_enabled,
+            )
+
+            return fast_serialize_safetensors_bytes(
+                flat,
+                {_RECORD_ID_METADATA_KEY: record_id},
+                align_4k=ssd_direct_io_enabled(),
+            )
+        except Exception:
+            buffer = io.BytesIO()
+            mx.save_safetensors(
+                buffer,
+                flat,
+                {_RECORD_ID_METADATA_KEY: record_id},
+            )
+            return buffer.getvalue()
 
     @staticmethod
     def _write_payload_file(path: Path, payload: bytes) -> None:
@@ -475,6 +487,14 @@ class SSMCompanionDiskStore:
             flags |= os.O_NOFOLLOW
         fd = os.open(path, flags, 0o600)
         try:
+            try:
+                import fcntl as _fcntl
+                from .fast_safetensors_reader import ssd_direct_io_enabled
+
+                if ssd_direct_io_enabled() and len(payload) >= 4096:
+                    _fcntl.fcntl(fd, getattr(_fcntl, "F_NOCACHE", 48), 1)
+            except (ImportError, OSError):
+                pass
             view = memoryview(payload)
             written = 0
             while written < len(view):

@@ -2387,12 +2387,26 @@ class DiskCacheManager:
             if arrays_to_eval:
                 mx.eval(*arrays_to_eval)
 
-            # Write safetensors file on the main thread.
-            # mx.save_safetensors accesses Metal buffer memory internally,
-            # so it MUST run on the same thread as inference.
+            # Write safetensors file on the main thread with MFlashKV 4 KiB
+            # page-aligned F_NOCACHE direct I/O (avoids UBC page-cache bloat).
             file_name = f"cache_{token_hash[:16]}_{len(tokens)}tok_tq.safetensors"
             tmp_path = self.cache_dir / f"cache_{token_hash[:16]}_{len(tokens)}tok_tq.tmp.safetensors"
-            mx.save_safetensors(str(tmp_path), tq_tensors, tq_metadata)
+            try:
+                from .utils.fast_safetensors_reader import (
+                    fast_save_safetensors_gathered,
+                    ssd_direct_io_enabled,
+                )
+
+                fast_save_safetensors_gathered(
+                    tmp_path,
+                    tq_tensors,
+                    tq_metadata,
+                    nocache=ssd_direct_io_enabled(),
+                    fsync=False,
+                    align_4k=True,
+                )
+            except Exception:
+                mx.save_safetensors(str(tmp_path), tq_tensors, tq_metadata)
 
         except Exception as e:
             logger.warning(f"TQ-native pre-serialize failed: {e}")

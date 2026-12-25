@@ -39,11 +39,11 @@ interface SessionCardProps {
 }
 
 const statusColors: Record<string, string> = {
-  running: "bg-success vmlx-live-dot",
+  running: "bg-success",
   stopped: "bg-muted-foreground",
   error: "bg-destructive",
-  loading: "bg-warning animate-pulse",
-  standby: "bg-blue-400",
+  loading: "bg-warning",
+  standby: "bg-info",
 };
 
 function formatElapsed(secs: number): string {
@@ -146,30 +146,30 @@ export function SessionCard({
   }, [session.modelPath, isRemote]);
 
   return (
-    <div data-vmlx-section="session-card" className="min-w-0 bg-card/90 border border-border/80 rounded-xl p-4 hover:border-foreground/20 hover:bg-card transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
+    <div data-vmlx-section="session-card" className="min-w-0 bg-card border border-border/60 rounded-lg p-4 hover:border-border">
       {/* Header */}
       <div className="flex min-w-0 items-start justify-between gap-2 mb-3">
         <div className="flex-1 min-w-0 overflow-hidden">
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-2">
             {isRemote && (
-              <span className="text-xs bg-primary/20 text-primary px-1.5 py-0.5 rounded flex-shrink-0">
+              <span className="text-[11px] text-muted-foreground bg-accent px-1.5 py-0.5 rounded flex-shrink-0">
                 {t('sessions.card.remoteBadge')}
               </span>
             )}
             {isImage && (
-              <span className="text-xs bg-violet-500/15 text-violet-400 px-1.5 py-0.5 rounded flex-shrink-0">
+              <span className="text-[11px] text-muted-foreground bg-accent px-1.5 py-0.5 rounded flex-shrink-0">
                 {t('sessions.card.imageBadge')}
               </span>
             )}
             <h3
-              className="min-w-0 font-semibold text-sm truncate"
+              className="min-w-0 font-medium text-sm text-foreground truncate"
               title={session.modelPath}
             >
               {shortName}
             </h3>
             {jangLabel && (
               <span
-                className="min-w-0 max-w-[9rem] shrink truncate text-[10px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-400 font-medium"
+                className="min-w-0 max-w-[9rem] shrink truncate text-[11px] font-mono text-muted-foreground"
                 title={jangLabel}
                 aria-label={`Quantization: ${jangLabel}`}
               >
@@ -177,14 +177,14 @@ export function SessionCard({
               </span>
             )}
             {session.modelPathMissing && (
-              <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 font-medium flex-shrink-0">
+              <span className="inline-flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded bg-warning/15 text-warning font-medium flex-shrink-0">
                 <AlertTriangle className="h-3 w-3" />
                 {t('sessions.card.modelPathMissing')}
               </span>
             )}
           </div>
           <p
-            className="text-xs text-muted-foreground truncate mt-0.5"
+            className="text-xs font-mono text-muted-foreground truncate mt-0.5"
             title={isRemote ? session.remoteUrl : session.modelPath}
           >
             {isRemote ? session.remoteUrl : session.modelPath}
@@ -230,7 +230,7 @@ export function SessionCard({
         <div className="mb-3">
           <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
             <div
-              className={`h-full bg-primary rounded-full transition-all duration-500 ease-out ${progress?.indeterminate !== false ? 'animate-pulse' : ''}`}
+              className="h-full bg-primary rounded-full"
               style={{ width: progress?.indeterminate === false ? `${progress.progress}%` : '100%' }}
             />
           </div>
@@ -328,7 +328,7 @@ export function SessionCard({
             onClick={() => onWake(session.id)}
               data-vmlx-control="session-card-wake"
               data-vmlx-session-id={session.id}
-            className="flex-1 px-3 py-1.5 bg-blue-600 text-white text-sm rounded hover:bg-blue-700 flex items-center justify-center gap-1.5"
+            className="flex-1 px-3 py-1.5 bg-primary text-primary-foreground text-sm rounded hover:bg-primary/90 flex items-center justify-center gap-1.5"
             title={
               session.standbyDepth === "deep"
                 ? t('sessions.card.wakeTitleDeep')

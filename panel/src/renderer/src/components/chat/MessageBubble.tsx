@@ -2,7 +2,7 @@ import { marked } from 'marked'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github-dark.css'
 import { useState, useMemo, useCallback, useRef, useEffect, memo } from 'react'
-import { AlertTriangle, Copy, Check, User, Sparkles, RefreshCw, Pencil, Loader2 } from 'lucide-react'
+import { AlertTriangle, Copy, Check, User, Terminal, RefreshCw, Pencil, Loader2 } from 'lucide-react'
 import { VideoAttachmentPreview } from './VideoAttachmentPreview'
 import { ReasoningBox } from './ReasoningBox'
 import { ToolCallStatus } from './ToolCallStatus'
@@ -389,7 +389,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
         <div key="processing" className="flex items-center gap-2 text-muted-foreground text-xs py-1"
           data-vmlx-proof-tool-progress={toolGroups.processingStatus.phase === 'generating' ? 'generating' : 'processing'}
           data-vmlx-proof-tool-progress-elapsed-s={processingElapsed ?? undefined}>
-          <span className={`w-1.5 h-1.5 rounded-full animate-pulse ${toolGroups.processingStatus.phase === 'generating' ? 'bg-primary' : 'bg-warning'}`} />
+          <span className={`w-1.5 h-1.5 rounded-full ${toolGroups.processingStatus.phase === 'generating' ? 'bg-primary' : 'bg-warning'}`} />
           <span>{toolGroups.processingStatus.phase === 'generating' ? t('chat.bubble.generatingTool') : t('chat.bubble.processingTool')}{processingElapsed != null && processingElapsed >= 1 ? ` ${processingElapsed}s` : ''}</span>
         </div>
       )}</>
@@ -419,7 +419,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
           <div key="processing" className="flex items-center gap-2 text-muted-foreground text-xs py-1"
             data-vmlx-proof-tool-progress={isGenerating ? 'generating' : 'processing'}
             data-vmlx-proof-tool-progress-elapsed-s={processingElapsed ?? undefined}>
-            <span className={`w-1.5 h-1.5 rounded-full animate-pulse ${isGenerating ? 'bg-primary' : 'bg-warning'}`} />
+            <span className={`w-1.5 h-1.5 rounded-full ${isGenerating ? 'bg-primary' : 'bg-warning'}`} />
             <span>{isGenerating ? t('chat.bubble.generatingTool') : t('chat.bubble.processingTool')}{processingElapsed != null && processingElapsed >= 1 ? ` ${processingElapsed}s` : ''}</span>
           </div>
         )
@@ -455,9 +455,9 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
       const passRows = getExchangePassRows(metrics, t)
       return (
         <>
-          <div className="mt-3 pt-2 border-t border-border/30 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/70">
+          <div className="mt-3 pt-2 border-t border-border/30 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/70 tabular-nums">
             {isStreaming && (
-              <span className="w-1.5 h-1.5 bg-primary rounded-full animate-pulse" />
+              <span className="w-1.5 h-1.5 bg-primary rounded-full" />
             )}
             {items.map((item, i) => (
               <span key={i} title={item.title} className={item.dimmed ? 'opacity-60' : ''}>
@@ -514,6 +514,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
               rows={3}
               className="w-full max-w-lg px-3 py-2 bg-background border border-primary rounded-xl text-sm resize-none focus:outline-none focus:ring-1 focus:ring-primary"
               onKeyDown={e => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   if (canResend) {
@@ -535,7 +536,7 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
 
     return (
       <div
-        className="flex justify-end gap-2.5 ml-[5%] md:ml-[10%] lg:ml-[15%] group vmlx-fade-in"
+        className="flex justify-end gap-2.5 ml-[5%] md:ml-[10%] lg:ml-[15%] group"
         data-vmlx-proof-message-id={message.id}
         data-vmlx-proof-message-role="user"
       >
@@ -560,15 +561,15 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
           </div>
         )}
         <div className="flex flex-col items-end max-w-full">
-          <div className="prose-on-accent bg-primary text-primary-foreground rounded-2xl rounded-br-md px-4 py-2.5 text-sm shadow-sm">
+          <div className="prose-on-accent bg-primary text-primary-foreground rounded-xl rounded-br-sm px-4 py-2.5 text-sm">
             {renderUserContent()}
           </div>
-          <span className="text-[10px] text-muted-foreground/50 mt-1 mr-1">
+          <span className="text-[11px] text-muted-foreground/60 mt-1 mr-1">
             {timeLabel}
           </span>
         </div>
-        <div className="w-7 h-7 rounded-lg bg-secondary/90 ring-1 ring-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5">
-          <User className="h-3.5 w-3.5 text-primary" />
+        <div className="w-7 h-7 rounded-md bg-secondary flex items-center justify-center flex-shrink-0 mt-0.5">
+          <User className="h-3.5 w-3.5 text-muted-foreground" />
         </div>
 
         {/* Image zoom overlay */}
@@ -600,12 +601,12 @@ export const MessageBubble = memo(function MessageBubble({ message, isStreaming,
   // ─── Assistant message: left-aligned with avatar ───────────────
   return (
     <div
-      className="flex gap-2.5 group mr-[5%] md:mr-[10%] lg:mr-[15%] vmlx-fade-in"
+      className="flex gap-2.5 group mr-[5%] md:mr-[10%] lg:mr-[15%]"
       data-vmlx-proof-message-id={message.id}
       data-vmlx-proof-message-role="assistant"
     >
-      <div className="w-7 h-7 rounded-lg bg-secondary/80 ring-1 ring-white/[0.06] flex items-center justify-center flex-shrink-0 mt-0.5">
-        <Sparkles className="h-3.5 w-3.5 text-primary" />
+      <div className="w-7 h-7 rounded-md bg-secondary flex items-center justify-center flex-shrink-0 mt-0.5">
+        <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
       </div>
       <div className="flex-1 min-w-0">
         {/* Header: timestamp + actions */}

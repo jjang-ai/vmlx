@@ -65,12 +65,12 @@ export function InlineToolCall({ group, isStreaming }: InlineToolCallProps) {
       data-vmlx-proof-tool-phase={lastPhase.phase}
       data-vmlx-proof-tool-elapsed-s={!isDone && elapsed != null ? elapsed : undefined}
       data-vmlx-proof-tool-duration-ms={durationMs != null ? durationMs : undefined}
-      className={`my-2 rounded-xl border overflow-hidden transition-all duration-150 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)] ${
-      !isDone && isStreaming ? 'border-warning/40 border-l-warning border-l-2' : 'border-border/70'
-    } bg-card/90`}>
+      className={`my-2 rounded-lg border overflow-hidden ${
+        !isDone && isStreaming ? 'border-warning/60' : 'border-border/60'
+      } bg-card`}>
       <button
         onClick={() => { setUserToggled(true); setExpanded(!expanded) }}
-        className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-xs hover:bg-accent/30 transition-colors"
+        className="w-full px-2.5 py-1.5 flex items-center gap-1.5 text-xs hover:bg-accent/50"
       >
         {/* Status indicator */}
         {isDone ? (
@@ -244,7 +244,7 @@ export function ToolCallBody({ toolName, args, callingDetail, resultDetail, isEr
     <div className="px-2.5 pb-1.5 text-xs">
       {callingDetail && (
         <div className="mt-1">
-          <span className="text-muted-foreground text-[10px] uppercase">args</span>
+          <span className="text-muted-foreground text-[11px]">Arguments</span>
           <pre className="text-[11px] text-muted-foreground bg-background/50 rounded px-2 py-1 overflow-x-auto max-h-[120px] overflow-y-auto whitespace-pre-wrap break-words">
             {formatJson(callingDetail)}
           </pre>
@@ -252,8 +252,8 @@ export function ToolCallBody({ toolName, args, callingDetail, resultDetail, isEr
       )}
       {resultDetail && (
         <div className="mt-1">
-          <span className={`text-[10px] uppercase ${isError ? 'text-destructive' : 'text-muted-foreground'}`}>
-            {isError ? 'error' : 'result'}
+          <span className={`text-[11px] ${isError ? 'text-destructive' : 'text-muted-foreground'}`}>
+            {isError ? 'Error' : 'Result'}
           </span>
           <pre className="text-[11px] text-muted-foreground bg-background/50 rounded px-2 py-1 overflow-x-auto max-h-[400px] overflow-y-auto whitespace-pre-wrap break-words">
             {resultDetail}

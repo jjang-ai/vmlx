@@ -43,7 +43,7 @@ export function DirectoryManager({
       {/* Built-in directories */}
       {builtinDirs.length > 0 && (
         <div className="mb-3">
-          <span className="text-xs text-muted-foreground uppercase tracking-wider">{t('sessions.directories.default')}</span>
+          <span className="text-xs text-muted-foreground">{t('sessions.directories.default')}</span>
           {builtinDirs.map(dir => (
             <div key={dir} className="flex items-center gap-2 mt-1 px-2 py-1.5 bg-muted/50 rounded text-xs text-muted-foreground">
               <span className="truncate flex-1" title={dir}>{dir}</span>
@@ -56,7 +56,7 @@ export function DirectoryManager({
       {/* User directories */}
       {userDirs.length > 0 && (
         <div className="mb-3">
-          <span className="text-xs text-muted-foreground uppercase tracking-wider">{t('sessions.directories.custom')}</span>
+          <span className="text-xs text-muted-foreground">{t('sessions.directories.custom')}</span>
           {userDirs.map(dir => (
             <div key={dir} className="flex items-center gap-2 mt-1 px-2 py-1.5 bg-muted/50 rounded text-xs">
               <span className="truncate flex-1" title={dir}>{dir}</span>

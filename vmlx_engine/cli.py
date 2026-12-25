@@ -1613,6 +1613,8 @@ def serve_command(args):
                 args.enable_jit = False
                 if getattr(args, "is_mllm", False):
                     args.is_mllm = False
+                if getattr(args, "prefill_step_size", None) in (None, 512, 1024):
+                    args.prefill_step_size = 2048
                 logger.info(
                     "Hy4-flash AUTODETECTED (hy_v4_flash) -> auto-settings: "
                     "cache=exact-typed SWA+DSA+IndexPool+Engram RAM+SSD(prompt_l2=%s), tq_kv=OFF, "
@@ -5385,6 +5387,64 @@ Examples:
         help="AWQ scaling factor (0.0-1.0). Only used when --use-awq is enabled. "
              "Higher values increase activation awareness. Default: 0.25.",
     )
+    convert_parser.add_argument(
+        "--jang-pipeline", type=str, default="auto",
+        choices=["auto", "legacy", "affine", "jangh", "janght"],
+        help="JANG pipeline backend: auto (detect from profile), legacy, affine, jangh, or janght.",
+    )
+    convert_parser.add_argument(
+        "--target-bpw", type=float, default=None,
+        help="Target whole-model resident bits/weight for unified JANGHT/JANGH/Affine pipelines.",
+    )
+    convert_parser.add_argument(
+        "--target-gib", type=float, default=None,
+        help="Target resident GiB for unified JANGHT/JANGH/Affine pipelines (overrides --target-bpw).",
+    )
+    convert_parser.add_argument(
+        "--v2-fractional", action="store_true", default=False,
+        help="Enable 0.25-bpw fractional v2 JANGT rates (1.00..4.00 bpw) for JANGHT.",
+    )
+    convert_parser.add_argument(
+        "--jangh-bits", type=int, default=None, choices=[2, 3, 4, 6],
+        help="Fixed JANGH bit-width on MLP/expert projections (2, 3, 4, or 6).",
+    )
+    convert_parser.add_argument(
+        "--hadamard", action="store_true", default=False,
+        help="Apply Hadamard rotation before JANG affine quantization.",
+    )
+    convert_parser.add_argument(
+        "--smoothquant", action="store_true", default=False,
+        help="Apply crest-guarded SmoothQuant RMSNorm folding.",
+    )
+    convert_parser.add_argument(
+        "--smoothquant-stats", type=str, default=None,
+        help="Path to SmoothQuant stats.safetensors (mean_sq/absmax).",
+    )
+    convert_parser.add_argument(
+        "--smoothquant-alpha", type=float, default=0.5,
+        help="SmoothQuant migration strength alpha in [0, 1] (default: 0.5).",
+    )
+    convert_parser.add_argument(
+        "--smoothquant-mode", type=str, default="smoothquant",
+        choices=["smoothquant", "awq", "hybrid"],
+        help="SmoothQuant scale estimator (default: smoothquant).",
+    )
+    convert_parser.add_argument(
+        "--hessians", type=str, default=None,
+        help="Optional directory of per-layer/module Hessians for GPTQ quantization.",
+    )
+    convert_parser.add_argument(
+        "--mac-int8", action=argparse.BooleanOptionalAction, default=True,
+        help="Enable Apple Silicon Mac INT8 NAX prefill optimizations (crest guard & folding; default: enabled).",
+    )
+    convert_parser.add_argument(
+        "--page-align", type=int, default=16384,
+        help="Safetensors page alignment in bytes (default: 16384; 0 = dtype only).",
+    )
+    convert_parser.add_argument(
+        "--block-size", type=int, default=None,
+        help="JANG quantization block size (default: auto / 64).",
+    )
 
     convert_parser.add_argument(
         "--dtype", type=str, default=None,
@@ -5449,6 +5509,45 @@ Examples:
         "--json", action="store_true", help="Print one machine-readable JSON object"
     )
 
+    # Plan command (O(1) RAM header-only family + JANGHT/JANGH/Affine planner)
+    plan_parser = subparsers.add_parser(
+        "plan", help="Detect model family, recommended profile, and quantization allocation plan"
+    )
+    plan_parser.add_argument("model", type=str, help="Local model directory")
+    plan_parser.add_argument(
+        "--mode", type=str, default="janght", choices=["janght", "jangh", "jangt", "affine"],
+        help="Allocation pipeline mode (default: janght)",
+    )
+    plan_parser.add_argument("--target-bpw", type=float, default=None)
+    plan_parser.add_argument("--target-gib", type=float, default=None)
+    plan_parser.add_argument("--v2-fractional", action="store_true", default=False)
+    plan_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    # Calibrate command (weight-only or MLX/Torch activation calibration)
+    calibrate_parser = subparsers.add_parser(
+        "calibrate", help="Capture importance matrix (imatrix) and SmoothQuant activation stats"
+    )
+    calibrate_parser.add_argument("model", type=str, help="Local model directory")
+    calibrate_parser.add_argument("--mode", choices=["weights", "activations"], default="weights")
+    calibrate_parser.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
+    calibrate_parser.add_argument("-o", "--output", type=str, default=None)
+    calibrate_parser.add_argument("--stats-out", type=str, default=None)
+    calibrate_parser.add_argument("--corpus", type=str, default=None)
+    calibrate_parser.add_argument("--samples", type=int, default=32)
+    calibrate_parser.add_argument("--seq-len", type=int, default=512)
+    calibrate_parser.add_argument("--block-size", type=int, default=0)
+    calibrate_parser.add_argument("--json", action="store_true")
+
+    # Audit-INT8 command (Mac INT8 NAX prefill readiness + 16 KiB shard alignment)
+    audit_int8_parser = subparsers.add_parser(
+        "audit-int8", help="Audit a model bundle for Mac INT8 NAX prefill readiness & 16 KiB alignment"
+    )
+    audit_int8_parser.add_argument("model", type=str, help="Local model bundle directory")
+    audit_int8_parser.add_argument("--max-crest", type=float, default=16.0)
+    audit_int8_parser.add_argument("--max-modules", type=int, default=24)
+    audit_int8_parser.add_argument("--probe-tokens", type=int, default=16)
+    audit_int8_parser.add_argument("--json", action="store_true")
+
     # mlxstudio#76: parse_args() exits with code 2 on unrecognized args,
     # which is opaque to end users running via the panel's process spawner.
     # When a user's vmlx-engine binary is shadowed by an older install on
@@ -5485,7 +5584,7 @@ Examples:
     # not import MLX or emit the runtime wired-limit banner before its JSON.
     # Every model-running command retains the existing initialization before
     # dispatch.
-    if args.command != "bundle-check":
+    if args.command not in ("bundle-check", "plan", "audit-int8"):
         _install_jangtq_wired_limit_from_sysctl()
 
     # ONE place where the GB/percent budget becomes a number. Every consumer
@@ -5530,6 +5629,15 @@ Examples:
     elif args.command == "bundle-check":
         from .commands.bundle_check import bundle_check_command
         bundle_check_command(args)
+    elif args.command == "plan":
+        from .commands.plan import plan_command
+        plan_command(args)
+    elif args.command == "calibrate":
+        from .commands.calibrate import calibrate_command
+        calibrate_command(args)
+    elif args.command == "audit-int8":
+        from .commands.audit_int8 import audit_int8_command
+        audit_int8_command(args)
     else:
         parser.print_help()
         sys.exit(1)

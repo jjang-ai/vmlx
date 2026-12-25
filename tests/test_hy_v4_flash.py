@@ -567,3 +567,332 @@ def test_hy4_vision_tower_mrope_and_dfly2_vl():
     lg_rebuilt = model(mx.array([[ar_toks[-1]]], dtype=mx.int32), cache=c_rebuilt)
     mx.eval(lg_orig, lg_rebuilt)
     assert float(mx.max(mx.abs(lg_orig - lg_rebuilt)).item()) == 0.0
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required")
+def test_hy41_nvfp4_switch_glu_all_lanes_and_bf16_shared_fusions(monkeypatch):
+    """Verify HyV4NVFP4SwitchGLU across T=1 direct, T=8 grouped/direct/gather_qmm, T=32 prefill,
+    plus BF16 shared-expert fused kernels against exact FP32 references."""
+    from vmlx_engine.models.hy_v4_flash.kernels import (
+        HyV4NVFP4SwitchGLU,
+        hy4_clamped_swiglu_pair,
+        hy4_dual_up_shared_down,
+        hy4_shared_gu_swiglu,
+    )
+
+    mx.random.seed(123)
+    E, K, I, top_k = 32, 512, 512, 16
+    sw = HyV4NVFP4SwitchGLU(E, K, I, swiglu_limit=10.0)
+
+    # Synthesize realistic NVFP4 weights (group_size=16, FP8 E4M3 scales + distinct per-expert weight_global_scale)
+    def _make_nvfp4(n_e, out_d, in_d):
+        raw = (mx.random.normal((n_e, out_d, in_d)) * 0.08).astype(mx.bfloat16)
+        wgs = (mx.random.uniform(low=8000.0, high=35000.0, shape=(n_e,), dtype=mx.float32))
+        scaled = (raw.astype(mx.float32) * wgs[:, None, None]).astype(mx.bfloat16)
+        wq, ws = mx.quantize(scaled, group_size=16, bits=4, mode="nvfp4")
+        deq = mx.dequantize(wq, ws, group_size=16, bits=4, mode="nvfp4", dtype=mx.float32) / wgs[:, None, None]
+        return wq, ws, wgs, deq
+
+    gw, gs, ggs, g_ref = _make_nvfp4(E, I, K)
+    uw, us, ugs, u_ref = _make_nvfp4(E, I, K)
+    dw, ds, dgs, d_ref = _make_nvfp4(E, K, I)
+    sw.gate_weight, sw.gate_scales = gw, gs
+    sw.up_weight, sw.up_scales = uw, us
+    sw.down_weight, sw.down_scales = dw, ds
+    sw.set_global_scales(ggs, ugs, dgs, reciprocal=True)
+    mx.eval(sw.parameters(), g_ref, u_ref, d_ref)
+
+    def _ref_forward(x, ids, rw):
+        T_r = int(x.shape[1])
+        x2 = x[0].astype(mx.float32)
+        outs = []
+        for t in range(T_r):
+            acc = mx.zeros((K,), dtype=mx.float32)
+            for j in range(top_k):
+                e = int(ids[0, t, j].item())
+                g = g_ref[e] @ x2[t]
+                u = u_ref[e] @ x2[t]
+                act = nn.silu(mx.minimum(g, 10.0)) * mx.clip(u, -10.0, 10.0)
+                acc = acc + float(rw[0, t, j].item()) * (d_ref[e] @ act)
+            outs.append(acc.astype(mx.bfloat16))
+        return mx.stack(outs, axis=0)[None, :, :]
+
+    # 1. T=1 AR decode (Lane 1: 2-launch fused Gate+Up+SwiGLU + Down+WeightedSum)
+    x1 = (mx.random.normal((1, 1, K)) * 0.5).astype(mx.bfloat16)
+    ids1 = mx.arange(top_k, dtype=mx.uint32).reshape(1, 1, top_k)
+    rw1 = mx.full((1, 1, top_k), 0.25, dtype=mx.float32)
+    y1 = sw(x1, ids1, rw1)
+    r1 = _ref_forward(x1, ids1, rw1)
+    mx.eval(y1, r1)
+    assert float(mx.max(mx.abs(y1.astype(mx.float32) - r1.astype(mx.float32))).item()) < 2e-2
+
+    # 2. T=8 DFly2.1 verify across ALL THREE modes (grouped, direct, gather_qmm) with repeated experts!
+    x8 = (mx.random.normal((1, 8, K)) * 0.5).astype(mx.bfloat16)
+    ids8 = mx.random.randint(0, E, shape=(1, 8, top_k)).astype(mx.uint32)
+    rw8 = (mx.random.uniform(low=0.05, high=0.5, shape=(1, 8, top_k), dtype=mx.float32))
+    r8 = _ref_forward(x8, ids8, rw8)
+    mx.eval(r8)
+    for mode in ("grouped", "direct", "gather_qmm"):
+        monkeypatch.setenv("VMLX_HY4_NVFP4_VERIFY_MODE", mode)
+        y8 = sw(x8, ids8, rw8)
+        mx.eval(y8)
+        err = float(mx.max(mx.abs(y8.astype(mx.float32) - r8.astype(mx.float32))).item())
+        assert err < 4e-2, f"NVFP4 T=8 mode={mode} max_err={err}"
+    monkeypatch.delenv("VMLX_HY4_NVFP4_VERIFY_MODE", raising=False)
+
+    # 3. T=24 Prefill (Lane 3: sorted gather_qmm + zero-concat clamped_swiglu_pair)
+    x24 = (mx.random.normal((1, 24, K)) * 0.4).astype(mx.bfloat16)
+    ids24 = mx.random.randint(0, E, shape=(1, 24, top_k)).astype(mx.uint32)
+    rw24 = mx.full((1, 24, top_k), 0.25, dtype=mx.float32)
+    y24 = sw(x24, ids24, rw24)
+    # Compare against clamped_swiglu_pair reference on first 4 tokens
+    r4 = _ref_forward(x24[:, :4, :], ids24[:, :4, :], rw24[:, :4, :])
+    mx.eval(y24, r4)
+    assert float(mx.max(mx.abs(y24[:, :4, :].astype(mx.float32) - r4.astype(mx.float32))).item()) < 4e-2
+
+    # 4. BF16 shared-expert fused kernels (Hy4.1-NVFP4 shared_experts are BF16!)
+    gu_lin = nn.Linear(512, 512, bias=False)
+    gu_lin.weight = (mx.random.normal((512, 512)) * 0.05).astype(mx.bfloat16)
+    up_w = (mx.random.normal((512, 256)) * 0.05).astype(mx.bfloat16)
+    sh_dn = nn.Linear(256, 512, bias=False)
+    sh_dn.weight = (mx.random.normal((512, 256)) * 0.05).astype(mx.bfloat16)
+    for R in (1, 6, 8):
+        xs = (mx.random.normal((1, R, 512)) * 0.4).astype(mx.bfloat16)
+        got_gu = hy4_shared_gu_swiglu(xs, gu_lin)
+        assert got_gu is not None
+        raw_gu = xs @ gu_lin.weight.T
+        ref_gu = (nn.silu(raw_gu[..., :256].astype(mx.float32)) * raw_gu[..., 256:].astype(mx.float32)).astype(mx.bfloat16)
+        mx.eval(got_gu, ref_gu)
+        assert float(mx.max(mx.abs(got_gu.astype(mx.float32) - ref_gu.astype(mx.float32))).item()) < 2e-2
+
+        rl = (mx.random.normal((1, R, 256)) * 0.4).astype(mx.bfloat16)
+        got_dn = hy4_dual_up_shared_down(rl, up_w, got_gu, sh_dn)
+        assert got_dn is not None
+        ref_dn = (rl @ up_w.T) + sh_dn(got_gu)
+        mx.eval(got_dn, ref_dn)
+        assert float(mx.max(mx.abs(got_dn.astype(mx.float32) - ref_dn.astype(mx.float32))).item()) < 2e-2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal GPU required")
+def test_hy41_dfly21_fuse012_logit_correction_and_anchor_sampling():
+    """Verify Hy4.1 DFly2.1 exact math: fuse012 (gate/gate1/gate2), sample_from_anchor (W=k, slot_offset=0),
+    split-weight LogitCorrection with slot_scale, confidence_head_with_lc ([h, lc_low]), and lossless rollback."""
+    from vmlx_engine.models.hy_v4_flash.dfly2 import HyV4LogitCorrection, HyV4MTPFusion
+
+    mx.random.seed(2026)
+    cfg = _make_mini_hy4_config()
+    cfg.dfly_block_size = 8
+    cfg.dfly_mtp_fusion = "fuse012"
+    cfg.dfly_use_mtp_fuse012 = True
+    cfg.dfly_sample_from_anchor = True
+    cfg.dfly_enable_hidden_correction = False
+    cfg.dfly_enable_logit_correction = True
+    cfg.dfly_logit_correction_rank = 16
+    cfg.dfly_logit_correction_intermediate_size = 128
+    cfg.dfly_logit_correction_num_slots = 7
+    cfg.dfly_enable_confidence_head = True
+    cfg.dfly_confidence_head_with_lc = True
+    cfg.dfly_enable_lm_head_fp32 = False
+
+    # 1. Exact fuse012 slot math (slots 0, 1, 2 get gate/gate1/gate2 * eh_proj; slots 3..6 untouched!)
+    fus = HyV4MTPFusion(cfg.hidden_size, cfg.rms_norm_eps, mode="fuse012")
+    fus.gate = (mx.random.normal((cfg.hidden_size,)) * 0.5).astype(mx.bfloat16)
+    fus.gate1 = (mx.random.normal((cfg.hidden_size,)) * 0.5).astype(mx.bfloat16)
+    fus.gate2 = (mx.random.normal((cfg.hidden_size,)) * 0.5).astype(mx.bfloat16)
+    e_blk = (mx.random.normal((1, 7, cfg.hidden_size)) * 0.3).astype(mx.bfloat16)
+    t_hid = (mx.random.normal((1, 1, cfg.hidden_size)) * 0.3).astype(mx.bfloat16)
+    out_blk = fus.apply_block(e_blk, t_hid)
+    proj = fus.eh_proj(mx.concatenate([fus.enorm(e_blk[:, :1, :]), fus.hnorm(t_hid)], axis=-1))
+    mx.eval(out_blk, proj)
+    for si, g in enumerate((fus.gate, fus.gate1, fus.gate2)):
+        ref_s = e_blk[:, si : si + 1, :] + g * proj
+        assert float(mx.max(mx.abs(out_blk[:, si : si + 1, :].astype(mx.float32) - ref_s.astype(mx.float32))).item()) < 1e-3
+    assert float(mx.max(mx.abs(out_blk[:, 3:, :].astype(mx.float32) - e_blk[:, 3:, :].astype(mx.float32))).item()) == 0.0
+
+    # 2. Split-weight preproject_hidden + low_with_preproj matches reference LogitCorrection bit-closely!
+    lc = HyV4LogitCorrection(
+        cfg.hidden_size, cfg.vocab_size, rank=16, intermediate_size=128, num_slots=7, rms_eps=cfg.rms_norm_eps
+    )
+    lc.slot_scale = (mx.random.uniform(low=0.5, high=1.5, shape=(7,))).astype(mx.bfloat16)
+    h_slots = (mx.random.normal((1, 7, cfg.hidden_size)) * 0.4).astype(mx.bfloat16)
+    p_embs = (mx.random.normal((1, 7, cfg.hidden_size)) * 0.4).astype(mx.bfloat16)
+    ref_lows = [lc.low_rank(h_slots[:, s : s + 1, :], p_embs[:, s : s + 1, :], slot=s) for s in range(7)]
+    mx.eval(*ref_lows)
+    gu_h_all = lc.preproject_hidden(h_slots)
+    for s in range(7):
+        got_low = lc.low_with_preproj(gu_h_all[:, s : s + 1, :], p_embs[:, s : s + 1, :], slot=s)
+        mx.eval(got_low)
+        assert float(mx.max(mx.abs(got_low.astype(mx.float32) - ref_lows[s].astype(mx.float32))).item()) < 2e-2
+    # Also verify k > num_slots clamps slot_scale safely (Rule 0 Adaptive growth beyond 7!)
+    got_extra = lc.low_with_preproj(gu_h_all[:, 6:7, :], p_embs[:, 6:7, :], slot=9)
+    mx.eval(got_extra)
+    assert got_extra.shape == (1, 1, 16)
+
+    # 3. End-to-end Hy4.1 DFly2.1 drafter (sample_from_anchor=True, confidence_head_with_lc=True)
+    model = HyV4FlashForCausalLM(cfg, mxfp4=False)
+    for layer in model.layers:
+        sa = layer.self_attn
+        sa.set_kv_b_weight((mx.random.normal((sa.n_heads * (sa.qk_nope + sa.v_head_dim), sa.kv_lora_rank)) * 0.02).astype(mx.bfloat16))
+        sa._sinks_bf16 = sa.learnable_sink_param.astype(mx.bfloat16)
+    drafter = HyV4DFly2Drafter(cfg, intermediate_size=128, has_confidence_head=True)
+    assert drafter.sample_from_anchor is True
+    assert drafter.logit_correction is not None
+    assert drafter.hidden_correction is None
+    assert drafter.confidence_head_with_lc is True
+    assert drafter.confidence_head.weight.shape == (1, cfg.hidden_size + 16)
+    for dl in drafter.layers:
+        sa = dl.self_attn
+        sa.set_kv_b_weight((mx.random.normal((sa.n_heads * (sa.qk_nope + sa.v_head_dim), sa.kv_lora_rank)) * 0.02).astype(mx.bfloat16))
+        sa._sinks_bf16 = sa.learnable_sink_param.astype(mx.bfloat16)
+    mx.eval(model.parameters(), drafter.parameters())
+
+    prompt = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    c_ar = model.make_cache()
+    lg = model(mx.array([prompt], dtype=mx.int32), cache=c_ar, prefill_last_logits_only=True)
+    tk = int(mx.argmax(lg[0, -1], axis=-1).item())
+    ar_toks = [tk]
+    for _ in range(11):
+        lg = model(mx.array([[tk]], dtype=mx.int32), cache=c_ar)
+        tk = int(mx.argmax(lg[0, -1], axis=-1).item())
+        ar_toks.append(tk)
+
+    # Test fixed_width=7 (dfly_block_size-1) AND fixed_width=9 (Rule 0 growth > num_slots=7)
+    for fw in (7, 9):
+        st = DFly2Stats()
+        got = []
+        for ch in iter_hy4_dfly2(model, drafter, prompt, 12, eos={999999}, temperature=0.0, fixed_width=fw, stats=st):
+            got.extend(ch)
+        assert got == ar_toks, f"Hy4.1 DFly2.1 fw={fw} diverged: {got} vs {ar_toks}"
+
+
+def test_hy41_vl_template_normalizes_string_tool_arguments():
+    """Ensure multi-turn VL request following a tool-call turn converts JSON-string arguments to dicts."""
+    from vmlx_engine.models.hy_v4_flash.vision import _normalize_messages_for_hy4_template
+
+    msgs = [
+        {"role": "user", "content": "Check weather"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo", "units": "c"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 22}'},
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}, {"type": "text", "text": "Describe"}]},
+    ]
+    norm = _normalize_messages_for_hy4_template(msgs)
+    assert norm[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Tokyo", "units": "c"}
+    assert norm[3]["content"][0]["type"] == "image_url"
+
+
+def test_nvfp4_moe_int8_nax_and_bf16_prefill_int8_nax_parity():
+    """Verify M5+ INT8 NAX NVFP4 MoE (BM=32/64) and BF16 prefill GEMM (+sigmoid) match FP32/BF16 reference
+    AND cleanly fall back on M1-M4 Metal 3 (`VMLX_EMULATE_NO_NAX=1`).
+    """
+    import os
+    from vmlx_engine.jangh import kernels as JK
+    from vmlx_engine.metal.bf16_prefill_int8_nax import bf16_prefill_int8_matmul, fast_bf16_prefill_linear
+    from vmlx_engine.metal.nvfp4_moe_int8_nax import nvfp4_moe_fullk_int8_forward
+    from vmlx_engine.models.hy_v4_flash.kernels import HyV4NVFP4SwitchGLU
+
+    mx.random.seed(2026)
+
+    # 1. BF16 prefill INT8 NAX (with outlier channel + optional fused sigmoid)
+    M, K, N = 160, 1024, 1024
+    x = (mx.random.normal((1, M, K)) * 0.25).astype(mx.bfloat16)
+    # Inject a 25x outlier channel on row 0 to exercise top-4 KL-gated FP32 outlier rescue!
+    x_np = np.array(x.astype(mx.float32))
+    x_np[0, 0, 17] = 18.0
+    x = mx.array(x_np).astype(mx.bfloat16)
+    lin = nn.Linear(K, N, bias=False)
+    lin.weight = (mx.random.normal((N, K)) * 0.04).astype(mx.bfloat16)
+    mx.eval(x, lin.weight)
+
+    ref_lin = (x.astype(mx.float32) @ lin.weight.astype(mx.float32).T)
+    ref_sig = mx.sigmoid(ref_lin)
+    mx.eval(ref_lin, ref_sig)
+
+    y_lin = bf16_prefill_int8_matmul(x, lin.weight, mod=lin, apply_sigmoid=False)
+    y_sig = bf16_prefill_int8_matmul(x, lin.weight, mod=lin, apply_sigmoid=True)
+    if JK.nax_available():
+        assert y_lin is not None and y_sig is not None
+        mx.eval(y_lin, y_sig)
+        rel_lin = float(mx.sqrt(mx.mean((y_lin.astype(mx.float32) - ref_lin) ** 2)) / mx.sqrt(mx.mean(ref_lin ** 2)))
+        max_sig = float(mx.max(mx.abs(y_sig.astype(mx.float32) - ref_sig)))
+        assert rel_lin < 0.025, f"BF16 INT8 NAX rel_L2 too high: {rel_lin:.4f}"
+        assert max_sig < 0.035, f"BF16 INT8 NAX sigmoid max_abs too high: {max_sig:.4f}"
+    else:
+        assert y_lin is None and y_sig is None
+
+    # Unified wrapper must always return exact-shape output on BOTH M5 NAX and M1-M4 Metal 3!
+    y_uni = fast_bf16_prefill_linear(lin, x, apply_sigmoid=True)
+    mx.eval(y_uni)
+    assert y_uni.shape == (1, M, N)
+    assert float(mx.max(mx.abs(y_uni.astype(mx.float32) - ref_sig))) < 0.035
+
+    # 2. NVFP4 MoE INT8 NAX (BM=32 and BM=64) vs native gather_qmm reference
+    E, D, I, T_mo, top_k = 16, 512, 512, 96, 4
+    sw = HyV4NVFP4SwitchGLU(E, D, I, swiglu_limit=10.0)
+    g_gs_list, u_gs_list, d_gs_list = [], [], []
+    g_ws, g_ss, u_ws, u_ss, d_ws, d_ss = [], [], [], [], [], []
+    for e in range(E):
+        for w_l, s_l, gs_l in ((g_ws, g_ss, g_gs_list), (u_ws, u_ss, u_gs_list), (d_ws, d_ss, d_gs_list)):
+            w_f = (mx.random.normal((I, D)) * (0.08 + 0.01 * (e % 3))).astype(mx.bfloat16)
+            w_amax = float(mx.max(mx.abs(w_f)).item())
+            w_gscale = 2688.0 / max(w_amax, 1e-6)
+            wq, ws = mx.quantize(w_f, group_size=16, bits=4, mode="nvfp4", global_scale=mx.array(w_amax, dtype=mx.float32))
+            w_l.append(wq)
+            s_l.append(ws)
+            gs_l.append(w_gscale)
+    sw.gate_weight = mx.stack(g_ws, axis=0)
+    sw.gate_scales = mx.stack(g_ss, axis=0)
+    sw.up_weight = mx.stack(u_ws, axis=0)
+    sw.up_scales = mx.stack(u_ss, axis=0)
+    sw.down_weight = mx.stack(d_ws, axis=0)
+    sw.down_scales = mx.stack(d_ss, axis=0)
+    sw.set_global_scales(
+        mx.array(g_gs_list, dtype=mx.float32),
+        mx.array(u_gs_list, dtype=mx.float32),
+        mx.array(d_gs_list, dtype=mx.float32),
+        reciprocal=True,
+    )
+    x_mo = (mx.random.normal((1, T_mo, D)) * 0.25).astype(mx.bfloat16)
+    ids = mx.random.randint(0, E, shape=(1, T_mo, top_k)).astype(mx.uint32)
+    rw = mx.softmax(mx.random.normal((1, T_mo, top_k)), axis=-1).astype(mx.float32)
+    mx.eval(x_mo, ids, rw, sw.gate_weight, sw.down_weight)
+
+    prev_mode = os.environ.get("VMLX_HY4_NVFP4_VERIFY_MODE")
+    try:
+        os.environ["VMLX_HY4_NVFP4_VERIFY_MODE"] = "gather_qmm"
+        ref_mo = sw(x_mo, ids, rw)
+        mx.eval(ref_mo)
+    finally:
+        if prev_mode is None:
+            os.environ.pop("VMLX_HY4_NVFP4_VERIFY_MODE", None)
+        else:
+            os.environ["VMLX_HY4_NVFP4_VERIFY_MODE"] = prev_mode
+
+    for bm in (32, 64):
+        got_mo = nvfp4_moe_fullk_int8_forward(
+            x_mo.reshape(T_mo, D),
+            ids.reshape(-1),
+            rw.reshape(T_mo, top_k),
+            g_w=sw.gate_weight, g_s=sw.gate_scales, g_inv_g=sw.gate_inv_gscale,
+            u_w=sw.up_weight, u_s=sw.up_scales, u_inv_g=sw.up_inv_gscale,
+            d_w=sw.down_weight, d_s=sw.down_scales, d_inv_g=sw.down_inv_gscale,
+            num_experts=E,
+            top_k=top_k,
+            lim_arr=sw._limit_arr(),
+            bm=bm,
+        )
+        if JK.nax_available():
+            assert got_mo is not None
+            mx.eval(got_mo)
+            rel_mo = float(
+                mx.sqrt(mx.mean((got_mo.astype(mx.float32) - ref_mo.reshape(T_mo, D).astype(mx.float32)) ** 2))
+                / mx.sqrt(mx.mean(ref_mo.astype(mx.float32) ** 2))
+            )
+            assert rel_mo < 0.03, f"NVFP4 MoE INT8 NAX bm={bm} rel_L2 too high: {rel_mo:.4f}"
+        else:
+            assert got_mo is None

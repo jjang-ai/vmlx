@@ -414,7 +414,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
       {/* Last request: one producer for every lane (vmlx_engine/request_telemetry.py) */}
       {health && (
         <div data-vmlx-control="perf-last-request">
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.perf.lastRequest')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.perf.lastRequest')}</h4>
           {health.last_request ? (
             <div className="grid grid-cols-2 gap-2 text-xs">
               {lastRequestItems(health.last_request, t).map(item => (
@@ -430,7 +430,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
       {/* Engine Info */}
       {health && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.perf.engine')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.perf.engine')}</h4>
           <div className="grid grid-cols-2 gap-2 text-xs">
             <InfoCard label={t('chat.settings.status')} value={health.status} />
             <InfoCard label={t('sessions.perf.engine')} value={health.engine_type || t('sessions.performance.unknown')} />
@@ -566,7 +566,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                   health.speculative_decoding.emitted_per_cycle != null
                     ? `${Number(health.speculative_decoding.emitted_per_cycle).toFixed(2)} tok/cyc`
                     : null,
-                ].filter(Boolean).join(' · ')}
+                ].filter(Boolean).join(', ')}
               />
             )}
             {health.speculative_decoding?.draft_model && (
@@ -580,7 +580,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                 label={health.mtp?.family === 'nemotron_lilicorr' ? 'LiLiCorr Draft' : t('sessions.performance.mtpTensors')}
                 value={
                   health.mtp?.family === 'nemotron_lilicorr' || (health.mtp?.mtp_tensor_count === 0 && health.mtp?.runtime_available && health.mtp?.runtime_scope === 'text')
-                    ? `LiLiCorr CPU draft${health.mtp?.vision_tensor_count ? ` · ${health.mtp.vision_tensor_count} vision` : ''}`
+                    ? `LiLiCorr CPU draft${health.mtp?.vision_tensor_count ? `, ${health.mtp.vision_tensor_count} vision` : ''}`
                     : t('sessions.performance.mtpTensorsValue', {
                         mtp: health.mtp?.mtp_tensor_count ?? 0,
                         vision: health.mtp?.vision_tensor_count ?? 0,
@@ -752,7 +752,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
       {/* Scheduler */}
       {health?.scheduler && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cache.scheduler')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cache.scheduler')}</h4>
           <div className="grid grid-cols-2 gap-2 text-xs">
             <InfoCard
               label={t('sessions.performance.queue')}
@@ -882,7 +882,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
       {/* Cache */}
       {health?.cache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.view.cache')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.view.cache')}</h4>
           <div className="grid grid-cols-2 gap-2 text-xs">
             {health.cache.totals?.ram_tokens_cached != null && (
               <InfoCard
@@ -966,7 +966,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
       {/* Memory */}
       {health?.memory && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.performance.gpuMemoryMetal')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.performance.gpuMemoryMetal')}</h4>
           <div className="grid grid-cols-3 gap-2">
             <MemoryCard label={t('sessions.performance.memActive')} value={health.memory.active_mb} />
             <MemoryCard label={t('sessions.performance.memPeak')} value={health.memory.peak_mb} />
@@ -1038,7 +1038,7 @@ export function lastRequestItems(lr: LastRequest, t: Translate): Array<{ key: st
     ? `${lr.decode.tps.toFixed(1)} t/s (${lr.decode.tokens ?? '—'} tok / ${finite(lr.decode.seconds) ? lr.decode.seconds.toFixed(2) : '—'} s)`
     : nr
   const prefill = lr.prefill && finite(lr.prefill.tps)
-    ? `${lr.prefill.tps.toFixed(1)} pp/s (${lr.prefill.tokens ?? '—'} tok${lr.prefill.path ? ` · ${lr.prefill.path}` : ''})`
+    ? `${lr.prefill.tps.toFixed(1)} pp/s (${lr.prefill.tokens ?? '—'} tok${lr.prefill.path ? `, ${lr.prefill.path}` : ''})`
     : nr
   const hit = finite(lr.cached_tokens) && lr.cached_tokens > 0
   const cached = finite(lr.cached_prompt_tps) ? `${lr.cached_prompt_tps.toFixed(1)} cached pp/s`
@@ -1057,7 +1057,7 @@ export function lastRequestItems(lr: LastRequest, t: Translate): Array<{ key: st
         s.widths && Object.keys(s.widths).length
           ? t('sessions.perf.lrWidths', { w: Object.entries(s.widths).map(([w, c]) => `${w}:${c}`).join(' ') })
           : null,
-      ].filter(Boolean).join(' · ')
+      ].filter(Boolean).join(', ')
     : t('sessions.perf.lrSpecNone')
   const finish = lr.finish_reason || (lr.aborted ? t('sessions.perf.lrAborted') : '—')
   return [
@@ -1068,7 +1068,7 @@ export function lastRequestItems(lr: LastRequest, t: Translate): Array<{ key: st
     { key: 'prompt', label: t('sessions.perf.lrPrompt'), value: prompt },
     { key: 'speculative', label: t('sessions.perf.lrSpeculative'), value: spec },
     { key: 'request', label: t('sessions.perf.lrRequest'),
-      value: [lr.engine_type, lr.model_type, lr.method, finish].filter(Boolean).join(' · ') },
+      value: [lr.engine_type, lr.model_type, lr.method, finish].filter(Boolean).join(', ') },
   ]
 }
 
@@ -1097,7 +1097,7 @@ export function formatMtpScope(m: {
   const depth = configured && final && configured !== final ? `${configured}→${final}` : (final || configured || '—')
   const reportedPolicy = m.depth_policy ?? m.policy
   const policy = reportedPolicy ? ` ${reportedPolicy}` : ''
-  return `${id} · ${finish} · ${depth}${policy}`
+  return `${id}, ${finish}, ${depth}${policy}`
 }
 
 function formatPercent(value?: number | null): string {

@@ -21065,15 +21065,27 @@ async def ollama_embed(fastapi_request: Request):
         raw_input = body.get("prompt")
     if raw_input is None:
         raw_input = ""
+    raw_truncate = body.get("truncate")
+    if raw_truncate is not None and not isinstance(raw_truncate, bool):
+        raise OllamaRequestValidationError(
+            "Invalid Ollama request: 'truncate' must be a boolean"
+        )
     openai_req = validate_ollama_request(
         EmbeddingRequest,
         {
             "model": model_name,
             "input": raw_input,
-            "truncate": body.get("truncate") is not False,
+            "truncate": raw_truncate is not False,
         },
     )
-    result = await create_embeddings(openai_req)
+    try:
+        result = await create_embeddings(openai_req)
+    except HTTPException as exc:
+        if exc.status_code == 400:
+            from starlette.responses import JSONResponse
+
+            return JSONResponse(status_code=400, content={"error": str(exc.detail)})
+        raise
     if hasattr(result, "model_dump"):
         result_dict = result.model_dump(exclude_none=True)
     else:

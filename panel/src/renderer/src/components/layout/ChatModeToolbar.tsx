@@ -274,26 +274,29 @@ export function ChatModeToolbar({ activeChatId, activeSessionId, onSessionChange
   return (
     <>
       {/* Compact toolbar */}
-      <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border/70 bg-card/45 flex-shrink-0">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-border/60 bg-background flex-shrink-0">
         {/* Model selector */}
         <div className="relative flex-1 min-w-0" ref={pickerRef}>
           <button
             onClick={() => setShowModelPicker(!showModelPicker)}
-            className="flex w-full items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg bg-secondary/50 border border-border/80 hover:bg-accent/80 hover:border-foreground/15 transition-all min-w-0 max-w-[280px]"
+            className="flex w-full items-center gap-1.5 h-8 text-xs px-2.5 rounded-md bg-card border border-border/60 hover:bg-accent min-w-0 max-w-[280px]"
           >
             <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-              isRunning ? 'bg-success' : isStandby ? 'bg-blue-400' : isLoading ? 'bg-warning animate-pulse' : 'bg-muted-foreground'
+              isRunning ? 'bg-success' : isStandby ? 'bg-info' : isLoading ? 'bg-warning' : 'bg-muted-foreground'
             }`} />
             <span className="font-medium truncate">{shortName}</span>
             {isRemote && (
-              <span className="text-[10px] bg-primary/15 text-primary px-1 py-0.5 rounded flex-shrink-0">R</span>
+              <span className="text-[10px] bg-accent text-muted-foreground px-1 py-0.5 rounded flex-shrink-0">R</span>
             )}
             <ChevronDown className="h-3 w-3 text-muted-foreground flex-shrink-0" />
           </button>
 
           {/* Model picker dropdown */}
           {showModelPicker && (
-            <div className="absolute left-0 top-full mt-1.5 w-80 bg-popover/95 backdrop-blur-md border border-border/80 rounded-xl shadow-2xl z-30 py-1.5 max-h-96 overflow-y-auto">
+            <div
+              className="absolute left-0 top-full mt-1.5 w-80 bg-popover border border-border rounded-lg z-30 py-1 max-h-96 overflow-y-auto"
+              style={{ boxShadow: 'var(--elev-float)' }}
+            >
               {sessions.map(s => {
                 const name = s.modelName || s.modelPath.split('/').pop() || s.modelPath
                 const isActive = s.id === activeSessionId
@@ -301,14 +304,14 @@ export function ChatModeToolbar({ activeChatId, activeSessionId, onSessionChange
                   <button
                     key={s.id}
                     onClick={() => handleSelectSession(s)}
-                    className={`w-full flex items-center gap-2 px-3 py-2 text-left text-xs hover:bg-accent transition-colors ${
-                      isActive ? 'bg-accent/50' : ''
+                    className={`w-full flex items-center gap-2 px-3 py-2 text-left text-xs hover:bg-accent ${
+                      isActive ? 'bg-accent/60' : ''
                     }`}
                   >
                     <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
                       s.status === 'running' ? 'bg-success'
-                        : s.status === 'standby' ? 'bg-blue-400'
-                        : s.status === 'loading' ? 'bg-warning animate-pulse'
+                        : s.status === 'standby' ? 'bg-info'
+                        : s.status === 'loading' ? 'bg-warning'
                         : 'bg-muted-foreground'
                     }`} />
                     <span className="flex-1 truncate font-medium">{name}</span>

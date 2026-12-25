@@ -1,6 +1,6 @@
 import type { ExchangePassMetrics } from '../../../../shared/chatMetrics'
 import { useState, useEffect, useRef } from 'react'
-import { Sparkles, Loader2 } from 'lucide-react'
+import { MessageSquare, Loader2 } from 'lucide-react'
 import { MessageList } from './MessageList'
 import { InputBox, MediaAttachment } from './InputBox'
 import { useToast } from '../Toast'
@@ -714,17 +714,15 @@ export function ChatInterface({ chatId, onNewChat, sessionEndpoint, sessionId, s
     return (
       <div className="flex items-center justify-center h-full">
         <div className="text-center max-w-sm">
-          <div className="w-12 h-12 rounded-full bg-primary/10 flex items-center justify-center mx-auto mb-4">
-            <Sparkles className="h-6 w-6 text-primary" />
-          </div>
-          <h2 className="text-xl font-semibold mb-2">{t('chat.interface.emptyStateTitle')}</h2>
-          <p className="text-sm text-muted-foreground mb-6">
+          <MessageSquare className="h-7 w-7 text-muted-foreground mx-auto mb-3" />
+          <h2 className="text-lg font-semibold mb-1.5">{t('chat.interface.emptyStateTitle')}</h2>
+          <p className="text-sm text-muted-foreground mb-5">
             {t('chat.interface.emptyStateBody')}
           </p>
           {onNewChat && (
             <button
               onClick={onNewChat}
-              className="px-5 py-2.5 bg-primary text-primary-foreground rounded-xl hover:bg-primary/90 font-medium text-sm transition-colors"
+              className="h-9 px-4 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 font-medium text-sm"
             >
               {t('chat.interface.newChat')}
             </button>
@@ -829,7 +827,7 @@ export function ChatInterface({ chatId, onNewChat, sessionEndpoint, sessionId, s
             <Loader2 className="h-3.5 w-3.5 text-yellow-500 animate-spin flex-shrink-0" />
             <div className="flex-1 h-1.5 bg-muted rounded-full overflow-hidden">
               <div
-                className={`h-full bg-yellow-500 rounded-full transition-all duration-500 ease-out ${sessionLoadProgress?.indeterminate !== false ? 'animate-pulse' : ''}`}
+                className="h-full bg-warning rounded-full"
                 style={{ width: sessionLoadProgress?.indeterminate === false ? `${sessionLoadProgress.progress}%` : '100%' }}
               />
             </div>

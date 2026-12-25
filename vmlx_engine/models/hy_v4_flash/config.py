@@ -92,15 +92,28 @@ class HyV4FlashConfig:
     engram_fp8_embedding: bool = False
     engram_layer_head_vocab_sizes: Dict[str, List[List[int]]] = field(default_factory=dict)
 
-    # Inline DFly2 Speculative Drafter (root config fields)
+    # Inline DFly2 / DFly2.1 Speculative Drafter (root config fields)
     dfly_num_hidden_layers: int = 0
     dfly_block_size: int = 6
     dfly_mask_token_id: int = 120009
+    dfly_intermediate_size: int = 9216
+    dfly_rms_norm_eps: float = 1e-5
     dfly_target_kv_layers: List[int] = field(default_factory=list)
     dfly_target_index_layer: List[int] = field(default_factory=list)
     dfly_target_index_topk: int = 2048
     dfly_mtp_fusion: str = "slot0"
+    dfly_use_mtp_fuse012: bool = False
+    dfly_sample_from_anchor: bool = False
+    dfly_attn_causal: bool = True
+    dfly_attn_post_proj_norm: bool = True
+    dfly_enable_lm_head_fp32: Optional[bool] = None
     dfly_enable_hidden_correction: bool = True
+    dfly_enable_logit_correction: bool = False
+    dfly_logit_correction_rank: int = 128
+    dfly_logit_correction_intermediate_size: int = 3072
+    dfly_logit_correction_num_slots: Optional[int] = None
+    dfly_enable_confidence_head: bool = True
+    dfly_confidence_head_with_lc: bool = False
     dfly_context_local_window: Optional[int] = None
 
     # Raw quantization metadata
@@ -179,6 +192,25 @@ class HyV4FlashConfig:
         eos_raw = tc.get("eos_token_id", 120025)
         eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
 
+        def _dfly_val(key: str, default: Any = None) -> Any:
+            if key in root and root[key] is not None:
+                return root[key]
+            if key in tc and tc[key] is not None:
+                return tc[key]
+            if key in spec_cfg and spec_cfg[key] is not None:
+                return spec_cfg[key]
+            return default
+
+        dfly_mtp_fusion_raw = str(_dfly_val("dfly_mtp_fusion", "slot0"))
+        dfly_use_fuse012 = bool(_dfly_val("dfly_use_mtp_fuse012", dfly_mtp_fusion_raw == "fuse012"))
+        if dfly_use_fuse012 and dfly_mtp_fusion_raw == "slot0":
+            dfly_mtp_fusion_raw = "fuse012"
+        dfly_enable_lc = bool(_dfly_val("dfly_enable_logit_correction", False))
+        # When logit_correction is explicitly enabled and hidden_correction is omitted, default hidden_correction to False
+        dfly_enable_hc_default = not dfly_enable_lc
+        dfly_lc_slots_raw = _dfly_val("dfly_logit_correction_num_slots", None)
+        dfly_lm_fp32_raw = _dfly_val("dfly_enable_lm_head_fp32", None)
+
         return cls(
             model_type=str(root.get("model_type") or tc.get("model_type") or "hy_v4_flash"),
             vocab_size=int(tc.get("vocab_size", 120832)),
@@ -250,13 +282,26 @@ class HyV4FlashConfig:
             engram_layer_head_vocab_sizes=dict(tc.get("engram_layer_head_vocab_sizes") or {}),
             dfly_num_hidden_layers=dfly_layers,
             dfly_block_size=dfly_bs,
-            dfly_mask_token_id=int(root.get("dfly_mask_token_id", tc.get("dfly_mask_token_id", 120009))),
+            dfly_mask_token_id=int(_dfly_val("dfly_mask_token_id", 120009)),
+            dfly_intermediate_size=int(_dfly_val("dfly_intermediate_size", 9216)),
+            dfly_rms_norm_eps=float(_dfly_val("dfly_rms_norm_eps", tc.get("rms_norm_eps", 1e-5))),
             dfly_target_kv_layers=[int(x) for x in dfly_kv],
             dfly_target_index_layer=[int(x) for x in dfly_idx],
-            dfly_target_index_topk=int(root.get("dfly_target_index_topk", tc.get("dfly_target_index_topk", 2048))),
-            dfly_mtp_fusion=str(root.get("dfly_mtp_fusion", tc.get("dfly_mtp_fusion", "slot0"))),
-            dfly_enable_hidden_correction=bool(root.get("dfly_enable_hidden_correction", True)),
-            dfly_context_local_window=root.get("dfly_context_local_window"),
+            dfly_target_index_topk=int(_dfly_val("dfly_target_index_topk", 2048)),
+            dfly_mtp_fusion=dfly_mtp_fusion_raw,
+            dfly_use_mtp_fuse012=dfly_use_fuse012,
+            dfly_sample_from_anchor=bool(_dfly_val("dfly_sample_from_anchor", False)),
+            dfly_attn_causal=bool(_dfly_val("dfly_attn_causal", True)),
+            dfly_attn_post_proj_norm=bool(_dfly_val("dfly_attn_post_proj_norm", True)),
+            dfly_enable_lm_head_fp32=None if dfly_lm_fp32_raw is None else bool(dfly_lm_fp32_raw),
+            dfly_enable_hidden_correction=bool(_dfly_val("dfly_enable_hidden_correction", dfly_enable_hc_default)),
+            dfly_enable_logit_correction=dfly_enable_lc,
+            dfly_logit_correction_rank=int(_dfly_val("dfly_logit_correction_rank", 128)),
+            dfly_logit_correction_intermediate_size=int(_dfly_val("dfly_logit_correction_intermediate_size", int(tc.get("hidden_size", 3072)))),
+            dfly_logit_correction_num_slots=None if dfly_lc_slots_raw is None else int(dfly_lc_slots_raw),
+            dfly_enable_confidence_head=bool(_dfly_val("dfly_enable_confidence_head", True)),
+            dfly_confidence_head_with_lc=bool(_dfly_val("dfly_confidence_head_with_lc", False)),
+            dfly_context_local_window=_dfly_val("dfly_context_local_window", None),
             quantization_config=qcfg,
             vision_config=root.get("vision_config") if isinstance(root.get("vision_config"), dict) else None,
         )

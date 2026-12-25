@@ -3355,6 +3355,16 @@ export class ApiGateway extends EventEmitter {
     const hasExplicitInput = parsed.input !== undefined && parsed.input !== null;
     const legacyPrompt =
       path === "/api/embeddings" && !hasExplicitInput && typeof parsed.prompt === "string";
+    if (
+      parsed.truncate !== undefined &&
+      parsed.truncate !== null &&
+      typeof parsed.truncate !== "boolean"
+    ) {
+      return this.sendJson(res, 400, {
+        error: "Invalid Ollama request: 'truncate' must be a boolean",
+        code: "invalid_request_error",
+      });
+    }
     const openaiBody = JSON.stringify({
       model: embedModel,
       input: hasExplicitInput ? parsed.input : (parsed.prompt ?? ""),

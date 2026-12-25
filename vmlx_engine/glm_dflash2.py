@@ -700,7 +700,9 @@ class PrefixDiskTier:
         return _FrozenPrefixSnapshot(buffer.getvalue(), parent)
 
     def _write(self, name, key, snap):
-        self._catalog.save(name, len(key), lambda tmp: tmp.write_bytes(snap.data))
+        from .utils.fast_safetensors_reader import fast_write_bytes
+
+        self._catalog.save(name, len(key), lambda tmp: fast_write_bytes(tmp, snap.data))
         self._load_index()
         with self._lock:
             self.writes += 1

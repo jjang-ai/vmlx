@@ -128,7 +128,9 @@ class InklingServingRun:
                 arrays, layers = inflight[key]
                 payload = (arrays, {"layers": json.dumps(layers)})
             else:
-                payload = store.load(key, lambda path: mx.load(str(path), return_metadata=True))
+                from ..utils.fast_safetensors_reader import fast_load_safetensors
+
+                payload = store.load(key, lambda path: fast_load_safetensors(path))
             if payload is None:
                 return
             arrays, metadata = payload
@@ -189,10 +191,20 @@ class InklingServingRun:
 
         def _bg_save():
             try:
+                from ..utils.fast_safetensors_reader import (
+                    fast_save_safetensors_gathered,
+                    ssd_direct_io_enabled,
+                )
+
                 store.save(
                     key,
-                    lambda path: mx.save_safetensors(
-                        str(path), arrays, {"layers": json.dumps(layers)}
+                    lambda path: fast_save_safetensors_gathered(
+                        path,
+                        arrays,
+                        {"layers": json.dumps(layers)},
+                        nocache=ssd_direct_io_enabled(),
+                        fsync=False,
+                        align_4k=True,
                     ),
                 )
             except (OSError, RuntimeError, ValueError):

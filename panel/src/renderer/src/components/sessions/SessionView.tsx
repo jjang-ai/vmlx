@@ -423,7 +423,7 @@ export function SessionView({ sessionId, onBack }: SessionViewProps) {
                 onClick={async () => {
                   try { await window.api.sessions.wake?.(session.id) } catch {}
                 }}
-                className="text-xs px-2 py-1 bg-blue-600 text-white rounded hover:bg-blue-700"
+                className="text-xs px-2 py-1 bg-primary text-primary-foreground rounded hover:bg-primary/90"
               >
                 {t('sessions.view.wake')}
               </button>
@@ -456,7 +456,7 @@ export function SessionView({ sessionId, onBack }: SessionViewProps) {
           )}
           {session.status === 'loading' && (
             <>
-              <span className="text-xs text-muted-foreground px-2 py-1 animate-pulse">
+              <span className="text-xs text-muted-foreground px-2 py-1">
                 {isRemote ? t('common.connecting') : t('common.starting')}
               </span>
               <button
@@ -522,7 +522,7 @@ export function SessionView({ sessionId, onBack }: SessionViewProps) {
               <div className={`w-16 h-16 rounded-2xl flex items-center justify-center mb-4 ${
                 isImageEdit ? 'bg-violet-500/10' : 'bg-blue-500/10'
               }`}>
-                <ImageIcon className={`h-8 w-8 ${isImageEdit ? 'text-violet-400' : 'text-blue-400'}`} />
+                <ImageIcon className="h-8 w-8 text-muted-foreground" />
               </div>
               <h2 className="text-lg font-semibold mb-2">
                 {isImageEdit ? t('sessions.view.imageEditHeader') : t('sessions.view.imageGenHeader')}
@@ -535,9 +535,7 @@ export function SessionView({ sessionId, onBack }: SessionViewProps) {
               </p>
               <button
                 onClick={() => setMode('image')}
-                className={`px-4 py-2 text-white text-sm rounded-md transition-colors flex items-center gap-2 ${
-                  isImageEdit ? 'bg-violet-600 hover:bg-violet-500' : 'bg-blue-600 hover:bg-blue-500'
-                }`}
+                className="px-4 py-2 bg-primary text-primary-foreground text-sm rounded-md transition-colors hover:bg-primary/90 flex items-center gap-2"
               >
                 <ImageIcon className="h-4 w-4" />
                 {isImageEdit ? t('sessions.view.openImageEditor') : t('sessions.view.openImageGenerator')}
@@ -672,7 +670,7 @@ function SessionViewLoadBar({ sessionId, sessionStatus }: { sessionId: string; s
     <div className="px-4 py-1.5 border-b border-border bg-card/30 flex-shrink-0">
       <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
         <div
-          className={`h-full bg-warning rounded-full transition-all duration-500 ease-out ${progress?.indeterminate !== false ? 'animate-pulse' : ''}`}
+          className="h-full bg-warning rounded-full"
           style={{ width: progress?.indeterminate === false ? `${progress.progress}%` : '100%' }}
         />
       </div>

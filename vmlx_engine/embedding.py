@@ -245,7 +245,16 @@ class EmbeddingEngine:
             if limit is not None:
                 # Use the untruncated length, including special tokens. The
                 # usage estimate below cannot tell us whether a row fits.
-                length = len(inner_tok(text, truncation=False)["input_ids"])
+                try:
+                    ids = inner_tok(text, truncation=False)["input_ids"]
+                except TypeError:
+                    ids = inner_tok.encode(text, truncation=False)
+                if hasattr(ids, "ndim") and int(ids.ndim) >= 2:
+                    length = int(ids.shape[-1])
+                elif isinstance(ids, (list, tuple)) and ids and isinstance(ids[0], (list, tuple)):
+                    length = len(ids[0])
+                else:
+                    length = len(ids)
                 if length > limit:
                     raise EmbeddingInputTooLong(
                         f"Input at index {index} has {length} tokens, "

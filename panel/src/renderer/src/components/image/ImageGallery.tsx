@@ -264,7 +264,7 @@ function ImageCard({
             <div className="absolute top-1.5 right-1.5">
               <button
                 onClick={handleCopySeed}
-                className="px-2 py-1 bg-black/60 text-white rounded text-xs flex items-center gap-1 hover:bg-black/80 transition-colors backdrop-blur-sm"
+                className="px-2 py-1 bg-black/60 text-white rounded text-xs flex items-center gap-1 hover:bg-black/80 transition-colors"
                 title={t('image.gallery.copySeedTitle')}
               >
                 <Copy className="h-3.5 w-3.5" />
@@ -299,7 +299,7 @@ function ImageCard({
           <span>
             {generation.width}x{generation.height}
           </span>
-          {generation.upscaleResolution != null ? <span>{t('image.settings.upscaleResolution')}: {generation.upscaleResolution} · {t('image.settings.upscaleSoftness')}: {generation.upscaleSoftness ?? 0}</span> : <span>{t('image.gallery.stepsCount', { n: generation.steps })}</span>}
+          {generation.upscaleResolution != null ? <span>{t('image.settings.upscaleResolution')}: {generation.upscaleResolution}, {t('image.settings.upscaleSoftness')}: {generation.upscaleSoftness ?? 0}</span> : <span>{t('image.gallery.stepsCount', { n: generation.steps })}</span>}
           {isVariation && generation.strength != null && (
             <span>{t('image.gallery.strengthLabel', { v: generation.strength })}</span>
           )}
@@ -391,7 +391,7 @@ function GeneratingSkeleton({ progress, startTime, cancelling }: { progress?: Im
   return (
     <div role="status" aria-live="polite" data-vmlx-control="image-job-progress" data-vmlx-phase={phase} data-vmlx-request-id={progress?.requestId} data-vmlx-job-id={progress?.jobId} className="border border-border rounded-lg overflow-hidden">
       <div className="aspect-square bg-muted flex flex-col items-center justify-center gap-3">
-        <span aria-hidden="true" className="h-3 w-3 bg-primary motion-safe:animate-pulse" />
+        <span aria-hidden="true" className="h-3 w-3 bg-primary" />
         <div className="text-center">
           <p className="text-sm font-medium text-primary">{label}</p>
           <p className="text-xs text-muted-foreground mt-1">

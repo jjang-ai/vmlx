@@ -184,6 +184,65 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     return runQuickCommand('info', [modelPath])
   })
 
+  ipcMain.handle('developer:plan', async (_e, args: {
+    model: string
+    mode?: 'janght' | 'jangh' | 'jangt' | 'affine'
+    targetBpw?: number
+    targetGib?: number
+    v2Fractional?: boolean
+  }) => {
+    const cliArgs = [args.model, '--json']
+    if (args.mode) cliArgs.push('--mode', args.mode)
+    if (args.targetBpw !== undefined && Number.isFinite(args.targetBpw) && args.targetBpw > 0) {
+      cliArgs.push('--target-bpw', String(args.targetBpw))
+    }
+    if (args.targetGib !== undefined && Number.isFinite(args.targetGib) && args.targetGib > 0) {
+      cliArgs.push('--target-gib', String(args.targetGib))
+    }
+    if (args.v2Fractional) cliArgs.push('--v2-fractional')
+    const res = await runQuickCommand('plan', cliArgs)
+    if (!res.success) return { success: false, error: res.error || 'Plan failed' }
+    try {
+      const parsed = JSON.parse(res.output.trim())
+      return { success: true, plan: parsed }
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to parse plan JSON' }
+    }
+  })
+
+  ipcMain.handle('developer:auditInt8', async (_e, modelPath: string) => {
+    const res = await runQuickCommand('audit-int8', [modelPath, '--json'])
+    if (!res.success) return { success: false, error: res.error || 'Audit failed' }
+    try {
+      return { success: true, audit: JSON.parse(res.output.trim()) }
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to parse audit JSON' }
+    }
+  })
+
+  ipcMain.handle('developer:calibrate', async (_e, args: {
+    model: string
+    mode?: 'weights' | 'activations'
+    backend?: 'auto' | 'mlx' | 'torch'
+    output?: string
+    statsOut?: string
+    corpus?: string
+    samples?: number
+    seqLen?: number
+    blockSize?: number
+  }) => {
+    const cliArgs = ['calibrate', args.model]
+    if (args.mode) cliArgs.push('--mode', args.mode)
+    if (args.backend) cliArgs.push('--backend', args.backend)
+    if (args.output) cliArgs.push('--output', args.output)
+    if (args.statsOut) cliArgs.push('--stats-out', args.statsOut)
+    if (args.corpus) cliArgs.push('--corpus', args.corpus)
+    if (args.samples) cliArgs.push('--samples', String(args.samples))
+    if (args.seqLen) cliArgs.push('--seq-len', String(args.seqLen))
+    if (args.blockSize) cliArgs.push('--block-size', String(args.blockSize))
+    return runStreamingCommand(getWin, cliArgs, 'Calibration failed')
+  })
+
   ipcMain.handle('developer:doctor', async (_e, modelPath: string, options: { noInference?: boolean }) => {
     const args = ['doctor', modelPath]
     if (options?.noInference) args.push('--no-inference')
@@ -202,6 +261,20 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     trustRemoteCode?: boolean
     jangProfile?: string
     jangMethod?: string
+    jangPipeline?: 'auto' | 'legacy' | 'affine' | 'jangh' | 'janght'
+    targetBpw?: number
+    targetGib?: number
+    v2Fractional?: boolean
+    janghBits?: number
+    hadamard?: boolean
+    smoothquant?: boolean
+    smoothquantStats?: string
+    smoothquantAlpha?: number
+    smoothquantMode?: 'smoothquant' | 'awq' | 'hybrid'
+    hessians?: string
+    macInt8?: boolean
+    pageAlign?: number
+    blockSize?: number
     calibrationMethod?: string
     imatrixPath?: string
     useAwq?: boolean
@@ -209,10 +282,41 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
   }) => {
     const cliArgs = ['convert', args.model]
 
-    if (args.jangProfile) {
-      // JANG adaptive quantization
-      cliArgs.push('--jang-profile', args.jangProfile)
+    const isModernJang = args.jangPipeline && ['affine', 'jangh', 'janght'].includes(args.jangPipeline)
+    if (args.jangProfile || isModernJang) {
+      // JANG / JANGH / JANGHT adaptive quantization
+      if (args.jangProfile) cliArgs.push('--jang-profile', args.jangProfile)
+      if (args.jangPipeline && args.jangPipeline !== 'auto') {
+        cliArgs.push('--jang-pipeline', args.jangPipeline)
+      }
       if (args.jangMethod) cliArgs.push('--jang-method', args.jangMethod)
+      if (args.targetBpw !== undefined && Number.isFinite(args.targetBpw) && args.targetBpw > 0) {
+        cliArgs.push('--target-bpw', String(args.targetBpw))
+      }
+      if (args.targetGib !== undefined && Number.isFinite(args.targetGib) && args.targetGib > 0) {
+        cliArgs.push('--target-gib', String(args.targetGib))
+      }
+      if (args.v2Fractional) cliArgs.push('--v2-fractional')
+      if (args.janghBits !== undefined && [2, 3, 4, 6].includes(args.janghBits)) {
+        cliArgs.push('--jangh-bits', String(args.janghBits))
+      }
+      if (args.hadamard) cliArgs.push('--hadamard')
+      if (args.smoothquant) cliArgs.push('--smoothquant')
+      if (args.smoothquantStats) cliArgs.push('--smoothquant-stats', args.smoothquantStats)
+      if (args.smoothquantAlpha !== undefined && args.smoothquantAlpha !== 0.5) {
+        cliArgs.push('--smoothquant-alpha', String(args.smoothquantAlpha))
+      }
+      if (args.smoothquantMode && args.smoothquantMode !== 'smoothquant') {
+        cliArgs.push('--smoothquant-mode', args.smoothquantMode)
+      }
+      if (args.hessians) cliArgs.push('--hessians', args.hessians)
+      if (args.macInt8 === false) cliArgs.push('--no-mac-int8')
+      if (args.pageAlign !== undefined && args.pageAlign !== 16384) {
+        cliArgs.push('--page-align', String(args.pageAlign))
+      }
+      if (args.blockSize !== undefined && args.blockSize > 0) {
+        cliArgs.push('--block-size', String(args.blockSize))
+      }
       if (args.calibrationMethod && args.calibrationMethod !== 'weights') {
         cliArgs.push('--calibration-method', args.calibrationMethod)
       }
@@ -259,6 +363,29 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     const result = await dialog.showOpenDialog({
       properties: ['openDirectory', 'createDirectory'],
       title: 'Select Output Directory',
+    })
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
+  })
+
+  ipcMain.handle('developer:browseModelDir', async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openDirectory'],
+      title: 'Select Source Model Directory',
+    })
+    if (result.canceled || result.filePaths.length === 0) return null
+    return result.filePaths[0]
+  })
+
+  ipcMain.handle('developer:browseFile', async (_e, options?: { title?: string; extensions?: string[]; directory?: boolean }) => {
+    const properties: Array<'openFile' | 'openDirectory'> = options?.directory ? ['openDirectory'] : ['openFile']
+    const filters = options?.extensions?.length
+      ? [{ name: 'Files', extensions: options.extensions }]
+      : undefined
+    const result = await dialog.showOpenDialog({
+      properties,
+      filters,
+      title: options?.title || 'Select File',
     })
     if (result.canceled || result.filePaths.length === 0) return null
     return result.filePaths[0]

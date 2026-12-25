@@ -34,7 +34,14 @@ from vmlx_engine.models.ernie5_5_moe.kernels import ernie_sparse_mla_prefill
 
 from .cache import HyV4GrowingMLACache, HyV4LayerCache, rollback_hy4_caches, snapshot_hy4_caches
 from .config import HyV4FlashConfig
-from .kernels import hy4_qkv_a_norm_rope, hy4_sigmoid_mul, hy4_swiglu_split
+from .kernels import (
+    hy4_embed_q_and_rope,
+    hy4_fused_mla_decode,
+    hy4_qkv_a_norm_rope,
+    hy4_sigmoid_mul,
+    hy4_swiglu_split,
+    hy4_unembed_and_gate,
+)
 from .language import HyV4FlashForCausalLM, _apply_interleaved_rope
 
 
@@ -83,18 +90,128 @@ class DFly2Stats:
 
 
 class HyV4MTPFusion(nn.Module):
-    """Slot-0 fusion injecting target post-norm hidden state into bonus token embedding."""
+    """MTP fusion injecting target post-norm hidden state into slot 0 (`slot0`) or slots 0..2 (`fuse012`)."""
 
-    def __init__(self, hidden_size: int, rms_eps: float = 1e-5) -> None:
+    def __init__(self, hidden_size: int, rms_eps: float = 1e-5, *, mode: str = "slot0") -> None:
         super().__init__()
+        self.mode = str(mode or "slot0")
         self.enorm = nn.RMSNorm(hidden_size, eps=rms_eps)
         self.hnorm = nn.RMSNorm(hidden_size, eps=rms_eps)
         self.eh_proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
         self.gate = mx.ones((hidden_size,), dtype=mx.bfloat16)
+        self.gate1: Optional[mx.array] = (
+            mx.zeros((hidden_size,), dtype=mx.bfloat16) if self.mode == "fuse012" else None
+        )
+        self.gate2: Optional[mx.array] = (
+            mx.zeros((hidden_size,), dtype=mx.bfloat16) if self.mode == "fuse012" else None
+        )
 
     def __call__(self, embed_slot0: mx.array, target_hidden: mx.array) -> mx.array:
-        cat = mx.concatenate([self.enorm(embed_slot0), self.hnorm(target_hidden)], axis=-1)
-        return embed_slot0 + self.gate * self.eh_proj(cat)
+        cat = mx.concatenate([self.enorm(embed_slot0), self.hnorm(target_hidden.astype(embed_slot0.dtype))], axis=-1)
+        return embed_slot0 + self.gate.astype(embed_slot0.dtype) * self.eh_proj(cat)
+
+    def apply_block(self, e_block: mx.array, target_hidden: mx.array) -> mx.array:
+        """Apply `slot0` or `fuse012` fusion directly onto `[B, W, D]` block embeddings."""
+        e0 = e_block[:, :1, :]
+        cat = mx.concatenate([self.enorm(e0), self.hnorm(target_hidden.astype(e0.dtype))], axis=-1)
+        fused = self.eh_proj(cat)  # [B, 1, D]
+        W = int(e_block.shape[1])
+        s0 = e0 + self.gate.astype(fused.dtype) * fused
+        if self.mode != "fuse012" or W <= 1:
+            return mx.concatenate([s0, e_block[:, 1:, :]], axis=1) if W > 1 else s0
+        parts = [s0]
+        if self.gate1 is not None and W > 1:
+            parts.append(e_block[:, 1:2, :] + self.gate1.astype(fused.dtype) * fused)
+        elif W > 1:
+            parts.append(e_block[:, 1:2, :])
+        if self.gate2 is not None and W > 2:
+            parts.append(e_block[:, 2:3, :] + self.gate2.astype(fused.dtype) * fused)
+        elif W > 2:
+            parts.append(e_block[:, 2:3, :])
+        if W > 3:
+            parts.append(e_block[:, 3:, :])
+        return mx.concatenate(parts, axis=1)
+
+
+class HyV4LogitCorrection(nn.Module):
+    """Hy4.1 DFly2.1 low-rank logit correction:
+
+    ``logits + out_proj(slot_scale[s] * down_proj(swiglu(hidden_norm(h) :: embed_norm(E(prev)))))``.
+    Splits `gate_proj`/`up_proj` into `[W_gu_h]` and `[W_gu_e]` so the hidden half runs ONCE
+    in parallel across all `k` draft slots, while only the tiny rank-128 `out_proj` (`30 MB`)
+    runs sequentially per slot!
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        vocab_size: int,
+        *,
+        rank: int = 128,
+        intermediate_size: int = 3072,
+        num_slots: Optional[int] = 7,
+        rms_eps: float = 1e-5,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.vocab_size = int(vocab_size)
+        self.rank = int(rank)
+        self.intermediate_size = int(intermediate_size)
+        self.num_slots = None if num_slots is None else int(num_slots)
+
+        self.hidden_norm = nn.RMSNorm(hidden_size, eps=rms_eps)
+        self.embed_norm = nn.RMSNorm(hidden_size, eps=rms_eps)
+        self.gate_proj = nn.Linear(2 * hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(2 * hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, rank, bias=False)
+        self.out_proj = nn.Linear(rank, vocab_size, bias=False)
+        self.slot_scale: Optional[mx.array] = (
+            mx.ones((self.num_slots,), dtype=mx.bfloat16) if self.num_slots is not None else None
+        )
+        self._w_gu_h: Optional[mx.array] = None
+        self._w_gu_e: Optional[mx.array] = None
+
+    def prepare_split_weights(self) -> Tuple[mx.array, mx.array]:
+        """Pre-pack `[W_gate_h; W_up_h]` and `[W_gate_e; W_up_e]` with 0 B RAM delta."""
+        if self._w_gu_h is None or self._w_gu_e is None:
+            D = self.hidden_size
+            wg = self.gate_proj.weight  # [I, 2*D]
+            wu = self.up_proj.weight    # [I, 2*D]
+            w_h = mx.contiguous(mx.concatenate([wg[:, :D], wu[:, :D]], axis=0))  # [2*I, D]
+            w_e = mx.contiguous(mx.concatenate([wg[:, D:], wu[:, D:]], axis=0))  # [2*I, D]
+            mx.eval(w_h, w_e)
+            self._w_gu_h = w_h
+            self._w_gu_e = w_e
+            self.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+            self.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+        return self._w_gu_h, self._w_gu_e
+
+    def preproject_hidden(self, h_slots: mx.array) -> mx.array:
+        """Compute `[B, k, 2*I]` hidden-half `(gate_h, up_h)` ONCE in parallel across all `k` slots."""
+        w_h, _ = self.prepare_split_weights()
+        return self.hidden_norm(h_slots) @ w_h.T
+
+    def low_with_preproj(self, gu_h_slot: mx.array, prev_embed: mx.array, slot: int) -> mx.array:
+        """Compute `[B, 1, rank]` slot-scaled low-rank features for 1 draft step."""
+        _, w_e = self.prepare_split_weights()
+        gu = gu_h_slot + (self.embed_norm(prev_embed.astype(gu_h_slot.dtype)) @ w_e.T)
+        low = self.down_proj(hy4_swiglu_split(gu))
+        if self.slot_scale is not None:
+            idx = min(int(slot), int(self.slot_scale.shape[0]) - 1)
+            low = low * self.slot_scale[idx].astype(low.dtype)
+        return low
+
+    def low_rank(self, hidden_slot: mx.array, prev_embed: mx.array, slot: int) -> mx.array:
+        """Reference unsplit low-rank feature computation."""
+        if self._w_gu_h is not None and self._w_gu_e is not None:
+            gu_h = self.hidden_norm(hidden_slot) @ self._w_gu_h.T
+            return self.low_with_preproj(gu_h, prev_embed, slot)
+        cat = mx.concatenate([self.hidden_norm(hidden_slot), self.embed_norm(prev_embed.astype(hidden_slot.dtype))], axis=-1)
+        low = self.down_proj(nn.silu(self.gate_proj(cat)) * self.up_proj(cat))
+        if self.slot_scale is not None:
+            idx = min(int(slot), int(self.slot_scale.shape[0]) - 1)
+            low = low * self.slot_scale[idx].astype(low.dtype)
+        return low
 
 
 class HyV4HiddenCorrection(nn.Module):
@@ -166,12 +283,18 @@ class HyV4DFly2Attention(nn.Module):
         self.linear_gate: Any = nn.Linear(config.hidden_size, self.n_heads * self.v_head_dim, bias=False)
         self.o_proj: Any = nn.Linear(self.n_heads * self.v_head_dim, config.hidden_size, bias=False)
         self.learnable_sink_param = mx.zeros((self.n_heads,), dtype=mx.float32)
-        self.post_proj_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_proj_norm: Optional[nn.RMSNorm] = (
+            nn.RMSNorm(config.hidden_size, eps=config.dfly_rms_norm_eps)
+            if config.dfly_attn_post_proj_norm
+            else None
+        )
         self._sinks_bf16: Optional[mx.array] = None
-        self._rms_eps = float(config.rms_norm_eps)
+        self._rms_eps = float(config.dfly_rms_norm_eps)
         self._rope_inv_freq = 1.0 / (
             float(self.rope_theta) ** (mx.arange(0, self.qk_rope, 2, dtype=mx.float32) / float(self.qk_rope))
         )
+        self._mla_fparams = mx.array([float(self.scale)], dtype=mx.float32)
+        self._mla_fparams_one = mx.array([1.0], dtype=mx.float32)
 
     def set_kv_b_weight(self, kv_b_weight: mx.array) -> None:
         w = kv_b_weight.reshape(self.n_heads, self.qk_nope + self.v_head_dim, self.kv_lora_rank)
@@ -221,13 +344,97 @@ class HyV4DFly2Attention(nn.Module):
             blk_kv = self.kv_a_layernorm(blk_kv)[:, None, :, :]  # [1, 1, W, 512]
             blk_pe = blk_pe[:, None, :, :]  # [1, 1, W, 64]
 
-        q = fast_bf16_linear(self.q_b_proj, q_c).reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
-        q_nope, q_pe = mx.split(q, [self.qk_nope], axis=-1)
-        q_pe = _apply_interleaved_rope(q_pe, self.qk_rope, self.rope_theta, anchor_pos)
+        q_raw = fast_bf16_linear(self.q_b_proj, q_c)
+        ctx_kv, ctx_pe = target_kv_cache.fetch_kv()
+        topk_idx = target_kv_cache.last_topk_indices
+        use_sparse = ctx_kv is not None and topk_idx is not None and B == 1
+
+        f_eq = (
+            hy4_embed_q_and_rope(
+                q_raw,
+                self.embed_q,
+                self._rope_inv_freq,
+                anchor_pos,
+                self._mla_fparams_one if use_sparse else self._mla_fparams,
+            )
+            if B == 1 and 1 <= W <= 16
+            else None
+        )
         if not blk_pe_roped:
             blk_pe = _apply_interleaved_rope(blk_pe, self.qk_rope, self.rope_theta, anchor_pos)
 
-        ctx_kv, ctx_pe = target_kv_cache.fetch_kv()
+        if f_eq is not None:
+            q_abs, q_pe_f = f_eq
+            sinks = (
+                self._sinks_bf16
+                if (q_abs.dtype == mx.bfloat16 and self._sinks_bf16 is not None)
+                else self.learnable_sink_param.astype(q_abs.dtype)
+            )
+            if use_sparse:
+                ctx_row = topk_idx[0, -1, :]
+                K_ctx = int(ctx_row.shape[0])
+                S_ctx = int(ctx_kv.shape[2])
+                valid_ctx = ctx_row < mx.array(S_ctx, dtype=mx.uint32)
+                safe_ctx = mx.where(valid_ctx, ctx_row, mx.array(0, dtype=mx.uint32)).astype(mx.int32)
+                gathered_kv = mx.take(ctx_kv, safe_ctx, axis=2)
+                gathered_pe = mx.take(ctx_pe, safe_ctx, axis=2)
+                all_kv = mx.concatenate([gathered_kv, blk_kv], axis=2)
+                all_pe = mx.concatenate([gathered_pe, blk_pe], axis=2)
+                local_ctx = mx.where(valid_ctx, mx.arange(K_ctx, dtype=mx.uint32), mx.array(0xFFFFFFFF, dtype=mx.uint32))
+                blk_ids = mx.arange(K_ctx, K_ctx + W, dtype=mx.uint32)
+                w_idx = mx.arange(W, dtype=mx.uint32)
+                blk_causal = mx.where(
+                    w_idx[None, :] <= w_idx[:, None],
+                    blk_ids[None, :],
+                    mx.array(0xFFFFFFFF, dtype=mx.uint32),
+                )
+                ctx_rep = mx.broadcast_to(local_ctx[None, :], (W, K_ctx))
+                full_indices = mx.concatenate([ctx_rep, blk_causal], axis=-1)[None, :, :]
+                out_lat = ernie_sparse_mla_prefill(
+                    q_abs, q_pe_f, all_kv, all_pe, full_indices, self.learnable_sink_param, self.scale
+                )
+            else:
+                if ctx_kv is not None:
+                    all_kv = mx.concatenate([ctx_kv, blk_kv], axis=2)
+                    all_pe = mx.concatenate([ctx_pe, blk_pe], axis=2)
+                    S_ctx = int(ctx_kv.shape[2])
+                else:
+                    all_kv, all_pe = blk_kv, blk_pe
+                    S_ctx = 0
+                S_tot = S_ctx + W
+                out_lat = hy4_fused_mla_decode(
+                    q_abs,
+                    q_pe_f,
+                    all_kv,
+                    all_pe,
+                    self.learnable_sink_param,
+                    self._mla_fparams,
+                    sliding_window=0,
+                )
+                if out_lat is None:
+                    pe_scores = q_pe_f @ all_pe.swapaxes(-1, -2)
+                    q_pos = mx.arange(S_ctx, S_tot, dtype=mx.int32)[:, None]
+                    k_pos = mx.arange(S_tot, dtype=mx.int32)[None, :]
+                    pe_scores = mx.where((k_pos <= q_pos)[None, None], pe_scores, -mx.inf)
+                    out_lat = mx.fast.scaled_dot_product_attention(
+                        q_abs, all_kv, all_kv, scale=self.scale, mask=pe_scores, sinks=sinks
+                    )
+            gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+            out_gated = hy4_unembed_and_gate(out_lat, self.unembed_out, gate_sig)
+            if out_gated is None:
+                out_gated = (
+                    (out_lat @ self.unembed_out.swapaxes(-1, -2))
+                    .transpose(0, 2, 1, 3)
+                    .reshape(B, W, self.n_heads * self.v_head_dim)
+                    * gate_sig
+                )
+            o_out = fast_bf16_linear(self.o_proj, out_gated)
+            return self.post_proj_norm(o_out) if self.post_proj_norm is not None else o_out
+
+        q = q_raw.reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
+        q_nope, q_pe = mx.split(q, [self.qk_nope], axis=-1)
+        q_pe = _apply_interleaved_rope(q_pe, self.qk_rope, self.rope_theta, anchor_pos)
+
         q_abs = q_nope @ self.embed_q.swapaxes(-1, -2)
         sinks = (
             self._sinks_bf16
@@ -236,8 +443,7 @@ class HyV4DFly2Attention(nn.Module):
         )
 
         # Build context + causal block KV using target's already-selected top-2048 indices!
-        topk_idx = target_kv_cache.last_topk_indices
-        if ctx_kv is not None and topk_idx is not None and B == 1:
+        if use_sparse:
             # Zero-copy O(2048) gather: gather ONLY the <=2048 active ctx rows BEFORE concatenating
             # with blk_kv (eliminates 190-760 MB full-ctx concatenation copy storm on long context!).
             ctx_row = topk_idx[0, -1, :]  # [K_ctx] uint32 (0xFFFFFFFF sentinel for invalid)
@@ -285,7 +491,8 @@ class HyV4DFly2Attention(nn.Module):
             B, W, self.n_heads * self.v_head_dim
         )
         gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
-        return self.post_proj_norm(fast_bf16_linear(self.o_proj, out * gate_sig))
+        o_out = fast_bf16_linear(self.o_proj, out * gate_sig)
+        return self.post_proj_norm(o_out) if self.post_proj_norm is not None else o_out
 
 
 class HyV4DFly2MLP(nn.Module):
@@ -332,7 +539,7 @@ class HyV4DFly2Layer(nn.Module):
 
 
 class HyV4DFly2Drafter(nn.Module):
-    """Inline 5-layer DFly2 speculative drafter for Hy4-flash (`0 B` extra KV cache)."""
+    """Inline 5-layer DFly2 / DFly2.1 speculative drafter for Hy4-flash (`0 B` extra KV cache)."""
 
     def __init__(
         self,
@@ -340,6 +547,7 @@ class HyV4DFly2Drafter(nn.Module):
         *,
         intermediate_size: int = 9216,
         has_confidence_head: bool = True,
+        confidence_in_features: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -347,17 +555,47 @@ class HyV4DFly2Drafter(nn.Module):
         self.block_size = int(config.dfly_block_size or 6)
         self.mask_token_id = int(config.dfly_mask_token_id)
         self.target_kv_layers = list(config.dfly_target_kv_layers or [25, 29, 33, 37, 41][: self.num_layers])
+        self.sample_from_anchor = bool(config.dfly_sample_from_anchor)
+        self.enable_lm_head_fp32 = config.dfly_enable_lm_head_fp32
+        mtp_mode = "fuse012" if (config.dfly_use_mtp_fuse012 or config.dfly_mtp_fusion == "fuse012") else config.dfly_mtp_fusion
+        rms_eps = float(config.dfly_rms_norm_eps)
 
-        self.mtp_fusion = HyV4MTPFusion(config.hidden_size, config.rms_norm_eps)
+        self.mtp_fusion = HyV4MTPFusion(config.hidden_size, rms_eps, mode=mtp_mode)
         self.layers = [HyV4DFly2Layer(config, intermediate_size=intermediate_size) for _ in range(self.num_layers)]
-        self.final_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.final_norm = nn.RMSNorm(config.hidden_size, eps=rms_eps)
         self.hidden_correction: Optional[HyV4HiddenCorrection] = (
-            HyV4HiddenCorrection(config.hidden_size, config.rms_norm_eps)
+            HyV4HiddenCorrection(config.hidden_size, rms_eps)
             if config.dfly_enable_hidden_correction
             else None
         )
+        self.logit_correction: Optional[HyV4LogitCorrection] = (
+            HyV4LogitCorrection(
+                config.hidden_size,
+                config.vocab_size,
+                rank=int(config.dfly_logit_correction_rank),
+                intermediate_size=int(config.dfly_logit_correction_intermediate_size),
+                num_slots=config.dfly_logit_correction_num_slots,
+                rms_eps=rms_eps,
+            )
+            if config.dfly_enable_logit_correction
+            else None
+        )
+        self.confidence_head_with_lc = bool(
+            has_confidence_head
+            and self.logit_correction is not None
+            and (
+                config.dfly_confidence_head_with_lc
+                or (
+                    confidence_in_features is not None
+                    and int(confidence_in_features) == config.hidden_size + int(self.logit_correction.rank)
+                )
+            )
+        )
+        conf_in = int(confidence_in_features) if confidence_in_features is not None else (
+            config.hidden_size + (int(self.logit_correction.rank) if self.confidence_head_with_lc and self.logit_correction is not None else 0)
+        )
         self.confidence_head: Optional[nn.Linear] = (
-            nn.Linear(config.hidden_size, 1, bias=True) if has_confidence_head else None
+            nn.Linear(conf_in, 1, bias=True) if (has_confidence_head and config.dfly_enable_confidence_head) else None
         )
 
     def draft_block(
@@ -371,73 +609,130 @@ class HyV4DFly2Drafter(nn.Module):
         temperature: float = 0.0,
         sampler: Optional[Callable[[mx.array], mx.array]] = None,
     ) -> Tuple[mx.array, Optional[mx.array], Optional[mx.array]]:
-        """Propose `k` draft tokens in parallel block + sequential hidden_correction.
+        """Propose `k` draft tokens in parallel block + sequential logit/hidden correction.
 
-        Args:
-            target: Bound `HyV4FlashForCausalLM` (provides shared `embed_tokens` and `lm_head`).
-            target_caches: Live 42-layer target cache list (read-only; DFly2 never mutates it!).
-            bonus_token: Scalar int32 `mx.array` (last accepted/sampled target token).
-            target_last_hidden: `[1, 1, 3072]` post-norm hidden state from target's source row.
-            k: Number of draft tokens to propose (`k >= 1`, governed by Adaptive Rule 0).
-            temperature: Sampling temperature (`0.0` = greedy).
-            sampler: Optional callable mapping log-probabilities `[1, V]` -> sampled token id.
-
-        Returns:
-            `(draft_ids [k] int32, draft_probs [k, V] or None, confidences [k] float32 or None)`
+        Supports BOTH:
+        - **Hy4.1 DFly2.1**: `sample_from_anchor=True` (`W = k`, `slot_offset = 0`), `mtp_fusion='fuse012'`,
+          1 parallel batched `lm_head` across all `k` slots + sequential rank-128 `logit_correction` +
+          `confidence_head_with_lc` (`[h_slot, lc_low] -> 3200 -> 1`).
+        - **Hy4.0 DFly2**: `sample_from_anchor=False` (`W = k + 1`, `slot_offset = 1`), `mtp_fusion='slot0'`,
+          sequential `hidden_correction` + proposal `lm_head`.
         """
         k = max(1, int(k))
         lc0 = target_caches[self.target_kv_layers[0]]
         anchor_pos = max(0, int(lc0.offset) + int(getattr(lc0, "rope_delta", 0) or 0))
 
-        # 1. Construct parallel query block [bonus_token, mask, ..., mask] (width W = k + 1)
         b_tok = bonus_token.reshape(1, 1).astype(mx.int32)
-        masks = mx.full((1, k), self.mask_token_id, dtype=mx.int32)
-        block_ids = mx.concatenate([b_tok, masks], axis=1)  # [1, k + 1]
+        n_masks = (k - 1) if self.sample_from_anchor else k
+        if n_masks > 0:
+            masks = mx.full((1, n_masks), self.mask_token_id, dtype=mx.int32)
+            block_ids = mx.concatenate([b_tok, masks], axis=1)  # [1, W]
+        else:
+            block_ids = b_tok  # [1, 1]
 
-        e_block = target.model.embed_tokens(block_ids)  # [1, k + 1, 3072]
-        slot0 = self.mtp_fusion(e_block[:, :1, :], target_last_hidden.reshape(1, 1, -1))
-        h = mx.concatenate([slot0, e_block[:, 1:, :]], axis=1)
+        e_block = target.model.embed_tokens(block_ids)  # [1, W, 3072]
+        h = self.mtp_fusion.apply_block(e_block, target_last_hidden.reshape(1, 1, -1))
 
-        # 2. Run all DFly2 layers in parallel reusing target's paired DSA caches & top-2048 indices!
         for layer, t_idx in zip(self.layers, self.target_kv_layers):
             t_inner = target_caches[t_idx].inner
             assert isinstance(t_inner, HyV4GrowingMLACache)
             h = layer(h, t_inner, anchor_pos)
-        h = self.final_norm(h)  # [1, k + 1, 3072]
+        h = self.final_norm(h)  # [1, W, 3072]
 
-        confs: Optional[mx.array] = None
+        slot_offset = 0 if self.sample_from_anchor else 1
+        h_slots = h[:, slot_offset : slot_offset + k, :]  # [1, k, 3072]
+        use_sample = temperature > 0.0 or sampler is not None
+
+        # 3a. Hy4.1 DFly2.1 Logit-Correction fast path:
+        #     ONE parallel batched lm_head across all `k` slots + sequential rank-128 out_proj (30 MB/slot)!
+        if self.logit_correction is not None:
+            lc = self.logit_correction
+            use_fp32_head = (
+                bool(self.enable_lm_head_fp32)
+                if self.enable_lm_head_fp32 is not None
+                else False
+            )
+            if use_fp32_head:
+                base_logits = target.compute_logits(h_slots)
+            else:
+                if os.environ.get("VMLX_HY4_DFLY2_Q4_BASE", "0") == "1":
+                    from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
+
+                    q4_head = get_or_create_q4_proposal_head(target.lm_head, model=target)
+                    base_logits = q4_head(h_slots) if q4_head is not None else target.lm_head(h_slots)
+                else:
+                    base_logits = target.lm_head(h_slots)
+
+            gu_h_all = lc.preproject_hidden(h_slots)
+            prev_tok = b_tok
+            draft_ids: List[mx.array] = []
+            draft_probs: List[mx.array] = []
+            lc_lows: List[mx.array] = []
+            for step in range(k):
+                prev_emb = target.model.embed_tokens(prev_tok)
+                low = lc.low_with_preproj(gu_h_all[:, step : step + 1, :], prev_emb, slot=step)
+                lc_lows.append(low)
+                delta = lc.out_proj(low)
+                corrected = base_logits[0, step] + delta[0, 0].astype(base_logits.dtype)
+                if not use_sample:
+                    nxt = mx.argmax(corrected, axis=-1).astype(mx.int32)
+                else:
+                    logits_f = corrected.astype(mx.float32)
+                    scaled = logits_f / max(float(temperature), 1e-6) if temperature > 0.0 else logits_f
+                    log_p = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+                    p = mx.exp(log_p)
+                    if sampler is not None:
+                        nxt = sampler(log_p[None, :]).reshape(()).astype(mx.int32)
+                    else:
+                        nxt = mx.random.categorical(log_p[None, :]).reshape(()).astype(mx.int32)
+                    draft_probs.append(p)
+                draft_ids.append(nxt.reshape(()))
+                prev_tok = nxt.reshape(1, 1)
+
+            confs: Optional[mx.array] = None
+            if self.confidence_head is not None:
+                if self.confidence_head_with_lc:
+                    lc_cat = mx.concatenate(lc_lows, axis=1).astype(h_slots.dtype)
+                    conf_in = mx.concatenate([h_slots, lc_cat], axis=-1)
+                else:
+                    conf_in = h_slots
+                confs = mx.sigmoid(self.confidence_head(conf_in).astype(mx.float32)).reshape(k)
+
+            return (
+                mx.stack(draft_ids),
+                mx.stack(draft_probs) if draft_probs else None,
+                confs,
+            )
+
+        # 3b. Hy4.0 DFly2 Hidden-Correction path (backwards-compatible):
+        confs = None
         if self.confidence_head is not None:
-            confs = mx.sigmoid(self.confidence_head(h[:, 1:, :]).astype(mx.float32)).reshape(k)
+            confs = mx.sigmoid(self.confidence_head(h_slots).astype(mx.float32)).reshape(k)
 
-        # 3. Proposal-only Q4/g64 draft head (-4x lm_head bytes: 742 MB -> 185 MB per slot;
-        #    target verify still uses exact FP32 target.compute_logits -> 100% lossless!)
         from vmlx_engine.spec_prewarm_guard import get_or_create_q4_proposal_head
 
         q4_head = get_or_create_q4_proposal_head(target.lm_head, model=target)
 
-        # Pre-project hidden half of hidden_correction ONCE in parallel across all k slots!
         gu_h_all = (
-            self.hidden_correction.preproject_hidden(h[:, 1 : k + 1, :])
+            self.hidden_correction.preproject_hidden(h_slots)
             if self.hidden_correction is not None
             else None
         )
 
-        # 4. Sequential hidden_correction + proposal lm_head for step = 1..k
         prev_tok = b_tok
-        draft_ids: List[mx.array] = []
-        draft_probs: List[mx.array] = []
-        use_sample = temperature > 0.0 or sampler is not None
-        for step in range(1, k + 1):
-            h_step = h[:, step : step + 1, :]
+        draft_ids = []
+        draft_probs = []
+        for step in range(k):
+            h_step = h_slots[:, step : step + 1, :]
             if self.hidden_correction is not None and gu_h_all is not None:
                 prev_emb = target.model.embed_tokens(prev_tok)
                 h_step = self.hidden_correction.step_with_preproj(
-                    h_step, gu_h_all[:, step - 1 : step, :], prev_emb
+                    h_step, gu_h_all[:, step : step + 1, :], prev_emb
                 )
             if q4_head is not None:
                 logits = q4_head(h_step).astype(mx.float32)[0, 0]
             else:
-                logits = target.compute_logits(h_step)[0, 0]  # [V] float32
+                logits = target.compute_logits(h_step)[0, 0]
             if not use_sample:
                 nxt = mx.argmax(logits, axis=-1).astype(mx.int32)
             else:
@@ -474,7 +769,7 @@ class HyV4DFly2Target:
         self,
         prompt_ids: Sequence[int],
         cache: List[HyV4LayerCache],
-        prefill_step: int = 1024,
+        prefill_step: int = 2048,
         *,
         start_pos: int = 0,
         snapshot_cuts: Sequence[int] = (),
@@ -588,7 +883,7 @@ def iter_hy4_dfly2(
     eos: set,
     *,
     temperature: float = 0.0,
-    prefill_step: int = 1024,
+    prefill_step: int = 2048,
     stats: Optional[DFly2Stats] = None,
     ar_fallback: Optional[ARFallback] = None,
     fixed_width: Optional[int] = None,
@@ -683,6 +978,10 @@ def iter_hy4_dfly2(
     conf_bias = 0.0  # online logistic calibration of confidence_head against live acceptance
     t_dec0 = time.perf_counter()
     hasher = target.model._engram_hasher
+    # Track widths whose Metal verify shaders have already run at least once so a one-time
+    # JIT-compilation spike never poisons ARFallback.width_seconds or triggers spurious AR mode!
+    _warm_widths: set[int] = set(int(w) for w in fb.width_seconds.keys())
+    _warm_ar: bool = fb.ar_seconds is not None
     # Exact target-distribution verification:
     # - When caller supplies custom `pick` (top-p/min-p/temp sampler), sample-then-match draws every token
     #   from `pick(target_logits[i])` so output is 100% lossless with respect to any sampler!
@@ -716,7 +1015,10 @@ def iter_hy4_dfly2(
                     st.tokens += 1
                     if nxt in eos or emitted >= max_new:
                         break
-                fb.record_ar_burst(len(ar_out), time.perf_counter() - ta)
+                ar_dt = time.perf_counter() - ta
+                if _warm_ar or (ar_dt / max(1, len(ar_out)) <= 0.15):
+                    fb.record_ar_burst(len(ar_out), ar_dt)
+                _warm_ar = True
                 yield ar_out
                 if ar_out[-1] in eos:
                     break
@@ -736,7 +1038,10 @@ def iter_hy4_dfly2(
                 temperature=temperature if use_rejection_sampling else 0.0,
                 sampler=sampler if use_sample_then_match else None,
             )
-            mx.eval(d_ids)
+            if fixed_width is None and confs is not None:
+                mx.eval(d_ids, confs)
+            else:
+                mx.eval(d_ids)
             d_list = [int(t) for t in d_ids.tolist()]
 
             # Snapshot caches BEFORE target verify so rejected suffix rolls back bit-exact!
@@ -781,7 +1086,11 @@ def iter_hy4_dfly2(
             st.drafted += k
             st.accepted += accepted
             st.widths[k] = st.widths.get(k, 0) + 1
-            fb.record_draft(len(new_toks), round_s, rows=k + 1)
+            rows_v = k + 1
+            is_cold_compile = (rows_v not in _warm_widths) and (round_s > 0.25)
+            _warm_widths.add(rows_v)
+            if not is_cold_compile:
+                fb.record_draft(len(new_toks), round_s, rows=rows_v)
             fb.record_acceptance(k, accepted)
 
             # Adaptive Rule-0 width governance:
@@ -793,7 +1102,6 @@ def iter_hy4_dfly2(
             if fixed_width is None:
                 c_list = None
                 if confs is not None:
-                    mx.eval(confs)
                     c_list = [float(v) for v in confs.tolist()]
                     for j in range(min(len(c_list), accepted + 1)):
                         p_raw = max(1e-4, min(1.0 - 1e-4, c_list[j]))

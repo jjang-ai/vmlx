@@ -26,9 +26,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const showToast = useCallback((type: ToastMessage['type'], title: string, detail?: string) => {
     const id = nextId++
     setToasts(prev => [...prev, { id, type, title, detail }])
-    // Auto-dismiss after 6s (errors stay longer at 10s)
-    const ms = type === 'error' ? 10000 : 6000
-    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), ms)
+    // Non-critical confirmations auto-dismiss; errors persist until user fixes or dismisses (Playbook §8).
+    if (type !== 'error') {
+      setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 4500)
+    }
   }, [])
 
   const dismiss = useCallback((id: number) => {
@@ -63,10 +64,10 @@ export function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss
   }, [])
 
   const colors = {
-    error: 'border-destructive/50 bg-destructive/10 text-destructive-foreground',
-    warning: 'border-warning/50 bg-warning/10 text-foreground',
-    info: 'border-primary/50 bg-primary/10 text-foreground',
-    success: 'border-primary/50 bg-primary/10 text-foreground',
+    error: 'border-destructive/60 bg-popover text-foreground',
+    warning: 'border-warning/60 bg-popover text-foreground',
+    info: 'border-border bg-popover text-foreground',
+    success: 'border-border bg-popover text-foreground',
   }
 
   const icons = {
@@ -85,8 +86,10 @@ export function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss
 
   return (
     <div
-      className={`border rounded-lg px-4 py-3 shadow-lg backdrop-blur-sm transition-all duration-200 ${colors[toast.type]} ${visible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-2'}`}
-      role="alert"
+      className={`border rounded-lg px-4 py-3 transition-opacity duration-150 ${colors[toast.type]} ${visible ? 'opacity-100' : 'opacity-0'}`}
+      style={{ boxShadow: 'var(--elev-float)' }}
+      role={toast.type === 'error' ? 'alert' : 'status'}
+      aria-live={toast.type === 'error' ? 'assertive' : 'polite'}
       data-vmlx-tone={toast.type}
     >
       <div className="flex items-start gap-3">

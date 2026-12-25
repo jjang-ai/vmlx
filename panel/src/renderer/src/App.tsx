@@ -491,7 +491,7 @@ function ServerModeContent() {
             <h2 className="text-2xl font-bold">{t('console.preferences')}</h2>
             <SingleModelPreference />
             <div className="border border-border rounded-lg p-5">
-              <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-4">{t('app.about.language')}</h3>
+              <h3 className="text-sm font-semibold text-muted-foreground mb-4">{t('app.about.language')}</h3>
               <div className="flex flex-wrap gap-2">
                 {LOCALES.map((l) => (
                   <button
@@ -658,7 +658,7 @@ function ApiKeysSection() {
 
   return (
     <div className="border border-border rounded-lg p-5">
-      <h3 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground mb-4">{t('app.about.apiKeysTitle')}</h3>
+      <h3 className="text-sm font-semibold text-muted-foreground mb-4">{t('app.about.apiKeysTitle')}</h3>
       <div className="space-y-3">
         <div>
           <label className="text-sm font-medium">{t('app.about.braveKey')}</label>

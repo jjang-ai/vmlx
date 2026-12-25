@@ -75,20 +75,22 @@
   --tr-h2:      -0.025em;
   --tr-label:    0.06em;
 
-  /* ---- shape (modern sleek Apple-grade geometry) ------------------------ */
+  /* ---- shape (crisp nested radius geometry: outer - gap = inner) -------- */
   --radius:      10px;
-  --radius-ctl:  7px;
+  --radius-ctl:  6px;
   --radius-pill: 9999px;
   --radius-dot:  50%;
 
-  /* ---- depth ------------------------------------------------------------ */
-  --elev-plate: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --elev-float: 0 16px 40px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --glow-acc:   0 0 12px rgba(228, 231, 236, 0.22);
+  /* ---- depth (flat elevation via surface lightness + crisp hairlines) --- */
+  --elev-plate: none;
+  --elev-float: 0 8px 24px rgba(0, 0, 0, 0.36);
 
-  /* ---- motion ----------------------------------------------------------- */
-  --dur:  150ms;
-  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  /* ---- motion (Emil Kowalski exact curves; 0ms for 100x-daily actions) -- */
+  --dur:         140ms;
+  --ease:        cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-out:    cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* ---- layout ----------------------------------------------------------- */
   --maxw:      1120px;
@@ -110,7 +112,10 @@
   --z-base: 0; --z-sticky: 60; --z-dropdown: 100; --z-modal: 200; --z-toast: 300;
 }
 
-html { color-scheme: dark; }
+html {
+  color-scheme: dark;
+  scrollbar-gutter: stable;
+}
 
 body {
   background: var(--bg);
@@ -118,23 +123,42 @@ body {
   font-family: var(--font-sans);
   font-size: var(--fs-body);
   line-height: var(--lh-body);
+  caret-color: var(--acc);
+  accent-color: var(--acc);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+a {
+  text-underline-offset: 0.15em;
+  text-decoration-thickness: 1px;
+}
+
+button, a, input, select, textarea, [role="button"] {
+  touch-action: manipulation;
 }
 
 /* Every digit column aligns cleanly. */
 .tabular, table td, table th, .stat, .metric { font-variant-numeric: tabular-nums; }
 
 .label {
-  font-size: var(--fs-label);
-  letter-spacing: var(--tr-label);
-  text-transform: uppercase;
+  font-size: var(--fs-body-sm);
   font-weight: 500;
   color: var(--text-dim);
 }
 
-:focus-visible { outline: 2px solid rgb(var(--acc-rgb) / 0.55); outline-offset: 2px; }
+/* Zero-shift label swap (e.g. Copy -> Copied in same grid cell). */
+.vmlx-stable-label {
+  display: inline-grid;
+  place-items: center;
+}
+.vmlx-stable-label > * {
+  grid-area: 1 / 1;
+}
+
+:focus-visible { outline: 2px solid rgb(var(--acc-rgb) / 0.72); outline-offset: 2px; }
 
 ::selection { background: rgb(var(--acc-rgb) / 0.22); color: var(--text); }
 
@@ -145,33 +169,16 @@ body {
 *::-webkit-scrollbar-thumb:hover { background: var(--line-2); }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @keyframes vmlx-blink {
-  0%, 45% { opacity: 1; }
-  55%, 100% { opacity: 0.15; }
-}
-@keyframes vmlx-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.92); }
-}
-@keyframes vmlx-shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
-}
-@keyframes vmlx-fade-up {
-  from { opacity: 0; transform: translateY(4px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
-.vmlx-shimmer-text {
-  background: linear-gradient(90deg, var(--text-dim) 0%, var(--text) 50%, var(--text-dim) 100%);
-  background-size: 200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: vmlx-shimmer 2.1s ease-in-out infinite;
+  0%, 48% { opacity: 1; }
+  52%, 100% { opacity: 0.2; }
 }
 
 .vmlx-stream-caret {
@@ -182,13 +189,5 @@ body {
   background: var(--acc);
   margin-left: 3px;
   vertical-align: text-bottom;
-  animation: vmlx-blink 1.05s ease-in-out infinite;
-}
-
-.vmlx-live-dot {
-  animation: vmlx-pulse 2.2s ease-in-out infinite;
-}
-
-.vmlx-fade-in {
-  animation: vmlx-fade-up 180ms var(--ease) both;
+  animation: vmlx-blink 1.05s steps(1, end) infinite;
 }

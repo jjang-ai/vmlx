@@ -98,7 +98,11 @@ except ImportError:
     _ORIG_MX_LOAD = None
 
 
-def _load_safetensors_fast(file_path: Path) -> Dict[str, Any]:
+def _load_safetensors_fast(
+    file_path: Path,
+    *,
+    nocache: Optional[bool] = None,
+) -> Dict[str, Any]:
     """Single-pass coalesced pread safetensors loader (VMLX_DISK_CACHE_FAST_READ=1).
 
     Falls back cleanly to ``mx.load`` when disabled, on exotic dtypes, or when
@@ -109,10 +113,12 @@ def _load_safetensors_fast(file_path: Path) -> Dict[str, Any]:
             from .utils.fast_safetensors_reader import (
                 fast_disk_read_enabled,
                 fast_load_safetensors,
+                ssd_direct_io_enabled,
             )
 
             if fast_disk_read_enabled():
-                arrays, _meta = fast_load_safetensors(file_path)
+                use_nc = ssd_direct_io_enabled() if nocache is None else bool(nocache)
+                arrays, _meta = fast_load_safetensors(file_path, nocache=use_nc)
                 return arrays
         except Exception:
             pass
@@ -1013,6 +1019,10 @@ class BlockDiskStore:
         # only; dropped by release_group_cache() after each reconstruct and at idle (RAM stays at the model's size).
         self._group_cache: "OrderedDict[Tuple[int, int, int, int], Tuple[Dict[str, Any], Dict[str, Any]]]" = OrderedDict()
         self._group_cache_max = 2
+        # MFlashKV split issue/finish sliding-window group prefetcher (bounded W=6 files in flight)
+        self._group_prefetch_queue: List[Tuple[Tuple[int, int, int, int], Path]] = []
+        self._group_prefetch_futs: Dict[Tuple[int, int, int, int], Any] = {}
+        self._group_prefetch_window = 6
         self._group_header_ok: Dict[Tuple[int, int, int, int], bool] = {}
         self._group_meta_only: "OrderedDict[Tuple[int, int, int, int], Tuple[Dict[str, Any], Dict[str, int]]]" = OrderedDict()
         self._group_touch_times: Dict[Tuple[int, int, int, int], float] = {}
@@ -1891,9 +1901,13 @@ class BlockDiskStore:
         if n < 2:
             return None
         last = start + n - 1
+        full_group_span = (start == 0 and n == len(members))
         span: Dict[str, Any] = {}
         for name, offsets in group_meta["concat"].items():
-            span[name] = group[name][:, :, int(offsets[start]):int(offsets[start + n]), :]
+            if full_group_span and int(offsets[0]) == 0 and int(offsets[n]) == int(group[name].shape[2]):
+                span[name] = group[name]
+            else:
+                span[name] = group[name][:, :, int(offsets[start]):int(offsets[start + n]), :]
         for short, full in member_keys[last]:
             arr = group[full]
             if short != _BLOCK_META_KEY and short not in span and int(getattr(arr, "size", 0) or 0) > 64:
@@ -1908,7 +1922,8 @@ class BlockDiskStore:
             source=f"L2-disk-group-span:{first_hex[:12]}x{n}",
         ):
             return None
-        mx.eval(*span.values())
+        if not full_group_span:
+            mx.eval(*span.values())
         self._touch_payload(file_path, identity, 2)
         with self._stats_lock:
             self.disk_hits += n
@@ -1918,11 +1933,114 @@ class BlockDiskStore:
             self._queue_access_update(h)
         return cache_data, n
 
+    def prefetch_group_spans(self, block_hashes: List[bytes], *, window: int = 6) -> int:
+        """MFlashKV split issue/finish: start a bounded sliding window of parallel F_NOCACHE NVMe reads
+        for the ordered group files referenced by ``block_hashes``.
+
+        Pure OS ``pread`` runs on ``_READ_POOL`` (zero MLX calls off-thread) while the main worker
+        deserializes earlier groups. Peak transient RAM stays strictly bounded to ``window`` files
+        and is completely released by ``release_group_cache()``.
+        """
+        if not HAS_MLX or mx.load is not _ORIG_MX_LOAD or not block_hashes:
+            return 0
+        try:
+            from .utils.fast_safetensors_reader import (
+                _READ_POOL,
+                fast_disk_read_enabled,
+                fast_read_safetensors_raw,
+                ssd_direct_io_enabled,
+            )
+        except Exception:
+            return 0
+        if not fast_disk_read_enabled():
+            return 0
+
+        hashes = [bytes(h).hex() for h in block_hashes if h]
+        if len(hashes) < 2:
+            return 0
+        by_hash: Dict[str, Tuple[str, int]] = {}
+        for start in range(0, len(hashes), 500):
+            chunk = hashes[start : start + 500]
+            try:
+                rows = self._read_conn.execute(
+                    "SELECT block_hash, file_name, group_size FROM blocks WHERE block_hash IN (%s)"
+                    % ",".join("?" * len(chunk)),
+                    chunk,
+                ).fetchall()
+            except sqlite3.Error:
+                return 0
+            for bh, fn, gs in rows:
+                by_hash[str(bh)] = (str(fn), int(gs or 0))
+
+        ordered_groups: List[Tuple[Tuple[int, int, int, int], Path]] = []
+        seen_ids: set = set(self._group_cache.keys()) | set(self._group_prefetch_futs.keys())
+        for h in hashes:
+            rec = by_hash.get(h)
+            if rec is None or rec[1] <= 1:
+                continue
+            fp = self.cache_dir / rec[0]
+            try:
+                ident = _payload_identity(fp)
+            except OSError:
+                continue
+            if ident in seen_ids:
+                continue
+            seen_ids.add(ident)
+            ordered_groups.append((ident, fp))
+
+        if len(ordered_groups) < 2:
+            return 0
+        self._group_prefetch_window = max(2, int(window))
+        self._group_prefetch_queue.extend(ordered_groups)
+        self._top_up_group_prefetch()
+        return len(ordered_groups)
+
+    def _top_up_group_prefetch(self) -> None:
+        if not self._group_prefetch_queue:
+            return
+        try:
+            from .utils.fast_safetensors_reader import (
+                _READ_POOL,
+                fast_read_safetensors_raw,
+                ssd_direct_io_enabled,
+            )
+        except Exception:
+            self._group_prefetch_queue.clear()
+            return
+        use_nc = ssd_direct_io_enabled()
+        while (
+            self._group_prefetch_queue
+            and len(self._group_prefetch_futs) < self._group_prefetch_window
+        ):
+            ident, fp = self._group_prefetch_queue.pop(0)
+            if ident in self._group_cache or ident in self._group_prefetch_futs:
+                continue
+            self._group_prefetch_futs[ident] = _READ_POOL.submit(
+                fast_read_safetensors_raw, fp, nocache=use_nc
+            )
+
     def _group_member_data(self, file_path: Path, identity, hash_hex: str) -> Dict[str, Any]:
         """Member ``hash_hex``'s tensor dict from its group file, loading the group once per file identity."""
         entry = self._group_cache.get(identity)
         if entry is None:
-            group = _load_safetensors_fast(file_path)
+            group = None
+            fut = self._group_prefetch_futs.pop(identity, None)
+            if fut is not None:
+                try:
+                    from .utils.fast_safetensors_reader import fast_materialize_raw_tensors
+
+                    raw_tensors, _meta = fut.result()
+                    group = fast_materialize_raw_tensors(
+                        raw_tensors,
+                        evaluate=True,
+                        source_name=file_path.name,
+                    )
+                    del raw_tensors
+                except Exception:
+                    group = None
+                self._top_up_group_prefetch()
+            if group is None:
+                group = _load_safetensors_fast(file_path)
             group_meta = _decode_group_meta(group.pop(_GROUP_META_KEY, None))
             if group_meta is None:
                 raise ValueError("group file has no valid group metadata")
@@ -1961,8 +2079,18 @@ class BlockDiskStore:
             pass
 
     def release_group_cache(self) -> None:
-        """Drop the loaded group payloads (after a reconstruct, and at idle)."""
+        """Drop the loaded group payloads and drain/cancel any in-flight prefetch buffers (flat RAM at idle)."""
         self._group_cache.clear()
+        self._group_prefetch_queue.clear()
+        if self._group_prefetch_futs:
+            futs = list(self._group_prefetch_futs.values())
+            self._group_prefetch_futs.clear()
+            for fut in futs:
+                if not fut.cancel():
+                    try:
+                        fut.result(timeout=2.0)
+                    except Exception:
+                        pass
 
     def _group_meta_for(self, file_path: Path, identity):
         """(group meta, hash -> ordinal) of a group file, header-only and cached per file identity."""
@@ -2829,7 +2957,11 @@ class BlockDiskStore:
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        header_bytes += b" " * ((-len(header_bytes)) % 8)
+        # MFlashKV 4 KiB page-aligned payload start for multi-page KV files
+        if offset >= 4096:
+            header_bytes += b" " * ((-(8 + len(header_bytes))) % 4096)
+        else:
+            header_bytes += b" " * ((-len(header_bytes)) % 8)
 
         flags = os.O_WRONLY | os.O_TRUNC
         if hasattr(os, "O_CLOEXEC"):
@@ -2838,6 +2970,14 @@ class BlockDiskStore:
             flags |= os.O_NOFOLLOW
         fd = os.open(path, flags)
         try:
+            try:
+                import fcntl as _fcntl
+                from .utils.fast_safetensors_reader import _F_NOCACHE, ssd_direct_io_enabled
+
+                if offset >= 4096 and ssd_direct_io_enabled():
+                    _fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except (ImportError, OSError):
+                pass
             # One gathered write per IOV_MAX buffers instead of one os.write per
             # tensor (a 48-layer block is ~100 tensors; 512 blocks made ~33k
             # write syscalls, ~360 ms of writer time). Same bytes, same order.
@@ -4846,6 +4986,14 @@ class BlockDiskStore:
             flags |= os.O_NOFOLLOW
         fd = os.open(path, flags, 0o600)
         try:
+            try:
+                import fcntl as _fcntl
+                from .utils.fast_safetensors_reader import _F_NOCACHE, ssd_direct_io_enabled
+
+                if len(payload) >= 65536 and ssd_direct_io_enabled():
+                    _fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except (ImportError, OSError):
+                pass
             view = memoryview(payload)
             written = 0
             while written < len(view):

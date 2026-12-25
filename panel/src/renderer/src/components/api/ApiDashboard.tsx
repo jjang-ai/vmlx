@@ -262,12 +262,12 @@ export function ApiDashboard() {
       <div className="max-w-4xl mx-auto p-6 space-y-6">
         {/* Header */}
         <div>
-          <h1 className="text-2xl font-bold">{t('api.gatewayTitle')}</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{t('api.gatewayTitle')}</h1>
           <p className="text-sm text-muted-foreground mt-1">
             {t('api.gatewayIntro')}
           </p>
-          <p className="text-[9px] text-muted-foreground/40 mt-0.5">
-            {`${t('api.credit')} · mlx.studio`}
+          <p className="text-[11px] text-muted-foreground/60 mt-1">
+            {t('api.credit')}
           </p>
         </div>
 
@@ -421,10 +421,10 @@ export function ApiDashboard() {
                     <span
                       className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
                         isLoading
-                          ? "bg-amber-400 animate-pulse"
+                          ? "bg-warning"
                           : isSleeping
-                            ? "bg-blue-400"
-                            : "bg-green-500"
+                            ? "bg-info"
+                            : "bg-success"
                       }`}
                     />
                     <span className="font-medium flex-1 truncate">{name}</span>

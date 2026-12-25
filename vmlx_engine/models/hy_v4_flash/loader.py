@@ -33,7 +33,7 @@ import numpy as np
 from .config import HyV4FlashConfig
 from .dfly2 import HyV4DFly2Drafter
 from .engram import HyV4DiskEngramTable, HyV4EngramHasher
-from .kernels import HyV4MXFP4SwitchGLU
+from .kernels import HyV4MXFP4SwitchGLU, HyV4NVFP4SwitchGLU
 from .language import HyV4FlashForCausalLM
 
 logger = logging.getLogger(__name__)
@@ -180,6 +180,86 @@ def _pack_hy4_mxfp4_experts(
     return mod
 
 
+def _pack_hy4_nvfp4_experts(
+    expert_raw: Dict[str, mx.array],
+    expert_prefix: str,
+    n_experts: int,
+    latent_dim: int,
+    intermediate_dim: int,
+    *,
+    swiglu_limit: float = 10.0,
+) -> HyV4NVFP4SwitchGLU:
+    """Pack per-expert compressed-tensors/ModelOpt NVFP4 weights (group_size=16, FP8 E4M3 + per-expert global scale)."""
+    mod = HyV4NVFP4SwitchGLU(n_experts, latent_dim, intermediate_dim, swiglu_limit=swiglu_limit)
+
+    def _to_u32(t: mx.array) -> mx.array:
+        return mx.contiguous(t).view(mx.uint32) if t.dtype == mx.uint8 else mx.contiguous(t)
+
+    def _to_u8(t: mx.array) -> mx.array:
+        return mx.contiguous(t).view(mx.uint8) if t.dtype != mx.uint8 else mx.contiguous(t)
+
+    g_ws, g_ss, g_gs = [], [], []
+    u_ws, u_ss, u_gs = [], [], []
+    d_ws, d_ss, d_gs = [], [], []
+    reciprocal: Optional[bool] = None
+
+    for e in range(n_experts):
+        ep = f"{expert_prefix}{e}."
+        for proj, ws_list, ss_list, gs_list in (
+            ("gate_proj", g_ws, g_ss, g_gs),
+            ("up_proj", u_ws, u_ss, u_gs),
+            ("down_proj", d_ws, d_ss, d_gs),
+        ):
+            pp = f"{ep}{proj}."
+            wp = expert_raw.get(pp + "weight_packed")
+            if wp is None:
+                wp = expert_raw[pp + "weight"]
+            ws = expert_raw[pp + "weight_scale"]
+            if (pp + "weight_global_scale") in expert_raw:
+                wgs = expert_raw[pp + "weight_global_scale"]
+                if reciprocal is None:
+                    reciprocal = True
+            elif (pp + "weight_scale_2") in expert_raw:
+                wgs = expert_raw[pp + "weight_scale_2"]
+                if reciprocal is None:
+                    reciprocal = False
+            else:
+                wgs = mx.ones((1,), dtype=mx.float32)
+                if reciprocal is None:
+                    reciprocal = True
+            ws_list.append(_to_u32(wp))
+            ss_list.append(_to_u8(ws))
+            gs_list.append(wgs.astype(mx.float32).reshape(1))
+
+    mod.gate_weight = mx.stack(g_ws, axis=0)
+    mod.gate_scales = mx.stack(g_ss, axis=0)
+    mod.up_weight = mx.stack(u_ws, axis=0)
+    mod.up_scales = mx.stack(u_ss, axis=0)
+    mod.down_weight = mx.stack(d_ws, axis=0)
+    mod.down_scales = mx.stack(d_ss, axis=0)
+    mod.set_global_scales(
+        mx.concatenate(g_gs, axis=0),
+        mx.concatenate(u_gs, axis=0),
+        mx.concatenate(d_gs, axis=0),
+        reciprocal=True if reciprocal is None else reciprocal,
+    )
+    mx.eval(
+        mod.gate_weight,
+        mod.gate_scales,
+        mod.gate_inv_gscale,
+        mod.gate_mlx_gscale,
+        mod.up_weight,
+        mod.up_scales,
+        mod.up_inv_gscale,
+        mod.up_mlx_gscale,
+        mod.down_weight,
+        mod.down_scales,
+        mod.down_inv_gscale,
+        mod.down_mlx_gscale,
+    )
+    return mod
+
+
 def _load_inline_dfly2(
     root: Path,
     weight_map: Dict[str, str],
@@ -204,14 +284,21 @@ def _load_inline_dfly2(
         return None
 
     raw = _read_tensors(root, weight_map, dfly_keys)
-    # Infer intermediate_size directly from gate_proj weight shape (9216 for inline B6)
-    inter_dim = 9216
+    # Infer intermediate_size directly from gate_proj weight shape (9216 for inline B6/B8)
+    inter_dim = int(config.dfly_intermediate_size or 9216)
     for k, v in raw.items():
         if "dfly_layers.0.mlp.gate_proj.weight" in k and not k.endswith("_scale") and not k.endswith("_scale_inv"):
             inter_dim = int(v.shape[0])
             break
-    has_conf = any("confidence_head" in k for k in raw)
-    drafter = HyV4DFly2Drafter(config, intermediate_size=inter_dim, has_confidence_head=has_conf)
+    conf_w_key = next((k for k in raw if k.endswith("confidence_head.proj.weight")), None)
+    has_conf = conf_w_key is not None
+    conf_in_dim = int(raw[conf_w_key].shape[1]) if conf_w_key is not None else None
+    drafter = HyV4DFly2Drafter(
+        config,
+        intermediate_size=inter_dim,
+        has_confidence_head=has_conf,
+        confidence_in_features=conf_in_dim,
+    )
 
     # 1. Load each DFly2 layer
     for idx, dlayer in enumerate(drafter.layers):
@@ -235,7 +322,10 @@ def _load_inline_dfly2(
         sa.set_kv_b_weight(raw[sp + "kv_b_proj.weight"].astype(mx.bfloat16))
         sa.learnable_sink_param = raw[sp + "learnable_sink_param"].astype(mx.float32)
         sa._sinks_bf16 = sa.learnable_sink_param.astype(mx.bfloat16)
-        sa.post_proj_norm.weight = raw[sp + "post_proj_norm.weight"].astype(mx.bfloat16)
+        if sa.post_proj_norm is not None and (sp + "post_proj_norm.weight") in raw:
+            sa.post_proj_norm.weight = raw[sp + "post_proj_norm.weight"].astype(mx.bfloat16)
+        elif (sp + "post_proj_norm.weight") not in raw:
+            sa.post_proj_norm = None
 
         for attr in ("q_b_proj", "linear_gate", "o_proj"):
             wk = sp + f"{attr}.weight"
@@ -290,6 +380,8 @@ def _load_inline_dfly2(
         ("mtp_fusion.hnorm.weight", ("mtp_fusion", "hnorm", "weight")),
         ("mtp_fusion.eh_proj.weight", ("mtp_fusion", "eh_proj", "weight")),
         ("mtp_fusion.gate", ("mtp_fusion", "gate")),
+        ("mtp_fusion.gate1", ("mtp_fusion", "gate1")),
+        ("mtp_fusion.gate2", ("mtp_fusion", "gate2")),
     ):
         t = _pick(name)
         if t is not None:
@@ -310,6 +402,22 @@ def _load_inline_dfly2(
             t = _pick(name)
             if t is not None:
                 setattr(target_pair[0], target_pair[1], t.astype(mx.bfloat16))
+
+    if drafter.logit_correction is not None:
+        lc = drafter.logit_correction
+        for name, target_pair in (
+            ("logit_correction.hidden_norm.weight", (lc.hidden_norm, "weight")),
+            ("logit_correction.embed_norm.weight", (lc.embed_norm, "weight")),
+            ("logit_correction.gate_proj.weight", (lc.gate_proj, "weight")),
+            ("logit_correction.up_proj.weight", (lc.up_proj, "weight")),
+            ("logit_correction.down_proj.weight", (lc.down_proj, "weight")),
+            ("logit_correction.out_proj.weight", (lc.out_proj, "weight")),
+            ("logit_correction.slot_scale", (lc, "slot_scale")),
+        ):
+            t = _pick(name)
+            if t is not None:
+                setattr(target_pair[0], target_pair[1], t.astype(mx.bfloat16))
+        lc.prepare_split_weights()
 
     fn = _pick("dfly_final_norm.weight") or _pick("final_norm.weight")
     if fn is not None:
@@ -346,15 +454,22 @@ def load_hy_v4_flash(
     config = HyV4FlashConfig.from_dict(raw_cfg)
     weight_map: Dict[str, str] = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
 
-    # Detect MXFP4 experts strictly from checkpoint keys / quantization_config (zero model-name regex!)
+    # Detect NVFP4 vs MXFP4 experts strictly from checkpoint keys / quantization_config (zero model-name regex!)
     qcfg_str = json.dumps(config.quantization_config).lower()
-    is_mxfp4 = (
+    is_nvfp4 = (
+        "nvfp4" in qcfg_str
+        or any(
+            (k.endswith(".weight_global_scale") or k.endswith(".weight_scale_2")) and ".mlp.experts." in k
+            for k in weight_map
+        )
+    )
+    is_mxfp4 = (not is_nvfp4) and (
         "mxfp4" in qcfg_str
         or any(k.endswith(".weight_packed") and ".mlp." in k for k in weight_map)
         or any("gate_up_proj_packed" in k for k in weight_map)
     )
 
-    model = HyV4FlashForCausalLM(config, mxfp4=is_mxfp4)
+    model = HyV4FlashForCausalLM(config, mxfp4=is_mxfp4, nvfp4=is_nvfp4)
 
     # 1. Load global trunk tensors (embed_tokens, hc_head, norm, lm_head) — exclude layers, vit, dfly
     global_keys = [
@@ -532,10 +647,19 @@ def load_hy_v4_flash(
                 sh.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
                 sh.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
 
-            # Routed experts (MXFP4 or FP8/BF16)
+            # Routed experts (NVFP4, MXFP4, or FP8/BF16)
             exp_pfx = mp + "experts."
             exp_raw = {k: v for k, v in raw.items() if k.startswith(exp_pfx)}
-            if is_mxfp4:
+            if is_nvfp4:
+                moe.switch_mlp = _pack_hy4_nvfp4_experts(
+                    exp_raw,
+                    exp_pfx,
+                    config.n_routed_experts,
+                    config.routed_expert_hidden_size,
+                    config.moe_intermediate_size,
+                    swiglu_limit=config.swiglu_limit,
+                )
+            elif is_mxfp4:
                 moe.switch_mlp = _pack_hy4_mxfp4_experts(
                     exp_raw,
                     exp_pfx,
@@ -607,7 +731,7 @@ def load_hy_v4_flash(
     mx.clear_cache()
     logger.info(
         "Hy4-flash (%s) loaded: resident_gpu=%.2f GiB | disk_engram_mmap=%.2f GiB | inline_dfly2=%s | vision=%s",
-        "MXFP4" if is_mxfp4 else "FP8/BF16",
+        "NVFP4" if is_nvfp4 else ("MXFP4" if is_mxfp4 else "FP8/BF16"),
         mx.get_active_memory() / 2**30,
         disk_engram_bytes / 2**30,
         model._dfly_drafter is not None,

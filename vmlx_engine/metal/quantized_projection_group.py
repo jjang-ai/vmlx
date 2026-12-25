@@ -131,7 +131,9 @@ class QuantizedProjectionGroup(nn.Module):
         if len(self.split_indices) != 1:
             return None
         split_d = int(self.split_indices[0])
-        if 2 * split_d != int(self.output_dims) or self.biases is None:
+        scales = getattr(self, "scales", None)
+        biases = getattr(self, "biases", None)
+        if 2 * split_d != int(self.output_dims) or scales is None or biases is None:
             return None
         from vmlx_engine.metal.row_exact_qmv import row_exact_scope_active
 
@@ -142,11 +144,11 @@ class QuantizedProjectionGroup(nn.Module):
         return maybe_matmul_gate_up_swiglu(
             x,
             self.weight[:split_d],
-            self.scales[:split_d],
-            self.biases[:split_d],
+            scales[:split_d],
+            biases[:split_d],
             self.weight[split_d:],
-            self.scales[split_d:],
-            self.biases[split_d:],
+            scales[split_d:],
+            biases[split_d:],
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
@@ -167,11 +169,12 @@ class QuantizedProjectionGroup(nn.Module):
             raise ValueError(f"Expected >=3-member group, got split_indices={self.split_indices}")
         from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
 
+        biases = getattr(self, "biases", None)
         kv = lazy_matched_quantized_matmul(
             x,
             self.weight[start:end],
             self.scales[start:end],
-            self.biases[start:end] if self.biases is not None else None,
+            biases[start:end] if biases is not None else None,
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
@@ -187,11 +190,12 @@ class QuantizedProjectionGroup(nn.Module):
         rel_splits = tuple(s - start for s in self.split_indices[1:])
         from vmlx_engine.metal.q8_multirow_gemv import lazy_matched_quantized_matmul
 
+        biases = getattr(self, "biases", None)
         tail = lazy_matched_quantized_matmul(
             x,
             self.weight[start:],
             self.scales[start:],
-            self.biases[start:] if self.biases is not None else None,
+            biases[start:] if biases is not None else None,
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,

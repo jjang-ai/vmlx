@@ -192,8 +192,9 @@ def convert_command(args: argparse.Namespace) -> None:
     4. Run mlx_lm.convert.convert() or jang-tools convert
     5. Post-conversion smoke test (unless --skip-verify)
     """
-    # Route to JANG conversion if --jang-profile is specified
-    if args.jang_profile:
+    # Route to JANG conversion if --jang-profile or modern --jang-pipeline is specified
+    jang_pipeline = (getattr(args, "jang_pipeline", None) or "").strip().lower()
+    if args.jang_profile or jang_pipeline in ("janght", "jangh", "affine"):
         return _jang_convert_command(args)
 
     mode = getattr(args, "mode", None) or "default"
@@ -581,11 +582,196 @@ def _jang_smoke_test(
         return False, f"JANG smoke test failed: {e}"
 
 
+def _run_modern_jang_pipeline(
+    args: argparse.Namespace,
+    *,
+    model_path: str,
+    pipeline_mode: str,
+    raw_profile: str,
+) -> None:
+    """Convert via ``jang_tools.pipeline.janght_builder`` (JANGHT / JANGH / Affine v2 + Mac INT8 NAX)."""
+    try:
+        from jang_tools.pipeline.families import classify_tensor_role, detect_family
+        from jang_tools.pipeline.janght_builder import convert_model_janght, plan_model_janght
+    except ImportError as exc:
+        print(
+            f"\nError: Unified JANG pipeline requires jang >= 2.5.40 ({exc}). "
+            "Install or upgrade jang-tools.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    target_bpw = getattr(args, "target_bpw", None)
+    target_gib = getattr(args, "target_gib", None)
+    v2_fractional = bool(getattr(args, "v2_fractional", False))
+    jangh_bits = getattr(args, "jangh_bits", None)
+
+    # Parse profile shorthand like JANGHT2.3 or JANGH3 if explicit target_bpw / jangh_bits not given
+    prof_up = (raw_profile or "").upper()
+    if pipeline_mode == "janght" and target_bpw is None and target_gib is None and prof_up.startswith("JANGHT"):
+        suffix = prof_up[len("JANGHT") :].lstrip("_")
+        try:
+            target_bpw = float(suffix)
+        except ValueError:
+            pass
+    elif pipeline_mode == "jangh" and jangh_bits is None and prof_up.startswith("JANGH"):
+        suffix = prof_up[len("JANGH") :].lstrip("_")
+        if suffix.isdigit() and int(suffix) in (2, 3, 4, 6):
+            jangh_bits = int(suffix)
+
+    if target_bpw is None and target_gib is None:
+        if pipeline_mode == "affine":
+            target_bpw = 4.0
+        elif pipeline_mode == "jangh":
+            target_bpw = float(jangh_bits) if jangh_bits is not None else 3.0
+        else:
+            target_bpw = 2.3
+
+    print(f"Planning {pipeline_mode.upper()} allocation from checkpoint headers...")
+    plan = plan_model_janght(
+        model_path,
+        target_bpw=target_bpw,
+        target_gib=target_gib,
+        mode=pipeline_mode,
+        allow_v2_fractional=v2_fractional,
+    )
+
+    if pipeline_mode == "jangh" and jangh_bits is not None:
+        fam = detect_family(model_path)
+        for k in list(plan["tensor_specs"]):
+            role, _ = classify_tensor_role(k, fam)
+            if role in ("routed_gu", "routed_dn", "dense_gu", "dense_dn") and plan["tensor_specs"][k].get("mode") != "keep":
+                plan["tensor_specs"][k] = {"mode": "jangtq2", "bits": int(jangh_bits), "rotation": "hadamard32"}
+
+    output_path = args.output
+    if not output_path:
+        name = args.model.rstrip("/").split("/")[-1]
+        for suffix in ("-BF16", "-bf16", "-FP16", "-fp16", "-FP32", "-fp32"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        tag = f"JANGH{jangh_bits}" if (pipeline_mode == "jangh" and jangh_bits is not None) else plan["canonical_tag"]
+        output_path = f"{name}-{tag}"
+
+    output_dir = Path(output_path)
+    if output_dir.exists():
+        if not args.force:
+            print(f"Error: Output directory already exists: {output_path}")
+            print("Use --force to overwrite.")
+            sys.exit(1)
+        import shutil
+        shutil.rmtree(output_dir)
+
+    fam_info = plan.get("family") or {}
+    mac_int8 = bool(getattr(args, "mac_int8", True))
+    page_align = int(getattr(args, "page_align", 16384) or 16384)
+    smoothquant_stats = getattr(args, "smoothquant_stats", None)
+    hessians = getattr(args, "hessians", None)
+
+    print()
+    print("=" * 60)
+    print(f"  JANG Unified Pipeline — {plan['canonical_tag']} ({pipeline_mode.upper()})")
+    print(f"  Family:     {fam_info.get('family', 'auto')} ({fam_info.get('display_name', '')})")
+    print(f"  Source:     {model_path}")
+    print(f"  Output:     {output_dir}")
+    print(f"  Est. size:  {plan['resident_gib']:.2f} GiB resident ({plan['whole_model_bpw']:.3f} bpw), {plan['total_disk_gib']:.2f} GiB disk")
+    print(f"  Mac INT8:   {'enabled (NAX prefill crest guard + folding)' if mac_int8 else 'disabled'}")
+    if smoothquant_stats:
+        print(f"  SQ stats:   {smoothquant_stats}")
+    if hessians:
+        print(f"  Hessians:   {hessians}")
+    print("=" * 60)
+    print()
+
+    start_time = time.time()
+    try:
+        res = convert_model_janght(
+            model_path,
+            output_dir,
+            plan,
+            device="auto",
+            page_align=page_align,
+            hessian_dir=hessians,
+            smoothquant_stats=smoothquant_stats,
+            smoothquant_alpha=float(getattr(args, "smoothquant_alpha", 0.5) or 0.5),
+            smoothquant_mode=str(getattr(args, "smoothquant_mode", "smoothquant") or "smoothquant"),
+            mac_int8_opt=mac_int8,
+        )
+    except Exception as exc:
+        elapsed = time.time() - start_time
+        import traceback as _tb
+        tb_text = _tb.format_exc()
+        sys.stderr.write(f"\nJANG {pipeline_mode.upper()} CONVERSION FAILED after {elapsed:.1f}s: {exc}\n{tb_text}\n")
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            (output_dir / "convert_error.log").write_text(tb_text)
+        except Exception:
+            pass
+        print(f"\nError: JANG {pipeline_mode.upper()} conversion failed after {elapsed:.1f}s: {exc}")
+        sys.exit(1)
+
+    elapsed = time.time() - start_time
+    print(f"\nJANG {pipeline_mode.upper()} conversion completed in {elapsed:.1f}s")
+    print(f"  Tag:          {res['canonical_tag']} ({res['whole_model_bpw']:.3f} bpw)")
+    print(f"  Resident:     {res['resident_gib']:.2f} GiB  (disk total: {res['total_disk_gib']:.2f} GiB, {res['num_shards']} shards)")
+    mi8 = res.get("mac_int8") or {}
+    if mi8:
+        print(
+            f"  Mac INT8 NAX: ready={mi8.get('nax_prefill_ready')}  "
+            f"crest_p95={mi8.get('weight_crest_p95')}  tile_aligned={mi8.get('nax_tile_aligned_pct')}%"
+        )
+    print(f"  Output: {output_dir.resolve()}")
+
+    if not args.skip_verify:
+        print()
+        print("Running JANG verification smoke test...")
+        trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+        success, message = (
+            _jang_smoke_test(str(output_dir), trust_remote_code=True)
+            if trust_remote_code
+            else _jang_smoke_test(str(output_dir))
+        )
+        if success:
+            print(f"  PASS: {message}")
+        else:
+            print(f"  WARN: {message}")
+            print(f"  Run 'vmlx-engine doctor {output_dir}' for diagnostics.")
+
+
 def _jang_convert_command(args: argparse.Namespace) -> None:
-    """Convert a HuggingFace model to JANG adaptive mixed-precision format."""
+    """Convert a HuggingFace model to JANG / JANGH / JANGHT adaptive mixed-precision format."""
     from ..utils.model_inspector import resolve_model_path
 
     model_input = args.model
+    raw_profile = getattr(args, "jang_profile", None) or ""
+    pipeline_req = (getattr(args, "jang_pipeline", None) or "auto").strip().lower()
+    prof_up = raw_profile.upper()
+
+    # Auto-detect modern unified pipeline (JANGHT / JANGH / AFFINE v2)
+    modern_mode: str | None = None
+    if pipeline_req in ("janght", "jangh", "affine"):
+        modern_mode = pipeline_req
+    elif pipeline_req == "auto":
+        if prof_up.startswith("JANGHT"):
+            modern_mode = "janght"
+        elif prof_up.startswith("JANGH"):
+            modern_mode = "jangh"
+        elif prof_up == "AFFINE":
+            modern_mode = "affine"
+
+    if modern_mode is not None:
+        print(f"Resolving model: {model_input}")
+        try:
+            model_path = resolve_model_path(model_input)
+        except FileNotFoundError as e:
+            print(f"\nError: {e}")
+            sys.exit(1)
+        return _run_modern_jang_pipeline(
+            args,
+            model_path=model_path,
+            pipeline_mode=modern_mode,
+            raw_profile=raw_profile,
+        )
 
     try:
         from jang_tools.allocate import JANG_PROFILES, profile_for_bits
@@ -594,7 +780,6 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     # Accept profile name, bit number, or custom CUSTOM_C_I_P format
-    raw_profile = args.jang_profile
     custom_bits = None
     if raw_profile.upper().startswith('CUSTOM_'):
         # Custom mix: CUSTOM_8_4_3 → critical=8, important=4, compress=3
@@ -889,6 +1074,22 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
             "use_awq": use_awq,
             "awq_alpha": awq_alpha,
         }
+        # Forward modern JANG v2 kwargs cleanly when supported by the installed jang_tools
+        _optional_jang_kwargs: dict[str, object] = {
+            "hadamard": bool(getattr(args, "hadamard", False)),
+            "use_smoothquant": bool(getattr(args, "smoothquant", False)),
+            "smoothquant_alpha": float(getattr(args, "smoothquant_alpha", 0.5) or 0.5),
+            "smoothquant_mode": str(getattr(args, "smoothquant_mode", "smoothquant") or "smoothquant"),
+            "smoothquant_stats": getattr(args, "smoothquant_stats", None),
+            "mac_int8_opt": bool(getattr(args, "mac_int8", True)),
+            "page_align": int(getattr(args, "page_align", 16384) or 16384),
+            "gptq_hessian_dir": getattr(args, "hessians", None),
+        }
+        if getattr(args, "block_size", None):
+            _optional_jang_kwargs["block_size"] = int(args.block_size)
+        for _k, _v in _optional_jang_kwargs.items():
+            if _v is not None and _callable_accepts_kwarg(convert_model, _k, allow_var_keyword=True):
+                convert_kwargs[_k] = _v
         if trust_remote_code:
             if _callable_accepts_kwarg(
                 convert_model, "trust_remote_code", allow_var_keyword=True

@@ -80,9 +80,10 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  button, a, input, select, textarea, [role="button"] {
-    transition: background-color var(--dur) var(--ease),
-                border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+  @media (hover: hover) and (pointer: fine) {
+    button, a, input, select, textarea, [role="button"] {
+      transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+    }
   }
 
   input::placeholder, textarea::placeholder {
@@ -117,23 +118,21 @@ input[type="range"].cfg-slider {
 input[type="range"].cfg-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
   background: rgb(var(--primary));
   cursor: pointer;
   border: 2px solid rgb(var(--background));
-  box-shadow: 0 0 0 1px rgb(var(--primary) / 0.3);
-  transition: transform 0.15s, box-shadow 0.15s;
 }
 
 input[type="range"].cfg-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.2);
-  box-shadow: 0 0 0 4px rgb(var(--primary) / 0.15);
+  background: rgb(var(--foreground));
 }
 
-input[type="range"].cfg-slider:focus::-webkit-slider-thumb {
-  box-shadow: 0 0 0 3px rgb(var(--primary) / 0.3);
+input[type="range"].cfg-slider:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid rgb(var(--ring));
+  outline-offset: 2px;
 }
 
 input[type="range"].cfg-slider:disabled {
@@ -175,7 +174,7 @@ button, input, select, textarea, a {
   --tw-prose-quotes: #e2e4ea;
   --tw-prose-quote-borders: #3F444A;
   --tw-prose-captions: #8b90a0;
-  --tw-prose-code: #F2A93B;
+  --tw-prose-code: #EDEEEF;
   --tw-prose-pre-code: #e2e4ea;
   --tw-prose-pre-bg: #151718;
   --tw-prose-th-borders: #1e2330;
@@ -228,10 +227,9 @@ button, input, select, textarea, a {
 
 /* Code block wrapper */
 .code-block-wrapper {
-  border: 1px solid rgb(var(--border) / 0.5);
+  border: 1px solid rgb(var(--border) / 0.65);
   border-radius: 8px;
   overflow: hidden;
-  box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1);
   margin: 8px 0;
 }
 
@@ -279,12 +277,19 @@ button, input, select, textarea, a {
   border-radius: 8px;
 }
 
-/* Inline code styling */
+/* Inline code styling — suppress Tailwind Typography literal backtick pseudo-elements */
+.prose :not(pre) > code::before,
+.prose :not(pre) > code::after {
+  content: none !important;
+}
+
 .prose :not(pre) > code {
   background: rgb(var(--popover));
-  padding: 0.15em 0.4em;
-  border-radius: 4px;
+  border: 1px solid rgb(var(--border) / 0.55);
+  padding: 0.12em 0.42em;
+  border-radius: 5px;
   font-size: 0.875em;
+  font-weight: 450;
 }
 
 .dark .prose-on-accent .prose :not(pre) > code {

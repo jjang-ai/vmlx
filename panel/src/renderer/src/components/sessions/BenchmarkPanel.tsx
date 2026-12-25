@@ -65,9 +65,9 @@ function mtpSummary(snapshot?: BenchmarkMtpSnapshot): string | null {
       .join(' ')
   }
   if (snapshot.telemetryState === 'skipped') {
-    return `AR · MTP skipped=${snapshot.skipReason || 'unspecified'}`
+    return `AR, MTP skipped=${snapshot.skipReason || 'unspecified'}`
   }
-  if (snapshot.runtimeActive === false) return 'AR · no native MTP runtime'
+  if (snapshot.runtimeActive === false) return 'AR, no native MTP runtime'
   if (snapshot.telemetryState === 'stale') return 'MTP telemetry stale'
   return snapshot.runtimeActive ? 'MTP telemetry missing' : null
 }
@@ -117,7 +117,7 @@ function HeadlineCards({ results }: { results: PromptResult[] }) {
   return (
     <div className="grid grid-cols-2 gap-2">
       <div className="rounded-lg border border-primary/30 bg-primary/5 p-3">
-        <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <div className="text-[10px] font-semibold text-muted-foreground">
           {t('sessions.benchmark.peakDecode')}
         </div>
         <div className="mt-1 font-mono text-2xl font-semibold text-primary">
@@ -134,7 +134,7 @@ function HeadlineCards({ results }: { results: PromptResult[] }) {
         )}
       </div>
       <div className="rounded-lg border border-primary/30 bg-primary/5 p-3">
-        <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+        <div className="text-[10px] font-semibold text-muted-foreground">
           {t('sessions.benchmark.peakPrefill')}
         </div>
         <div className="mt-1 font-mono text-2xl font-semibold text-primary">
@@ -379,7 +379,7 @@ export function BenchmarkPanel({
                           {decode.length
                             ? `${bestValue(decode).toFixed(1)} t/s`
                             : '—'}
-                          {' · '}
+                          {', '}
                           {prefill.length
                             ? `${bestValue(prefill).toFixed(0)} pp/s`
                             : '—'}
@@ -454,7 +454,7 @@ function ResultsTable({
               result.error || null,
             ]
               .filter(Boolean)
-              .join(' · ')
+              .join(', ')
             return (
               <tr
                 key={`${result.scenarioId || result.label}-${index}`}
@@ -462,7 +462,7 @@ function ResultsTable({
               >
                 <td
                   className="max-w-[160px] truncate py-1 pr-2"
-                  title={`${result.label}${trialLabel} · ${settings}`}
+                  title={`${result.label}${trialLabel}, ${settings}`}
                 >
                   {result.label}
                   {trialLabel}

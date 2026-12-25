@@ -45,7 +45,7 @@ export function TitleBar() {
   return (
     <div
       data-vmlx-section="titlebar"
-      className="flex items-center h-[40px] min-w-0 overflow-hidden bg-background/95 border-b border-border/70 flex-shrink-0 select-none"
+      className="flex items-center h-[40px] min-w-0 overflow-hidden bg-background border-b border-border/60 flex-shrink-0 select-none"
       style={{ WebkitAppRegion: "drag" } as React.CSSProperties}
     >
       {/* macOS traffic light spacer + sidebar toggle */}
@@ -55,7 +55,7 @@ export function TitleBar() {
       >
         <button
           onClick={() => dispatch({ type: "TOGGLE_SIDEBAR" })}
-          className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors active:scale-[0.97] focus:outline-none focus-visible:outline-none"
+          className="h-7 w-7 inline-flex items-center justify-center text-muted-foreground hover:text-foreground rounded-md hover:bg-accent"
           title={
             state.sidebarCollapsed
               ? t("app.sidebar.show")
@@ -81,7 +81,7 @@ export function TitleBar() {
               dispatch({ type: "SET_SERVER_PANEL", panel: "session", sessionId: activeProc.id });
             }}
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
-            className="inline-flex items-center gap-2 max-w-[380px] px-2.5 py-1 rounded-full bg-card/90 hover:bg-accent border border-border/70 text-[11px] text-foreground/90 transition-colors shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+            className="inline-flex items-center gap-2 max-w-[380px] h-7 px-2.5 rounded-md bg-card hover:bg-accent border border-border/60 text-[12px] text-foreground"
             title={`${activeName} — ${activeProc.status}${activeProc.port ? ` (:${activeProc.port})` : ""}`}
           >
             {activeProc.status === "loading" ? (
@@ -90,7 +90,7 @@ export function TitleBar() {
               <span
                 className={`h-1.5 w-1.5 rounded-full shrink-0 ${
                   activeProc.status === "running"
-                    ? "bg-success vmlx-live-dot"
+                    ? "bg-success"
                     : activeProc.status === "standby"
                       ? "bg-warning"
                       : "bg-destructive"
@@ -99,17 +99,17 @@ export function TitleBar() {
             )}
             <span className="truncate font-medium">{activeName}</span>
             {loadPct !== null ? (
-              <span className="font-mono text-[10px] text-warning tabular-nums shrink-0">
+              <span className="font-mono text-[11px] text-warning tabular-nums shrink-0">
                 {loadPct}%
               </span>
             ) : activeProc.port ? (
-              <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0">
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums shrink-0">
                 :{activeProc.port}
               </span>
             ) : null}
           </button>
         ) : (
-          <span className="text-[11px] font-medium tracking-[0.04em] text-muted-foreground/80 truncate">
+          <span className="text-[12px] font-medium text-muted-foreground truncate">
             MLX Studio
           </span>
         )}
@@ -126,7 +126,7 @@ export function TitleBar() {
             dispatch({ type: "SET_MODE", mode: "server" });
             dispatch({ type: "SET_SERVER_PANEL", panel: "about" });
           }}
-          className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors active:scale-[0.97]"
+          className="h-7 w-7 inline-flex items-center justify-center text-muted-foreground hover:text-foreground rounded-md hover:bg-accent"
           title={t("app.about.settings")}
         >
           <Info className="h-3.5 w-3.5" />
@@ -184,7 +184,7 @@ function LanguagePicker({
         data-vmlx-locale-picker="true"
         data-vmlx-supported-locales={LOCALES.join(",")}
         onClick={() => setOpen(!open)}
-        className="p-1.5 text-muted-foreground hover:text-foreground rounded-md hover:bg-accent/80 transition-colors text-sm leading-none active:scale-[0.97]"
+        className="h-7 w-7 inline-flex items-center justify-center text-muted-foreground hover:text-foreground rounded-md hover:bg-accent text-sm leading-none"
         title={t("titlebar.languageTitle")}
       >
         {LOCALE_FLAGS[locale]}
@@ -194,11 +194,12 @@ function LanguagePicker({
         createPortal(
           <div
             ref={menuRef}
-            className="fixed bg-popover/95 backdrop-blur-md border border-border rounded-xl shadow-2xl py-1.5 min-w-[148px]"
+            className="fixed bg-popover border border-border rounded-lg py-1 min-w-[148px]"
             style={{
               top: menuPos.top,
               right: menuPos.right,
               zIndex: 2147483647,
+              boxShadow: "var(--elev-float)",
               WebkitAppRegion: "no-drag",
             } as React.CSSProperties}
           >
@@ -210,8 +211,8 @@ function LanguagePicker({
                   setLocale(l);
                   setOpen(false);
                 }}
-                className={`w-full text-left px-3 py-1.5 text-[13px] flex items-center gap-2.5 hover:bg-accent/80 transition-colors ${
-                  locale === l ? "bg-accent text-foreground font-medium" : "text-muted-foreground"
+                className={`w-full text-left px-3 py-1.5 text-[13px] font-medium flex items-center gap-2.5 hover:bg-accent ${
+                  locale === l ? "bg-accent text-foreground" : "text-muted-foreground"
                 }`}
               >
                 <span>{LOCALE_FLAGS[l]}</span>

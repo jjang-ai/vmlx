@@ -1590,6 +1590,15 @@ describe("Ollama gateway request translation behavior", () => {
     await postJson(url, body);
 
     expect(backend.bodies).toEqual([{ ...body, truncate: false }, body]);
+
+    const invalidResp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, truncate: "false" }),
+    });
+    expect(invalidResp.status).toBe(400);
+    const invalidJson = await invalidResp.json();
+    expect(String(invalidJson.error || "").toLowerCase()).toContain("truncate");
   });
 
   it("returns the flat vector for legacy Ollama prompts only", async () => {

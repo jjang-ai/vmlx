@@ -25,6 +25,7 @@ import mlx.nn as nn
 import numpy as np
 
 from vmlx_engine.metal.bf16_multi_gemv import bf16_gated_linear, bf16_multi_gemv, fast_bf16_linear
+from vmlx_engine.metal.bf16_prefill_int8_nax import bf16_prefill_int8_matmul, fast_bf16_prefill_linear
 from vmlx_engine.models.ernie5_5_moe.kernels import ernie_lm_head_forward, ernie_sparse_mla_prefill
 
 from .cache import HyV4GrowingMLACache, HyV4LayerCache, HyV4RotatingMLACache
@@ -33,6 +34,7 @@ from .engram import HyV4EngramHasher, HyV4EngramLayer
 from .kernels import (
     HyV4DenseSwitchGLU,
     HyV4MXFP4SwitchGLU,
+    HyV4NVFP4SwitchGLU,
     hy4_dual_up_shared_down,
     hy4_embed_q_and_rope,
     hy4_fused_mla_decode,
@@ -299,7 +301,7 @@ class HyV4CompressedIndexer(nn.Module):
         G = int(all_groups.shape[1])
         scores = None
         if B == 1 and G >= 32:
-            if L == 1:
+            if 1 <= L <= 16:
                 from vmlx_engine.metal.dsa_index_scores import dsa_decode_index_scores
                 scores = dsa_decode_index_scores(q_rot, all_groups, weights, scale=1.0)
             else:
@@ -425,6 +427,8 @@ class HyV4MLAAttention(nn.Module):
         if self._qkv_a_weight is not None:
             qkv_a = bf16_multi_gemv(x, self._qkv_a_weight, allow_r1=True)
             if qkv_a is None:
+                qkv_a = bf16_prefill_int8_matmul(x, self._qkv_a_weight)
+            if qkv_a is None:
                 qkv_a = x @ self._qkv_a_weight.T
             if position_ids_3d is None and B == 1:
                 fused_nr = hy4_qkv_a_norm_rope(
@@ -479,8 +483,8 @@ class HyV4MLAAttention(nn.Module):
 
         # Super-layer decode/verify MLA fast path (B=1, L=1..16, text 1D RoPE):
         # Collapses transpose+split+rope+embed_q+pe_scale (5 ops -> 1), SDPA+pe+mask+sinks (3-4 ops -> 1-2),
-        # and unembed_out+transpose+reshape+gate_mul (4 ops -> 1), then feeds native o_proj!
-        q_raw = self.q_b_proj(q_c)
+        # and unembed_out+transpose+reshape+gate_mul (4 ops -> 1), then feeds fast_bf16_prefill_linear o_proj!
+        q_raw = fast_bf16_prefill_linear(self.q_b_proj, q_c)
         if position_ids_3d is None and B == 1 and 1 <= L <= 16:
             f_eq = hy4_embed_q_and_rope(
                 q_raw,
@@ -523,12 +527,12 @@ class HyV4MLAAttention(nn.Module):
                         out_lat = mx.fast.scaled_dot_product_attention(
                             q_abs, c_kv, c_kv, scale=self.scale, mask=pe_scores, sinks=sinks
                         )
-                gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
+                gate_sig = fast_bf16_prefill_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
                 out_gated = hy4_unembed_and_gate(out_lat, self.unembed_out, gate_sig)
                 if out_gated is None:
                     out = out_lat @ self.unembed_out.swapaxes(-1, -2)
                     out_gated = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim) * gate_sig
-                o_out = self.o_proj(out_gated)
+                o_out = fast_bf16_prefill_linear(self.o_proj, out_gated)
                 return o_out if skip_post_norm else self.post_proj_norm(o_out)
 
         q = q_raw.reshape(B, L, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
@@ -630,10 +634,10 @@ class HyV4MLAAttention(nn.Module):
                         )
                     out = mx.concatenate(outs, axis=2)
 
-        # Fused linear_gate+sigmoid (1 exp/output!) + native o_proj (+ optional deferred post_proj_norm!)
-        gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
+        # Fused linear_gate+sigmoid (M1-M5 multi-gemv & M5 INT8 NAX prefill!) + o_proj!
+        gate_sig = fast_bf16_prefill_linear(self.linear_gate, x, allow_r1=False, apply_sigmoid=True)
         out_flat = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim)
-        o_out = self.o_proj(out_flat * gate_sig)
+        o_out = fast_bf16_prefill_linear(self.o_proj, out_flat * gate_sig)
         return o_out if skip_post_norm else self.post_proj_norm(o_out)
 
 
@@ -650,9 +654,14 @@ class HyV4DenseMLP(nn.Module):
 
     def __call__(self, x: mx.array, *, skip_output_norm: bool = False) -> mx.array:
         if self._gate_up_proj is not None:
-            out = self.down_proj(hy4_swiglu_split(self._gate_up_proj(x)))
+            out = fast_bf16_prefill_linear(
+                self.down_proj, hy4_swiglu_split(fast_bf16_prefill_linear(self._gate_up_proj, x))
+            )
         else:
-            out = self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+            out = fast_bf16_prefill_linear(
+                self.down_proj,
+                nn.silu(fast_bf16_prefill_linear(self.gate_proj, x)) * fast_bf16_prefill_linear(self.up_proj, x),
+            )
         return out if skip_output_norm else self.post_fc2_norm(out)
 
 
@@ -668,14 +677,19 @@ class HyV4SharedMLP(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         if self._gate_up_proj is not None:
-            return self.down_proj(hy4_swiglu_split(self._gate_up_proj(x)))
-        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+            return fast_bf16_prefill_linear(
+                self.down_proj, hy4_swiglu_split(fast_bf16_prefill_linear(self._gate_up_proj, x))
+            )
+        return fast_bf16_prefill_linear(
+            self.down_proj,
+            nn.silu(fast_bf16_prefill_linear(self.gate_proj, x)) * fast_bf16_prefill_linear(self.up_proj, x),
+        )
 
 
 class HyV4LatentMoE(nn.Module):
     """Hy4-flash LatentMoE (512 experts, top-16, latent 1536, clamped SwiGLU 10.0 + unclamped shared)."""
 
-    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False) -> None:
+    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False, nvfp4: bool = False) -> None:
         super().__init__()
         self.config = config
         self.n_routed_experts = int(config.n_routed_experts)
@@ -690,8 +704,15 @@ class HyV4LatentMoE(nn.Module):
         self.routed_expert_down_proj = nn.Linear(config.hidden_size, config.routed_expert_hidden_size, bias=False)
         self.routed_expert_up_proj = nn.Linear(config.routed_expert_hidden_size, config.hidden_size, bias=False)
         self._gate_down_weight: Optional[mx.array] = None
-        if mxfp4:
-            self.switch_mlp: Any = HyV4MXFP4SwitchGLU(
+        if nvfp4:
+            self.switch_mlp: Any = HyV4NVFP4SwitchGLU(
+                config.n_routed_experts,
+                config.routed_expert_hidden_size,
+                config.moe_intermediate_size,
+                swiglu_limit=config.swiglu_limit,
+            )
+        elif mxfp4:
+            self.switch_mlp = HyV4MXFP4SwitchGLU(
                 config.n_routed_experts,
                 config.routed_expert_hidden_size,
                 config.moe_intermediate_size,
@@ -738,23 +759,23 @@ class HyV4LatentMoE(nn.Module):
         if self.shared_experts._gate_up_proj is not None:
             shared_act = hy4_shared_gu_swiglu(x, self.shared_experts._gate_up_proj)
             if shared_act is None:
-                shared_act = hy4_swiglu_split(self.shared_experts._gate_up_proj(x))
+                shared_act = hy4_swiglu_split(fast_bf16_prefill_linear(self.shared_experts._gate_up_proj, x))
             combined = hy4_dual_up_shared_down(
                 routed_lat, self.routed_expert_up_proj.weight, shared_act, self.shared_experts.down_proj
             )
             if combined is None:
-                combined = fast_bf16_linear(self.routed_expert_up_proj, routed_lat) + self.shared_experts.down_proj(
-                    shared_act
+                combined = fast_bf16_prefill_linear(self.routed_expert_up_proj, routed_lat) + fast_bf16_prefill_linear(
+                    self.shared_experts.down_proj, shared_act
                 )
         else:
-            combined = fast_bf16_linear(self.routed_expert_up_proj, routed_lat) + self.shared_experts(x)
+            combined = fast_bf16_prefill_linear(self.routed_expert_up_proj, routed_lat) + self.shared_experts(x)
         return combined if skip_output_norm else self.combine_output_norm(combined)
 
 
 class HyV4DecoderLayer(nn.Module):
     """Single Hy4-flash decoder layer: optional Engram -> iHC Attention -> iHC MLP/LatentMoE."""
 
-    def __init__(self, config: HyV4FlashConfig, layer_idx: int, *, mxfp4: bool = False) -> None:
+    def __init__(self, config: HyV4FlashConfig, layer_idx: int, *, mxfp4: bool = False, nvfp4: bool = False) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
         self.is_dsa = config.is_dsa_layer(layer_idx)
@@ -770,7 +791,7 @@ class HyV4DecoderLayer(nn.Module):
 
         self.hc_mlp_layer = HyV4IHCPre(config)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mlp: Any = HyV4LatentMoE(config, mxfp4=mxfp4) if self.is_moe else HyV4DenseMLP(config)
+        self.mlp: Any = HyV4LatentMoE(config, mxfp4=mxfp4, nvfp4=nvfp4) if self.is_moe else HyV4DenseMLP(config)
 
     def __call__(
         self,
@@ -808,11 +829,14 @@ class HyV4DecoderLayer(nn.Module):
 class HyV4FlashModel(nn.Module):
     """Hy4-flash backbone with 9-layer pipelined background Engram NVMe prefetch."""
 
-    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False) -> None:
+    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False, nvfp4: bool = False) -> None:
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = [HyV4DecoderLayer(config, i, mxfp4=mxfp4) for i in range(config.num_hidden_layers)]
+        self.layers = [
+            HyV4DecoderLayer(config, i, mxfp4=mxfp4, nvfp4=nvfp4)
+            for i in range(config.num_hidden_layers)
+        ]
         self.hc_head = HyV4HCHead(config)
         self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self._engram_hasher: Optional[HyV4EngramHasher] = None
@@ -969,10 +993,10 @@ class HyV4FlashForCausalLM(nn.Module):
 
     model_type = "hy_v4_flash"
 
-    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False) -> None:
+    def __init__(self, config: HyV4FlashConfig, *, mxfp4: bool = False, nvfp4: bool = False) -> None:
         super().__init__()
         self.config = config
-        self.model = HyV4FlashModel(config, mxfp4=mxfp4)
+        self.model = HyV4FlashModel(config, mxfp4=mxfp4, nvfp4=nvfp4)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self._dfly_drafter: Optional[Any] = None
         self.vision_tower: Optional[Any] = None

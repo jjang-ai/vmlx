@@ -109,7 +109,7 @@ export function VideoSettings({ settings, onChange, capabilities }: VideoSetting
   return (
     <div className="border-b border-border bg-muted/30 px-4 py-3 max-h-[55vh] overflow-auto" data-vmlx-section="video-settings">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+        <h3 className="text-xs font-semibold text-muted-foreground">
           {t('video.settings.title', { defaultValue: 'Video Generation Settings' })}
         </h3>
         <div className="flex items-center gap-3">

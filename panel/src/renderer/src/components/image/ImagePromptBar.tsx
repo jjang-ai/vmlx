@@ -185,7 +185,7 @@ export function ImagePromptBar({ prompt, onPromptChange: setPrompt, capabilities
             <div className="flex-1 min-w-0">
               <div className="flex items-center gap-1.5 mb-0.5">
                 <RefreshCw className="h-3 w-3 text-emerald-500 flex-shrink-0" />
-                <span className="text-[10px] font-medium text-emerald-500 uppercase tracking-wider">{t('image.prompt.variationLabel')}</span>
+                <span className="text-[10px] font-medium text-emerald-500">{t('image.prompt.variationLabel')}</span>
                 <span className="text-[10px] text-muted-foreground ml-1">{t('image.prompt.strengthValue', { value: settings.strength })}</span>
               </div>
               <p className="text-xs text-foreground line-clamp-2" title={iteratePrompt!}>{iteratePrompt}</p>

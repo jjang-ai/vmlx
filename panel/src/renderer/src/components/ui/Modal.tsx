@@ -34,16 +34,19 @@ export function Modal({ title, onClose, children, className = '' }: ModalProps) 
     return createPortal(
         <div
             ref={overlayRef}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/65"
             onClick={handleOverlayClick}
         >
-            <div className={`relative bg-background border border-border rounded-xl shadow-2xl p-6 ${className}`}>
+            <div
+                className={`relative bg-popover border border-border rounded-xl p-6 ${className}`}
+                style={{ boxShadow: 'var(--elev-float)' }}
+            >
                 {/* Header */}
                 <div className="flex items-center justify-between mb-4">
                     <h2 className="text-base font-semibold text-foreground">{title}</h2>
                     <button
                         onClick={onClose}
-                        className="text-muted-foreground hover:text-foreground transition-colors text-lg leading-none"
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent"
                         aria-label={t('ui.modal.closeAria')}
                     >
                         <X className="h-4 w-4" />

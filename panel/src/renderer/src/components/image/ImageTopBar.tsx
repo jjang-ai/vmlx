@@ -118,7 +118,7 @@ export function ImageTopBar({
         <div data-vmlx-control="image-runtime-status" data-vmlx-state={status} className="flex items-center gap-1.5 ml-2">
           <div className={`w-2 h-2 rounded-full ${
             status === 'running' ? 'bg-green-500' :
-            status === 'starting' ? 'bg-yellow-500 animate-pulse' :
+            status === 'starting' ? 'bg-yellow-500' :
             status === 'error' ? 'bg-red-500' :
             'bg-gray-400'
           }`} />

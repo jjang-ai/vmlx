@@ -8537,7 +8537,15 @@ class BlockAwarePrefixCache:
 
         span_reader = getattr(disk, "read_group_span_for_reconstruction", None)
         readahead = getattr(disk, "advise_block_reads", None)
+        prefetch_groups = getattr(disk, "prefetch_group_spans", None)
         release_groups = getattr(disk, "release_group_cache", None)
+        if callable(prefetch_groups):
+            try:
+                _pf_hashes = [b.block_hash for b in blocks if b.cache_data is None and b.block_hash is not None]
+                if len(_pf_hashes) >= 2:
+                    prefetch_groups(_pf_hashes)
+            except Exception:
+                pass
         kv_step = int(getattr(KVCache, "step", 256) or 256)
         allowed_kv = self._get_allowed_n_kv_heads()
         lanes: Optional[List[Tuple[str, List[Any]]]] = None
@@ -8759,6 +8767,15 @@ class BlockAwarePrefixCache:
             if callable(_protect_fn):
                 _restore_protect_ctx = _protect_fn(_restore_hashes)
                 _restore_protect_ctx.__enter__()
+            if bool(getattr(self.paged_cache, "disk_only", False)):
+                _prefetch_groups = getattr(_readahead_disk, "prefetch_group_spans", None)
+                if callable(_prefetch_groups):
+                    try:
+                        _disk_only_hashes = [h for h in _readahead_hashes if h is not None]
+                        if len(_disk_only_hashes) >= 2:
+                            _prefetch_groups(_disk_only_hashes)
+                    except Exception:
+                        pass
         try:
             # Collect cache data from all blocks
             all_block_data = []

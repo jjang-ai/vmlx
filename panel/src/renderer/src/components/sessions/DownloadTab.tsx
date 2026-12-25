@@ -576,7 +576,7 @@ export function DownloadTab({ onDownloadComplete, initialModelType = 'text' }: D
         {/* Left: Model List */}
         <div className="w-1/2 flex flex-col min-w-0">
           {searchQuery.trim() ? (
-            <span className="text-xs text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.download.searchResults')}</span>
+            <span className="text-xs text-muted-foreground mb-2">{t('sessions.download.searchResults')}</span>
           ) : (
             <div className="flex items-center gap-1 mb-2 flex-wrap">
               {modelType === 'text' && <>

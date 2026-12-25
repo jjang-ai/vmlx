@@ -194,7 +194,7 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
       }
       if (!attachmentAllowed(kind, runtimeModalities)) {
         setAttachNotice(t('chat.input.unsupportedAttachment', {
-          kind, name: file.name, modalities: (runtimeModalities || []).join(' · '),
+          kind, name: file.name, modalities: (runtimeModalities || []).join(', '),
         }))
         continue
       }

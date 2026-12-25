@@ -3415,6 +3415,8 @@ class SharedExpertMLP(nn.Module):
                 g.bits == 8
                 and g.mode == "affine"
                 and not getattr(g, "_lane_tiled", False)
+                and "scales" in g
+                and "biases" in g
                 and len(g.split_indices) == 1
                 and int(g.split_indices[0]) * 2 == int(g.output_dims)
                 and x.ndim >= 2

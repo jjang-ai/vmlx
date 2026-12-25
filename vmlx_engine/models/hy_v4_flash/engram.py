@@ -16,10 +16,12 @@ Design (zero wired GPU memory and zero OS mmap page-cache bloat for 118.02 GiB o
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import os
 import struct
+import subprocess
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -32,7 +34,114 @@ import numpy as np
 from .config import HyV4FlashConfig
 
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
 _COALESCE_GAP_BYTES = 65536
+_COALESCE_MAX_SPAN_BYTES = 4 * _COALESCE_GAP_BYTES
+
+_C_BATCH_PREAD_FN = None
+_C_BATCH_PREAD_INIT = False
+_C_BATCH_PREAD_LOCK = threading.Lock()
+
+
+def _get_c_batch_pread():
+    """Compile/load zero-GIL C coalesced pread helper once into ~/.cache/vmlx/."""
+    global _C_BATCH_PREAD_FN, _C_BATCH_PREAD_INIT
+    if _C_BATCH_PREAD_INIT:
+        return _C_BATCH_PREAD_FN
+    with _C_BATCH_PREAD_LOCK:
+        if _C_BATCH_PREAD_INIT:
+            return _C_BATCH_PREAD_FN
+        try:
+            cache_dir = Path.home() / ".cache" / "vmlx"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            so_path = cache_dir / "libvmlx_hy4_engram_pread_v1.dylib"
+            if not so_path.exists():
+                c_src = (
+                    "#include <stdint.h>\n"
+                    "#include <stdlib.h>\n"
+                    "#include <string.h>\n"
+                    "#include <unistd.h>\n"
+                    "static void pread_full(int fd, uint8_t *buf, size_t len, off_t off) {\n"
+                    "  size_t done = 0;\n"
+                    "  while (done < len) {\n"
+                    "    ssize_t r = pread(fd, buf + done, len - done, off + (off_t)done);\n"
+                    "    if (r <= 0) break;\n"
+                    "    done += (size_t)r;\n"
+                    "  }\n"
+                    "}\n"
+                    "void vmlx_hy4_batch_pread_coalesced(\n"
+                    "    int fd, const int64_t *ids, int n, uint8_t *dst,\n"
+                    "    int row_bytes, int64_t base_off, int max_gap, int max_span) {\n"
+                    "  uint8_t *scratch = NULL;\n"
+                    "  size_t scratch_cap = 0;\n"
+                    "  int i = 0;\n"
+                    "  while (i < n) {\n"
+                    "    int64_t start_row = ids[i];\n"
+                    "    int j = i + 1;\n"
+                    "    while (j < n) {\n"
+                    "      int64_t gap = (ids[j] - ids[j - 1] - 1) * (int64_t)row_bytes;\n"
+                    "      int64_t span = (ids[j] - start_row + 1) * (int64_t)row_bytes;\n"
+                    "      if (gap >= 0 && gap <= max_gap && span <= max_span) { j++; } else { break; }\n"
+                    "    }\n"
+                    "    if (j == i + 1) {\n"
+                    "      pread_full(fd, dst + (size_t)i * (size_t)row_bytes, (size_t)row_bytes,\n"
+                    "                 (off_t)(base_off + start_row * (int64_t)row_bytes));\n"
+                    "    } else {\n"
+                    "      size_t span_b = (size_t)(ids[j - 1] - start_row + 1) * (size_t)row_bytes;\n"
+                    "      if (span_b > scratch_cap) {\n"
+                    "        uint8_t *nb = (uint8_t *)realloc(scratch, span_b);\n"
+                    "        if (!nb) {\n"
+                    "          for (int k = i; k < j; ++k)\n"
+                    "            pread_full(fd, dst + (size_t)k * (size_t)row_bytes, (size_t)row_bytes,\n"
+                    "                       (off_t)(base_off + ids[k] * (int64_t)row_bytes));\n"
+                    "          i = j; continue;\n"
+                    "        }\n"
+                    "        scratch = nb; scratch_cap = span_b;\n"
+                    "      }\n"
+                    "      pread_full(fd, scratch, span_b, (off_t)(base_off + start_row * (int64_t)row_bytes));\n"
+                    "      for (int k = i; k < j; ++k) {\n"
+                    "        size_t rel = (size_t)(ids[k] - start_row) * (size_t)row_bytes;\n"
+                    "        memcpy(dst + (size_t)k * (size_t)row_bytes, scratch + rel, (size_t)row_bytes);\n"
+                    "      }\n"
+                    "    }\n"
+                    "    i = j;\n"
+                    "  }\n"
+                    "  free(scratch);\n"
+                    "}\n"
+                )
+                tmp_c = cache_dir / f"hy4_engram_pread_{os.getpid()}.c"
+                tmp_so = cache_dir / f"hy4_engram_pread_{os.getpid()}.dylib"
+                tmp_c.write_text(c_src)
+                try:
+                    res = subprocess.run(
+                        ["clang", "-O3", "-shared", "-fPIC", str(tmp_c), "-o", str(tmp_so)],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    if res.returncode == 0 and tmp_so.exists():
+                        os.replace(tmp_so, so_path)
+                finally:
+                    tmp_c.unlink(missing_ok=True)
+                    tmp_so.unlink(missing_ok=True)
+            if so_path.exists():
+                lib = ctypes.CDLL(str(so_path))
+                fn = lib.vmlx_hy4_batch_pread_coalesced
+                fn.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int64,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                fn.restype = None
+                _C_BATCH_PREAD_FN = fn
+        except Exception:
+            _C_BATCH_PREAD_FN = None
+        _C_BATCH_PREAD_INIT = True
+        return _C_BATCH_PREAD_FN
 
 # Matches PyTorch nn.RMSNorm default eps = torch.finfo(torch.float32).eps
 _ENGRAM_NORM_EPS = float(np.finfo(np.float32).eps)
@@ -103,10 +212,12 @@ class HyV4DiskEngramTable:
         self._row_bytes = int(self.head_dim) * int(self._row_dtype.itemsize)
 
         self._fd = os.open(str(self.path), os.O_RDONLY)
-        try:
-            fcntl.fcntl(self._fd, _F_NOCACHE, 1)
-        except OSError:
-            pass
+        for _flag, _val in ((_F_NOCACHE, 1), (_F_RDAHEAD, 0)):
+            try:
+                fcntl.fcntl(self._fd, _flag, _val)
+            except OSError:
+                pass
+        self._c_pread = _get_c_batch_pread()
 
         self._scale_offset: Optional[int] = None
         self._scale_cols: int = 0
@@ -160,11 +271,24 @@ class HyV4DiskEngramTable:
         row_bytes: int,
         out_view: np.ndarray,
     ) -> None:
-        """Read sorted unique row indices via coalesced F_NOCACHE os.pread runs."""
+        """Read sorted unique row indices via zero-GIL C coalesced F_NOCACHE pread runs."""
         n = int(uniq.shape[0])
         if n == 0:
             return
         fd = self._fd
+        c_fn = self._c_pread
+        if c_fn is not None and uniq.flags["C_CONTIGUOUS"] and out_view.flags["C_CONTIGUOUS"]:
+            c_fn(
+                fd,
+                int(uniq.ctypes.data),
+                n,
+                int(out_view.ctypes.data),
+                int(row_bytes),
+                int(base_offset),
+                int(_COALESCE_GAP_BYTES),
+                int(_COALESCE_MAX_SPAN_BYTES),
+            )
+            return
         out_bytes = out_view.view(np.uint8).reshape(n, row_bytes)
         i = 0
         while i < n:

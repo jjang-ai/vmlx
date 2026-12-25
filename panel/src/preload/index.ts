@@ -276,12 +276,27 @@ const api = {
   // Developer tools (convert, doctor, info)
   developer: {
     info: (modelPath: string) => ipcRenderer.invoke('developer:info', modelPath),
+    plan: (args: {
+      model: string; mode?: 'janght' | 'jangh' | 'jangt' | 'affine';
+      targetBpw?: number; targetGib?: number; v2Fractional?: boolean;
+    }) => ipcRenderer.invoke('developer:plan', args),
+    auditInt8: (modelPath: string) => ipcRenderer.invoke('developer:auditInt8', modelPath),
+    calibrate: (args: {
+      model: string; mode?: 'weights' | 'activations'; backend?: 'auto' | 'mlx' | 'torch';
+      output?: string; statsOut?: string; corpus?: string;
+      samples?: number; seqLen?: number; blockSize?: number;
+    }) => ipcRenderer.invoke('developer:calibrate', args),
     doctor: (modelPath: string, options?: { noInference?: boolean }) =>
       ipcRenderer.invoke('developer:doctor', modelPath, options || {}),
     convert: (args: {
       model: string; output?: string; bits: number; groupSize: number;
       mode?: string; dtype?: string; force?: boolean; skipVerify?: boolean; trustRemoteCode?: boolean;
       jangProfile?: string; jangMethod?: string;
+      jangPipeline?: 'auto' | 'legacy' | 'affine' | 'jangh' | 'janght';
+      targetBpw?: number; targetGib?: number; v2Fractional?: boolean; janghBits?: number;
+      hadamard?: boolean; smoothquant?: boolean; smoothquantStats?: string;
+      smoothquantAlpha?: number; smoothquantMode?: 'smoothquant' | 'awq' | 'hybrid';
+      hessians?: string; macInt8?: boolean; pageAlign?: number; blockSize?: number;
       calibrationMethod?: string; imatrixPath?: string; useAwq?: boolean; awqAlpha?: number
     }) => ipcRenderer.invoke('developer:convert', args),
     cancelOp: () => ipcRenderer.invoke('developer:cancelOp'),
@@ -293,6 +308,9 @@ const api = {
       operation: { command: string; args: string[] } | null
     }>,
     browseOutputDir: () => ipcRenderer.invoke('developer:browseOutputDir') as Promise<string | null>,
+    browseModelDir: () => ipcRenderer.invoke('developer:browseModelDir') as Promise<string | null>,
+    browseFile: (options?: { title?: string; extensions?: string[]; directory?: boolean }) =>
+      ipcRenderer.invoke('developer:browseFile', options) as Promise<string | null>,
     onLog: (callback: (data: any) => void) => {
       const handler = (_: any, data: any) => callback(data)
       ipcRenderer.on('developer:log', handler)

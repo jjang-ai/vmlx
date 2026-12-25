@@ -98,6 +98,12 @@ _READ_ADVICE_MAX_ROWS = 512
 logger = logging.getLogger(__name__)
 
 
+def _ple_direct_io_requested() -> bool:
+    """True when disk-backed PLE tables should bypass OS page cache (F_NOCACHE + pread)."""
+    value = os.environ.get("VMLX_PLE_DIRECT_IO", "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 def _parallel_ple_read_requested() -> bool:
     # Default ON (2026-10-04). Novel text pages PLE rows in from SSD on the
     # decode critical path; serial memmap faults cost ~4.5 ms/token on Flash-Next
@@ -179,7 +185,20 @@ class _SharedPreadFile:
         if self._fd is None:
             with self._lock:
                 if self._fd is None:
-                    self._fd = os.open(self.path, os.O_RDONLY)
+                    fd = os.open(self.path, os.O_RDONLY)
+                    # Optional flat-RAM F_NOCACHE bypass for memory-tight hosts
+                    # (MFlashKV flat-RAM mode: keeps multi-GB PLE tables out of
+                    # macOS unified file cache when VMLX_PLE_DIRECT_IO=1).
+                    if os.environ.get("VMLX_PLE_DIRECT_IO", "").strip().lower() in {
+                        "1", "true", "yes", "on"
+                    }:
+                        try:
+                            import fcntl as _fcntl
+                            _fcntl.fcntl(fd, getattr(_fcntl, "F_NOCACHE", 48), 1)
+                            _fcntl.fcntl(fd, getattr(_fcntl, "F_RDAHEAD", 45), 0)
+                        except (ImportError, OSError):
+                            pass
+                    self._fd = fd
         return self._fd
 
     def read(self, size: int, offset: int) -> bytes:
@@ -473,32 +492,55 @@ class SafetensorsRowReader:
         host = np.empty((unique.size, *self.shape[1:]), dtype=dt)
         n_uniq = int(unique.size)
         if n_uniq > 0:
-            # Coalesce nearby sorted rows within a 64 KiB window into a single os.pread syscall
-            # (cuts syscall + NVMe command count dramatically on dense/clustered prefill lookups).
-            max_coalesce_bytes = 65536
-            i = 0
-            while i < n_uniq:
-                start_row = int(unique[i])
-                start_off = self.data_offset + start_row * row_bytes
-                j = i + 1
-                end_off = start_off + row_bytes
-                while j < n_uniq:
-                    next_off = self.data_offset + int(unique[j]) * row_bytes
-                    if next_off < start_off or (next_off + row_bytes - start_off) > max_coalesce_bytes:
-                        break
-                    end_off = next_off + row_bytes
-                    j += 1
-                raw = self._pread_file.read(end_off - start_off, start_off)
-                if j == i + 1:
-                    host[i] = np.frombuffer(raw, dtype=dt, count=row_elems).reshape(self.shape[1:])
-                else:
-                    mv = memoryview(raw)
-                    for k in range(i, j):
-                        rel = (self.data_offset + int(unique[k]) * row_bytes) - start_off
-                        host[k] = np.frombuffer(
-                            mv[rel : rel + row_bytes], dtype=dt, count=row_elems
-                        ).reshape(self.shape[1:])
-                i = j
+            # Zero-GIL C coalesced pread fast path (eliminates Python GIL contention
+            # and per-row bytes allocations across 16 parallel PLE shard threads).
+            used_c_pread = False
+            if n_uniq >= 2:
+                try:
+                    from vmlx_engine.models.hy_v4_flash.engram import _get_c_batch_pread
+
+                    c_fn = _get_c_batch_pread()
+                    if c_fn is not None:
+                        ids_c = np.ascontiguousarray(unique, dtype=np.int64)
+                        c_fn(
+                            self._pread_file._fileno(),
+                            ids_c.ctypes.data,
+                            n_uniq,
+                            host.ctypes.data,
+                            int(row_bytes),
+                            int(self.data_offset),
+                            65536,
+                            262144,
+                        )
+                        used_c_pread = True
+                except Exception:
+                    used_c_pread = False
+            if not used_c_pread:
+                # Coalesce nearby sorted rows within a 64 KiB window into a single os.pread syscall
+                max_coalesce_bytes = 65536
+                i = 0
+                while i < n_uniq:
+                    start_row = int(unique[i])
+                    start_off = self.data_offset + start_row * row_bytes
+                    j = i + 1
+                    end_off = start_off + row_bytes
+                    while j < n_uniq:
+                        next_off = self.data_offset + int(unique[j]) * row_bytes
+                        if next_off < start_off or (next_off + row_bytes - start_off) > max_coalesce_bytes:
+                            break
+                        end_off = next_off + row_bytes
+                        j += 1
+                    raw = self._pread_file.read(end_off - start_off, start_off)
+                    if j == i + 1:
+                        host[i] = np.frombuffer(raw, dtype=dt, count=row_elems).reshape(self.shape[1:])
+                    else:
+                        mv = memoryview(raw)
+                        for k in range(i, j):
+                            rel = (self.data_offset + int(unique[k]) * row_bytes) - start_off
+                            host[k] = np.frombuffer(
+                                mv[rel : rel + row_bytes], dtype=dt, count=row_elems
+                            ).reshape(self.shape[1:])
+                    i = j
         if inverse is not None:
             values = host[inverse].reshape(*indices.shape, *self.shape[1:])
         else:
@@ -1097,17 +1139,19 @@ class FileBackedQuantizedNGramTable:
                 for lo, hi in zip(starts.tolist(), ends.tolist())
             ]
 
+        direct_ple = _ple_direct_io_requested()
         force_parallel = os.environ.get("VMLX_QWEN4_PLE_PARALLEL_FORCE", "0").strip().lower() in {
             "1", "true", "yes", "on"
-        }
+        } or direct_ple
         warm_meta = getattr(self, "page_cache_warm", None)
         warm_done = (
-            isinstance(warm_meta, dict)
+            not direct_ple
+            and isinstance(warm_meta, dict)
             and not warm_meta.get("running", False)
             and int(warm_meta.get("bytes", 0) or 0) > 0
         )
 
-        warm_fast = warm_done or bool(getattr(self, "_ple_ram_fast", False))
+        warm_fast = (not direct_ple) and (warm_done or bool(getattr(self, "_ple_ram_fast", False)))
         cold_budget_now = int(getattr(self, "_ple_cold_pread_budget", 0))
 
         # Ultra-fast direct RAM gather when the table is warm in OS page cache and
@@ -1313,6 +1357,9 @@ class FileBackedQuantizedNGramTable:
         is the pre-warm behaviour, never an error.  VMLX_QWEN4_PLE_WARM=0
         disables it.
         """
+        if _ple_direct_io_requested():
+            logger.info("Qwen4 PLE page-cache warm skipped (VMLX_PLE_DIRECT_IO=1 flat-RAM mode)")
+            return None
         if os.environ.get("VMLX_QWEN4_PLE_WARM", "1").strip().lower() in {"0", "false", "no", "off"}:
             return None
         spans = {}

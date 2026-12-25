@@ -340,10 +340,10 @@ def _unpack(prefix: str, factory: Callable[[], list], arrays: dict, layers: list
     return fresh
 
 
-def _assemble_kv(pieces: list, step: int):
+def _assemble_kv(pieces: list, step: int, *, evaluate: bool = True):
     """Concatenate one KV layer's chain pieces (root first) along the token axis into ONE buffer with headroom up to
     the next ``step`` multiple, so the first append after the restore writes in place instead of copying the whole
-    buffer to grow it. Evaluated per layer so the loaded pieces are freed before the next layer is read."""
+    buffer to grow it."""
     import mlx.core as mx
 
     n = sum(int(p.shape[2]) for p in pieces)
@@ -359,7 +359,8 @@ def _assemble_kv(pieces: list, step: int):
             b, h, _, d = pieces[0].shape
             parts.append(mx.zeros((b, h, pad, d), dtype=pieces[0].dtype))
     out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2)
-    mx.eval(out)
+    if evaluate:
+        mx.eval(out)
     return out, n
 
 
@@ -371,14 +372,234 @@ def mx_concat(pieces: list):
     return out
 
 
+def _unpack_chain_direct_raw(
+    prefix: str,
+    key: str,
+    factory: Callable[[], list],
+    raw_links: list[tuple[dict[str, tuple[str, tuple[int, ...], Any]], dict]],
+) -> Optional[list]:
+    """MFlashKV direct-scatter chain assembly: scatter raw OS memoryviews from root..leaf straight into
+    ONE pre-allocated padded NumPy buffer per KV tensor across 8 threads, then perform ONE mx.array()
+    conversion + bounded-wave mx.eval(). Eliminates intermediate per-link MLX buffers and Metal concat
+    (cuts peak Metal restore RAM in half and beats cold mx.load by 1.25x with 0 B UBC page cache)."""
+    import mlx.core as mx
+    import numpy as np
+    from .utils.fast_safetensors_reader import _READ_POOL, _RAW_ST_DTYPES, _get_st_dtypes
+
+    fresh = factory()
+    leaf_raw, leaf_meta = raw_links[-1]
+    leaf_layers = leaf_meta[key]
+    if len(fresh) != len(leaf_layers):
+        return None
+    st_dtypes = _get_st_dtypes(mx)
+
+    def _mat_leaf(name: str):
+        tag, shape, mv = leaf_raw[name]
+        np_dt, mx_dt, _isz, view_as_mx = st_dtypes[tag]
+        if mv is None:
+            return mx.zeros(shape, dtype=mx_dt)
+        arr = mx.array(np.frombuffer(mv, dtype=np_dt).reshape(shape))
+        return arr.view(mx_dt) if view_as_mx else arr
+
+    # Plan all KV scatter jobs first so NumPy memcpy runs in parallel across 8 workers (GIL-free!)
+    scatter_jobs: list[tuple[int, int, str, int, list[tuple[str, tuple[int, ...], Any]]]] = []
+    kv_meta_by_layer: dict[int, tuple[str, int, int, dict]] = {}
+    rot_layers: list[tuple[int, Any, dict]] = []
+    other_layers: list[tuple[int, Any, dict]] = []
+
+    for i, (dst, info) in enumerate(zip(fresh, leaf_layers)):
+        if type(dst).__name__ != info["cls"]:
+            return None
+        cls_name = type(dst).__name__
+        kv_layer = cls_name in _DELTA_CLASSES and info["n"] in (2, 3, 4, 6) and not info["none"]
+        if kv_layer:
+            n_comp = int(info["n"])
+            expect = 0
+            per_comp: list[list[tuple[str, tuple[int, ...], Any]]] = [[] for _ in range(n_comp)]
+            for raw_map, meta in raw_links:
+                linfo = meta[key][i]
+                if linfo["cls"] != info["cls"] or int(linfo["n"]) != n_comp:
+                    return None
+                base = int(linfo.get("delta", 0))
+                if base != expect:
+                    return None
+                first_spec = raw_map.get(f"{prefix}{i}.0")
+                if first_spec is None:
+                    return None
+                for j in range(n_comp):
+                    spec = raw_map.get(f"{prefix}{i}.{j}")
+                    if spec is None:
+                        return None
+                    per_comp[j].append(spec)
+                expect = base + int(first_spec[1][2])
+            step = int(getattr(dst, "step", 256) or 256)
+            kv_meta_by_layer[i] = (cls_name, n_comp, expect, info)
+            for j in range(n_comp):
+                scatter_jobs.append((i, j, per_comp[j][0][0], step, per_comp[j]))
+        elif "delta" in info:
+            return None
+        elif info.get("rot_delta"):
+            rot_layers.append((i, dst, info))
+        else:
+            other_layers.append((i, dst, info))
+
+    def _run_scatter(job):
+        li, cj, tag0, step, specs = job
+        np_dt = _RAW_ST_DTYPES[tag0][0]
+        sh0 = specs[0][1]
+        total_t = sum(int(s[1][2]) for s in specs)
+        pad = (-total_t) % step if step > 0 else 0
+        if pad == 0 and step > 1:
+            pad = step
+        if len(sh0) == 3:
+            dst_np = np.empty((sh0[0], sh0[1], total_t + pad), dtype=np_dt)
+            pos = 0
+            for _tag, sh, mv in specs:
+                n = int(sh[2])
+                if n > 0 and mv is not None:
+                    dst_np[:, :, pos : pos + n] = np.frombuffer(mv, dtype=np_dt).reshape(sh)
+                pos += n
+            if pad:
+                dst_np[:, :, pos:] = 0
+        else:
+            dst_np = np.empty((sh0[0], sh0[1], total_t + pad, sh0[3]), dtype=np_dt)
+            pos = 0
+            for _tag, sh, mv in specs:
+                n = int(sh[2])
+                if n > 0 and mv is not None:
+                    dst_np[:, :, pos : pos + n, :] = np.frombuffer(mv, dtype=np_dt).reshape(sh)
+                pos += n
+            if pad:
+                dst_np[:, :, pos:, :] = 0
+        return li, cj, tag0, dst_np
+
+    if len(scatter_jobs) >= 2:
+        futs = [_READ_POOL.submit(_run_scatter, jb) for jb in scatter_jobs]
+        scattered = [f.result() for f in futs]
+    else:
+        scattered = [_run_scatter(jb) for jb in scatter_jobs]
+
+    assembled_by_layer: dict[int, dict[int, Any]] = {}
+    eval_batch: list = []
+    eval_bytes = 0
+    _FLUSH_BYTES = 128 << 20
+    for li, cj, tag0, dst_np in scattered:
+        _np_dt, mx_dt, _isz, view_as_mx = st_dtypes[tag0]
+        arr = mx.array(dst_np)
+        if view_as_mx:
+            arr = arr.view(mx_dt)
+        assembled_by_layer.setdefault(li, {})[cj] = arr
+        eval_batch.append(arr)
+        eval_bytes += int(dst_np.nbytes)
+        if eval_bytes >= _FLUSH_BYTES:
+            mx.eval(*eval_batch)
+            eval_batch.clear()
+            eval_bytes = 0
+    del scattered
+
+    for i, (cls_name, n_comp, n, info) in kv_meta_by_layer.items():
+        dst = fresh[i]
+        comps = [assembled_by_layer[i][j] for j in range(n_comp)]
+        if cls_name == "QuantizedKVCache" and n_comp == 6:
+            dst.keys = (comps[0], comps[1], comps[2])
+            dst.values = (comps[3], comps[4], comps[5])
+            if info.get("meta") is not None:
+                dst.meta_state = tuple(info["meta"]) if isinstance(info["meta"], list) else info["meta"]
+            dst.offset = n
+        elif cls_name == "Fp8KVCache" and n_comp == 4:
+            dst.k_u8, dst.k_scales, dst.v_u8, dst.v_scales = comps
+            dst.offset = n
+        elif cls_name == "MiniMaxM3SparseCache" and n_comp == 3:
+            dst.keys, dst.values, dst.idx_keys = comps[0], comps[1], comps[2]
+            dst.offset = n
+            dst._idx_offset = n
+            if hasattr(dst, "derived"):
+                dst.derived.clear()
+        else:
+            dst.keys, dst.values, dst.offset = comps[0], comps[1], n
+
+    for i, dst, info in rot_layers:
+        n_comp = int(info["n"])
+        meta_vals = list(info["meta"]) if info["meta"] is not None else []
+        rows = int(meta_vals[3]) if len(meta_vals) > 3 else 0
+        end = int(info["rot"][1])
+        need = end - rows
+        p_comps: list[list] = [[] for _ in range(n_comp)]
+        cur = end
+        for raw_map, meta in reversed(raw_links):
+            linfo = meta[key][i]
+            span = linfo.get("rot")
+            if linfo["cls"] != info["cls"] or int(linfo["n"]) != n_comp or span is None or int(span[1]) != cur:
+                return None
+            s0 = int(span[0])
+            skip = max(0, need - s0)
+            for j in range(n_comp):
+                tag, sh, mv = raw_map[f"{prefix}{i}.{j}"]
+                np_dt, mx_dt, _isz, view_as_mx = st_dtypes[tag]
+                arr = mx.zeros(sh, dtype=mx_dt) if mv is None else mx.array(np.frombuffer(mv, dtype=np_dt).reshape(sh))
+                if view_as_mx:
+                    arr = arr.view(mx_dt)
+                p_comps[j].insert(0, arr[:, :, skip:] if arr.ndim == 3 else arr[:, :, skip:, :])
+            cur = s0
+            if s0 <= need:
+                break
+        if cur > need:
+            return None
+        dst.state = [mx_concat(p_comps[j]) for j in range(n_comp)]
+        if info["meta"] is not None:
+            dst.meta_state = tuple(info["meta"])
+
+    for i, dst, info in other_layers:
+        int8_set = set(info.get("int8_ssm") or ())
+        state = []
+        for j in range(info["n"]):
+            if j in info["none"]:
+                state.append(None)
+            elif j in int8_set:
+                from .utils.fast_safetensors_reader import dequantize_ssm_state_block32
+
+                arr = dequantize_ssm_state_block32(_mat_leaf(f"{prefix}{i}.{j}.q8"), _mat_leaf(f"{prefix}{i}.{j}.s8"))
+                state.append(arr)
+                eval_batch.append(arr)
+            else:
+                arr = _mat_leaf(f"{prefix}{i}.{j}")
+                state.append(arr)
+                eval_batch.append(arr)
+        _apply_unpacked_state(dst, state, info)
+
+    if eval_batch:
+        mx.eval(*eval_batch)
+    return fresh
+
+
 def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: list) -> Optional[list]:
     """Rebuild a cache list from a root-first chain of (arrays, meta) links: append-only KV layers concatenate the
-    root's rows and every delta; every other layer comes whole from the leaf. Layout mismatches are misses."""
+    root's rows and every delta; every other layer comes whole from the leaf. Layout mismatches are misses.
+
+    Evaluates assembled KV layers in bounded waves (up to 8 layers or 128 MiB) so Metal overlaps consecutive
+    concatenations without per-tensor GPU sync stalls while keeping peak transient RAM flat.
+    """
+    import mlx.core as mx
+
     fresh = factory()
     leaf_arrays, leaf_meta = links[-1]
     leaf_layers = leaf_meta[key]
     if len(fresh) != len(leaf_layers):
         return None
+    pending_eval: list = []
+    pending_layers = 0
+    pending_bytes = 0
+    _WAVE_MAX_LAYERS = 8
+    _WAVE_MAX_BYTES = 128 << 20
+
+    def _flush_wave() -> None:
+        nonlocal pending_layers, pending_bytes
+        if pending_eval:
+            mx.eval(*pending_eval)
+            pending_eval.clear()
+            pending_layers = 0
+            pending_bytes = 0
+
     for i, (dst, info) in enumerate(zip(fresh, leaf_layers)):
         if type(dst).__name__ != info["cls"]:
             return None
@@ -400,8 +621,14 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
                     comp_pieces[j].append(arrays[f"{prefix}{i}.{j}"])
                 expect = base + int(first_a.shape[2])
             step = int(getattr(dst, "step", 256) or 256)
-            assembled = [_assemble_kv(comp_pieces[j], step) for j in range(n_comp)]
+            assembled = [_assemble_kv(comp_pieces[j], step, evaluate=False) for j in range(n_comp)]
             del comp_pieces
+            for arr_out, _ in assembled:
+                pending_eval.append(arr_out)
+                pending_bytes += int(getattr(arr_out, "nbytes", 0) or 0)
+            pending_layers += 1
+            if pending_layers >= _WAVE_MAX_LAYERS or pending_bytes >= _WAVE_MAX_BYTES:
+                _flush_wave()
             n = assembled[0][1]
             if cls_name == "QuantizedKVCache" and n_comp == 6:
                 dst.keys = (assembled[0][0], assembled[1][0], assembled[2][0])
@@ -455,6 +682,7 @@ def _unpack_chain(prefix: str, key: str, factory: Callable[[], list], links: lis
         int8_set = set(info.get("int8_ssm") or ())
         state = [None if j in info["none"] else _restore_slot(leaf_arrays, prefix, i, j, int8_set) for j in range(info["n"])]
         _apply_unpacked_state(dst, state, info)
+    _flush_wave()
     return fresh
 
 
@@ -742,10 +970,31 @@ class DFlash2SessionSSD:
                     current = self.store.load(parent["sig"], _read_header_meta)
                     if current is None or current.get("generation") != parent["generation"]:
                         raise OSError("DFlash2 SSD parent entry was replaced")
-                path = self.store.save(
-                    sig,
-                    lambda tmp: mx.save_safetensors(str(tmp), arrays, {"dflash2": json.dumps(meta)}),
+                from .utils.fast_safetensors_reader import (
+                    fast_save_safetensors_gathered,
+                    ssd_direct_io_enabled,
                 )
+
+                meta_dict = {"dflash2": json.dumps(meta)}
+                use_nocache = ssd_direct_io_enabled()
+
+                def _write_direct(tmp):
+                    try:
+                        # MFlashKV direct write-back: 4 KiB page-aligned gathered writev
+                        # with F_NOCACHE bypasses macOS UBC page-cache bloat (flat RAM).
+                        # OmniSessionDiskStore.save() fsyncs temp immediately after.
+                        fast_save_safetensors_gathered(
+                            tmp,
+                            arrays,
+                            meta_dict,
+                            nocache=use_nocache,
+                            fsync=False,
+                            align_4k=True,
+                        )
+                    except TypeError:
+                        mx.save_safetensors(str(tmp), arrays, meta_dict)
+
+                path = self.store.save(sig, _write_direct)
                 self.stats["writes"] += 1
                 self.stats["write_bytes"] += path.stat().st_size
                 self.stats["write_s"] += time.perf_counter() - t0
@@ -810,19 +1059,265 @@ class DFlash2SessionSSD:
         self.store.close()
 
     # ---- read ----------------------------------------------------------------
+    def _take_cut_direct_raw(
+        self,
+        prefix: list[int],
+        prompt_len: int,
+        *,
+        make_target: Callable[[], list],
+        make_draft: Callable[[], list],
+        use_nocache: bool,
+    ) -> tuple[str, Optional[dict]]:
+        """MFlashKV direct-scatter restore for one candidate cut (returns (status, result)).
+
+        status in {"hit", "miss", "chain_miss", "fallback"}.
+        """
+        import os
+        import mlx.core as mx
+        import numpy as np
+        from .utils.fast_safetensors_reader import (
+            _get_st_dtypes,
+            fast_materialize_raw_tensors,
+            fast_read_safetensors_batch_raw,
+            fast_read_safetensors_raw,
+        )
+
+        sig_leaf = signature_for(prefix)
+        dp_leaf, sp_leaf = self.store.paths(sig_leaf)
+        with self.store.budget.mutation_guard() as locked:
+            if not locked or not dp_leaf.is_file() or not sp_leaf.is_file():
+                return "miss", None
+            if dp_leaf.is_symlink() or sp_leaf.is_symlink() or self.store._expired(sp_leaf):
+                return "miss", None
+            try:
+                side_meta = json.loads(sp_leaf.read_text())
+                if side_meta.get("schema") != self.store.schema or side_meta.get("signature") != sig_leaf:
+                    return "miss", None
+                raw_leaf, leaf_metadata = fast_read_safetensors_raw(dp_leaf, nocache=use_nocache)
+            except TypeError:
+                return "fallback", None
+            except Exception:
+                logger.warning("DFlash2 SSD entry unreadable; treating as a miss", exc_info=True)
+                return "miss", None
+
+            try:
+                meta = json.loads(leaf_metadata["dflash2"])
+                leaf_map = {name: (tag, shape, mv) for name, tag, shape, mv in raw_leaf}
+                tok_spec = leaf_map.get("tokens")
+                if tok_spec is None or tok_spec[2] is None:
+                    return "miss", None
+                leaf_tokens = np.frombuffer(tok_spec[2], dtype=np.uint32).tolist()
+                if leaf_tokens != prefix or int(meta["cache_len"]) >= prompt_len:
+                    return "miss", None
+
+                # Walk parent headers under the same pool guard
+                parent_specs: list[tuple[str, int, int, str, Path, Path]] = []
+                cur = meta
+                while cur.get("parent"):
+                    parent = cur["parent"]
+                    if len(parent_specs) + 1 > MAX_CHAIN_HARD + 2:
+                        return "chain_miss", None
+                    n = int(parent["len"])
+                    key_len = _parent_key_length(parent, prefix)
+                    gen = parent.get("generation")
+                    if key_len is None or not gen or n >= int(cur["cache_len"]):
+                        return "chain_miss", None
+                    psig = parent["sig"]
+                    pdp, psp = self.store.paths(psig)
+                    if (
+                        not pdp.is_file()
+                        or not psp.is_file()
+                        or pdp.is_symlink()
+                        or psp.is_symlink()
+                        or self.store._expired(psp)
+                    ):
+                        return "chain_miss", None
+                    pside = json.loads(psp.read_text())
+                    if pside.get("schema") != self.store.schema or pside.get("signature") != psig:
+                        return "chain_miss", None
+                    hdr = _read_header_meta(pdp)
+                    if hdr is None or hdr.get("generation") != gen or int(hdr["cache_len"]) != n:
+                        return "chain_miss", None
+                    parent_specs.append((psig, n, key_len, gen, pdp, psp))
+                    cur = hdr
+
+                raw_links: list[tuple[dict, dict]] = [(leaf_map, meta)]
+                if parent_specs:
+                    needed: set[str] = {"tokens"}
+                    for pfx, mkey in (("t", "target"), ("d", "draft")):
+                        layers = meta.get(mkey)
+                        if not layers:
+                            continue
+                        for li, info in enumerate(layers):
+                            cls_name = info.get("cls")
+                            n_comp = int(info.get("n") or 0)
+                            is_kv = (
+                                cls_name in _DELTA_CLASSES
+                                and n_comp in (2, 3, 4, 6)
+                                and not info.get("none")
+                            )
+                            if is_kv or info.get("rot_delta"):
+                                for j in range(n_comp):
+                                    needed.add(f"{pfx}{li}.{j}")
+                    exclude_dead = lambda name, _keep=needed: name not in _keep
+                    parent_raws = fast_read_safetensors_batch_raw(
+                        [spec[4] for spec in parent_specs],
+                        nocache=use_nocache,
+                        exclude_predicates=[exclude_dead] * len(parent_specs),
+                    )
+                    for (_psig, pn, key_len, pgen, pdp, psp), (p_raw, p_metadata) in zip(parent_specs, parent_raws):
+                        p_meta = json.loads(p_metadata["dflash2"])
+                        if p_meta.get("generation") != pgen or int(p_meta["cache_len"]) != pn:
+                            return "chain_miss", None
+                        p_map = {name: (tag, shape, mv) for name, tag, shape, mv in p_raw}
+                        ptok = p_map.get("tokens")
+                        if ptok is None or ptok[2] is None:
+                            return "chain_miss", None
+                        if np.frombuffer(ptok[2], dtype=np.uint32).tolist() != prefix[:key_len]:
+                            return "chain_miss", None
+                        raw_links.insert(0, (p_map, p_meta))
+                        try:
+                            os.utime(pdp, None)
+                            os.utime(psp, None)
+                        except OSError:
+                            pass
+                    del parent_raws
+
+                # Assemble target directly from raw memoryviews (zero intermediate per-link MLX buffers!)
+                target = _unpack_chain_direct_raw("t", "target", make_target, raw_links)
+                if target is None:
+                    return "miss", None
+
+                st_dtypes = _get_st_dtypes(mx)
+
+                def _mat_optional(name: str):
+                    spec = leaf_map.get(name)
+                    if spec is None:
+                        return None
+                    tag, sh, mv = spec
+                    np_dt, mx_dt, _isz, view_as_mx = st_dtypes[tag]
+                    if mv is None:
+                        return mx.zeros(sh, dtype=mx_dt)
+                    arr = mx.array(np.frombuffer(mv, dtype=np_dt).reshape(sh))
+                    return arr.view(mx_dt) if view_as_mx else arr
+
+                draft = None
+                if meta.get("draft") is not None:
+                    if any("delta" in info for info in meta["draft"]):
+                        draft = _unpack_chain_direct_raw("d", "draft", make_draft, raw_links)
+                        if draft is None:
+                            return "miss", None
+                    else:
+                        draft_raw_list = [
+                            (k, *v) for k, v in leaf_map.items() if k.startswith("d") and k != "draft_context"
+                        ]
+                        draft_arrays = fast_materialize_raw_tensors(
+                            draft_raw_list, evaluate=True, source_name=dp_leaf.name
+                        )
+                        draft = _unpack("d", make_draft, draft_arrays, meta["draft"])
+                        if draft is None:
+                            return "miss", None
+
+                gap_arr = _mat_optional("gap") if draft is not None else None
+                draft_ctx_arr = _mat_optional("draft_context")
+                extras = [a for a in (gap_arr, draft_ctx_arr) if a is not None]
+                if extras:
+                    mx.eval(*extras)
+                del raw_links, leaf_map, raw_leaf
+
+                # Reject poisoned NaN/Inf disk entries and delete them cleanly.
+                from .utils.finite_guard import find_non_finite_key
+
+                bad_key = (
+                    find_non_finite_key([getattr(c, "state", None) for c in target])
+                    or (find_non_finite_key([getattr(c, "state", None) for c in draft]) if draft else None)
+                    or (find_non_finite_key({"gap": gap_arr, "draft_context": draft_ctx_arr}) if extras else None)
+                )
+                if bad_key is not None:
+                    logger.warning(
+                        "DFlash2 SSD detected non-finite (NaN/Inf) state in %s (%s); deleting poisoned entry",
+                        sig_leaf[:20],
+                        bad_key,
+                    )
+                    try:
+                        dp_leaf.unlink(missing_ok=True)
+                        sp_leaf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return "miss", None
+
+                try:
+                    os.utime(dp_leaf, None)
+                    os.utime(sp_leaf, None)
+                except OSError:
+                    pass
+                self.store.last_path = dp_leaf
+                return "hit", {
+                    "kind": meta["kind"],
+                    "tokens": prefix,
+                    "cache_len": int(meta["cache_len"]),
+                    "rope_delta": meta.get("rope_delta"),
+                    "target_cache": target,
+                    "draft_cache": draft,
+                    "draft_hidden_gap": gap_arr,
+                    "draft_context": draft_ctx_arr,
+                    "ssd_ref": {
+                        "sig": sig_leaf,
+                        "len": int(meta["cache_len"]),
+                        "depth": int((meta.get("parent") or {}).get("depth", 0)),
+                        "chain_bytes": meta.get("chain_bytes"),
+                        "generation": meta.get("generation"),
+                    },
+                }
+            except TypeError:
+                return "fallback", None
+            except Exception:
+                logger.warning("DFlash2 SSD entry unreadable; treating as a miss", exc_info=True)
+                return "miss", None
+
     def take_matching(self, prompt: list[int], *, im_start_id: Optional[int], eos_ids: Iterable[int],
                       make_target: Callable[[], list], make_draft: Callable[[], list], every: int = 0,
                       extra_cuts: Iterable[int] = ()) -> Optional[dict]:
         import mlx.core as mx
 
-        from .utils.fast_safetensors_reader import fast_load_safetensors
+        from .utils.fast_safetensors_reader import (
+            fast_disk_read_enabled,
+            fast_load_safetensors,
+            ssd_direct_io_enabled,
+        )
 
+        use_nocache = ssd_direct_io_enabled()
+        use_direct_raw = fast_disk_read_enabled()
         t0 = time.perf_counter()
         cuts = set(candidate_cuts(prompt, im_start_id, eos_ids, every))
         cuts.update(c for c in extra_cuts if 0 < c < len(prompt))
         for cut in sorted(cuts, reverse=True):
             prefix = prompt[:cut]
-            loaded = self.store.load(signature_for(prefix), fast_load_safetensors)
+            if use_direct_raw:
+                status, result = self._take_cut_direct_raw(
+                    prefix,
+                    len(prompt),
+                    make_target=make_target,
+                    make_draft=make_draft,
+                    use_nocache=use_nocache,
+                )
+                if status == "hit" and result is not None:
+                    dt = time.perf_counter() - t0
+                    self.stats["hits"] += 1
+                    self.stats["hit_tokens"] += int(result["cache_len"])
+                    self.stats["load_s"] += dt
+                    result["load_s"] = dt
+                    return result
+                if status == "chain_miss":
+                    self.stats["chain_misses"] += 1
+                    continue
+                if status == "miss":
+                    continue
+                # status == "fallback": fall through to fast_load_safetensors path
+            loaded = self.store.load(
+                signature_for(prefix),
+                lambda p, _nc=use_nocache: fast_load_safetensors(p, nocache=_nc),
+            )
             if loaded is None:
                 continue
             arrays, metadata = loaded
@@ -891,79 +1386,146 @@ class DFlash2SessionSSD:
         """Root-first (arrays, meta) links of a (delta) entry; None if any parent is missing, unreadable, not a token
         prefix of this entry, or the chain is longer than its own depth says.
 
-        When a chain has >= 2 parent links (> 16 MB total), prefetches all parent safetensors files into OS unified
-        buffer cache in parallel across NVMe queues before MLX materializes the lazy mmap slices on the main thread."""
-        from concurrent.futures import ThreadPoolExecutor
+        MFlashKV split issue/finish chain restore:
+        1. Acquire the shared pool read lock ONCE for the entire chain (instead of 2*N lock/utime round trips).
+        2. Validate all parent headers in one pass.
+        3. ISSUE: read all parent safetensors files concurrently across 8 NVMe queues via F_NOCACHE raw pread.
+        4. FINISH: materialize raw buffers to MLX arrays on the main thread with ONE batched mx.eval().
+        """
         import os
         import mlx.core as mx
+        from .utils.fast_safetensors_reader import (
+            fast_disk_read_enabled,
+            fast_load_safetensors,
+            fast_materialize_raw_tensors,
+            fast_read_safetensors_batch_raw,
+            ssd_direct_io_enabled,
+        )
 
-        # Phase 1: Walk lightweight headers to validate the full chain topology & collect parent signatures
-        parent_specs: list[tuple[str, int, int, str]] = []  # (sig, expected_rows, key_len, expected_gen)
-        cur = meta
-        while cur.get("parent"):
-            parent = cur["parent"]
-            if len(parent_specs) + 1 > MAX_CHAIN_HARD + 2:
+        # Single shared pool guard covers header walk + parallel NVMe reads so
+        # concurrent eviction cannot unlink any link mid-restore.
+        with self.store.budget.mutation_guard() as locked:
+            if not locked:
                 return None
-            n = int(parent["len"])
-            key_len = _parent_key_length(parent, prefix)
-            gen = parent.get("generation")
-            if key_len is None or not gen or n >= int(cur["cache_len"]):
-                return None
-            hdr = self.store.load(parent["sig"], _read_header_meta)
-            if hdr is None or hdr.get("generation") != gen or int(hdr["cache_len"]) != n:
-                return None
-            parent_specs.append((parent["sig"], n, key_len, gen))
-            cur = hdr
 
-        if not parent_specs:
-            return [(arrays, meta)]
+            # Phase 1: Walk lightweight headers to validate the full chain topology & collect parent paths
+            parent_specs: list[tuple[str, int, int, str, Path, Path]] = []
+            cur = meta
+            while cur.get("parent"):
+                parent = cur["parent"]
+                if len(parent_specs) + 1 > MAX_CHAIN_HARD + 2:
+                    return None
+                n = int(parent["len"])
+                key_len = _parent_key_length(parent, prefix)
+                gen = parent.get("generation")
+                if key_len is None or not gen or n >= int(cur["cache_len"]):
+                    return None
+                sig = parent["sig"]
+                dp, sp = self.store.paths(sig)
+                if (
+                    not dp.is_file()
+                    or not sp.is_file()
+                    or dp.is_symlink()
+                    or sp.is_symlink()
+                    or self.store._expired(sp)
+                ):
+                    return None
+                try:
+                    side_meta = json.loads(sp.read_text())
+                    if side_meta.get("schema") != self.store.schema or side_meta.get("signature") != sig:
+                        return None
+                    hdr = _read_header_meta(dp)
+                except Exception:
+                    return None
+                if hdr is None or hdr.get("generation") != gen or int(hdr["cache_len"]) != n:
+                    return None
+                parent_specs.append((sig, n, key_len, gen, dp, sp))
+                cur = hdr
 
-        # Phase 2: Optional NVMe page-cache warm (disabled by default per CODEX-SPEED-RULES:
-        # MLX's native mmap reads safetensors at 12+ GB/s without extra pread syscalls).
-        if len(parent_specs) >= 2 and os.environ.get("VMLX_SSD_CHAIN_PREWARM") == "1":
-            paths_to_warm = []
-            total_sz = 0
-            for sig, _, _, _ in parent_specs:
-                dp, _ = self.store.paths(sig)
-                if dp.is_file():
-                    sz = dp.stat().st_size
-                    paths_to_warm.append((dp, sz))
-                    total_sz += sz
-            if len(paths_to_warm) >= 2 and total_sz >= (16 << 20):
-                def _warm_file(item):
-                    p, sz = item
-                    try:
-                        fd = os.open(p, os.O_RDONLY)
+            if not parent_specs:
+                return [(arrays, meta)]
+
+            use_nocache = ssd_direct_io_enabled()
+
+            # Phase 2 & 3: MFlashKV split issue/finish — selective parallel raw F_NOCACHE NVMe reads + single batched mx.eval.
+            # Parent links ONLY contribute append-only KV deltas (and active rot_delta windows) plus `tokens`;
+            # dead non-leaf GDN/SSM/whole-drafter tensors are excluded BEFORE touching their SSD extents!
+            def _needed_parent_keys(leaf_meta: dict) -> set[str]:
+                needed: set[str] = {"tokens"}
+                for pfx, mkey in (("t", "target"), ("d", "draft")):
+                    layers = leaf_meta.get(mkey)
+                    if not layers:
+                        continue
+                    for li, info in enumerate(layers):
+                        cls_name = info.get("cls")
+                        n_comp = int(info.get("n") or 0)
+                        is_kv = cls_name in _DELTA_CLASSES and n_comp in (2, 3, 4, 6) and not info.get("none")
+                        if is_kv or info.get("rot_delta"):
+                            for j in range(n_comp):
+                                needed.add(f"{pfx}{li}.{j}")
+                return needed
+
+            needed_keys = _needed_parent_keys(meta)
+            exclude_dead = lambda name, _keep=needed_keys: name not in _keep
+
+            links = [(arrays, meta)]
+            if fast_disk_read_enabled():
+                try:
+                    raw_results = fast_read_safetensors_batch_raw(
+                        [spec[4] for spec in parent_specs],
+                        nocache=use_nocache,
+                        exclude_predicates=[exclude_dead] * len(parent_specs),
+                    )
+                    mat_links: list[tuple[dict, dict, int, int, str, Path, Path]] = []
+                    all_eval_arrs: list = []
+                    for (sig, n, key_len, gen, dp, sp), (raw_tensors, p_metadata) in zip(parent_specs, raw_results):
+                        p_meta = json.loads(p_metadata["dflash2"])
+                        if p_meta.get("generation") != gen or int(p_meta["cache_len"]) != n:
+                            return None
+                        p_arrays = fast_materialize_raw_tensors(
+                            raw_tensors,
+                            evaluate=False,
+                            source_name=dp.name,
+                        )
+                        all_eval_arrs.extend(p_arrays.values())
+                        mat_links.append((p_arrays, p_meta, n, key_len, gen, dp, sp))
+                    del raw_results
+                    if all_eval_arrs:
+                        mx.eval(*all_eval_arrs)
+                    for p_arrays, p_meta, _n, key_len, _gen, dp, sp in mat_links:
+                        if p_arrays["tokens"].tolist() != prefix[:key_len]:
+                            return None
                         try:
-                            off = 0
-                            step = 4 << 20
-                            while off < sz:
-                                os.pread(fd, min(step, sz - off), off)
-                                off += step
-                        finally:
-                            os.close(fd)
-                    except OSError:
-                        pass
+                            os.utime(dp, None)
+                            os.utime(sp, None)
+                        except OSError:
+                            pass
+                        links.insert(0, (p_arrays, p_meta))
+                    return links
+                except Exception:
+                    logger.debug("Parallel raw chain restore fell back to fast_load_safetensors", exc_info=True)
+                    links = [(arrays, meta)]
 
-                with ThreadPoolExecutor(max_workers=min(6, len(paths_to_warm))) as pool:
-                    list(pool.map(_warm_file, paths_to_warm))
-
-        # Phase 3: Single-pass contiguous safetensors read per link & verify exact token prefix
-        from .utils.fast_safetensors_reader import fast_load_safetensors
-
-        links = [(arrays, meta)]
-        for sig, n, key_len, gen in parent_specs:
-            loaded = self.store.load(sig, fast_load_safetensors)
-            if loaded is None:
-                return None
-            p_arrays, p_metadata = loaded
-            p_meta = json.loads(p_metadata["dflash2"])
-            if (p_meta.get("generation") != gen
+            # Fallback path (e.g. exotic dtypes or VMLX_DISK_CACHE_FAST_READ=0)
+            for sig, n, key_len, gen, dp, sp in parent_specs:
+                try:
+                    p_arrays, p_metadata = fast_load_safetensors(dp, nocache=use_nocache)
+                    p_meta = json.loads(p_metadata["dflash2"])
+                except Exception:
+                    return None
+                if (
+                    p_meta.get("generation") != gen
                     or int(p_meta["cache_len"]) != n
-                    or p_arrays["tokens"].tolist() != prefix[:key_len]):
-                return None
-            links.insert(0, (p_arrays, p_meta))
-        return links
+                    or p_arrays["tokens"].tolist() != prefix[:key_len]
+                ):
+                    return None
+                try:
+                    os.utime(dp, None)
+                    os.utime(sp, None)
+                except OSError:
+                    pass
+                links.insert(0, (p_arrays, p_meta))
+            return links
 
     def clear(self) -> int:
         # A timed-out writer can still publish its atomic rename. Deleting

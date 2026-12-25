@@ -1434,8 +1434,8 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 onChange={e => onChange('videoMaxPixels', e.target.value ? Number(e.target.value) : undefined)}
               >
                 <option value="">{t('sessions.config.videoMaxPixelsDefault')}</option>
-                <option value="100352" disabled={omniBackendVisible}>128 px² · 100k ({t('sessions.config.videoMaxPixelsFastest')})</option>
-                <option value="200704" disabled={omniBackendVisible}>256 px² · 200k</option>
+                <option value="100352" disabled={omniBackendVisible}>128 px², 100k ({t('sessions.config.videoMaxPixelsFastest')})</option>
+                <option value="200704" disabled={omniBackendVisible}>256 px², 200k</option>
                 <option value="301056" disabled={omniBackendVisible}>301k</option>
                 <option value="401408" disabled={omniBackendVisible}>401k</option>
                 <option value="602112" disabled={omniBackendVisible}>602k ({t('sessions.config.videoMaxPixelsMax')})</option>
@@ -1484,7 +1484,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                 {mcpValidation.servers.slice(0, 4).map(server => (
                   <div key={server.name} className="flex items-center justify-between gap-2">
                     <span className="font-medium">{server.name}</span>
-                    <span className="text-muted-foreground">{server.transport || 'mcp'} · {server.enabled === false ? t('sessions.cache.statusDisabled') : t('sessions.cache.statusEnabled')}</span>
+                    <span className="text-muted-foreground">{server.transport || 'mcp'}, {server.enabled === false ? t('sessions.cache.statusDisabled') : t('sessions.cache.statusEnabled')}</span>
                   </div>
                 ))}
               </div>
@@ -1524,7 +1524,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
                     <label key={server.name} className="flex items-center justify-between gap-2 rounded border border-border/60 px-2 py-1 text-xs">
                       <span className="min-w-0">
                         <span className="font-medium">{server.name}</span>
-                        <span className="ml-2 text-muted-foreground">{server.transport || 'mcp'} · {server.state || t('sessions.performance.unknown')} · {t('sessions.config.mcpToolsCount', { n: server.tools_count ?? 0 })}</span>
+                        <span className="ml-2 text-muted-foreground">{server.transport || 'mcp'}, {server.state || t('sessions.performance.unknown')}, {t('sessions.config.mcpToolsCount', { n: server.tools_count ?? 0 })}</span>
                       </span>
                       <input type="checkbox" checked={checked} onChange={e => toggleMcpServer(server.name, e.target.checked)} />
                     </label>
@@ -2211,7 +2211,7 @@ function ParserField({ label, tooltip, value, onChange, options, detectedValue, 
           {options.filter(o => o.format).map(o => {
             const isSelected = o.value === value
             return (
-              <div key={o.value} className={`pl-1.5 border-l-2 ${isSelected ? 'border-primary' : 'border-transparent'}`}>
+              <div key={o.value} className={`pl-2 rounded-md ${isSelected ? 'bg-accent/50' : ''}`}>
                 <div className={`font-medium leading-snug ${isSelected ? 'text-primary' : 'text-foreground'}`}>
                   {o.label}
                 </div>

@@ -147,7 +147,10 @@ def _cached_call(tower, base, store, pixel_values, grid_thw, args, kwargs):
         t0 = time.perf_counter()
         loaded = None
         try:
-            loaded = store.load(key, lambda p: mx.load(str(p)))
+            from .utils.fast_safetensors_reader import fast_load_safetensors
+
+            loaded_pair = store.load(key, lambda p: fast_load_safetensors(p))
+            loaded = loaded_pair[0] if isinstance(loaded_pair, tuple) else loaded_pair
         except Exception:
             loaded = None
         if loaded is not None and "features" in loaded:
@@ -161,7 +164,22 @@ def _cached_call(tower, base, store, pixel_values, grid_thw, args, kwargs):
         mx.eval(feat)
         STATS["encode_s"] += time.perf_counter() - t0
         try:
-            store.save(key, lambda tmp, f=feat: mx.save_safetensors(str(tmp), {"features": f}, {"schema": SCHEMA}))
+            from .utils.fast_safetensors_reader import (
+                fast_save_safetensors_gathered,
+                ssd_direct_io_enabled,
+            )
+
+            store.save(
+                key,
+                lambda tmp, f=feat: fast_save_safetensors_gathered(
+                    tmp,
+                    {"features": f},
+                    {"schema": SCHEMA},
+                    nocache=ssd_direct_io_enabled(),
+                    fsync=False,
+                    align_4k=True,
+                ),
+            )
         except Exception:
             logger.debug("vision feature SSD write failed", exc_info=True)
         feats.append(feat)

@@ -299,7 +299,7 @@ export function VideoTab() {
           <Film className="h-4 w-4 text-primary shrink-0" />
           <span className="text-sm font-medium truncate">{selectedModel || 'Video Studio'}</span>
           {capabilities?.family && (
-            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground uppercase">
+            <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">
               {capabilities.family}
             </span>
           )}
@@ -374,7 +374,7 @@ export function VideoTab() {
                     frames: settings.numFrames,
                     fps: settings.fps,
                     steps: settings.steps,
-                    turboSuffix: settings.turbo ? ` · ${t('media.turbo')}` : '',
+                    turboSuffix: settings.turbo ? `, ${t('media.turbo')}` : '',
                   })}
                 </p>
                 <p className="text-xs text-muted-foreground">{t('video.tab.elapsed', { seconds: elapsedSec })}</p>
@@ -421,8 +421,8 @@ export function VideoTab() {
                         frames: g.numFrames,
                         fps: g.fps,
                         steps: g.steps,
-                        turboSuffix: g.turbo ? ` · ${t('media.turbo')}` : '',
-                        audioSuffix: g.hasAudio ? ` · ${t('media.audio')}` : '',
+                        turboSuffix: g.turbo ? `, ${t('media.turbo')}` : '',
+                        audioSuffix: g.hasAudio ? `, ${t('media.audio')}` : '',
                         elapsed: g.elapsedSeconds.toFixed(1),
                       })}
                     </span>

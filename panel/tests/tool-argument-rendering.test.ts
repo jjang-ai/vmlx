@@ -31,7 +31,7 @@ describe('untrusted tool arguments remain inspectable', () => {
   it.each(malformed)('renders malformed %s as original JSON, without a diff', (name, args) => {
     for (const isError of [false, true]) {
       const html = body(name, args, isError)
-      expect(html).toContain('args</span>')
+      expect(html).toContain('Arguments</span>')
       expect(html).toContain(isError ? 'Rejected: expected a string' : 'Result preserved')
       expect(html).not.toContain('>added</div>')
       expect(html).not.toContain('>removed</div>')
@@ -42,7 +42,7 @@ describe('untrusted tool arguments remain inspectable', () => {
     const html = body('write_file', { path: 'answer.json', content: { count: 1000 } }, true)
     expect(html).toContain('&quot;content&quot;: {')
     expect(html).toContain('&quot;count&quot;: 1000')
-    expect(html).toContain('>error</span>')
+    expect(html).toContain('>Error</span>')
   })
 
   it('does not label a valid but failed write as added content', () => {

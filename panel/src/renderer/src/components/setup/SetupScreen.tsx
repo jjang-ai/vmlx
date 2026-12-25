@@ -127,7 +127,7 @@ export function SetupScreen({ onReady }: SetupScreenProps) {
                 {line}
               </div>
             ))}
-            {installing && <div className="animate-pulse">...</div>}
+            {installing && <div className="text-muted-foreground">...</div>}
             <div ref={logEndRef} />
           </div>
         )}

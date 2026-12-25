@@ -31,7 +31,7 @@ export function LogViewer({ logLines, running, defaultOpen = false }: LogViewerP
           ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
           : <Terminal className="h-3.5 w-3.5 text-muted-foreground" />
         }
-        <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider flex-1">
+        <span className="text-xs font-medium text-muted-foreground flex-1">
           {running ? t('tools.logViewer.outputLog') : t('tools.logViewer.verboseOutput')} {t('tools.logViewer.lineCount', { n: logLines.length })}
         </span>
         {showLog

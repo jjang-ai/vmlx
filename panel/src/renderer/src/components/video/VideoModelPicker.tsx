@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { FolderOpen, Play, HelpCircle, Zap, Film, Globe, Download } from 'lucide-react'
+import { FolderOpen, Play, HelpCircle, Globe, Download } from 'lucide-react'
 import type { VideoFamily } from '../../../../shared/videoModels'
 import type { inspectLocalVideoModel } from '../../../../shared/videoLocalModel'
 import { useTranslation } from '../../i18n'
@@ -113,9 +113,6 @@ export function VideoModelPicker({ onSelect, currentModel, onKeepCurrent }: Vide
     <div data-vmlx-section="video-model-picker" className="h-full min-h-0 min-w-0 overflow-auto p-4 sm:p-8">
       <div className="max-w-3xl w-full mx-auto space-y-6">
         <div className="text-center">
-          <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-primary/10 mb-3">
-            <Film className="h-6 w-6 text-primary" />
-          </div>
           <h2 className="text-2xl font-bold mb-2">
             {t('video.picker.title', { defaultValue: 'Video Generation' })}
           </h2>
@@ -213,15 +210,15 @@ export function VideoModelPicker({ onSelect, currentModel, onKeepCurrent }: Vide
                 preview.detected ? (
                   <div className="space-y-0.5 text-foreground/90">
                     <p className="font-medium">
-                      {preview.detected.model?.name || preview.detected.modelId} · {preview.detected.family}
-                      {preview.detected.turbo ? ' · Turbo' : ''}
+                      {preview.detected.model?.name || preview.detected.modelId}, {preview.detected.family}
+                      {preview.detected.turbo ? ', Turbo' : ''}
                     </p>
                     <p className="text-muted-foreground">
                       {t('video.picker.detectedFrom', {
                         defaultValue: 'Detected from bundle {{source}} metadata (no name regex)',
                         source: preview.detected.source,
                       })}
-                      {preview.detected.quantize ? ` · ${preview.detected.quantize}-bit` : ''}
+                      {preview.detected.quantize ? `, ${preview.detected.quantize}-bit` : ''}
                     </p>
                   </div>
                 ) : (
@@ -293,7 +290,6 @@ export function VideoModelPicker({ onSelect, currentModel, onKeepCurrent }: Vide
                       data-vmlx-control="video-turbo-default"
                       className="rounded border-input"
                     />
-                    <Zap className="h-3.5 w-3.5 text-amber-400" />
                     <span>{t('video.picker.turboMode', { defaultValue: 'Turbo Mode (4–8 steps)' })}</span>
                   </label>
                   <button

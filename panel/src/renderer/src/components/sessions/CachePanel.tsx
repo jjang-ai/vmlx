@@ -343,7 +343,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
 
       {cacheTotals && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.cacheTotals')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.cacheTotals')}</h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
             {cacheTotals.retained_cache_bytes != null && (
               <StatCard
@@ -416,7 +416,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Cache Stats Overview */}
       {dflash2Cache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">
             {stats?.dspark_cache
               ? (stats?.dspark_cache?.method === 'dfly2' || stats?.dspark_cache?.lane === 'dfly2' || nativeCache?.family === 'lyber_hy4' || nativeCache?.family === 'hy_v4_flash'
                   ? 'DFly2'
@@ -427,10 +427,10 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
             <p className="text-xs text-muted-foreground mb-2">{t('sessions.cache.dflash2BundleBudgetNote')}</p>
           )}
           <div className="grid grid-cols-2 gap-2 text-sm">
-            <StatCard label={`RAM · ${t('sessions.cache.entries')}`} value={`${dflash2Cache.ram.entries} / ${dflash2Cache.ram.max_entries}`} />
+            <StatCard label={`RAM, ${t('sessions.cache.entries')}`} value={`${dflash2Cache.ram.entries} / ${dflash2Cache.ram.max_entries}`} />
             {dflash2Cache.ssd && <>
-              <StatCard label={`SSD · ${t('sessions.cache.thisEngineReads')}`} value={`${dflash2Cache.ssd.hits} / ${dflash2Cache.ssd.misses}`} />
-              <StatCard label={`SSD · ${t('sessions.cache.thisEngineWrites')}`} value={String(dflash2Cache.ssd.writes)} />
+              <StatCard label={`SSD, ${t('sessions.cache.thisEngineReads')}`} value={`${dflash2Cache.ssd.hits} / ${dflash2Cache.ssd.misses}`} />
+              <StatCard label={`SSD, ${t('sessions.cache.thisEngineWrites')}`} value={String(dflash2Cache.ssd.writes)} />
               <StatCard label={t('sessions.cache.pendingWrites')} value={String(dflash2Cache.ssd.pending_writes)} />
               <StatCard label={t('sessions.cache.managedRootSize')} value={dflash2Budget?.accounted && !dflash2Budget?.telemetry_stale ? formatCacheStorageBytes(dflash2Budget?.bytes_after) : t('sessions.cache.reconciliationPending')} />
               <StatCard label={t('sessions.cache.managedRootLimit')} value={dflash2Budget?.max_size_bytes > 0 ? formatCacheStorageBytes(dflash2Budget?.max_size_bytes) : t('sessions.cache.unlimited')} />
@@ -441,7 +441,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       )}
       {schedulerCache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.prefixCache')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.prefixCache')}</h4>
           {/* The old copy promised "longest continuous causal prefix" without
               qualification, which overpromises for path-dependent families:
               MEASURED, a prompt shortened by ~130 tokens — well inside one 256
@@ -538,7 +538,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
                 if (n === 0 && b === 0) return null
                 return (
                   <div key={entryType} className="bg-background px-2 py-1.5 rounded border border-border">
-                    <div className="text-[10px] uppercase text-muted-foreground">{t(`sessions.cache.entryType.${entryType}`)}</div>
+                    <div className="text-[11px] text-muted-foreground">{t(`sessions.cache.entryType.${entryType}`)}</div>
                     <div className="font-mono">{t('sessions.cache.entriesCount', { n })}</div>
                     <div className="font-mono text-[10px] text-muted-foreground">{(b / (1024 * 1024)).toFixed(1)} MB</div>
                   </div>
@@ -558,7 +558,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
            `schedulerCache.ssm_companion_cache` shape (preferred). */}
       {(stats?.ssm_companion || (schedulerCache as any)?.ssm_companion_cache) && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.ssmCompanion')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.ssmCompanion')}</h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
             {(() => {
               const ssm =
@@ -619,7 +619,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Scheduler Stats */}
       {schedulerStats && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cache.scheduler')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cache.scheduler')}</h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
             <StatCard label={t('sessions.cache.requests')} value={String(schedulerStats.num_requests_processed || 0)} />
             <StatCard label={t('status.running')} value={String(schedulerStats.num_running || 0)} />
@@ -670,7 +670,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
           )}
           {schedulerStats.cache_hit_tokens_by_detail && Object.keys(schedulerStats.cache_hit_tokens_by_detail).length > 0 && (
             <div className="mt-2">
-              <div className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">{t('sessions.cachePanel.hitTokensByDetail')}</div>
+              <div className="text-[10px] font-semibold text-muted-foreground mb-1">{t('sessions.cachePanel.hitTokensByDetail')}</div>
               <div className="grid grid-cols-2 gap-2 text-xs">
                 {Object.entries(schedulerStats.cache_hit_tokens_by_detail).map(([detail, tokens]: [string, any]) => (
                   <StatCard key={detail} label={detail} value={(Number(tokens) || 0).toLocaleString()} />
@@ -714,7 +714,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
 
       {lastCacheSelection && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">
             {t('sessions.cache.selection')}
           </h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
@@ -762,7 +762,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
 
       {lastDurability && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">
             {t('sessions.cachePanel.lastDurability')}
           </h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
@@ -783,7 +783,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
 
       {lastCacheExecution && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">
             {t('sessions.cachePanel.lastCacheExecution')}
           </h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
@@ -912,7 +912,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* KV Quantization Info */}
       {(kvQuant || turboQuantKv || nativeCache) && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.cacheContract')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.cacheContract')}</h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
             {nativeCache?.cache_type && (
               <StatCard label={t('sessions.cache.nativeCache')} value={nativeCache.cache_type} />
@@ -1083,7 +1083,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Disk Cache (L2 prompt-level) */}
       {diskCache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.diskCacheL2')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.diskCacheL2')}</h4>
           <div className="grid grid-cols-2 gap-2 text-sm">
             {diskCache.entries != null && <StatCard label={t('sessions.cache.entries')} value={String(diskCache.entries)} />}
             {(diskCache.total_size_mb ?? diskCache.size_mb) != null && <StatCard label={t('image.prompt.size')} value={`${(diskCache.total_size_mb ?? diskCache.size_mb ?? 0).toFixed(1)} MB`} />}
@@ -1101,7 +1101,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Block Disk Cache (SSD / L2 content-addressed blocks) */}
       {blockDiskCache && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">{t('sessions.cachePanel.blockDiskCache')}</h4>
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">{t('sessions.cachePanel.blockDiskCache')}</h4>
           <p className="mb-2 text-xs text-muted-foreground">
             {t('sessions.cache.blockDiskExplainer')}
           </p>
@@ -1188,7 +1188,7 @@ export function CachePanel({ endpoint, sessionStatus, sessionId }: CachePanelPro
       {/* Cache Entries */}
       {showEntries && entries && (
         <div>
-          <h4 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          <h4 className="text-xs font-semibold text-muted-foreground mb-2">
             {t('sessions.cache.cacheEntriesHeader', { count: entries.count || 0, type: entries.cache_type ?? '' })}
           </h4>
           <div className="max-h-48 overflow-auto space-y-1">

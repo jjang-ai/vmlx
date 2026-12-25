@@ -810,7 +810,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
                       {model.size && (
                         <div className="text-xs text-muted-foreground mt-1">
                           {model.size}
-                          {model.quantization && ` · ${model.quantization}`}
+                          {model.quantization && `, ${model.quantization}`}
                         </div>
                       )}
                     </button>
@@ -899,7 +899,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
             <div className="mb-4" data-vmlx-create-load-session-id={launchSessionId || ''}>
               <div className="w-full h-2 bg-muted rounded-full overflow-hidden">
                 <div
-                  className={`h-full bg-warning rounded-full transition-all duration-500 ease-out ${progress.indeterminate !== false ? 'animate-pulse' : ''}`}
+                  className="h-full bg-warning rounded-full"
                   style={{ width: progress.indeterminate === false ? `${progress.progress}%` : '100%' }}
                   role="progressbar"
                   aria-valuemin={0}
@@ -929,7 +929,7 @@ export function CreateSession({ initialModelPath, onBack, onCreated, filterType:
             {logs.map((line, i) => (
               <div key={i} className={`whitespace-pre-wrap ${line.startsWith('ERROR') ? 'text-destructive font-bold' : ''}`}>{line}</div>
             ))}
-            {!launchError && <div className="animate-pulse">▌</div>}
+            {!launchError && <div className="text-muted-foreground">▌</div>}
           </div>
 
           {launchError && (

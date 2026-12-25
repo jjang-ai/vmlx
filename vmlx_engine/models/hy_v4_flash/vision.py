@@ -365,31 +365,56 @@ def _extract_image_patches(
 
 
 def _normalize_messages_for_hy4_template(messages: Sequence[dict]) -> List[dict]:
-    """Ensure image/video content parts match `chat_template.jinja`'s `item.type == 'image_url'` checks."""
+    """Ensure image/video parts and assistant tool_call arguments match `chat_template.jinja`."""
     out: List[dict] = []
     for msg in messages:
         if not isinstance(msg, dict):
             out.append(msg)
             continue
-        content = msg.get("content")
-        if not isinstance(content, list):
-            out.append(msg)
-            continue
-        parts = []
-        for item in content:
-            if not isinstance(item, dict):
-                parts.append(item)
-                continue
-            itype = str(item.get("type", "") or "").lower()
-            if itype in ("image", "image_url", "input_image") or "image_url" in item or "image" in item:
-                parts.append({"type": "image_url", "image_url": {"url": ""}})
-            elif itype in ("video", "video_url", "input_video") or "video_url" in item or "video" in item:
-                parts.append({"type": "video_url", "video_url": {"url": ""}})
-            elif itype in ("text", "input_text"):
-                parts.append({"type": "text", "text": str(item.get("text", ""))})
-            else:
-                parts.append(item)
-        out.append({**msg, "content": parts})
+        m = dict(msg)
+        content = m.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if not isinstance(item, dict):
+                    parts.append(item)
+                    continue
+                itype = str(item.get("type", "") or "").lower()
+                if itype in ("image", "image_url", "input_image") or "image_url" in item or "image" in item:
+                    parts.append({"type": "image_url", "image_url": {"url": ""}})
+                elif itype in ("video", "video_url", "input_video") or "video_url" in item or "video" in item:
+                    parts.append({"type": "video_url", "video_url": {"url": ""}})
+                elif itype in ("text", "input_text"):
+                    parts.append({"type": "text", "text": str(item.get("text", ""))})
+                else:
+                    parts.append(item)
+            m["content"] = parts
+        # Hy4 chat_template.jinja iterates `func['arguments'].items()` on assistant tool_calls;
+        # OpenAI history sends JSON strings -> parse into dict cleanly so multi-turn VL + tools works!
+        raw_tcs = m.get("tool_calls")
+        if isinstance(raw_tcs, list) and raw_tcs:
+            norm_tcs = []
+            for tc in raw_tcs:
+                if not isinstance(tc, dict):
+                    norm_tcs.append(tc)
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, dict):
+                    fn_copy = dict(fn)
+                    args = fn_copy.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            parsed = json.loads(args) if args.strip() else {}
+                            fn_copy["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+                        except Exception:
+                            fn_copy["arguments"] = {}
+                    elif args is None or not isinstance(args, dict):
+                        fn_copy["arguments"] = {}
+                    tc_copy["function"] = fn_copy
+                norm_tcs.append(tc_copy)
+            m["tool_calls"] = norm_tcs
+        out.append(m)
     return out
 
 
