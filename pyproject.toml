@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vmlx"
-version = "1.6.103"
+version = "1.6.104"
 description = "MLX inference server for Apple Silicon — Text, Image, Video & Audio generation"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -282,4 +282,4 @@ constraint-dependencies = [
 # Pin the reviewed JANG runtime: DeepSeek-V4.1 prefill trimming, exact DSpark
 # prefix snapshots, runtime naming cleanup, and rotating-cache API compatibility.
 [tool.uv.sources]
-jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "9c1c4bf175922c481714d3d1a02b0d735683b854", subdirectory = "jang-tools" }
+jang = { git = "https://github.com/jjang-ai/jangq.git", rev = "31ef4a2e0b9a0f4055149e94f6339890fd22d41e", subdirectory = "jang-tools" }

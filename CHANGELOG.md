@@ -4,7 +4,7 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
-## [Unreleased]
+## [1.6.104] - 2026-12-25
 
 - **Global Default Tools for New Chats & Extensible Custom Web Search Providers (`mlxstudio#152`, `panel/src/shared/{toolDefaults,webSearchProviders,chatSettingsResetPolicy}.ts`, `panel/src/main/tools/{webSearch,webSearchHttp,executor}.ts`, `panel/src/main/{database,chat-override-policy,index}.ts`, `panel/src/main/ipc/chat.ts`, `panel/src/renderer/src/components/settings/{DefaultToolsSettings,WebSearchProviders}.tsx`, `panel/src/renderer/src/components/chat/ChatSettings.tsx`, all 6 locales, `panel/tests/default-tools-and-search-providers.test.ts`)**:
   - **Global Default Tools for New Chats**: Added a Preferences section (*Default Tools for New Chats*) with master apply toggle, default working directory, max iterations, hide-tool-status, category toggles, and expandable per-tool individual checkboxes (`disabled_tools_json` on `chat_overrides`), automatically inherited by newly created chats while keeping sampling/reasoning model-derived and supporting per-chat overrides + "Save as global default".
@@ -1662,7 +1662,7 @@ Rolling summary above. Per-commit detail: `git log v1.6.24..HEAD`.
 ### Notes
 - Verified MiniMax-M3 (lightning/MSA sparse cache, paged-incompatible → routed to its own `MiniMaxM3SparseCache`, not forced-paged): warm-vs-warm greedy determinism byte-identical, prefix-cache hit + clean prompt-boundary re-prefill, memory-aware prefix cache bounded by its 11 GB ceiling.
 
-## [Unreleased]
+## [1.6.104] - 2026-12-25
 
 ### Fixed
 - Fixed the vMLX MiMo-V2.5 MLLM language-model adapter so `mlx_vlm` text turns can pass `inputs_embeds` and receive a `.logits` output object instead of failing with HTTP 500. MiMo long-output quality remains a separate blocker.

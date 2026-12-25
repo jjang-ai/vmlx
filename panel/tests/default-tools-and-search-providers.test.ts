@@ -334,3 +334,62 @@ describe('custom web search provider HTTP execution against real mock endpoints'
     expect(lastRequest?.headers.authorization).toBe('Bearer tvly-demo-key')
   })
 })
+
+describe('server API isolation & older-chat immutability invariants', () => {
+  it('keeps Server API gateway completely isolated from in-app chat default tools', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const gatewaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/main/api-gateway.ts'),
+      'utf-8',
+    )
+    for (const forbidden of [
+      'getGlobalDefaultToolsConfig',
+      'GLOBAL_DEFAULT_TOOLS_SETTING_KEY',
+      'disabled_tools_json',
+      'getChatOverrides',
+      'defaultTools',
+      'builtinToolsEnabled',
+    ]) {
+      expect(gatewaySrc).not.toContain(forbidden)
+    }
+  })
+
+  it('guarantees saving global default tools only writes settings and never mutates existing/older chats', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const webSearchSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/main/tools/webSearch.ts'),
+      'utf-8',
+    )
+    // Extract setGlobalDefaultToolsConfig body
+    const m = webSearchSrc.match(/export function setGlobalDefaultToolsConfig[\s\S]*?\n\}/)
+    expect(m).toBeTruthy()
+    const body = m![0]
+    expect(body).toContain('db.setSetting(GLOBAL_DEFAULT_TOOLS_SETTING_KEY')
+    // Must NEVER touch chat_overrides or update existing chats
+    expect(body).not.toContain('setChatOverrides')
+    expect(body).not.toContain('chat_overrides')
+    expect(body).not.toContain('updateChat')
+
+    // Verify globalDefaultTools is only read at new-chat creation time in ipc/chat.ts
+    const chatIpcSrc = fs.readFileSync(
+      path.resolve(__dirname, '../src/main/ipc/chat.ts'),
+      'utf-8',
+    )
+    const calls = [...chatIpcSrc.matchAll(/getGlobalDefaultToolsConfig\s*\(/g)]
+    expect(calls).toHaveLength(1)
+  })
+
+  it('canonicalizes harmony reasoning parser alias alongside all registered engine parsers', async () => {
+    const { canonicalizeReasoningParserForCli } = await import('../src/shared/reasoningParserAliases')
+    expect(canonicalizeReasoningParserForCli('harmony')).toBe('openai_gptoss')
+    expect(canonicalizeReasoningParserForCli('qwen3')).toBe('qwen3')
+    expect(canonicalizeReasoningParserForCli('muse_glimmer')).toBe('muse_glimmer')
+    expect(canonicalizeReasoningParserForCli('hy4')).toBe('hy4')
+    expect(canonicalizeReasoningParserForCli('ernie')).toBe('ernie')
+    expect(canonicalizeReasoningParserForCli('minimax_m3')).toBe('minimax_m3')
+    expect(canonicalizeReasoningParserForCli('inkling')).toBe('inkling')
+    expect(canonicalizeReasoningParserForCli('ergo')).toBe('ergo')
+  })
+})

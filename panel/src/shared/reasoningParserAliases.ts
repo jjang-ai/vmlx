@@ -28,6 +28,7 @@ export function canonicalizeReasoningParserForCli(parser?: string): string | und
   if (!parser || parser === 'auto' || parser === '') return undefined
   if (parser === 'none') return 'none'
   if (parser === 'minimax' || parser === 'minimax_m2_5') return 'minimax_m2'
+  if (parser === 'harmony') return 'openai_gptoss'
   if (parser === 'ernie5_5' || parser === 'ernie_5_5' || parser === 'ernie5_5_moe') return 'ernie'
   if (parser === 'hy4_flash' || parser === 'hy_v4_flash' || parser === 'lyber_hy4') return 'hy4'
   // Poolside/Laguna publishes `poolside_v1` in generation_config.json, while
