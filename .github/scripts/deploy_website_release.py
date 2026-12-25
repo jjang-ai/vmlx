@@ -23,13 +23,18 @@ def update_download_cards(html: str, downloads: dict, runtime: dict) -> str:
     }
     floors = {key: value.removesuffix(".0") for key, value in floors.items()}
     seen: set[str] = set()
-    cards = re.compile(
+    legacy_cards = re.compile(
         r'(<div class="build-h"><span>[^<]*</span><span>)([^<]*)'
         r'(</span></div>.*?<div class="sha"><em>sha256</em>)([0-9a-fA-F]{64})'
         r'(</div>\s*<a class="get" href=")([^"]+)(")', re.DOTALL,
     )
+    modern_cards = re.compile(
+        r'(<div class="build-head"><span>[^<]*</span><span class="size">)([^<]*)'
+        r'(</span></div>.*?<div class="sha-box"><span>SHA-256</span>)([0-9a-fA-F]{64})'
+        r'(</div>\s*<a class="btn-(?:primary|secondary)" href=")([^"]+)(")', re.DOTALL,
+    )
 
-    def replace(match: re.Match) -> str:
+    def _replace(match: re.Match, *, modern: bool) -> str:
         flavor = next((name for name, entry in downloads.items()
                        if entry["url"] == match[6]), None)
         if flavor not in floors or flavor in seen:
@@ -40,17 +45,31 @@ def update_download_cards(html: str, downloads: dict, runtime: dict) -> str:
             raise SystemExit(f"ERROR: invalid {flavor} checksum/size")
         seen.add(flavor)
         middle = match[3]
-        middle = re.sub(r'(<div class="n">).*?(</div>)',
-                        rf'\g<1>macOS {floors[flavor]}+\g<2>', middle, count=1)
-        description = (f"Native MLX wheels for macOS {floors[flavor]} or later."
-                       if flavor == "tahoe" else
-                       f"Compatible with macOS {floors[flavor]} and later, including earlier Tahoe versions.")
-        middle = re.sub(r'(<div class="d">).*?(</div>)',
-                        lambda item: item[1] + description + item[2], middle, count=1)
+        if modern:
+            middle = re.sub(r'(<h3>).*?(</h3>)',
+                            rf'\g<1>macOS {floors[flavor]} or later\g<2>', middle, count=1)
+            description = (
+                f"Native MLX wheels compiled for macOS {floors[flavor]}+ on Apple Silicon."
+                if flavor == "tahoe" else
+                f"Broad compatibility build supporting macOS {floors[flavor]}, macOS 15, and earlier Tahoe versions."
+            )
+            middle = re.sub(r'(<p>).*?(</p>)',
+                            lambda item: item[1] + description + item[2], middle, count=1)
+        else:
+            middle = re.sub(r'(<div class="n">).*?(</div>)',
+                            rf'\g<1>macOS {floors[flavor]}+\g<2>', middle, count=1)
+            description = (f"Native MLX wheels for macOS {floors[flavor]} or later."
+                           if flavor == "tahoe" else
+                           f"Compatible with macOS {floors[flavor]} and later, including earlier Tahoe versions.")
+            middle = re.sub(r'(<div class="d">).*?(</div>)',
+                            lambda item: item[1] + description + item[2], middle, count=1)
         size = f"{entry['bytes'] / (1024 * 1024):.0f} MiB"
         return match[1] + size + middle + entry["sha256"] + match[5] + match[6] + match[7]
 
-    html = cards.sub(replace, html)
+    if legacy_cards.search(html):
+        html = legacy_cards.sub(lambda m: _replace(m, modern=False), html)
+    else:
+        html = modern_cards.sub(lambda m: _replace(m, modern=True), html)
     if seen != set(floors):
         raise SystemExit("ERROR: page must contain one checksum card per release flavor")
     guidance = (f"Choose the native build on macOS {floors['tahoe']} or later. "

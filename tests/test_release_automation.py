@@ -240,6 +240,79 @@ def test_website_deployer_backs_up_and_updates_both_flavors(tmp_path):
     assert len(list(backups.iterdir())) == 2
 
 
+def test_website_deployer_updates_modern_build_cards(tmp_path):
+    site = tmp_path / "site"
+    (site / "update").mkdir(parents=True)
+    (site / "download").mkdir()
+    (site / "update/latest.json").write_text(json.dumps({"version": "9.8.6"}))
+    old_html = """\
+    <script>{"softwareVersion": "9.8.6"}</script>
+    <div class="build-card">
+      <div class="build-head"><span>Tahoe native</span><span class="size">599 MiB</span></div>
+      <div class="build-body">
+        <h3>macOS 26.0 or later</h3>
+        <p>Old tahoe blurb.</p>
+        <div class="sha-box"><span>SHA-256</span>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</div>
+        <a class="btn-primary" href="https://github.com/jjang-ai/mlxstudio/releases/download/v9.8.6/vMLX-9.8.6-tahoe-arm64.dmg">Download Tahoe DMG</a>
+      </div>
+    </div>
+    <div class="build-card">
+      <div class="build-head"><span>Sonoma and Sequoia</span><span class="size">564 MiB</span></div>
+      <div class="build-body">
+        <h3>macOS 14.0 or later</h3>
+        <p>Old sequoia blurb.</p>
+        <div class="sha-box"><span>SHA-256</span>BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB</div>
+        <a class="btn-secondary" href="https://github.com/jjang-ai/mlxstudio/releases/download/v9.8.6/vMLX-9.8.6-sequoia-arm64.dmg">Download Sequoia DMG</a>
+      </div>
+    </div>
+    """
+    (site / "download/index.html").write_text(old_html)
+    updater = {
+        "version": "9.8.7",
+        "downloads": {
+            "tahoe": {
+                "url": "https://github.com/jjang-ai/mlxstudio/releases/download/v9.8.7/vMLX-9.8.7-tahoe-arm64.dmg",
+                "bytes": 627942894,
+                "sha256": "c" * 64,
+            },
+            "sequoia": {
+                "url": "https://github.com/jjang-ai/mlxstudio/releases/download/v9.8.7/vMLX-9.8.7-sequoia-arm64.dmg",
+                "bytes": 591487037,
+                "sha256": "d" * 64,
+            },
+        },
+    }
+    updater_path = tmp_path / "latest.json"
+    updater_path.write_text(json.dumps(updater))
+    backups = tmp_path / "backups"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(SITE_SCRIPT),
+            "--site-root",
+            str(site),
+            "--updater",
+            str(updater_path),
+            "--backup-root",
+            str(backups),
+        ],
+        check=True,
+    )
+
+    html = (site / "download/index.html").read_text()
+    assert "9.8.6" not in html
+    assert "vMLX-9.8.7-tahoe-arm64.dmg" in html
+    assert "vMLX-9.8.7-sequoia-arm64.dmg" in html
+    assert "c" * 64 in html and "d" * 64 in html
+    assert "A" * 64 not in html and "B" * 64 not in html
+    assert "<h3>macOS 26.2 or later</h3>" in html
+    assert "<h3>macOS 14.5 or later</h3>" in html
+    assert '<span class="size">599 MiB</span>' in html
+    assert '<span class="size">564 MiB</span>' in html
+    assert json.loads((site / "update/latest.json").read_text()) == updater
+
+
 def test_workflows_are_manual_pinned_and_keep_secret_boundaries():
     workflow_dir = ROOT / ".github/workflows"
     files = {
