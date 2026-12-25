@@ -18,6 +18,7 @@ Registered patches (auto-installed on ``import vmlx_engine.runtime_patches``):
   * ``deepseek_v4_1_register`` — DSV4.1-Flash mlx_lm.models.deepseek_v41 registration
   * ``gemma4_vision``         — Gemma 4 mixed pixel_values list coercion
   * ``gemma4_processing``     — Gemma 4 tiny RGB image layout inference
+  * ``qwen3_vl_cache_offset`` — Qwen3-VL / Qwen3-VL-MoE None cache offset guard
 """
 
 # Eagerly install every patch on first import so they land before any
@@ -28,7 +29,9 @@ from . import deepseek_v4_1_register  # noqa: F401
 from . import gemma4_processing as _gemma4_processing
 from . import gemma4_vision as _gemma4_vision
 from . import kimi_k25_mla as _kimi_k25_mla
+from . import qwen3_vl_cache_offset as _qwen3_vl_cache_offset
 
 _gemma4_processing.install()
 _gemma4_vision.install()
 _kimi_k25_mla.install()
+_qwen3_vl_cache_offset.install()

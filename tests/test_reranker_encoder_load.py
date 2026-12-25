@@ -223,6 +223,71 @@ def test_other_causal_models_keep_capitalized_answers(causal_tokenizer, template
     assert reranker._score_causal("query", ["document"]) == [-2.0]
 
 
+def test_qwen3_detected_from_model_args_and_custom_instruction(causal_tokenizer):
+    """Model wrappers exposing model_type on .args still use Qwen3 framing and instruction."""
+    from types import SimpleNamespace
+    import mlx.core as mx
+
+    from vmlx_engine.reranker import Reranker
+
+    class ArgsOnlyModel:
+        args = SimpleNamespace(model_type="qwen3", max_position_embeddings=128)
+
+        def __call__(self, input_ids):
+            tokens = causal_tokenizer.convert_ids_to_tokens(input_ids[0].tolist())
+            assert tokens[0] == "<|im_start|>system"
+            assert "Paris" in tokens
+            assert tokens[-4:] == QWEN3_SUFFIX
+            return mx.array([[[5.0, 1.0]]])
+
+    reranker = Reranker("Qwen/Qwen3-Reranker-0.6B")
+    reranker._model = ArgsOnlyModel()
+    reranker._tokenizer = causal_tokenizer
+    reranker._backend = "causal"
+    assert reranker._score_causal(
+        "Capital?", ["Berlin"], instruction="Paris"
+    ) == [4.0]
+
+
+def test_reranker_matches_original_and_resolved_model_id():
+    from vmlx_engine.reranker import Reranker
+
+    reranker = Reranker("Qwen/Qwen3-Reranker-0.6B")
+    reranker.model_path = "/tmp/cache/models--Qwen--Qwen3-Reranker-0.6B/snapshots/abc"
+    assert reranker.matches_model("Qwen/Qwen3-Reranker-0.6B")
+    assert reranker.matches_model("/tmp/cache/models--Qwen--Qwen3-Reranker-0.6B/snapshots/abc")
+    assert not reranker.matches_model("Qwen/Qwen3-Reranker-4B")
+    assert not reranker.matches_model("")
+
+
+def test_causal_apply_chat_template_batch_encoding_and_legacy_fallback(causal_tokenizer):
+    """Tokenizers that reject return_dict=False or return BatchEncoding still score."""
+    import mlx.core as mx
+
+    from vmlx_engine.reranker import Reranker
+
+    class LegacyTemplateTokenizer:
+        chat_template = "legacy"
+
+        def encode(self, text, add_special_tokens=False):
+            return causal_tokenizer.encode(text, add_special_tokens=add_special_tokens)
+
+        def apply_chat_template(self, messages, add_generation_prompt=True):
+            return {"input_ids": [[1, 2, 3]]}
+
+    class Model:
+        model_type = "qwen2"
+
+        def __call__(self, input_ids):
+            assert input_ids.shape == (1, 3)
+            return mx.array([[[0.0, 0.0, 4.0, 1.0]]])
+
+    reranker = Reranker("local-legacy")
+    reranker._model = Model()
+    reranker._tokenizer = LegacyTemplateTokenizer()
+    assert reranker._score_causal("query", ["document"]) == [3.0]
+
+
 def test_late_interaction_detection_precedes_the_gate(tmp_path):
     """A projector bundle takes the late-interaction path, not the refusal."""
     from vmlx_engine.reranker import Reranker

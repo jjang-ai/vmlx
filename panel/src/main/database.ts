@@ -2037,6 +2037,21 @@ class DatabaseManager {
   }
 
   /**
+   * True when SQLite holds an encrypted remote API key (`enc:...`) whose
+   * macOS Keychain decryption returned empty (e.g. ACL denial after app
+   * re-sign). Distinct from a legitimately keyless remote session (NULL).
+   */
+  hasUnrecoverableRemoteApiKey(id: string): boolean {
+    this.ensureOpen();
+    const row = this.db
+      .prepare("SELECT remote_api_key FROM sessions WHERE id = ?")
+      .get(id) as { remote_api_key?: string | null } | undefined;
+    const raw = row?.remote_api_key;
+    if (!raw || !raw.startsWith("enc:")) return false;
+    return !decryptValue(raw);
+  }
+
+  /**
    * Every session, with `remoteApiKey` left out. Decrypting one costs a
    * synchronous macOS keychain call that can sit behind a login-password
    * prompt, so doing it per row on a list read meant merely showing the

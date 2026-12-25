@@ -37,7 +37,7 @@ _PLE_TABLE_RE = re.compile(
 _PLE_BUFFER_RE = re.compile(
     r"(?:^|\.)layers\.1\.ple\.(?:ple_embedding\.)?"
     r"(?P<suffix>layer_multipliers|ngram_heads_vocab_sizes|"
-    r"ngram_heads_offsets)$"
+    r"ngram_heads_offsets|ngram_embedding\.weight_scale)$"
 )
 _PLE_REQUIRED_SHARD_SUFFIXES = ("weight", "scales", "biases")
 _HYPER_UP_SUFFIX = ".input_mix_weight_up.weight"
@@ -47,6 +47,66 @@ _MLX_AFFINE_BITS = {2, 3, 4, 5, 6, 8}
 
 _QWEN4_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"})
 _JANG_EXPERT_META_SUFFIXES = (".tq2_scales", ".jt_scale", ".jt_su", ".jt_wout", ".jt_cs")
+_SHIFTED_NORM_SUFFIXES = (
+    ".hc_norm.weight",
+    ".norm_key.weight",
+    ".norm_query.weight",
+    ".norm_conv.weight",
+    ".q_norm.weight",
+    ".k_norm.weight",
+    ".q_layernorm.weight",
+    ".k_layernorm.weight",
+)
+_ZERO_CENTERED_PROBE_SUFFIXES = (
+    ".ple.norm_conv.weight",
+    ".ple.norm_key.weight",
+    ".ple.norm_query.weight",
+    ".layers.0.attn_hyper_connection.hc_norm.weight",
+    ".layers.0.mlp_hyper_connection.hc_norm.weight",
+    ".layers.1.attn_hyper_connection.hc_norm.weight",
+    ".layers.1.mlp_hyper_connection.hc_norm.weight",
+    ".layers.2.attn_hyper_connection.hc_norm.weight",
+    ".layers.2.mlp_hyper_connection.hc_norm.weight",
+    ".layers.3.attn_hyper_connection.hc_norm.weight",
+    ".layers.3.mlp_hyper_connection.hc_norm.weight",
+)
+
+
+def _maybe_apply_unshifted_mlx_norm_offsets(
+    weights: dict[str, mx.array],
+) -> tuple[int, float | None]:
+    """Fold ``+1.0`` into zero-centered RMSNorm weights for ``mlx-vlm`` checkpoints.
+
+    Community MLX checkpoints converted by ``mlx-vlm`` (e.g.
+    ``mlx-community/Qwen4-35B-A3B-oQ4e-mtp``) stamp ``metadata: {"format": "mlx"}``
+    while keeping zero-centered ``(1 + w)`` RMSNorm deltas unshifted because
+    upstream ``mlx-vlm`` adds ``+1.0`` in forward. vMLX's ``qwen4_exp`` uses
+    standard ``nn.RMSNorm`` / ``GroupedRMSNorm`` and expects ``+1.0`` folded
+    at load time (just like ``qwen4_exp.sanitize`` and JANG's
+    ``runtime_plus1_applied`` contract).
+
+    Probe the early-layer HC and PLE norm means (unshifted ~ -0.21 vs shifted
+    ~ +0.79, a full 1.0 separation) so already-shifted MLX checkpoints are
+    never double-shifted. ``mtp.pre_fc_norm_*`` uses ``ZeroCenteredRMSNorm``
+    and ``linear_attn.norm`` is 1-centered, so neither is in
+    ``_SHIFTED_NORM_SUFFIXES``.
+    """
+    probe_vals: list[mx.array] = []
+    for key, value in weights.items():
+        if value.ndim == 1 and key.endswith(_ZERO_CENTERED_PROBE_SUFFIXES):
+            probe_vals.append(value.astype(mx.float32).mean())
+    if not probe_vals:
+        return 0, None
+    mx.eval(*probe_vals)
+    probe_mean = sum(float(v.item()) for v in probe_vals) / len(probe_vals)
+    if probe_mean >= 0.35:
+        return 0, probe_mean
+    shifted = 0
+    for key, value in tuple(weights.items()):
+        if value.ndim == 1 and key.endswith(_SHIFTED_NORM_SUFFIXES):
+            weights[key] = (value + mx.array(1.0, dtype=value.dtype)).astype(value.dtype)
+            shifted += 1
+    return shifted, probe_mean
 
 
 def is_qwen4_exp_bundle(model_path: str | Path) -> bool:
@@ -624,8 +684,14 @@ def _load_non_table_weights(
     )
 
 
-def _validate_ple_hash_buffers(model, ple_buffers: dict[str, mx.array]) -> None:
-    """Fail closed if bundle hash constants differ from the runtime hasher."""
+def _validate_ple_hash_buffers(model, ple_buffers: dict[str, mx.array]) -> float | None:
+    """Fail closed if bundle hash constants differ from the runtime hasher.
+
+    Returns the optional scalar ``ngram_embedding.weight_scale`` multiplier
+    carried by community MLX checkpoints (e.g. ``Qwen4-35B-A3B-oQ4e-mtp``)
+    after validating it is a single finite scalar, or ``None`` if absent.
+    """
+    import math
     import numpy as np
 
     ple = model.language_model.model.layers[1].ple
@@ -644,6 +710,22 @@ def _validate_ple_hash_buffers(model, ple_buffers: dict[str, mx.array]) -> None:
         actual = np.asarray(value).astype(np.int64, copy=False)
         if not np.array_equal(actual, wanted):
             raise ValueError(f"qwen4_exp PLE hash buffer mismatch: {suffix}")
+
+    raw_scale = ple_buffers.get("ngram_embedding.weight_scale")
+    if raw_scale is None:
+        return None
+    mx.eval(raw_scale)
+    if raw_scale.ndim > 1 or int(raw_scale.size) != 1:
+        raise ValueError(
+            "qwen4_exp PLE ngram_embedding.weight_scale must be a 1-element "
+            f"scalar, got shape {tuple(int(d) for d in raw_scale.shape)}"
+        )
+    scale_val = float(raw_scale.astype(mx.float32).reshape(()).item())
+    if not math.isfinite(scale_val):
+        raise ValueError(
+            f"qwen4_exp PLE ngram_embedding.weight_scale must be finite, got {scale_val!r}"
+        )
+    return scale_val
 
 
 def _install_jangh_routed_experts(model, config: dict) -> tuple[str, int]:
@@ -976,14 +1058,20 @@ def _quantize_model(
             path, module
         )
         if blocked_by_model:
-            # JANG_4M explicitly stores 8-bit router gates.  They cannot be
-            # treated as float weights or discarded; instantiate the matching
-            # affine module only when the complete prequantized checkpoint
-            # tensor is present. Recurrent coefficients remain forbidden.
+            # JANG_4M and community MLX checkpoints (e.g. Qwen4-35B-A3B-oQ4e-mtp)
+            # can store pre-quantized router (`mlp.gate`) and/or
+            # `shared_expert_gate` projections (including MTP layers). They
+            # cannot be treated as float weights or discarded; instantiate the
+            # matching affine module only when the complete prequantized
+            # checkpoint tensor is present (validated strictly by
+            # checkpoint_spec). Recurrent coefficients (A_log, dt_bias) remain
+            # forbidden.
             if not (
-                bit_map is not None
-                and checkpoint_quantized
-                and path.endswith("mlp.gate")
+                checkpoint_quantized
+                and (
+                    path.endswith("mlp.gate")
+                    or path.endswith("shared_expert_gate")
+                )
             ):
                 return False
         override = (
@@ -1007,6 +1095,72 @@ def _quantize_model(
         mode=str(quantization.get("mode", "affine")),
         class_predicate=predicate,
     )
+
+
+def _load_local_auto_map_tokenizer(model_path: Path):
+    """Load a bundle-local AutoTokenizer class without transformers' static check_imports.
+
+    ``mlx-community/Qwen4-35B-A3B-oQ4e-mtp`` ships ``tiktoken.model`` plus
+    ``tokenization_qwen4.py`` whose unused SGLang hook ``init_xgrammar`` does a
+    lazy ``from xgrammar import TokenizerInfo``. Transformers' AST scanner
+    rejects the entire tokenizer when optional ``xgrammar`` is not installed.
+    Importing the bundle-local class directly via a scoped package namespace
+    preserves exact ``Qwen4Tokenizer`` + ``Qwen4ChatEncoder`` behavior without
+    requiring unused CUDA/SGLang dependencies.
+    """
+    import hashlib
+    import importlib.util
+    import sys
+    import types
+
+    tcfg_path = model_path / "tokenizer_config.json"
+    if not tcfg_path.is_file():
+        raise FileNotFoundError(f"Missing tokenizer_config.json in {model_path}")
+    tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
+    auto_map = tcfg.get("auto_map") or {}
+    entry = auto_map.get("AutoTokenizer")
+    if isinstance(entry, list):
+        ref = next((x for x in entry if isinstance(x, str) and "." in x), None)
+    elif isinstance(entry, str) and "." in entry:
+        ref = entry
+    else:
+        ref = None
+    if not ref:
+        raise ValueError(f"No AutoTokenizer auto_map entry in {tcfg_path}")
+
+    mod_name, cls_name = ref.rsplit(".", 1)
+    if not mod_name.isidentifier() or not cls_name.isidentifier():
+        raise ValueError(f"Invalid AutoTokenizer auto_map target: {ref!r}")
+    root_resolved = model_path.resolve()
+    mod_file = (root_resolved / f"{mod_name}.py").resolve()
+    if mod_file.parent != root_resolved or not mod_file.is_file():
+        raise FileNotFoundError(f"Local tokenizer module not found: {mod_file}")
+
+    pkg_hash = hashlib.sha256(str(root_resolved).encode("utf-8")).hexdigest()[:12]
+    pkg_name = f"_vmlx_qwen4_local_tok_{pkg_hash}"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(root_resolved)]
+        pkg.__package__ = pkg_name
+        sys.modules[pkg_name] = pkg
+
+    full_mod_name = f"{pkg_name}.{mod_name}"
+    module = sys.modules.get(full_mod_name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(
+            full_mod_name,
+            str(mod_file),
+            submodule_search_locations=None,
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not create module spec for {mod_file}")
+        module = importlib.util.module_from_spec(spec)
+        module.__package__ = pkg_name
+        sys.modules[full_mod_name] = module
+        spec.loader.exec_module(module)
+
+    tok_cls = getattr(module, cls_name)
+    return tok_cls.from_pretrained(str(model_path))
 
 
 def _load_qwen4_processor(model_path: Path, *, eos_token_ids=None):
@@ -1059,21 +1213,32 @@ def _load_qwen4_processor(model_path: Path, *, eos_token_ids=None):
         )
     except Exception:
         tok_json = model_path / "tokenizer.json"
-        if not tok_json.is_file():
-            raise
-        tcfg_path = model_path / "tokenizer_config.json"
-        tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.is_file() else {}
-        tokenizer = PreTrainedTokenizerFast(
-            tokenizer_file=str(tok_json),
-            bos_token=tcfg.get("bos_token"),
-            eos_token=tcfg.get("eos_token", "<|im_end|>"),
-            pad_token=tcfg.get("pad_token", "<|endoftext|>"),
-            unk_token=tcfg.get("unk_token"),
-            model_max_length=int(tcfg.get("model_max_length", 1048576)),
-            clean_up_tokenization_spaces=bool(tcfg.get("clean_up_tokenization_spaces", False)),
-        )
-        if tcfg.get("chat_template"):
-            tokenizer.chat_template = tcfg["chat_template"]
+        if tok_json.is_file():
+            tcfg_path = model_path / "tokenizer_config.json"
+            tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.is_file() else {}
+            tokenizer = PreTrainedTokenizerFast(
+                tokenizer_file=str(tok_json),
+                bos_token=tcfg.get("bos_token"),
+                eos_token=tcfg.get("eos_token", "<|im_end|>"),
+                pad_token=tcfg.get("pad_token", "<|endoftext|>"),
+                unk_token=tcfg.get("unk_token"),
+                model_max_length=int(tcfg.get("model_max_length", 1048576)),
+                clean_up_tokenization_spaces=bool(tcfg.get("clean_up_tokenization_spaces", False)),
+            )
+            if tcfg.get("chat_template"):
+                tokenizer.chat_template = tcfg["chat_template"]
+        else:
+            # Checkpoints using tiktoken.model + tokenization_qwen4.py (e.g.
+            # mlx-community/Qwen4-35B-A3B-oQ4e-mtp) ship no tokenizer.json and
+            # require their local auto_map tokenizer class. Passing
+            # trust_remote_code=True explicitly avoids any stdin prompt while
+            # matching mlx_vlm.utils.load_processor(model_path, True).
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(
+                    str(model_path), trust_remote_code=True
+                )
+            except ImportError:
+                tokenizer = _load_local_auto_map_tokenizer(model_path)
 
     jinja_path = model_path / "chat_template.jinja"
     if jinja_path.is_file() and not getattr(tokenizer, "chat_template", None):
@@ -1191,6 +1356,15 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
     if not (is_mlx_format or jang_runtime_sanitized):
         weights = model.sanitize(weights)
     weights = _normalize_runtime_weight_names(weights)
+    if is_mlx_format and not jang_runtime_sanitized:
+        shifted_norms, probe_mean = _maybe_apply_unshifted_mlx_norm_offsets(weights)
+        if shifted_norms:
+            logger.info(
+                "qwen4_exp: applied +1.0 zero-centered RMSNorm offset to %d "
+                "tensors in unshifted MLX bundle (probe_mean=%.4f)",
+                shifted_norms,
+                probe_mean if probe_mean is not None else 0.0,
+            )
     normalized_hyper = (0, 0)
     runtime_dtype = None
     runtime_dtype_summary = None
@@ -1276,7 +1450,7 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
         },
     )
 
-    _validate_ple_hash_buffers(model, ple_buffers)
+    ple_weight_scale = _validate_ple_hash_buffers(model, ple_buffers)
     weight_map = json.loads(
         (model_path / "model.safetensors.index.json").read_text()
     ).get("weight_map")
@@ -1302,6 +1476,7 @@ def load_qwen4_exp_vlm_model(model_path: str | Path, *, lazy: bool = False):
     model.language_model.model.layers[1].ple.ngram_embedding.set_file_backed(
         table,
         output_dtype=runtime_dtype,
+        weight_scale=ple_weight_scale,
     )
     model.language_model.model.layers[1].ple.prepare_runtime()
     runtime_dtype_mismatches = (

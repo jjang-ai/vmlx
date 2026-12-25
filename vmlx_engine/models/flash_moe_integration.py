@@ -38,6 +38,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _safe_tolist(arr: mx.array):
+    """Host-read routing indices even when called under a cross-thread async stream.
+
+    Issue #211: MLLM async chunked prefill can enter FlashMoEBlock under a
+    generation stream owned by another thread, where ``arr.tolist()`` raises
+    ``RuntimeError: There is no Stream(gpu, N) in current thread``. Falling
+    back to the current thread's default stream materializes the array safely.
+    """
+    try:
+        return arr.tolist()
+    except RuntimeError as exc:
+        if "There is no Stream" not in str(exc):
+            raise
+        with mx.stream(mx.default_stream(mx.default_device())):
+            mx.eval(arr)
+            return arr.tolist()
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Shared per-expert matmul — used by both FlashMoEBlock and the Gemma 4 shim
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -228,7 +246,7 @@ class FlashMoEBlock(nn.Module):
                 scores = scores * pes[inds]
 
         # ── Load experts on-demand ──
-        unique_experts = set(inds.reshape(-1).tolist())
+        unique_experts = set(_safe_tolist(inds.reshape(-1)))
         expert_data = self._loader.load_experts_parallel(
             self._layer_idx, list(unique_experts)
         )
@@ -297,7 +315,7 @@ class FlashMoEBlock(nn.Module):
         For prefill (batch>1): groups tokens by expert for batched matmuls.
         """
         batch_size = x.shape[0]
-        indices_list = indices.tolist()
+        indices_list = _safe_tolist(indices)
 
         # Fast path: batch=1 (token generation) — no grouping needed
         if batch_size == 1:
@@ -485,7 +503,7 @@ class FlashMoESwitchGLUShim(nn.Module):
         T = x_flat.shape[0]
 
         # Collect unique expert IDs and load in parallel (checks cache first)
-        idx_list = idx_flat.tolist()
+        idx_list = _safe_tolist(idx_flat)
         unique: set = set()
         for row in idx_list:
             for e in (row if isinstance(row, list) else [row]):

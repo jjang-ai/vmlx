@@ -11,8 +11,11 @@ class EmbeddingInputTooLong(ValueError):
 
 def encoder_sequence_limit(tokenizer, config, fallback: int = 512) -> int:
     """Use the smallest declared ceiling, ignoring tokenizer sentinels."""
-    tokenizer = getattr(tokenizer, "_tokenizer", tokenizer)
-    candidates = [getattr(tokenizer, "model_max_length", None)]
+    inner = getattr(tokenizer, "_tokenizer", tokenizer)
+    candidates = [
+        getattr(tokenizer, "model_max_length", None),
+        getattr(inner, "model_max_length", None),
+    ]
     for key in ("max_position_embeddings", "max_seq_length", "n_positions", "seq_length"):
         candidates.append(config.get(key) if isinstance(config, dict) else getattr(config, key, None))
     limits = []

@@ -47,6 +47,7 @@ class Reranker:
 
     def __init__(self, model_path: str):
         self.model_path = model_path
+        self._requested_model_path = model_path
         self._model = None
         self._tokenizer = None
         self._projector = None
@@ -54,6 +55,15 @@ class Reranker:
         # Special token IDs for late-interaction models
         self._doc_embed_token_id: int | None = None
         self._query_embed_token_id: int | None = None
+
+    def matches_model(self, model: str) -> bool:
+        """Return True if *model* identifies the currently loaded reranker.
+
+        ``_load()`` resolves Hugging Face repo IDs to local snapshot directories
+        in ``self.model_path``; comparing against both the original requested ID
+        and the resolved path prevents reloading on every ``/v1/rerank`` call.
+        """
+        return bool(model) and model in (self.model_path, self._requested_model_path)
 
     def _is_late_interaction_model(self, model_path: str) -> bool:
         """Check if model is a late-interaction reranker (e.g., jina-reranker-v3).
@@ -278,6 +288,7 @@ class Reranker:
         documents: list[str],
         top_n: int | None = None,
         return_documents: bool = False,
+        instruction: str | None = None,
     ) -> list[RerankResult]:
         """Rerank documents by relevance to query.
 
@@ -286,6 +297,8 @@ class Reranker:
             documents: List of document texts to rerank.
             top_n: Return only top N results (default: all).
             return_documents: Include document text in results.
+            instruction: Optional task instruction for instruction-aware
+                rerankers (Qwen3-Reranker and late-interaction models).
 
         Returns:
             List of RerankResult sorted by relevance_score descending.
@@ -293,11 +306,15 @@ class Reranker:
         self._load()
 
         if self._backend == "late_interaction":
-            scores = self._score_late_interaction(query, documents)
+            scores = self._score_late_interaction(
+                query, documents, instruction=instruction
+            )
         elif self._backend == "encoder":
             scores = self._score_encoder(query, documents)
         elif self._backend == "causal":
-            scores = self._score_causal(query, documents)
+            scores = self._score_causal(
+                query, documents, instruction=instruction
+            )
         else:
             raise RuntimeError(f"Unknown backend: {self._backend}")
 
@@ -322,7 +339,10 @@ class Reranker:
         return results
 
     def _score_late_interaction(
-        self, query: str, documents: list[str]
+        self,
+        query: str,
+        documents: list[str],
+        instruction: str | None = None,
     ) -> list[float]:
         """Score using late-interaction (jina-reranker-v3 style).
 
@@ -342,7 +362,7 @@ class Reranker:
 
         # Build the listwise prompt
         prompt = self._format_late_interaction_prompt(
-            query, documents, special_tokens
+            query, documents, special_tokens, instruction=instruction
         )
 
         # Tokenize
@@ -508,8 +528,38 @@ class Reranker:
 
         return scores
 
+    def _causal_model_type(self) -> str | None:
+        """Resolve declared model_type from the loaded model or its args."""
+        model_type = getattr(self._model, "model_type", None)
+        if isinstance(model_type, str) and model_type:
+            return model_type
+        args = getattr(self._model, "args", None)
+        if isinstance(args, dict):
+            raw = args.get("model_type")
+        else:
+            raw = getattr(args, "model_type", None)
+        return raw if isinstance(raw, str) and raw else None
+
+    @staticmethod
+    def _extract_token_ids(encoded) -> list[int]:
+        """Normalize HF list / BatchEncoding / dict outputs into a flat int list."""
+        if isinstance(encoded, dict):
+            encoded = encoded["input_ids"]
+        elif hasattr(encoded, "input_ids"):
+            encoded = encoded.input_ids
+        if hasattr(encoded, "tolist"):
+            encoded = encoded.tolist()
+        if encoded and isinstance(encoded[0], list):
+            encoded = encoded[0]
+        return list(encoded)
+
     def _causal_input_ids(
-        self, tokenizer, query: str, documents: list[str], is_qwen3: bool
+        self,
+        tokenizer,
+        query: str,
+        documents: list[str],
+        is_qwen3: bool,
+        instruction: str | None = None,
     ):
         """Yield one unpadded prompt per document for next-token scoring."""
         if is_qwen3:
@@ -533,14 +583,26 @@ class Reranker:
             budget = min(limit, max_length) - len(prefix) - len(suffix)
             if budget <= 0:
                 raise ValueError("Context too short for the Qwen3-Reranker prompt")
+            instruct = (
+                instruction
+                if instruction
+                else "Given a web search query, retrieve relevant passages that answer the query"
+            )
             for doc in documents:
-                body = tokenizer.encode(
-                    "<Instruct>: Given a web search query, retrieve relevant passages "
-                    f"that answer the query\n<Query>: {query}\n<Document>: {doc}",
-                    add_special_tokens=False,
-                    truncation=True,
-                    max_length=budget,
+                body_text = (
+                    f"<Instruct>: {instruct}\n<Query>: {query}\n<Document>: {doc}"
                 )
+                try:
+                    body = tokenizer.encode(
+                        body_text,
+                        add_special_tokens=False,
+                        truncation=True,
+                        max_length=budget,
+                    )
+                except TypeError:
+                    body = tokenizer.encode(
+                        body_text, add_special_tokens=False
+                    )[:budget]
                 yield prefix + body + suffix
             return
 
@@ -551,15 +613,28 @@ class Reranker:
                 f"Document: {doc}\n\nAnswer:"
             )
             if getattr(tokenizer, "chat_template", None):
-                yield tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
-                    add_generation_prompt=True,
-                    return_dict=False,
-                )
+                messages = [{"role": "user", "content": prompt}]
+                try:
+                    encoded = tokenizer.apply_chat_template(
+                        messages,
+                        add_generation_prompt=True,
+                        return_dict=False,
+                    )
+                except TypeError:
+                    encoded = tokenizer.apply_chat_template(
+                        messages,
+                        add_generation_prompt=True,
+                    )
+                yield self._extract_token_ids(encoded)
             else:
-                yield tokenizer.encode(prompt)
+                yield self._extract_token_ids(tokenizer.encode(prompt))
 
-    def _score_causal(self, query: str, documents: list[str]) -> list[float]:
+    def _score_causal(
+        self,
+        query: str,
+        documents: list[str],
+        instruction: str | None = None,
+    ) -> list[float]:
         """Score using CausalLM yes/no logit comparison (e.g., Qwen3-Reranker)."""
         import mlx.core as mx
 
@@ -569,7 +644,7 @@ class Reranker:
         scores = []
 
         # Only Qwen3-Reranker uses lowercase answer tokens here.
-        is_qwen3 = getattr(self._model, "model_type", None) == "qwen3"
+        is_qwen3 = self._causal_model_type() == "qwen3"
         yes, no = ("yes", "no") if is_qwen3 else ("Yes", "No")
         yes_ids = tokenizer.encode(yes, add_special_tokens=False)
         no_ids = tokenizer.encode(no, add_special_tokens=False)
@@ -580,7 +655,9 @@ class Reranker:
         yes_id = yes_ids[-1]
         no_id = no_ids[-1]
 
-        for ids in self._causal_input_ids(tokenizer, query, documents, is_qwen3):
+        for ids in self._causal_input_ids(
+            tokenizer, query, documents, is_qwen3, instruction=instruction
+        ):
             input_ids = mx.array([ids])
             # Forward pass to get logits
             output = self._model(input_ids)

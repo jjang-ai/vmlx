@@ -19872,6 +19872,7 @@ async def create_rerank(request: Request):
     top_n = body.get("top_n")
     return_documents = body.get("return_documents", False)
     model = body.get("model", "")
+    instruction = body.get("instruction")
 
     if not isinstance(query, str) or not query.strip():
         raise HTTPException(status_code=400, detail="query must be a non-empty string")
@@ -19890,6 +19891,8 @@ async def create_rerank(request: Request):
         raise HTTPException(status_code=400, detail="return_documents must be a boolean")
     if model is not None and not isinstance(model, str):
         raise HTTPException(status_code=400, detail="model must be a string")
+    if instruction is not None and not isinstance(instruction, str):
+        raise HTTPException(status_code=400, detail="instruction must be a string")
     model = model or ""
 
     # Normalize documents to strings
@@ -19910,6 +19913,15 @@ async def create_rerank(request: Request):
         else:
             doc_texts.append(str(doc))
 
+    rerank_kwargs: dict[str, Any] = {
+        "query": query,
+        "documents": doc_texts,
+        "top_n": top_n,
+        "return_documents": return_documents,
+    }
+    if instruction:
+        rerank_kwargs["instruction"] = instruction
+
     if _model_type == "reranker":
         if model != _resolve_model_name():
             raise HTTPException(status_code=404, detail="Reranker model not found")
@@ -19917,10 +19929,7 @@ async def create_rerank(request: Request):
 
         try:
             async with _specialized_request():
-                results = await app.state.encoder_engine.rerank(
-                    query=query, documents=doc_texts, top_n=top_n,
-                    return_documents=return_documents,
-                )
+                results = await app.state.encoder_engine.rerank(**rerank_kwargs)
         except UnsupportedRerankerError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except HTTPException:
@@ -19936,8 +19945,18 @@ async def create_rerank(request: Request):
     if _reranker_lock is None:
         _reranker_lock = asyncio.Lock()
     async with _reranker_lock:
-        # Load reranker if needed (or if model changed)
-        if _reranker is None or (model and _reranker.model_path != model):
+        # Load reranker if needed (or if model changed). Use matches_model()
+        # when available so HF repo IDs resolved to local snapshot directories
+        # inside Reranker._load() do not trigger an unload+reload every call.
+        same_model = False
+        if _reranker is not None and model:
+            matcher = getattr(_reranker, "matches_model", None)
+            same_model = (
+                bool(matcher(model))
+                if callable(matcher)
+                else _reranker.model_path == model
+            )
+        if _reranker is None or (model and not same_model):
             if not model:
                 raise HTTPException(
                     status_code=400, detail="model is required for first rerank request"
@@ -19963,12 +19982,7 @@ async def create_rerank(request: Request):
     from .reranker import UnsupportedRerankerError
 
     try:
-        results = local_reranker.rerank(
-            query=query,
-            documents=doc_texts,
-            top_n=top_n,
-            return_documents=return_documents,
-        )
+        results = local_reranker.rerank(**rerank_kwargs)
     except UnsupportedRerankerError as e:
         # Caller-fixable: name the unsupported architecture (issue #398).
         raise HTTPException(status_code=400, detail=str(e))

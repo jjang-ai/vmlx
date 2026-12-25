@@ -125,8 +125,44 @@ class TestRerankerValidation:
         for payload in (
             {"query": "q", "documents": ["one"], "return_documents": "yes", "model": "some-model"},
             {"query": "q", "documents": ["one"], "model": 123},
+            {"query": "q", "documents": ["one"], "instruction": 123, "model": "some-model"},
             {"query": "q", "documents": [{"text": None}], "model": "some-model"},
         ):
             resp = client.post("/v1/rerank", json=payload)
             assert resp.status_code == 400
         reranker.rerank.assert_not_called()
+
+    def test_rerank_instruction_forwarded_and_resolved_model_reused(self, client, monkeypatch):
+        from vmlx_engine import server
+        from vmlx_engine.reranker import RerankResult
+
+        calls = []
+
+        class StubReranker:
+            def __init__(self, requested):
+                self._requested_model_path = requested
+                self.model_path = "/tmp/hf-cache/snapshots/abc123"
+                self.unloaded = False
+
+            def matches_model(self, model: str) -> bool:
+                return model in (self.model_path, self._requested_model_path)
+
+            def unload(self):
+                self.unloaded = True
+
+            def rerank(self, **kwargs):
+                calls.append(kwargs)
+                return [RerankResult(index=0, relevance_score=1.25)]
+
+        stub = StubReranker("Qwen/Qwen3-Reranker-0.6B")
+        monkeypatch.setattr(server, "_reranker", stub)
+
+        resp = client.post("/v1/rerank", json={
+            "query": "Capital of France",
+            "documents": ["Paris"],
+            "model": "Qwen/Qwen3-Reranker-0.6B",
+            "instruction": "Match factual answers",
+        })
+        assert resp.status_code == 200
+        assert not stub.unloaded
+        assert calls[0]["instruction"] == "Match factual answers"

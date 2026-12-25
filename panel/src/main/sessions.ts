@@ -2266,12 +2266,18 @@ export class SessionManager extends EventEmitter {
 
     const existing = db.getSessionByModelPath(modelPath)
     if (existing) {
-      db.updateSession(existing.id, {
+      const updates: Partial<Session> = {
         remoteUrl: params.remoteUrl,
-        remoteApiKey: params.remoteApiKey,
         remoteModel: params.remoteModel,
-        remoteOrganization: params.remoteOrganization
-      })
+      }
+      // Preserve stored credentials when the caller omits them on reconnect/update.
+      if (params.remoteApiKey !== undefined) {
+        updates.remoteApiKey = params.remoteApiKey
+      }
+      if (params.remoteOrganization !== undefined) {
+        updates.remoteOrganization = params.remoteOrganization
+      }
+      db.updateSession(existing.id, updates)
       return db.getSession(existing.id)!
     }
 
@@ -3733,6 +3739,15 @@ export class SessionManager extends EventEmitter {
   }
 
   private async _connectRemoteSession(session: Session): Promise<void> {
+    if (db.hasUnrecoverableRemoteApiKey(session.id)) {
+      const msg =
+        'Stored API key could not be decrypted from macOS Keychain (often after an app update or re-sign). Please re-enter the API key for this remote connection.'
+      this.pushLog(session.id, `[ERROR] ${msg}`)
+      db.updateSession(session.id, { status: 'error' })
+      this.emit('session:error', { sessionId: session.id, error: msg })
+      throw new Error(msg)
+    }
+
     db.updateSession(session.id, { status: 'loading', lastStartedAt: Date.now() })
     this.emit('session:starting', { sessionId: session.id, modelPath: session.modelPath })
     this.pushLog(session.id, `[INFO] Connecting to remote endpoint...`)

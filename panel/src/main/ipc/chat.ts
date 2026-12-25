@@ -606,7 +606,7 @@ const TEMPLATE_TOKEN_REGEX = new RegExp(
  * global fetch buffering SSE chunks.
  */
 const remoteFetch: typeof globalThis.fetch = (input, init?) =>
-  net.fetch(input as any, init as any);
+  net.fetch(input as any, { credentials: "omit", ...(init as any) });
 
 function isLoopbackUrl(url: string): boolean {
   try {

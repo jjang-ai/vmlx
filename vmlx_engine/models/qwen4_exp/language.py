@@ -1110,6 +1110,7 @@ class ShardedNGramEmbedding(nn.Module):
         self.per = per
         self.head_dim = head_dim
         self.output_dtype = None
+        self._weight_scale: float | None = None
         # Full Qwen3.8 has ~320M rows. Constructing placeholder Embeddings for
         # those rows allocates the very table that this module is designed to
         # leave on SSD. Tiny parity models retain ordinary embeddings.
@@ -1122,11 +1123,18 @@ class ShardedNGramEmbedding(nn.Module):
         else:
             self.shards = []
 
-    def set_file_backed(self, table, output_dtype=None) -> None:
+    def set_file_backed(
+        self,
+        table,
+        output_dtype=None,
+        *,
+        weight_scale: float | None = None,
+    ) -> None:
         """Install a FileBackedNGramTable so lookups read only touched pages
         (np.memmap) instead of materializing 800 MB shard tensors."""
         self._file_backed = table
         self.output_dtype = table.output_dtype if output_dtype is None else output_dtype
+        self._weight_scale = weight_scale
 
     def __call__(
         self,
@@ -1145,6 +1153,8 @@ class ShardedNGramEmbedding(nn.Module):
             )
             if self.output_dtype is not None and vals.dtype != self.output_dtype:
                 vals = vals.astype(self.output_dtype)
+            if self._weight_scale is not None and self._weight_scale != 1.0:
+                vals = vals * mx.array(self._weight_scale, dtype=vals.dtype)
             return vals.reshape(*rows_np.shape, self.head_dim)
         if not self.shards:
             raise RuntimeError(

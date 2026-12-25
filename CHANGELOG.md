@@ -4,6 +4,30 @@ All notable changes to vMLX Engine will be documented in this file.
 
 ---
 
+## [1.6.105] - 2026-12-25
+
+- **Native MTP Cumulative Runtime Cost & Active-Clock Accounting (`#443` — thank you `@Pybsama`, refs `#313`, `vmlx_engine/mllm_batch_generator.py`, `tests/test_native_mtp_ar_fallback_sample.py`)**:
+  - Count verified copy-draft tokens (`copy_emitted_tokens`) in the cumulative runtime cost gate denominator and measure elapsed time on `_mllm_mtp_active_clock(state)` (excluding consumer-wait stalls while still charging copy verification work), eliminating false AR fallbacks on copy-heavy or client-paced streams.
+- **CausalLM Reranker Loading & Qwen3-Reranker Scoring (`#444` — thank you `@zhaiziqi`, plus follow-up hardening in `vmlx_engine/{reranker,encoder_compat,server}.py`, `tests/test_reranker_{encoder_load,endpoint}.py`)**:
+  - Route declared `*ForCausalLM` rerankers to `mlx_lm` (preserving the LM head instead of losing it through `mlx_embeddings`), implement Qwen3-Reranker's official prompt framing with reserved prefix/suffix truncation and lowercase `yes`/`no` last-token logit scoring, and fix undefined `attention_mask` cleanup.
+  - Follow-up hardening: preserve the originally requested HF repo ID (`Reranker.matches_model()`) so repeated `/v1/rerank` calls do not unload and reload the model on every request; resolve `model_type == "qwen3"` from `model.args` as well as `model`; check wrapper and inner `model_max_length` in `encoder_sequence_limit`; guard `apply_chat_template(..., return_dict=False)` for `BatchEncoding`/legacy tokenizers; and support optional `instruction` on `/v1/rerank`.
+  - **Live Verified on M5 Max (`Qwen/Qwen3-Reranker-0.6B`)**: Multilingual EN/ZH/ES ranking, reverse-order `top_n=1` invariance, custom `instruction`, and >8192-token truncation all returned HTTP 200 with accurate rankings (`score=5.25` EN / `6.38` ZH / `6.44` ES).
+- **Community MLX Qwen4 (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) Full Support (`#442` — thank you `@Warnerfreeman`, `vmlx_engine/models/qwen4_exp/{loader,language}.py`, `tests/test_v16105_issue_fixes.py`)**:
+  - Allow strictly validated pre-quantized `mlp.gate` and `shared_expert_gate` projections (backbone + MTP layers) in `_quantize_model` even without a JANG `bit_map`.
+  - Classify, validate, and apply optional scalar `ngram_embedding.weight_scale` on `ShardedNGramEmbedding` (zero overhead when `1.0`, exact scaling when non-unit).
+  - Add a scoped bundle-local `auto_map` tokenizer fallback (`_load_local_auto_map_tokenizer`) so checkpoints shipping `tiktoken.model` + `tokenization_qwen4.py` load cleanly without `transformers`' static `check_imports` failing on unused optional `xgrammar`.
+  - Automatically detect and fold `+1.0` into zero-centered RMSNorm weights (`_maybe_apply_unshifted_mlx_norm_offsets`) for unshifted `mlx-vlm` (`format: mlx`) checkpoints without double-shifting already-shifted or JANG bundles.
+  - **Dual-Surface Live Verified on M5 Max (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`)**: Loaded strictly (`21.4 GB` resident, `12.8 GB` SSD PLE, Native MTP D3 adaptive active) and passed paired 3-turn streaming API (`113–172 tok/s` adaptive MTP, tool call + continuation, VL red square, SSD prefix cache reuse) and real Electron CDP visual proof (`read_file` tool, VL bar chart, follow-up `8,666 cached pp/s` SSD hit).
+- **Remote Connection Reuse, Cookie Isolation & Keychain Diagnostics (`#260` — thank you `@Emasoft`, `panel/src/main/{database,sessions}.ts`, `panel/src/main/ipc/chat.ts`, `panel/tests/remote-session-auth.test.ts`)**:
+  - Default `remoteFetch` (`net.fetch`) to `credentials: "omit"` so Electron's persistent Chromium cookie jar never sends stale provider/Clerk web cookies on Bearer-authenticated API requests.
+  - Preserve stored `remoteApiKey` and `remoteOrganization` in `createRemoteSession` when updating/reconnecting an existing remote session without re-entering credentials.
+  - Detect unrecoverable encrypted remote API keys (`db.hasUnrecoverableRemoteApiKey`) on connect and surface a clear Keychain re-entry error instead of falsely succeeding against public `/v1/models` endpoints.
+- **Additional Engine Bug Fixes (`#197` — thank you `@ptrpspeen`, `#211` — thank you `@st-adam`, `vmlx_engine/runtime_patches/qwen3_vl_cache_offset.py`, `vmlx_engine/models/flash_moe_integration.py`, `tests/test_v16105_issue_fixes.py`)**:
+  - Installed an automatic zero-overhead runtime `None`-offset cache proxy for upstream `mlx_vlm.models.qwen3_vl.language` and `qwen3_vl_moe.language` preventing `int += NoneType` crashes during prefill while preserving integer and batched per-row `mx.array` offsets.
+  - Guarded `FlashMoEBlock` `.tolist()` host routing reads with `_safe_tolist()` fallback to the current thread's default MLX stream, preventing `"There is no Stream(gpu, N) in current thread"` crashes under MLLM async chunked prefill.
+- **Release Automation (`deploy_website_release.py`, `tests/test_release_automation.py`)**:
+  - Updated `.github/scripts/deploy_website_release.py` to support the redesigned `mlx.studio/download/` build card markup alongside legacy markup (18/18 tests passing).
+
 ## [1.6.104] - 2026-12-25
 
 - **Global Default Tools for New Chats & Extensible Custom Web Search Providers (`mlxstudio#152`, `panel/src/shared/{toolDefaults,webSearchProviders,chatSettingsResetPolicy}.ts`, `panel/src/main/tools/{webSearch,webSearchHttp,executor}.ts`, `panel/src/main/{database,chat-override-policy,index}.ts`, `panel/src/main/ipc/chat.ts`, `panel/src/renderer/src/components/settings/{DefaultToolsSettings,WebSearchProviders}.tsx`, `panel/src/renderer/src/components/chat/ChatSettings.tsx`, all 6 locales, `panel/tests/default-tools-and-search-providers.test.ts`)**:
