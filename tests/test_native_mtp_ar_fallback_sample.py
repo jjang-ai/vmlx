@@ -129,6 +129,29 @@ class TestRuntimeCostGate:
         gen._native_mtp_maybe_adapt_depth("req-fast", state)
         assert state.ar_fallback_pending is False
 
+    @pytest.mark.parametrize(
+        "copied, wait_s, span_s, fallback",
+        [
+            (60, 0.0, 4.0, False),  # 4000 / 160 = 25 ms/token
+            (0, 1.5, 4.0, False),   # 2500 / 100 = 25 ms/token
+            (60, 1.0, 7.4, True),   # 6400 / 160 = 40 ms/token
+        ],
+    )
+    def test_active_cost_includes_copy_work_but_not_consumer_wait(
+        self, monkeypatch, copied, wait_s, span_s, fallback
+    ):
+        # The 35 ms/token cutoff must include both the cost and output of
+        # copy windows. Only time waiting for the consumer is excluded.
+        monkeypatch.setattr(gen.time, "perf_counter", lambda: 100.0)
+        state = self._state(ar_ms=28.0, span_ago_s=span_s, cycles=60, accepted=40)
+        state.copy_emitted_tokens = copied
+        state.copy_wall_s = 1.5 if copied else 0.0
+        state.consumer_wait_s = wait_s
+        gen._native_mtp_maybe_adapt_depth("req-active", state)
+        assert state.ar_fallback_pending is fallback
+        if fallback:
+            assert "runtime_cost mtp_ms_per_tok=40.0" in state.ar_fallback_reason
+
     def test_needs_a_real_sample(self):
         state = self._state(ar_ms=28.0, span_ago_s=8.0, cycles=20, accepted=10)
         gen._native_mtp_maybe_adapt_depth("req-small", state)

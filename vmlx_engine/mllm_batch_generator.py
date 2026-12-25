@@ -4955,8 +4955,8 @@ class MLLMNativeMTPState:
     head_chain_pairs: int = 0
     # Copy drafts (native_mtp_copy): the request's suffix-match proposer, and
     # whether the drafts now pending verification are copied tokens rather
-    # than head drafts.  Copy cycles stay out of the head's depth/acceptance
-    # statistics and value/safety controllers (they would inflate them).
+    # than head drafts. Copy cycles stay out of head-only statistics, but
+    # their verified tokens and active time count when comparing MTP to AR.
     copy_proposer: Optional[Any] = None
     copy_cycle: bool = False
     copy_emitted_tokens: int = 0
@@ -8020,8 +8020,14 @@ def _native_mtp_maybe_adapt_depth(request_id: str, state: MLLMNativeMTPState) ->
             "VMLX_NATIVE_MTP_RUNTIME_COST_MARGIN",
         )
         if ar_ms > 0.0 and span_start > 0.0 and cycles_done >= cost_sample:
-            emitted = cycles_done + int(state.stats.accepted_tokens)
-            span_ms = (time.perf_counter() - span_start) * 1000.0
+            # Match the AR safety window: include copy work and its verified
+            # output, but exclude time waiting for the consumer.
+            emitted = (
+                cycles_done
+                + int(state.stats.accepted_tokens)
+                + int(getattr(state, "copy_emitted_tokens", 0) or 0)
+            )
+            span_ms = (_mllm_mtp_active_clock(state) - span_start) * 1000.0
             if emitted > 0 and span_ms > 0.0:
                 mtp_ms_per_tok = span_ms / emitted
                 if mtp_ms_per_tok > ar_ms * margin:
