@@ -734,8 +734,15 @@ function filterTools(
       ? availableTools
       : availableTools.filter((t: any) => !disabled.has(t.function.name));
 
-  const activeSearchProvider = getActiveWebSearchProvider();
-  if (activeSearchProvider.id === BUILTIN_SEARCH_PROVIDER_ID) {
+  const activeSearchProvider =
+    typeof getActiveWebSearchProvider === "function"
+      ? getActiveWebSearchProvider()
+      : null;
+  if (
+    !activeSearchProvider ||
+    (typeof BUILTIN_SEARCH_PROVIDER_ID === "string" &&
+      activeSearchProvider.id === BUILTIN_SEARCH_PROVIDER_ID)
+  ) {
     return filtered;
   }
   return filtered.map((t: any) => {
