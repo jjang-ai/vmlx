@@ -7,7 +7,7 @@ Supports three scoring backends:
    special token embeddings + MLP projector + cosine similarity.
 2. Encoder models (ModernBERT) — sequence classification scores via
    forward pass through cross-encoder architecture.
-3. CausalLM models (Qwen3-Reranker) — yes/no logit scoring via generate.
+3. CausalLM models (Qwen3-Reranker) — last-token yes/no logit scoring.
 
 Usage:
     reranker = Reranker(model_path)
@@ -92,22 +92,30 @@ class Reranker:
         return None
 
     @staticmethod
-    def _unsupported_classification_architecture(model_path: str) -> str | None:
-        """Return a sequence-classification architecture that cannot be scored."""
+    def _checkpoint_architectures(model_path: str) -> list[str]:
+        """Read declared architectures without masking the loader's config errors."""
         try:
             with open(os.path.join(model_path, "config.json")) as f:
                 config = json.load(f)
         except (OSError, ValueError):
-            return None
+            return []
         if not isinstance(config, dict):
-            return None
-        architectures = config.get("architectures") or []
+            return []
+        architectures = config.get("architectures")
         if isinstance(architectures, str):
-            architectures = [architectures]
+            return [architectures]
+        if not isinstance(architectures, list):
+            return []
+        return [arch for arch in architectures if isinstance(arch, str)]
+
+    @staticmethod
+    def _unsupported_classification_architecture(
+        architectures: list[str],
+    ) -> str | None:
+        """Return a sequence-classification architecture that cannot be scored."""
         for architecture in architectures:
             if (
-                isinstance(architecture, str)
-                and architecture.endswith("ForSequenceClassification")
+                architecture.endswith("ForSequenceClassification")
                 and architecture != "ModernBertForSequenceClassification"
             ):
                 return architecture
@@ -135,7 +143,8 @@ class Reranker:
         # 2. Refuse classification encoders that cannot be scored, before the
         # strict weight load reports their whole checkpoint as unexpected
         # parameters (issue #398).
-        unsupported = self._unsupported_classification_architecture(self.model_path)
+        architectures = self._checkpoint_architectures(self.model_path)
+        unsupported = self._unsupported_classification_architecture(architectures)
         if unsupported is not None:
             raise UnsupportedRerankerError(
                 f"Unsupported reranker architecture '{unsupported}' for model "
@@ -146,9 +155,15 @@ class Reranker:
                 "late-interaction reranker (e.g. jinaai/jina-reranker-v3-mlx)."
             )
 
+        # mlx-embeddings can load Qwen3 but discards the LM head needed for scoring.
+        if any(arch.endswith("ForCausalLM") for arch in architectures):
+            self._load_causal()
+            return
+
         # 3. Try encoder model (cross-encoder / sequence classification)
         try:
             from mlx_embeddings import load as load_embeddings
+
             model, tokenizer = load_embeddings(self.model_path)
             apply_modernbert_attention_compat(model)
             self._model, self._tokenizer = model, tokenizer
@@ -156,11 +171,13 @@ class Reranker:
             logger.info(f"Loaded encoder reranker: {self.model_path}")
             return
         except ImportError:
-            pass
+            self._load_causal()
 
-        # 4. Fall back to CausalLM (e.g., Qwen3-Reranker)
+    def _load_causal(self):
+        """Load the language model with its next-token prediction head."""
         try:
             from mlx_lm import load as load_lm
+
             self._model, self._tokenizer = load_lm(self.model_path)
             self._backend = "causal"
             logger.info(f"Loaded CausalLM reranker: {self.model_path}")
@@ -491,6 +508,57 @@ class Reranker:
 
         return scores
 
+    def _causal_input_ids(
+        self, tokenizer, query: str, documents: list[str], is_qwen3: bool
+    ):
+        """Yield one unpadded prompt per document for next-token scoring."""
+        if is_qwen3:
+            # Qwen/Qwen3-Reranker uses fixed framing, even without a chat template.
+            # Reserve both ends so truncation never removes the answer position.
+            prefix = tokenizer.encode(
+                "<|im_start|>system\nJudge whether the Document meets the "
+                "requirements based on the Query and the Instruct provided. "
+                'Note that the answer can only be "yes" or "no".<|im_end|>\n'
+                "<|im_start|>user\n",
+                add_special_tokens=False,
+            )
+            suffix = tokenizer.encode(
+                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                add_special_tokens=False,
+            )
+            max_length = 8192  # Qwen3-Reranker model card
+            limit = encoder_sequence_limit(
+                self._tokenizer, getattr(self._model, "args", None), fallback=max_length
+            )
+            budget = min(limit, max_length) - len(prefix) - len(suffix)
+            if budget <= 0:
+                raise ValueError("Context too short for the Qwen3-Reranker prompt")
+            for doc in documents:
+                body = tokenizer.encode(
+                    "<Instruct>: Given a web search query, retrieve relevant passages "
+                    f"that answer the query\n<Query>: {query}\n<Document>: {doc}",
+                    add_special_tokens=False,
+                    truncation=True,
+                    max_length=budget,
+                )
+                yield prefix + body + suffix
+            return
+
+        for doc in documents:
+            prompt = (
+                f"Given the query: {query}\n\n"
+                "Is the following document relevant? Answer yes or no.\n\n"
+                f"Document: {doc}\n\nAnswer:"
+            )
+            if getattr(tokenizer, "chat_template", None):
+                yield tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}],
+                    add_generation_prompt=True,
+                    return_dict=False,
+                )
+            else:
+                yield tokenizer.encode(prompt)
+
     def _score_causal(self, query: str, documents: list[str]) -> list[float]:
         """Score using CausalLM yes/no logit comparison (e.g., Qwen3-Reranker)."""
         import mlx.core as mx
@@ -500,34 +568,20 @@ class Reranker:
 
         scores = []
 
-        # Get token IDs for "Yes" and "No" (capital — required by Qwen3-Reranker)
-        yes_ids = tokenizer.encode("Yes", add_special_tokens=False)
-        no_ids = tokenizer.encode("No", add_special_tokens=False)
+        # Only Qwen3-Reranker uses lowercase answer tokens here.
+        is_qwen3 = getattr(self._model, "model_type", None) == "qwen3"
+        yes, no = ("yes", "no") if is_qwen3 else ("Yes", "No")
+        yes_ids = tokenizer.encode(yes, add_special_tokens=False)
+        no_ids = tokenizer.encode(no, add_special_tokens=False)
         if not yes_ids or not no_ids:
-            raise RuntimeError("Could not find 'Yes'/'No' tokens in tokenizer vocabulary")
+            raise RuntimeError(
+                f"Could not find '{yes}'/'{no}' tokens in tokenizer vocabulary"
+            )
         yes_id = yes_ids[-1]
         no_id = no_ids[-1]
 
-        for doc in documents:
-            # Build reranker prompt
-            prompt = (
-                f"Given the query: {query}\n\n"
-                f"Is the following document relevant? Answer yes or no.\n\n"
-                f"Document: {doc}\n\n"
-                f"Answer:"
-            )
-
-            # Tokenize
-            if hasattr(tokenizer, "apply_chat_template"):
-                messages = [{"role": "user", "content": prompt}]
-                input_ids = tokenizer.apply_chat_template(
-                    messages, add_generation_prompt=True
-                )
-                input_ids = mx.array([input_ids])
-            else:
-                inputs = tokenizer(prompt, return_tensors="np")
-                input_ids = mx.array(inputs["input_ids"])
-
+        for ids in self._causal_input_ids(tokenizer, query, documents, is_qwen3):
+            input_ids = mx.array([ids])
             # Forward pass to get logits
             output = self._model(input_ids)
             if hasattr(output, "logits"):
@@ -546,7 +600,7 @@ class Reranker:
             score = yes_logit - no_logit
 
             scores.append(score)
-            del output, logits, input_ids, attention_mask
+            del output, logits, last_logits, input_ids
             mx.clear_cache()
 
         return scores

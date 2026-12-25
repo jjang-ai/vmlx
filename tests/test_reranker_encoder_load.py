@@ -145,26 +145,82 @@ def test_modernbert_classification_passes_the_gate(tmp_path):
         Reranker(path).rerank("query", ["document"])
 
 
-def test_causal_architecture_passes_the_gate(tmp_path):
-    """A CausalLM config is not refused by the encoder architecture gate."""
+QWEN3_SUFFIX = ["<|im_end|>", "<|im_start|>assistant", "<think>", "</think>"]
+
+
+@pytest.fixture
+def causal_tokenizer():
+    """A real fast tokenizer with no default chat template."""
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    answers = ["yes", "no", "Yes", "No"]
+    words = ["[UNK]", "Paris", "Berlin", "Answer:", "assistant"]
+    fields = ["<|im_start|>system", "<Instruct>:", "<Query>:", "<Document>:"]
+    tokens = answers + words + fields + QWEN3_SUFFIX
+    vocab = {word: i for i, word in enumerate(tokens)}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    return TokenizerWrapper(tokenizer)
+
+
+def test_causal_reranker_scores_each_document(tmp_path, monkeypatch, causal_tokenizer):
+    """Use the LM head and keep the Qwen3 answer prefix even when truncating."""
+    import mlx.core as mx
+    import mlx_lm
+
     from vmlx_engine.reranker import Reranker
 
-    config = {
-        "model_type": "qwen3",
-        "architectures": ["Qwen3ForCausalLM"],
-        "hidden_size": 8,
-        "num_hidden_layers": 1,
-        "intermediate_size": 16,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 2,
-        "head_dim": 4,
-        "max_position_embeddings": 16,
-        "vocab_size": 16,
-    }
+    config = dict(
+        TINY_ENCODER_CONFIG,
+        model_type="qwen3",
+        architectures=["Qwen3ForCausalLM"],
+        max_position_embeddings=64,
+    )
     path = _write_bundle(tmp_path, config)
+    # 27 prefix tokens + 19 body tokens (one document word) + 4 suffix tokens.
+    causal_tokenizer.model_max_length = 50
 
-    with pytest.raises(ValueError, match="parameters not in model"):
-        Reranker(path).rerank("query", ["document"])
+    class Model:
+        model_type = "qwen3"
+
+        def __call__(self, input_ids):
+            tokens = causal_tokenizer.convert_ids_to_tokens(input_ids[0].tolist())
+            assert len(tokens) == 50 and tokens[0] == "<|im_start|>system"
+            assert "<Instruct>:" in tokens and "<Query>:" in tokens
+            assert tokens[-6] == "<Document>:"
+            assert tokens[-4:] == QWEN3_SUFFIX
+            final = [4.0, 1.0] if tokens[-5] == "Paris" else [1.0, 3.0]
+            return mx.array([[[0.0, 0.0], final]])
+
+    monkeypatch.setattr(mlx_lm, "load", lambda path: (Model(), causal_tokenizer))
+    results = Reranker(path).rerank("Capital of France?", ["Berlin city", "Paris city"])
+
+    assert [(r.index, r.relevance_score) for r in results] == [(1, 3.0), (0, -2.0)]
+
+
+@pytest.mark.parametrize("template", [None, "{{ messages[0]['content'] }} assistant"])
+def test_other_causal_models_keep_capitalized_answers(causal_tokenizer, template):
+    import mlx.core as mx
+
+    from vmlx_engine.reranker import Reranker
+
+    causal_tokenizer.chat_template = template
+
+    class Model:
+        model_type = "qwen2"
+
+        def __call__(self, input_ids):
+            tokens = causal_tokenizer.convert_ids_to_tokens(input_ids[0].tolist())
+            assert tokens[-1] == ("assistant" if template else "Answer:")
+            return mx.array([[[3.0, 0.0, 1.0, 3.0]]])
+
+    reranker = Reranker("local-test-model")
+    reranker._model = Model()
+    reranker._tokenizer = causal_tokenizer
+    assert reranker._score_causal("query", ["document"]) == [-2.0]
 
 
 def test_late_interaction_detection_precedes_the_gate(tmp_path):
