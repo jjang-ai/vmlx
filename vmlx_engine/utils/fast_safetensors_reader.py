@@ -30,14 +30,19 @@ import numpy as np
 
 _F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_HAS_PREADV = hasattr(os, "preadv")
 _MAX_HEADER_BYTES = 64 << 20
 _MAX_SPAN_BYTES = 64 << 20
-_PARALLEL_THRESHOLD_BYTES = 8 << 20
+_PARALLEL_THRESHOLD_BYTES = 4 << 20
 _PARALLEL_WORKERS = 8
 _PAGE_ALIGN_BYTES = 4096
 _READ_POOL = ThreadPoolExecutor(
     max_workers=_PARALLEL_WORKERS,
     thread_name_prefix="vmlx-st-read",
+)
+_SPAN_POOL = ThreadPoolExecutor(
+    max_workers=_PARALLEL_WORKERS,
+    thread_name_prefix="vmlx-st-span",
 )
 
 # Safetensors dtype tag -> (numpy_dtype, mlx_dtype, itemsize, view_as_mlx_dtype)
@@ -105,25 +110,54 @@ def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     return bytes(buf)
 
 
-def _pread_span_parallel(fd: int, start: int, size: int) -> memoryview:
-    """Read a contiguous span into a bytearray, parallelizing chunks >= 8 MiB across 4 pread workers."""
-    if size < _PARALLEL_THRESHOLD_BYTES:
-        return memoryview(_pread_exact(fd, size, start))
-    buf = bytearray(size)
+def _preadv_into(fd: int, dst_mv: memoryview, offset: int) -> None:
+    """Zero-copy read directly from ``fd`` at ``offset`` into writable ``dst_mv``."""
+    size = len(dst_mv)
+    if size <= 0:
+        return
+    if _HAS_PREADV:
+        pos = 0
+        while pos < size:
+            n = os.preadv(fd, [dst_mv[pos:]], offset + pos)
+            if n <= 0:
+                raise OSError(f"Unexpected EOF in safetensors preadv at offset={offset + pos}")
+            pos += n
+        return
+    pos = 0
+    while pos < size:
+        part = os.pread(fd, size - pos, offset + pos)
+        if not part:
+            raise OSError(f"Unexpected EOF in safetensors read at offset={offset + pos}")
+        dst_mv[pos : pos + len(part)] = part
+        pos += len(part)
+
+
+def _pread_span_parallel(
+    fd: int,
+    start: int,
+    size: int,
+    *,
+    parallel: bool = True,
+) -> memoryview:
+    """Zero-copy direct NVMe span read into an uninitialized NumPy byte buffer.
+
+    Uses ``np.empty(size, np.uint8)`` (zero calloc/memset overhead) + ``os.preadv``
+    directly into destination slices across up to 8 NVMe worker threads on
+    ``_SPAN_POOL`` (never deadlocks even if invoked from ``_READ_POOL``).
+    """
+    if size <= 0:
+        return memoryview(b"")
+    # Uninitialized NumPy byte buffer skips bytearray's calloc/memset zero-fill!
+    buf = np.empty(size, dtype=np.uint8)
     mv = memoryview(buf)
-    n_workers = min(_PARALLEL_WORKERS, max(2, size // (4 << 20)))
+    if not parallel or size < _PARALLEL_THRESHOLD_BYTES:
+        _preadv_into(fd, mv, start)
+        return mv
+
+    n_workers = min(_PARALLEL_WORKERS, max(2, size // (2 << 20)))
     step = (size + n_workers - 1) // n_workers
     # Align step to 64 KiB for clean NVMe transfer alignment
     step = ((step + 65535) // 65536) * 65536
-
-    def _fill(rel_off: int, length: int) -> None:
-        pos = 0
-        while pos < length:
-            part = os.pread(fd, length - pos, start + rel_off + pos)
-            if not part:
-                raise OSError(f"Unexpected EOF at offset={start + rel_off + pos}")
-            mv[rel_off + pos : rel_off + pos + len(part)] = part
-            pos += len(part)
 
     tasks = []
     rel = 0
@@ -132,7 +166,10 @@ def _pread_span_parallel(fd: int, start: int, size: int) -> memoryview:
         tasks.append((rel, length))
         rel += length
 
-    futs = [_READ_POOL.submit(_fill, r, l) for r, l in tasks]
+    futs = [
+        _SPAN_POOL.submit(_preadv_into, fd, mv[r : r + l], start + r)
+        for r, l in tasks
+    ]
     for fut in futs:
         fut.result()
     return mv
@@ -257,23 +294,13 @@ def fast_load_safetensors(
                 spans.append((off0, off1, [entry]))
 
         arrays: dict[str, mx.array] = {}
-        # Read spans (parallel across spans if multiple spans and >= 8 MiB total, or parallel within a large span)
+        # Read spans in bounded waves (at most _PARALLEL_WORKERS spans in flight ->
+        # <= 512 MiB host staging RAM even when loading 2-5 GB model shards!) and
+        # immediately release each span buffer once its tensors are copied to MLX.
         total_span_bytes = sum(s1 - s0 for s0, s1, _ in spans)
-        if len(spans) > 1 and total_span_bytes >= _PARALLEL_THRESHOLD_BYTES:
-            futs = [
-                _READ_POOL.submit(
-                    lambda s0=sp[0], s1=sp[1]: memoryview(_pread_exact(fd, s1 - s0, data_base + s0))
-                )
-                for sp in spans
-            ]
-            span_bufs = [f.result() for f in futs]
-        else:
-            span_bufs = [
-                _pread_span_parallel(fd, data_base + s0, s1 - s0)
-                for s0, s1, _ in spans
-            ]
+        use_multi_span = len(spans) > 1 and total_span_bytes >= _PARALLEL_THRESHOLD_BYTES
 
-        for (s0, _s1, items), buf_mv in zip(spans, span_bufs):
+        def _materialize_span(s0: int, items: list[tuple[int, int, str, str, tuple[int, ...]]], buf_mv: memoryview) -> None:
             for off0, off1, name, dtype_tag, shape in items:
                 np_dt, mx_dt, _isz, view_as_mx = st_dtypes[dtype_tag]
                 if off1 == off0:
@@ -294,6 +321,30 @@ def fast_load_safetensors(
                     if view_as_mx:
                         arr = arr.view(mx_dt)
                 arrays[name] = arr
+
+        if use_multi_span:
+            wave = _PARALLEL_WORKERS
+            for w0 in range(0, len(spans), wave):
+                batch = spans[w0 : w0 + wave]
+                futs = [
+                    _READ_POOL.submit(
+                        _pread_span_parallel,
+                        fd,
+                        data_base + sp[0],
+                        sp[1] - sp[0],
+                        parallel=False,
+                    )
+                    for sp in batch
+                ]
+                for (s0, _s1, items), fut in zip(batch, futs):
+                    buf_mv = fut.result()
+                    _materialize_span(s0, items, buf_mv)
+                    buf_mv.release()
+        else:
+            for s0, s1, items in spans:
+                buf_mv = _pread_span_parallel(fd, data_base + s0, s1 - s0, parallel=True)
+                _materialize_span(s0, items, buf_mv)
+                buf_mv.release()
         if arrays:
             mx.eval(*arrays.values())
         return arrays, {str(k): str(v) for k, v in metadata.items()}
@@ -323,13 +374,16 @@ def fast_read_safetensors_raw(
     *,
     nocache: bool = False,
     exclude_predicate: Any = None,
+    parallel_spans: bool = True,
 ) -> tuple[list[tuple[str, str, tuple[int, ...], memoryview | None]], dict[str, str]]:
     """Thread-safe pure-OS/NumPy safetensors reader (zero MLX calls).
 
-    Reads only non-excluded tensor spans via coalesced ``os.pread`` (with
-    optional macOS ``F_NOCACHE`` to avoid evicting file-backed tables from
-    unified RAM). Callers convert returned ``(name, dtype_tag, shape, mv)``
-    entries to ``mx.array`` on the main thread.
+    Reads only non-excluded tensor spans via zero-copy coalesced ``os.preadv``
+    into uninitialized NumPy buffers (with optional macOS ``F_NOCACHE`` to keep
+    unified RAM flat). Large single-file spans parallelize across up to 8 NVMe
+    workers on ``_SPAN_POOL`` when ``parallel_spans=True``. Callers convert
+    returned ``(name, dtype_tag, shape, mv)`` entries to ``mx.array`` on the
+    main thread.
     """
     p = Path(path)
     fd = os.open(str(p), os.O_RDONLY)
@@ -408,12 +462,35 @@ def fast_read_safetensors_raw(
                 spans.append((off0, off1, [entry]))
 
         raw_tensors: list[tuple[str, str, tuple[int, ...], memoryview | None]] = []
-        for s0, s1, items in spans:
+        total_span_bytes = sum(s1 - s0 for s0, s1, _ in spans)
+        if parallel_spans and len(spans) > 1 and total_span_bytes >= _PARALLEL_THRESHOLD_BYTES:
+            futs = [
+                _SPAN_POOL.submit(
+                    _pread_span_parallel,
+                    fd,
+                    data_base + sp[0],
+                    sp[1] - sp[0],
+                    parallel=False,
+                )
+                for sp in spans
+            ]
+            span_bufs = [f.result() for f in futs]
+        else:
+            span_bufs = [
+                (
+                    memoryview(b"")
+                    if s1 == s0
+                    else _pread_span_parallel(
+                        fd, data_base + s0, s1 - s0, parallel=parallel_spans
+                    )
+                )
+                for s0, s1, _ in spans
+            ]
+        for (s0, s1, items), buf_mv in zip(spans, span_bufs):
             if s1 == s0:
                 for _o0, _o1, name, dtype_tag, shape in items:
                     raw_tensors.append((name, dtype_tag, shape, None))
                 continue
-            buf_mv = memoryview(_pread_exact(fd, s1 - s0, data_base + s0))
             for off0, off1, name, dtype_tag, shape in items:
                 mv_slice = None if off1 == off0 else buf_mv[off0 - s0 : off1 - s0]
                 raw_tensors.append((name, dtype_tag, shape, mv_slice))
@@ -441,10 +518,21 @@ def fast_read_safetensors_batch_raw(
         return []
     preds = exclude_predicates if exclude_predicates is not None else [None] * len(paths)
     if len(paths) == 1:
-        return [fast_read_safetensors_raw(paths[0], nocache=nocache, exclude_predicate=preds[0])]
+        return [
+            fast_read_safetensors_raw(
+                paths[0], nocache=nocache, exclude_predicate=preds[0], parallel_spans=True
+            )
+        ]
+    # File-level parallelism across _READ_POOL; if only 2-3 huge files, allow
+    # intra-file _SPAN_POOL parallelism as well (separate pool, zero deadlock).
+    intra_par = len(paths) <= 2
     futs = [
         _READ_POOL.submit(
-            fast_read_safetensors_raw, p, nocache=nocache, exclude_predicate=pred
+            fast_read_safetensors_raw,
+            p,
+            nocache=nocache,
+            exclude_predicate=pred,
+            parallel_spans=intra_par,
         )
         for p, pred in zip(paths, preds)
     ]
@@ -689,8 +777,9 @@ def fast_serialize_safetensors_bytes(
     metadata: dict[str, str] | None = None,
     *,
     align_4k: bool = True,
-) -> bytes:
-    """Serialize tensors to a 4 KiB-aligned safetensors byte buffer without double copies."""
+    as_bytearray: bool = False,
+) -> bytes | bytearray:
+    """Serialize tensors to a 4 KiB-aligned safetensors buffer without double copies."""
     import io
     import mlx.core as mx
 
@@ -779,14 +868,120 @@ def fast_serialize_safetensors_bytes(
     if pad:
         hdr_bytes += b" " * pad
     prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
-    out = bytearray(len(prefix) + offset)
-    out[:len(prefix)] = prefix
+    if as_bytearray:
+        out = bytearray(len(prefix) + offset)
+        out[: len(prefix)] = prefix
+        pos = len(prefix)
+        for mv in views:
+            n = len(mv)
+            out[pos : pos + n] = mv
+            pos += n
+        return out
+    out_np = np.empty(len(prefix) + offset, dtype=np.uint8)
+    out_mv = memoryview(out_np)
+    out_mv[: len(prefix)] = prefix
     pos = len(prefix)
     for mv in views:
         n = len(mv)
-        out[pos : pos + n] = mv
+        out_mv[pos : pos + n] = mv
         pos += n
-    return bytes(out)
+    return out_np.tobytes()
+
+
+def fast_save_typed_numpy_safetensors(
+    path: str | Path,
+    tensors: dict[str, tuple[np.ndarray, str]],
+    metadata: dict[str, str] | None = None,
+    *,
+    nocache: bool = False,
+    fsync: bool = False,
+    align_4k: bool = True,
+) -> int:
+    """Pure-NumPy zero-MLX gathered safetensors writer preserving exact dtype tags (incl. BF16).
+
+    Safe to call on background maintenance threads (e.g. DFlash2 idle chain compaction)
+    without ever touching MLX/Metal GPU streams. Uses 4 KiB NVMe page alignment and
+    optional macOS ``F_NOCACHE`` direct I/O via gathered ``os.writev``.
+    """
+    ordered_names = sorted(tensors.keys())
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+
+    buffers: list[memoryview] = []
+    offset = 0
+    for name in ordered_names:
+        arr, st_tag = tensors[name]
+        np_arr = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+        nbytes = int(np_arr.nbytes)
+        header[name] = {
+            "dtype": str(st_tag),
+            "shape": [int(d) for d in np_arr.shape],
+            "data_offsets": [offset, offset + nbytes],
+        }
+        if nbytes > 0:
+            buffers.append(memoryview(np_arr).cast("B"))
+        offset += nbytes
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    if align_4k and offset >= _PAGE_ALIGN_BYTES:
+        pad = (-(8 + len(hdr_bytes))) % _PAGE_ALIGN_BYTES
+    else:
+        pad = (-len(hdr_bytes)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    prefix = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes
+
+    iovecs: list[memoryview] = [memoryview(prefix)] + buffers
+    total_bytes = len(prefix) + offset
+
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if nocache:
+            try:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except OSError:
+                pass
+        has_writev = hasattr(os, "writev")
+        idx = 0
+        cur_off = 0
+        n_iov = len(iovecs)
+        while idx < n_iov:
+            if has_writev:
+                batch = [iovecs[idx][cur_off:]]
+                end_idx = min(n_iov, idx + 64)
+                for j in range(idx + 1, end_idx):
+                    batch.append(iovecs[j])
+                written = os.writev(fd, batch)
+                if written <= 0:
+                    raise OSError("short gathered typed safetensors writev")
+                rem = written
+                while rem > 0 and idx < n_iov:
+                    avail = len(iovecs[idx]) - cur_off
+                    if rem >= avail:
+                        rem -= avail
+                        idx += 1
+                        cur_off = 0
+                    else:
+                        cur_off += rem
+                        rem = 0
+            else:
+                mv = iovecs[idx][cur_off:]
+                written = os.write(fd, mv)
+                if written <= 0:
+                    raise OSError("short typed safetensors write")
+                cur_off += written
+                if cur_off >= len(iovecs[idx]):
+                    idx += 1
+                    cur_off = 0
+        if fsync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    return total_bytes
 
 
 def fast_write_bytes(
@@ -831,6 +1026,7 @@ __all__ = [
     "fast_read_safetensors_batch_raw",
     "fast_read_safetensors_raw",
     "fast_save_safetensors_gathered",
+    "fast_save_typed_numpy_safetensors",
     "fast_serialize_safetensors_bytes",
     "fast_write_bytes",
     "int8_ssm_compaction_enabled",

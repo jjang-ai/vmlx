@@ -719,12 +719,31 @@ class DFlash2SessionSSD:
                         self.legacy_cleared, ",".join(LEGACY_SCHEMAS))
         self.stats = {"writes": 0, "write_bytes": 0, "write_s": 0.0, "write_errors": 0, "delta_writes": 0,
                       "dropped": 0, "hits": 0, "hit_tokens": 0, "load_s": 0.0, "misses": 0, "chain_misses": 0,
-                      "same_prefix_kept": 0, "deep_parent_full_writes": 0}
+                      "same_prefix_kept": 0, "deep_parent_full_writes": 0,
+                      "compactions": 0, "compaction_s": 0.0}
+        # MFlashKV low-priority idle chain compaction: when the writer queue is
+        # idle (during user/tool terminal wait) and the latest turn entry's delta
+        # chain depth >= VMLX_DFLASH2_COMPACT_DEPTH (default 4; 0 disables),
+        # compact it host-side (zero MLX/GPU calls) into ONE depth-0 4 KiB-aligned
+        # F_NOCACHE file preserving exact sig & generation so future turns restore
+        # in 1 parallel preadv instead of walking 4..32 delta files.
+        self._compact_lock = threading.Lock()
+        self._compact_candidates: list[tuple[str, int, str]] = []
         # Two prefill snapshots plus a reserved final-turn slot. Requests
         # settle their terminal receipt before releasing the generation lock.
         self._q: "queue.Queue[tuple]" = queue.Queue(maxsize=self.queue_depth + 1)
         self._worker = threading.Thread(target=self._run, name="dflash2-ssd-writer", daemon=True)
         self._worker.start()
+
+    @staticmethod
+    def _compact_depth() -> int:
+        import os
+
+        raw = os.environ.get("VMLX_DFLASH2_COMPACT_DEPTH", "4").strip()
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 4
 
     # ---- write ---------------------------------------------------------------
     @staticmethod
@@ -950,7 +969,16 @@ class DFlash2SessionSSD:
         import mlx.core as mx
 
         while True:
-            item = self._q.get()
+            with self._compact_lock:
+                has_compact = bool(self._compact_candidates)
+            try:
+                item = self._q.get(timeout=0.25) if has_compact else self._q.get()
+            except queue.Empty:
+                with self._compact_lock:
+                    cand = self._compact_candidates.pop() if self._compact_candidates else None
+                if cand is not None and self._q.empty():
+                    self._compact_chain_host_only(*cand)
+                continue
             if item is None:
                 self._q.task_done()
                 return
@@ -1001,6 +1029,21 @@ class DFlash2SessionSSD:
                 if parent is not None:
                     self.stats["delta_writes"] = self.stats.get("delta_writes", 0) + 1
                     self._touch(parent["sig"])  # the pool's LRU must not evict a parent before its new child
+                    compact_depth = self._compact_depth()
+                    if (
+                        compact_depth > 0
+                        and meta.get("kind") in ("turn", "boundary")
+                        and int(parent.get("depth", 0)) >= compact_depth
+                    ):
+                        with self._compact_lock:
+                            # Keep at most the latest 2 candidates (boundary + turn) so
+                            # both next user turns and tool continuations hit depth-0 roots.
+                            self._compact_candidates = [
+                                c for c in self._compact_candidates if c[0] != sig
+                            ][-1:]
+                            self._compact_candidates.append(
+                                (sig, int(meta["cache_len"]), str(meta["generation"]))
+                            )
                 logger.info("DFlash2 SSD stored %s entry: %s tokens, %.0f MB, %.2fs%s",
                             meta["kind"], sig.split(":")[0], path.stat().st_size / 1e6,
                             time.perf_counter() - t0,
@@ -1019,6 +1062,282 @@ class DFlash2SessionSSD:
                 self._q.task_done()
                 if not receipt.cancelled():
                     receipt.set_result(outcome)
+
+    def _compact_chain_host_only(self, sig: str, cache_len: int, generation: str) -> bool:
+        """Compact a multi-link delta chain into ONE depth-0 4 KiB-aligned F_NOCACHE file.
+
+        Pure host OS/NumPy (ZERO MLX/GPU calls -> zero contention with inference). Preserves
+        the exact ``sig``, ``cache_len``, ``tokens``, and ``generation`` so any existing or
+        future child entry referencing ``(sig, generation)`` remains 100% valid while walking
+        a depth-0 root instead of a 4..32-file delta chain!
+        """
+        import copy
+        import numpy as np
+        from .utils.fast_safetensors_reader import (
+            _RAW_ST_DTYPES,
+            fast_read_safetensors_batch_raw,
+            fast_read_safetensors_raw,
+            fast_save_typed_numpy_safetensors,
+            ssd_direct_io_enabled,
+        )
+
+        t0 = time.perf_counter()
+        use_nocache = ssd_direct_io_enabled()
+        dp_leaf, sp_leaf = self.store.paths(sig)
+
+        with self.store.budget.mutation_guard() as locked:
+            if not locked or not dp_leaf.is_file() or not sp_leaf.is_file():
+                return False
+            if dp_leaf.is_symlink() or sp_leaf.is_symlink() or self.store._expired(sp_leaf):
+                return False
+            try:
+                side_meta = json.loads(sp_leaf.read_text())
+                if side_meta.get("schema") != self.store.schema or side_meta.get("signature") != sig:
+                    return False
+                raw_leaf, leaf_metadata = fast_read_safetensors_raw(
+                    dp_leaf, nocache=use_nocache, parallel_spans=True
+                )
+                leaf_meta = json.loads(leaf_metadata["dflash2"])
+            except Exception:
+                return False
+            if (
+                leaf_meta.get("generation") != generation
+                or int(leaf_meta.get("cache_len", -1)) != int(cache_len)
+                or not leaf_meta.get("parent")
+            ):
+                return False
+            leaf_map = {name: (tag, shape, mv) for name, tag, shape, mv in raw_leaf}
+            tok_spec = leaf_map.get("tokens")
+            if tok_spec is None or tok_spec[2] is None:
+                return False
+            prefix = np.frombuffer(tok_spec[2], dtype=np.uint32).tolist()
+
+            parent_specs: list[tuple[str, int, int, str, Path]] = []
+            cur = leaf_meta
+            while cur.get("parent"):
+                parent = cur["parent"]
+                if len(parent_specs) + 1 > MAX_CHAIN_HARD + 2:
+                    return False
+                n = int(parent["len"])
+                key_len = _parent_key_length(parent, prefix)
+                gen = parent.get("generation")
+                if key_len is None or not gen or n >= int(cur["cache_len"]):
+                    return False
+                psig = parent["sig"]
+                pdp, psp = self.store.paths(psig)
+                if (
+                    not pdp.is_file()
+                    or not psp.is_file()
+                    or pdp.is_symlink()
+                    or psp.is_symlink()
+                    or self.store._expired(psp)
+                ):
+                    return False
+                try:
+                    pside = json.loads(psp.read_text())
+                    if pside.get("schema") != self.store.schema or pside.get("signature") != psig:
+                        return False
+                    hdr = _read_header_meta(pdp)
+                except Exception:
+                    return False
+                if hdr is None or hdr.get("generation") != gen or int(hdr["cache_len"]) != n:
+                    return False
+                parent_specs.append((psig, n, key_len, gen, pdp))
+                cur = hdr
+
+            if not parent_specs:
+                return False
+            # Bail out early if a foreground write arrived while walking headers
+            if not self._q.empty():
+                return False
+
+            needed: set[str] = {"tokens"}
+            for pfx, mkey in (("t", "target"), ("d", "draft")):
+                layers = leaf_meta.get(mkey)
+                if not layers:
+                    continue
+                if mkey == "draft" and not any("delta" in info or info.get("rot_delta") for info in layers):
+                    continue
+                for li, info in enumerate(layers):
+                    cls_name = info.get("cls")
+                    n_comp = int(info.get("n") or 0)
+                    is_kv_delta = (
+                        "delta" in info
+                        and cls_name in _DELTA_CLASSES
+                        and n_comp in (2, 3, 4, 6)
+                        and not info.get("none")
+                    )
+                    if is_kv_delta or info.get("rot_delta"):
+                        for j in range(n_comp):
+                            needed.add(f"{pfx}{li}.{j}")
+            exclude_dead = lambda name, _keep=needed: name not in _keep
+            try:
+                parent_raws = fast_read_safetensors_batch_raw(
+                    [spec[4] for spec in parent_specs],
+                    nocache=use_nocache,
+                    exclude_predicates=[exclude_dead] * len(parent_specs),
+                )
+            except Exception:
+                return False
+
+            raw_links: list[tuple[dict, dict]] = [(leaf_map, leaf_meta)]
+            for (_psig, pn, key_len, pgen, _pdp), (p_raw, p_metadata) in zip(parent_specs, parent_raws):
+                p_meta = json.loads(p_metadata["dflash2"])
+                if p_meta.get("generation") != pgen or int(p_meta["cache_len"]) != pn:
+                    return False
+                p_map = {name: (tag, shape, mv) for name, tag, shape, mv in p_raw}
+                ptok = p_map.get("tokens")
+                if ptok is None or ptok[2] is None:
+                    return False
+                if np.frombuffer(ptok[2], dtype=np.uint32).tolist() != prefix[:key_len]:
+                    return False
+                raw_links.insert(0, (p_map, p_meta))
+            del parent_raws
+
+            # Assemble compacted depth-0 tensors purely in host NumPy
+            new_meta = copy.deepcopy(leaf_meta)
+            new_meta["parent"] = None
+            new_meta["chain_bytes"] = 0
+            out_tensors: dict[str, tuple[np.ndarray, str]] = {}
+            assembled_names: set[str] = set()
+
+            for pfx, mkey in (("t", "target"), ("d", "draft")):
+                layers = new_meta.get(mkey)
+                if not layers:
+                    continue
+                if mkey == "draft" and not any("delta" in info or info.get("rot_delta") for info in layers):
+                    continue
+                for li, info in enumerate(layers):
+                    cls_name = info.get("cls")
+                    n_comp = int(info.get("n") or 0)
+                    is_kv_delta = (
+                        "delta" in info
+                        and cls_name in _DELTA_CLASSES
+                        and n_comp in (2, 3, 4, 6)
+                        and not info.get("none")
+                    )
+                    if is_kv_delta:
+                        expect = 0
+                        per_comp: list[list[tuple[str, tuple[int, ...], Any]]] = [[] for _ in range(n_comp)]
+                        for rmap, rmeta in raw_links:
+                            linfo = rmeta[mkey][li]
+                            if linfo["cls"] != cls_name or int(linfo["n"]) != n_comp:
+                                return False
+                            base = int(linfo.get("delta", 0))
+                            if base != expect:
+                                return False
+                            first_spec = rmap.get(f"{pfx}{li}.0")
+                            if first_spec is None:
+                                return False
+                            for j in range(n_comp):
+                                spec = rmap.get(f"{pfx}{li}.{j}")
+                                if spec is None:
+                                    return False
+                                per_comp[j].append(spec)
+                            expect = base + int(first_spec[1][2])
+                        for j in range(n_comp):
+                            tag0 = per_comp[j][0][0]
+                            np_dt = _RAW_ST_DTYPES[tag0][0]
+                            sh0 = per_comp[j][0][1]
+                            total_t = sum(int(s[1][2]) for s in per_comp[j])
+                            dst_shape = (sh0[0], sh0[1], total_t) if len(sh0) == 3 else (sh0[0], sh0[1], total_t, sh0[3])
+                            dst_np = np.empty(dst_shape, dtype=np_dt)
+                            pos = 0
+                            for _tg, sh, mv in per_comp[j]:
+                                nt = int(sh[2])
+                                if nt > 0 and mv is not None:
+                                    if len(sh0) == 3:
+                                        dst_np[:, :, pos : pos + nt] = np.frombuffer(mv, dtype=np_dt).reshape(sh)
+                                    else:
+                                        dst_np[:, :, pos : pos + nt, :] = np.frombuffer(mv, dtype=np_dt).reshape(sh)
+                                pos += nt
+                            key_name = f"{pfx}{li}.{j}"
+                            out_tensors[key_name] = (dst_np, tag0)
+                            assembled_names.add(key_name)
+                        info.pop("delta", None)
+                    elif info.get("rot_delta"):
+                        meta_vals = list(info["meta"]) if info.get("meta") is not None else []
+                        rows = int(meta_vals[3]) if len(meta_vals) > 3 else 0
+                        end = int(info["rot"][1])
+                        need = end - rows
+                        p_comps: list[list[tuple[str, np.ndarray]]] = [[] for _ in range(n_comp)]
+                        cur_pos = end
+                        for rmap, rmeta in reversed(raw_links):
+                            linfo = rmeta[mkey][li]
+                            span = linfo.get("rot")
+                            if linfo["cls"] != cls_name or int(linfo["n"]) != n_comp or span is None or int(span[1]) != cur_pos:
+                                return False
+                            s0 = int(span[0])
+                            skip = max(0, need - s0)
+                            for j in range(n_comp):
+                                tag, sh, mv = rmap[f"{pfx}{li}.{j}"]
+                                np_dt = _RAW_ST_DTYPES[tag][0]
+                                arr = np.zeros(sh, dtype=np_dt) if mv is None else np.frombuffer(mv, dtype=np_dt).reshape(sh)
+                                sliced = arr[:, :, skip:] if arr.ndim == 3 else arr[:, :, skip:, :]
+                                p_comps[j].insert(0, (tag, sliced))
+                            cur_pos = s0
+                            if s0 <= need:
+                                break
+                        if cur_pos > need:
+                            return False
+                        for j in range(n_comp):
+                            tag0 = p_comps[j][0][0]
+                            merged = np.ascontiguousarray(np.concatenate([x[1] for x in p_comps[j]], axis=2))
+                            key_name = f"{pfx}{li}.{j}"
+                            out_tensors[key_name] = (merged, tag0)
+                            assembled_names.add(key_name)
+                        info["rot"] = [int(need), int(end)]
+                        info.pop("rot_delta", None)
+
+            # Copy all non-delta leaf tensors (SSM/GDN states, drafter, gap, draft_context, tokens)
+            for name, (tag, sh, mv) in leaf_map.items():
+                if name in assembled_names:
+                    continue
+                np_dt = _RAW_ST_DTYPES[tag][0]
+                if mv is None:
+                    arr = np.zeros(sh, dtype=np_dt)
+                else:
+                    arr = np.array(np.frombuffer(mv, dtype=np_dt).reshape(sh), copy=True)
+                out_tensors[name] = (arr, tag)
+
+            del raw_links, leaf_map, raw_leaf
+
+        # Final check before atomic replacement: bail if a foreground write arrived or leaf changed
+        if not self._q.empty():
+            return False
+        cur_hdr = self.store.load(sig, _read_header_meta)
+        if cur_hdr is None or cur_hdr.get("generation") != generation or not cur_hdr.get("parent"):
+            return False
+
+        meta_dict = {"dflash2": json.dumps(new_meta)}
+        try:
+            path = self.store.save(
+                sig,
+                lambda tmp: fast_save_typed_numpy_safetensors(
+                    tmp,
+                    out_tensors,
+                    meta_dict,
+                    nocache=use_nocache,
+                    fsync=False,
+                    align_4k=True,
+                ),
+            )
+            dt = time.perf_counter() - t0
+            self.stats["compactions"] = self.stats.get("compactions", 0) + 1
+            self.stats["compaction_s"] = self.stats.get("compaction_s", 0.0) + dt
+            logger.info(
+                "DFlash2 SSD idle compaction: collapsed %d-link chain for %d tokens into 1 file (%.0f MB, %.2fs)",
+                len(parent_specs) + 1,
+                cache_len,
+                path.stat().st_size / 1e6,
+                dt,
+            )
+            return True
+        except Exception:
+            logger.debug("DFlash2 SSD idle compaction failed (non-fatal)", exc_info=True)
+            return False
+        finally:
+            del out_tensors
 
     def _parent_durable(self, sig: str, parent_receipt) -> bool:
         if parent_receipt is not None:

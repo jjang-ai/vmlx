@@ -1019,10 +1019,11 @@ class BlockDiskStore:
         # only; dropped by release_group_cache() after each reconstruct and at idle (RAM stays at the model's size).
         self._group_cache: "OrderedDict[Tuple[int, int, int, int], Tuple[Dict[str, Any], Dict[str, Any]]]" = OrderedDict()
         self._group_cache_max = 2
-        # MFlashKV split issue/finish sliding-window group prefetcher (bounded W=6 files in flight)
+        # MFlashKV split issue/finish sliding-window group prefetcher (bounded W=8 files in flight)
+        self._group_prefetch_lock = threading.Lock()
         self._group_prefetch_queue: List[Tuple[Tuple[int, int, int, int], Path]] = []
         self._group_prefetch_futs: Dict[Tuple[int, int, int, int], Any] = {}
-        self._group_prefetch_window = 6
+        self._group_prefetch_window = 8
         self._group_header_ok: Dict[Tuple[int, int, int, int], bool] = {}
         self._group_meta_only: "OrderedDict[Tuple[int, int, int, int], Tuple[Dict[str, Any], Dict[str, int]]]" = OrderedDict()
         self._group_touch_times: Dict[Tuple[int, int, int, int], float] = {}
@@ -1933,22 +1934,19 @@ class BlockDiskStore:
             self._queue_access_update(h)
         return cache_data, n
 
-    def prefetch_group_spans(self, block_hashes: List[bytes], *, window: int = 6) -> int:
+    def prefetch_group_spans(self, block_hashes: List[bytes], *, window: int = 8) -> int:
         """MFlashKV split issue/finish: start a bounded sliding window of parallel F_NOCACHE NVMe reads
         for the ordered group files referenced by ``block_hashes``.
 
-        Pure OS ``pread`` runs on ``_READ_POOL`` (zero MLX calls off-thread) while the main worker
-        deserializes earlier groups. Peak transient RAM stays strictly bounded to ``window`` files
-        and is completely released by ``release_group_cache()``.
+        Pure OS ``preadv`` runs on ``_READ_POOL`` (zero MLX calls off-thread) while the main worker
+        deserializes earlier groups or concurrently fetches SSM companion state. Peak transient RAM
+        stays strictly bounded to ``window`` files and is completely released by ``release_group_cache()``.
         """
         if not HAS_MLX or mx.load is not _ORIG_MX_LOAD or not block_hashes:
             return 0
         try:
             from .utils.fast_safetensors_reader import (
-                _READ_POOL,
                 fast_disk_read_enabled,
-                fast_read_safetensors_raw,
-                ssd_direct_io_enabled,
             )
         except Exception:
             return 0
@@ -1972,30 +1970,42 @@ class BlockDiskStore:
             for bh, fn, gs in rows:
                 by_hash[str(bh)] = (str(fn), int(gs or 0))
 
-        ordered_groups: List[Tuple[Tuple[int, int, int, int], Path]] = []
-        seen_ids: set = set(self._group_cache.keys()) | set(self._group_prefetch_futs.keys())
-        for h in hashes:
-            rec = by_hash.get(h)
-            if rec is None or rec[1] <= 1:
-                continue
-            fp = self.cache_dir / rec[0]
-            try:
-                ident = _payload_identity(fp)
-            except OSError:
-                continue
-            if ident in seen_ids:
-                continue
-            seen_ids.add(ident)
-            ordered_groups.append((ident, fp))
+        with self._group_prefetch_lock:
+            seen_ids: set = (
+                set(self._group_cache.keys())
+                | set(self._group_prefetch_futs.keys())
+                | {ident for ident, _ in self._group_prefetch_queue}
+            )
+            ordered_groups: List[Tuple[Tuple[int, int, int, int], Path]] = []
+            for h in hashes:
+                rec = by_hash.get(h)
+                if rec is None or rec[1] <= 1:
+                    continue
+                fp = self.cache_dir / rec[0]
+                try:
+                    ident = _payload_identity(fp)
+                except OSError:
+                    continue
+                if ident in seen_ids:
+                    continue
+                seen_ids.add(ident)
+                ordered_groups.append((ident, fp))
 
-        if len(ordered_groups) < 2:
-            return 0
-        self._group_prefetch_window = max(2, int(window))
-        self._group_prefetch_queue.extend(ordered_groups)
-        self._top_up_group_prefetch()
-        return len(ordered_groups)
+            if not ordered_groups:
+                return 0
+            if len(ordered_groups) < 2 and not self._group_prefetch_futs and not self._group_prefetch_queue:
+                # Single group file: still beneficial to prefetch when overlapped with SSM fetch!
+                pass
+            self._group_prefetch_window = max(2, int(window))
+            self._group_prefetch_queue.extend(ordered_groups)
+            self._top_up_group_prefetch_locked()
+            return len(ordered_groups)
 
     def _top_up_group_prefetch(self) -> None:
+        with self._group_prefetch_lock:
+            self._top_up_group_prefetch_locked()
+
+    def _top_up_group_prefetch_locked(self) -> None:
         if not self._group_prefetch_queue:
             return
         try:
@@ -2016,7 +2026,10 @@ class BlockDiskStore:
             if ident in self._group_cache or ident in self._group_prefetch_futs:
                 continue
             self._group_prefetch_futs[ident] = _READ_POOL.submit(
-                fast_read_safetensors_raw, fp, nocache=use_nc
+                fast_read_safetensors_raw,
+                fp,
+                nocache=use_nc,
+                parallel_spans=False,
             )
 
     def _group_member_data(self, file_path: Path, identity, hash_hex: str) -> Dict[str, Any]:
@@ -2024,7 +2037,8 @@ class BlockDiskStore:
         entry = self._group_cache.get(identity)
         if entry is None:
             group = None
-            fut = self._group_prefetch_futs.pop(identity, None)
+            with self._group_prefetch_lock:
+                fut = self._group_prefetch_futs.pop(identity, None)
             if fut is not None:
                 try:
                     from .utils.fast_safetensors_reader import fast_materialize_raw_tensors
@@ -2032,7 +2046,7 @@ class BlockDiskStore:
                     raw_tensors, _meta = fut.result()
                     group = fast_materialize_raw_tensors(
                         raw_tensors,
-                        evaluate=True,
+                        evaluate=False,
                         source_name=file_path.name,
                     )
                     del raw_tensors
@@ -2044,8 +2058,8 @@ class BlockDiskStore:
             group_meta = _decode_group_meta(group.pop(_GROUP_META_KEY, None))
             if group_meta is None:
                 raise ValueError("group file has no valid group metadata")
-            # One read for every member; lazily loaded arrays would keep the file's
-            # reader alive across the whole reconstruct (descriptor pressure).
+            # Evaluate once (covers both prefetched raw tensors and lazy mx.load fallback)
+            # without double GPU synchronization.
             mx.eval(*group.values())
             ordinals = {str(h): i for i, h in enumerate(group_meta["members"])}
             entry = (group, group_meta, ordinals, _group_member_keys(group, len(group_meta["members"])))
@@ -2078,19 +2092,24 @@ class BlockDiskStore:
         except OSError:
             pass
 
+    def evict_loaded_groups(self) -> None:
+        """Release already-consumed MLX group payloads while keeping the sliding-window prefetch pipeline alive."""
+        self._group_cache.clear()
+        self._top_up_group_prefetch()
+
     def release_group_cache(self) -> None:
         """Drop the loaded group payloads and drain/cancel any in-flight prefetch buffers (flat RAM at idle)."""
         self._group_cache.clear()
-        self._group_prefetch_queue.clear()
-        if self._group_prefetch_futs:
+        with self._group_prefetch_lock:
+            self._group_prefetch_queue.clear()
             futs = list(self._group_prefetch_futs.values())
             self._group_prefetch_futs.clear()
-            for fut in futs:
-                if not fut.cancel():
-                    try:
-                        fut.result(timeout=2.0)
-                    except Exception:
-                        pass
+        for fut in futs:
+            if not fut.cancel():
+                try:
+                    fut.result(timeout=2.0)
+                except Exception:
+                    pass
 
     def _group_meta_for(self, file_path: Path, identity):
         """(group meta, hash -> ordinal) of a group file, header-only and cached per file identity."""

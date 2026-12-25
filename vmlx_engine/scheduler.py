@@ -9854,12 +9854,29 @@ class Scheduler:
                         arm_memo(
                             bool(getattr(request, "_dsv4_thinking_soft_cap", None))
                         )
+                _ssm_prefetched = False
+                if (
+                    getattr(request, "_hybrid_prompt_cache_needs_worker_ssm", False)
+                    and self._ssm_state_cache is not None
+                    and block_table is not None
+                ):
+                    _pf_ssm_fn = getattr(self._ssm_state_cache, "prefetch", None)
+                    if callable(_pf_ssm_fn):
+                        _pf_num = int(getattr(block_table, "num_tokens", 0) or 0)
+                        if _pf_num > 0:
+                            _ssm_prefetched = bool(
+                                _pf_ssm_fn(prefix_cache_key_tokens(request), _pf_num)
+                            )
                 _t_reconstruct = time.perf_counter()
                 cache_to_use = (
                     self.block_aware_cache.reconstruct_cache(block_table)
                     if self.block_aware_cache is not None and block_table is not None
                     else None
                 )
+                if cache_to_use is None and _ssm_prefetched:
+                    _clr_ssm = getattr(self._ssm_state_cache, "clear_prefetch", None)
+                    if callable(_clr_ssm):
+                        _clr_ssm()
                 self._dsv4_trace_timing(
                     "reconstruct_cache",
                     _t_reconstruct,

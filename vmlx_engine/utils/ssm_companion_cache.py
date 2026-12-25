@@ -840,6 +840,37 @@ class SSMCompanionCache:
             previous = end
         return result
 
+    def prefetch(
+        self,
+        token_ids: List[int],
+        num_tokens: int,
+        cache_extra_keys: Optional[Any] = None,
+    ) -> bool:
+        """MFlashKV split-issue prefetch for an L2-backed SSM companion entry."""
+        if num_tokens <= 0 or self._disk is None:
+            return False
+        key = self._key(token_ids, num_tokens, cache_extra_keys=cache_extra_keys)
+        if key in self._store:
+            return False
+        fn = getattr(self._disk, "prefetch", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(key))
+        except Exception:
+            return False
+
+    def clear_prefetch(self) -> None:
+        """Cancel/drain any pending L2 SSM companion prefetch buffer."""
+        if self._disk is None:
+            return
+        fn = getattr(self._disk, "clear_prefetch", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def fetch(
         self,
         token_ids: List[int],

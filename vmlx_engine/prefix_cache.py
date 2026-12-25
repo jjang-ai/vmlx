@@ -7398,6 +7398,7 @@ class BlockAwarePrefixCache:
             _tip_blk = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
             if _tip_blk is not None:
                 if has_dsv4_cache_data:
+                    self._seen_dsv4_composite = True
                     setattr(_tip_blk, "_vmlx_dsv4_cache_type", norm_type)
                     _tip_is_dsv41 = any(
                         isinstance(e, (tuple, list)) and len(e) >= 4
@@ -8538,7 +8539,14 @@ class BlockAwarePrefixCache:
         span_reader = getattr(disk, "read_group_span_for_reconstruction", None)
         readahead = getattr(disk, "advise_block_reads", None)
         prefetch_groups = getattr(disk, "prefetch_group_spans", None)
+        evict_groups = getattr(disk, "evict_loaded_groups", None)
         release_groups = getattr(disk, "release_group_cache", None)
+        _restore_hashes = [b.block_hash for b in blocks if b.block_hash is not None]
+        _protect_ctx = None
+        _protect_fn = getattr(disk, "protect_restore_blocks", None)
+        if callable(_protect_fn) and _restore_hashes:
+            _protect_ctx = _protect_fn(_restore_hashes)
+            _protect_ctx.__enter__()
         if callable(prefetch_groups):
             try:
                 _pf_hashes = [b.block_hash for b in blocks if b.cache_data is None and b.block_hash is not None]
@@ -8553,6 +8561,10 @@ class BlockAwarePrefixCache:
         disk_blocks = 0
         ra_upto = 0
         i = 0
+        wave_spans = 0
+        wave_bytes = 0
+        _WAVE_MAX_SPANS = 4
+        _WAVE_MAX_BYTES = 128 << 20
         try:
             while i < len(blocks):
                 if callable(readahead) and ra_upto - i < self._READAHEAD_BLOCKS // 2:
@@ -8619,16 +8631,23 @@ class BlockAwarePrefixCache:
                         return _M3_STREAM_RESTORE_DECLINED if pos == 0 else None
                     for j, a in enumerate(arrays):
                         dest[j][:, :, pos:pos + rows, :] = a
-                mx.eval([a for _tag, dest in lanes for a in dest])
+                        wave_bytes += int(getattr(a, "nbytes", 0) or 0)
                 payload = None
+                wave_spans += 1
                 if from_disk:
                     disk_blocks += n
-                    if callable(release_groups):
-                        release_groups()
+                if wave_spans >= _WAVE_MAX_SPANS or wave_bytes >= _WAVE_MAX_BYTES:
+                    mx.eval([a for _tag, dest in lanes for a in dest])
+                    wave_spans = 0
+                    wave_bytes = 0
+                    if from_disk and callable(evict_groups):
+                        evict_groups()
                 pos += rows
                 i += n
             if lanes is None or pos != total:
                 return None
+            if wave_spans > 0:
+                mx.eval([a for _tag, dest in lanes for a in dest])
             caches: List[Any] = []
             for tag, dest in lanes:
                 if tag == "minimax_m3":
@@ -8640,6 +8659,13 @@ class BlockAwarePrefixCache:
                     caches.append(cache)
             self._last_reconstruct_disk_blocks = disk_blocks
             self._last_reconstruct_tq_blocks = 0
+            if block_table.block_ids:
+                _tip_block = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
+                if _tip_block is not None and _tip_block.block_hash is not None:
+                    self.paged_cache.mark_protected_tip(_tip_block.block_hash)
+                    _pin_active = getattr(disk, "pin_active_conversation_blocks", None)
+                    if callable(_pin_active):
+                        _pin_active(_restore_hashes or [_tip_block.block_hash])
             logger.info(
                 "MiniMax-M3 streamed restore: %d tokens, %d layers, %d block(s) (%d from SSD), no concatenation copy",
                 total,
@@ -8649,11 +8675,382 @@ class BlockAwarePrefixCache:
             )
             return caches
         finally:
+            if _protect_ctx is not None:
+                try:
+                    _protect_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
             if callable(release_groups):
                 try:
                     release_groups()
                 except Exception:
                     pass
+
+    def _reconstruct_pure_ssd_streamed(self, block_table: BlockTable) -> Any:
+        """MFlashKV bounded-memory single-allocation streamed restore for Pure-SSD KV chains.
+
+        Pre-allocates ONE destination buffer per active KV layer (``kv``, ``quantized_kv``,
+        ``fp8_kv``, ``minimax_m3``; ``skip`` layers omitted to match generic ``reconstruct_cache``)
+        and streams each group span from the sliding-window parallel ``F_NOCACHE`` ``preadv``
+        prefetcher straight into its target slice, evaluating in bounded waves and evicting
+        consumed groups immediately. Cuts peak Metal restore RAM in half (1x vs 2x KV) and runs
+        ~2x faster than ``mx.concatenate`` on long multi-turn contexts.
+
+        Returns the reconstructed cache list, ``None`` on a hard read/validation miss, or
+        ``_M3_STREAM_RESTORE_DECLINED`` when the table uses a specialized layout (DSV4, rotating,
+        TQ, CacheList, cumulative) that the generic path handles.
+        """
+        if not (
+            bool(getattr(self.paged_cache, "disk_only", False))
+            and not getattr(self, "_reconstruct_memo_arm", False)
+            and not getattr(self, "_seen_dsv4_composite", False)
+            and block_table is not None
+            and len(block_table.block_ids) >= 2
+        ):
+            return _M3_STREAM_RESTORE_DECLINED
+        disk = getattr(self.paged_cache, "_disk_store", None)
+        blocks = [self.paged_cache.allocated_blocks.get(bid) for bid in block_table.block_ids]
+        if disk is None or any(b is None for b in blocks):
+            return _M3_STREAM_RESTORE_DECLINED
+        if any(b.cache_data is None and b.block_hash is None for b in blocks):
+            return _M3_STREAM_RESTORE_DECLINED
+        total = int(block_table.num_tokens)
+        if total <= 0 or sum(int(b.token_count or 0) for b in blocks) != total:
+            return _M3_STREAM_RESTORE_DECLINED
+
+        from mlx_lm.models.cache import KVCache
+
+        try:
+            from .cache_record_validator import (
+                parse_quantized_kv_meta,
+                reject_or_warn as _reject_or_warn,
+            )
+        except Exception:
+            parse_quantized_kv_meta = None
+            _reject_or_warn = None
+
+        span_reader = getattr(disk, "read_group_span_for_reconstruction", None)
+        prefetch_groups = getattr(disk, "prefetch_group_spans", None)
+        evict_groups = getattr(disk, "evict_loaded_groups", None)
+        release_groups = getattr(disk, "release_group_cache", None)
+        _restore_hashes = [b.block_hash for b in blocks if b.block_hash is not None]
+        _protect_ctx = None
+        _protect_fn = getattr(disk, "protect_restore_blocks", None)
+        if callable(_protect_fn) and _restore_hashes:
+            _protect_ctx = _protect_fn(_restore_hashes)
+            _protect_ctx.__enter__()
+        if callable(prefetch_groups):
+            try:
+                _pf_hashes = [b.block_hash for b in blocks if b.cache_data is None and b.block_hash is not None]
+                if len(_pf_hashes) >= 2:
+                    prefetch_groups(_pf_hashes)
+            except Exception:
+                pass
+
+        kv_step = int(getattr(KVCache, "step", 256) or 256)
+        allowed_kv = self._get_allowed_n_kv_heads()
+        expected_layers = getattr(self, "_expected_num_layers", None)
+        # Per-layer descriptor: (tag, seq_axis, dest_arrays, extra_meta) or None for "skip"
+        lanes: Optional[List[Optional[Tuple[str, int, List[Any], Any]]]] = None
+        pos = 0
+        disk_blocks = 0
+        span_reads = 0
+        i = 0
+        wave_spans = 0
+        wave_bytes = 0
+        _WAVE_MAX_SPANS = 4
+        _WAVE_MAX_BYTES = 128 << 20
+        declined = False
+
+        def _extract_entry_arrays(entry: Any) -> Optional[Tuple[str, List[Any], Any]]:
+            if not isinstance(entry, (tuple, list)) or not entry:
+                return None
+            tag = entry[0]
+            if tag == "skip":
+                return ("skip", [], None)
+            if tag == "kv" and len(entry) >= 3:
+                return ("kv", [entry[1], entry[2]], None)
+            if tag == "quantized_kv" and len(entry) >= 3:
+                kt, vt = entry[1], entry[2]
+                if not (isinstance(kt, (tuple, list)) and isinstance(vt, (tuple, list)) and len(kt) == len(vt) and len(kt) >= 2):
+                    return None
+                meta = entry[3] if len(entry) > 3 else None
+                return ("quantized_kv", [*kt, *vt], meta)
+            if tag == "fp8_kv" and len(entry) >= 3:
+                kt, vt = entry[1], entry[2]
+                if not (isinstance(kt, (tuple, list)) and isinstance(vt, (tuple, list)) and len(kt) == 2 and len(vt) == 2):
+                    return None
+                return ("fp8_kv", [kt[0], kt[1], vt[0], vt[1]], None)
+            if tag == "minimax_m3" and len(entry) >= 4:
+                arrs = [entry[1], entry[2]]
+                if entry[3] is not None:
+                    arrs.append(entry[3])
+                return ("minimax_m3", arrs, entry[3] is not None)
+            return None
+
+        try:
+            while i < len(blocks):
+                block = blocks[i]
+                payload, n, from_disk = block.cache_data, 1, False
+                if payload is None:
+                    span = None
+                    if callable(span_reader):
+                        run = []
+                        for b in blocks[i : i + 64]:
+                            if b.cache_data is not None or b.block_hash is None:
+                                break
+                            run.append(b.block_hash)
+                        span = span_reader(run) if len(run) >= 2 else None
+                    if span is not None:
+                        payload, n = span
+                        span_reads += 1
+                    else:
+                        payload = disk.read_block(block.block_hash)
+                    from_disk = True
+                if payload is None:
+                    return None
+                if _reject_or_warn is not None:
+                    if not _reject_or_warn(
+                        payload,
+                        expected_num_layers=expected_layers or len(payload),
+                        source=f"reconstruct-streamed[block={i}]",
+                    ):
+                        return None
+                rows = sum(int(b.token_count or 0) for b in blocks[i : i + n])
+                if lanes is None:
+                    if not payload:
+                        return None
+                    lanes = []
+                    non_skip = 0
+                    for entry in payload:
+                        parsed = _extract_entry_arrays(entry)
+                        if parsed is None:
+                            declined = True
+                            return _M3_STREAM_RESTORE_DECLINED
+                        tag, arrs, extra = parsed
+                        if tag == "skip":
+                            lanes.append(None)
+                            continue
+                        if any(a is None or len(a.shape) not in (3, 4) for a in arrs):
+                            declined = True
+                            return _M3_STREAM_RESTORE_DECLINED
+                        ndim0 = len(arrs[0].shape)
+                        seq_axis = 1 if (tag == "kv" and ndim0 == 3) else (ndim0 - 2)
+                        if allowed_kv:
+                            if ndim0 == 4:
+                                actual_h = int(arrs[0].shape[1])
+                            else:
+                                actual_h = int(arrs[0].shape[0])
+                            if actual_h not in allowed_kv:
+                                logger.warning(
+                                    "Streamed restore head count mismatch: got %s, expected one of %s",
+                                    actual_h,
+                                    sorted(allowed_kv),
+                                )
+                                return None
+                        if tag == "quantized_kv" and parse_quantized_kv_meta is not None:
+                            try:
+                                extra = parse_quantized_kv_meta(extra)
+                            except Exception:
+                                return None
+                        cap = (
+                            -(-total // kv_step) * kv_step
+                            if (tag == "kv" and kv_step > 0)
+                            else total
+                        )
+                        dests = []
+                        for a in arrs:
+                            dshape = list(a.shape)
+                            dshape[seq_axis] = cap
+                            dests.append(mx.zeros(tuple(dshape), dtype=a.dtype))
+                        lanes.append((tag, seq_axis, dests, extra))
+                        non_skip += 1
+                    if non_skip == 0:
+                        declined = True
+                        return _M3_STREAM_RESTORE_DECLINED
+                if len(payload) != len(lanes):
+                    if pos == 0:
+                        declined = True
+                        return _M3_STREAM_RESTORE_DECLINED
+                    return None
+                for lane, entry in zip(lanes, payload):
+                    parsed = _extract_entry_arrays(entry)
+                    if lane is None:
+                        if parsed is None or parsed[0] != "skip":
+                            if pos == 0:
+                                declined = True
+                                return _M3_STREAM_RESTORE_DECLINED
+                            return None
+                        continue
+                    tag, seq_axis, dests, extra = lane
+                    if parsed is None or parsed[0] != tag or len(parsed[1]) != len(dests):
+                        if pos == 0:
+                            declined = True
+                            return _M3_STREAM_RESTORE_DECLINED
+                        return None
+                    if tag == "quantized_kv" and parse_quantized_kv_meta is not None:
+                        try:
+                            if parse_quantized_kv_meta(parsed[2]) != extra:
+                                return None
+                        except Exception:
+                            return None
+                    arrs = parsed[1]
+                    for j, (a, d) in enumerate(zip(arrs, dests)):
+                        if (
+                            a is None
+                            or len(a.shape) != len(d.shape)
+                            or int(a.shape[seq_axis]) != rows
+                            or a.dtype != d.dtype
+                        ):
+                            return None
+                        for ax in range(len(d.shape)):
+                            if ax != seq_axis and int(a.shape[ax]) != int(d.shape[ax]):
+                                return None
+                        if seq_axis == 2:
+                            d[:, :, pos : pos + rows, :] = a
+                        elif seq_axis == 1:
+                            d[:, pos : pos + rows, :] = a
+                        else:
+                            declined = True
+                            return _M3_STREAM_RESTORE_DECLINED
+                        wave_bytes += int(getattr(a, "nbytes", 0) or 0)
+                payload = None
+                wave_spans += 1
+                if from_disk:
+                    disk_blocks += n
+                if wave_spans >= _WAVE_MAX_SPANS or wave_bytes >= _WAVE_MAX_BYTES:
+                    mx.eval([a for lane in lanes if lane is not None for a in lane[2]])
+                    wave_spans = 0
+                    wave_bytes = 0
+                    if from_disk and callable(evict_groups):
+                        evict_groups()
+                pos += rows
+                i += n
+
+            if lanes is None or pos != total:
+                return None
+            if wave_spans > 0:
+                mx.eval([a for lane in lanes if lane is not None for a in lane[2]])
+
+            caches: List[Any] = []
+            for lane in lanes:
+                if lane is None:
+                    continue
+                tag, _seq_axis, dests, extra = lane
+                if tag == "kv":
+                    cache = KVCache()
+                    cache.keys, cache.values = dests[0], dests[1]
+                    cache.offset = total
+                    caches.append(cache)
+                elif tag == "quantized_kv":
+                    from mlx_lm.models.cache import QuantizedKVCache as QKVCache
+
+                    n_comp = len(dests) // 2
+                    _, g_size, q_bits = extra
+                    cache = QKVCache(group_size=g_size, bits=q_bits)
+                    cache.keys = tuple(dests[:n_comp])
+                    cache.values = tuple(dests[n_comp:])
+                    cache.offset = total
+                    caches.append(cache)
+                elif tag == "fp8_kv":
+                    from .cache.fp8_kv_cache import Fp8KVCache, install_fp8_sdpa_hook
+
+                    install_fp8_sdpa_hook()
+                    cache = Fp8KVCache()
+                    cache.k_u8, cache.k_scales, cache.v_u8, cache.v_scales = dests
+                    cache.offset = total
+                    caches.append(cache)
+                elif tag == "minimax_m3":
+                    from .models.minimax_m3.cache import restore_minimax_m3_sparse
+
+                    cache = restore_minimax_m3_sparse(
+                        dests[0],
+                        dests[1],
+                        dests[2] if len(dests) > 2 else None,
+                    )
+                    caches.append(cache)
+            self._last_reconstruct_disk_blocks = disk_blocks
+            self._last_reconstruct_tq_blocks = 0
+            self.last_reconstruct_has_native_cumulative = False
+            if block_table.block_ids:
+                _tip_block = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
+                if _tip_block is not None and _tip_block.block_hash is not None:
+                    self.paged_cache.mark_protected_tip(_tip_block.block_hash)
+                    _pin_active = getattr(disk, "pin_active_conversation_blocks", None)
+                    if callable(_pin_active):
+                        _pin_active(_restore_hashes or [_tip_block.block_hash])
+            logger.info(
+                "Pure-SSD streamed restore: %d tokens, %d KV layer(s), %d block(s) (%d from SSD, %d group spans), 1x peak RAM",
+                total,
+                len(caches),
+                len(blocks),
+                disk_blocks,
+                span_reads,
+            )
+            return caches
+        except Exception as exc:
+            logger.debug("Pure-SSD streamed restore fell back to generic path: %s", exc)
+            declined = True
+            return _M3_STREAM_RESTORE_DECLINED
+        finally:
+            if _protect_ctx is not None:
+                try:
+                    _protect_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+            if not declined and callable(release_groups):
+                try:
+                    release_groups()
+                except Exception:
+                    pass
+            if not declined:
+                for b in blocks:
+                    if b is not None and b.cache_data is not None and b.block_hash is not None:
+                        self.paged_cache.release_resident_payload(b)
+
+    def prefetch_block_table(self, block_table: Optional[BlockTable], *, window: int = 8) -> int:
+        """MFlashKV issue-early hook: kick off async F_NOCACHE group-file preadv reads for ``block_table``.
+
+        Callers (e.g. hybrid MLLM/LLM schedulers) invoke this immediately after ``fetch_cache()``
+        so NVMe reads overlap concurrently with SSM companion SSD fetch before ``reconstruct_cache()``.
+        """
+        if block_table is None or not getattr(block_table, "block_ids", None):
+            return 0
+        if not bool(getattr(self.paged_cache, "disk_only", False)):
+            return 0
+        disk = getattr(self.paged_cache, "_disk_store", None)
+        prefetch_fn = getattr(disk, "prefetch_group_spans", None)
+        if not callable(prefetch_fn):
+            return 0
+        # Composite DSV4/DSV4.1 chains store the entire 40-layer state in the single
+        # terminal block (prefix blocks are dummy "deepseek_v4_pending" placeholders).
+        # Never prefetch N-1 placeholder prefix blocks across 100K-1M chains!
+        target_bids = (
+            [block_table.block_ids[-1]]
+            if (getattr(self, "_seen_dsv4_composite", False) and len(block_table.block_ids) >= 2)
+            else block_table.block_ids
+        )
+        hashes = []
+        for bid in target_bids:
+            blk = self.paged_cache.allocated_blocks.get(bid)
+            if blk is not None and blk.cache_data is None and blk.block_hash is not None:
+                hashes.append(blk.block_hash)
+        if not hashes:
+            return 0
+        try:
+            return int(prefetch_fn(hashes, window=window) or 0)
+        except Exception:
+            return 0
+
+    def release_block_prefetch(self) -> None:
+        """Cancel/drain any early-issued group prefetch buffers (called when a matched hit is discarded)."""
+        disk = getattr(self.paged_cache, "_disk_store", None)
+        release_fn = getattr(disk, "release_group_cache", None)
+        if callable(release_fn):
+            try:
+                release_fn()
+            except Exception:
+                pass
 
     def reconstruct_cache(
         self,
@@ -8732,6 +9129,10 @@ class BlockAwarePrefixCache:
         if streamed is not _M3_STREAM_RESTORE_DECLINED:
             return streamed
 
+        pure_ssd_streamed = self._reconstruct_pure_ssd_streamed(block_table)
+        if pure_ssd_streamed is not _M3_STREAM_RESTORE_DECLINED:
+            return pure_ssd_streamed
+
         disk_backed_block_ids: set[int] = set()
         l2_readable_block_ids: set[int] = set()
         native_resident_block_ids: set[int] = set()
@@ -8771,9 +9172,16 @@ class BlockAwarePrefixCache:
                 _prefetch_groups = getattr(_readahead_disk, "prefetch_group_spans", None)
                 if callable(_prefetch_groups):
                     try:
-                        _disk_only_hashes = [h for h in _readahead_hashes if h is not None]
-                        if len(_disk_only_hashes) >= 2:
-                            _prefetch_groups(_disk_only_hashes)
+                        # For composite DSV4/DSV4.1 chains, only the terminal block holds real state;
+                        # skip prefetching N-1 dummy placeholder prefix blocks!
+                        if getattr(self, "_seen_dsv4_composite", False) and len(block_table.block_ids) >= 2:
+                            _term_h = _readahead_hashes[-1] if _readahead_hashes else None
+                            if _term_h is not None:
+                                _prefetch_groups([_term_h], window=1)
+                        else:
+                            _disk_only_hashes = [h for h in _readahead_hashes if h is not None]
+                            if len(_disk_only_hashes) >= 2:
+                                _prefetch_groups(_disk_only_hashes)
                     except Exception:
                         pass
         try:

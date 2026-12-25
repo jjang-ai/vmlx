@@ -217,6 +217,9 @@ class SSMCompanionDiskStore:
         self._stop_event = threading.Event()
         self._accepting_writes = True
         self._active_write_producers = 0
+        # MFlashKV 1-slot split issue/finish prefetcher (overlaps SSM read with KV restore)
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_slot: Optional[Tuple[str, Any]] = None
         self._writer_thread = threading.Thread(
             target=self._background_writer,
             daemon=True,
@@ -457,7 +460,7 @@ class SSMCompanionDiskStore:
     @staticmethod
     def _freeze_safetensors_bytes(
         flat: Dict[str, mx.array], record_id: str
-    ) -> bytes:
+    ) -> bytes | bytearray:
         try:
             from .fast_safetensors_reader import (
                 fast_serialize_safetensors_bytes,
@@ -468,6 +471,7 @@ class SSMCompanionDiskStore:
                 flat,
                 {_RECORD_ID_METADATA_KEY: record_id},
                 align_4k=ssd_direct_io_enabled(),
+                as_bytearray=True,
             )
         except Exception:
             buffer = io.BytesIO()
@@ -821,16 +825,110 @@ class SSMCompanionDiskStore:
             if remaining is not None and remaining <= 0:
                 return False
             self._writer_thread.join(timeout=remaining)
+        self.clear_prefetch()
         return not self._writer_thread.is_alive()
+
+    def prefetch(self, key: str) -> bool:
+        """MFlashKV split-issue prefetch: asynchronously pre-read raw SSM bytes via F_NOCACHE preadv.
+
+        Runs pure OS/NumPy I/O on ``_READ_POOL`` (zero MLX calls off-thread) so SSM companion
+        restore overlaps with KV block reconstruction. Bounded to 1 slot; cleared on consume/miss.
+        """
+        if self._dir is None or not key:
+            return False
+        if os.environ.get("VMLX_DISABLE_SSM_DISK_RESTORE", "").lower() in {
+            "1", "true", "yes", "on",
+        }:
+            return False
+        with self._write_condition:
+            pending_job = self._latest_write_by_key.get(str(key))
+            if pending_job is not None and self._last_completed_write < pending_job:
+                return False
+        data_path, side_path = self._entry_paths(key)
+        if not data_path.is_file() or not side_path.is_file():
+            return False
+        try:
+            from .fast_safetensors_reader import (
+                _READ_POOL,
+                fast_disk_read_enabled,
+                fast_read_safetensors_raw,
+                ssd_direct_io_enabled,
+            )
+        except Exception:
+            return False
+        if not fast_disk_read_enabled():
+            return False
+        use_nc = ssd_direct_io_enabled()
+
+        def _read_pair():
+            guard = (
+                self._global_budget.mutation_guard()
+                if self._global_budget is not None
+                else nullcontext(True)
+            )
+            with guard as locked:
+                if not locked:
+                    return None
+                if not data_path.is_file() or not side_path.is_file():
+                    return None
+                side_raw = side_path.read_text()
+                raw_tensors, tensor_meta = fast_read_safetensors_raw(
+                    data_path, nocache=use_nc, parallel_spans=False
+                )
+                return side_raw, raw_tensors, tensor_meta
+
+        old_fut = None
+        with self._prefetch_lock:
+            if self._prefetch_slot is not None:
+                if self._prefetch_slot[0] == key:
+                    return True
+                old_fut = self._prefetch_slot[1]
+            self._prefetch_slot = (key, _READ_POOL.submit(_read_pair))
+        if old_fut is not None:
+            old_fut.cancel()
+        return True
+
+    def clear_prefetch(self) -> None:
+        """Cancel/drain any prefetched raw SSM companion buffer (flat RAM at idle)."""
+        with self._prefetch_lock:
+            slot = self._prefetch_slot
+            self._prefetch_slot = None
+        if slot is not None:
+            fut = slot[1]
+            if not fut.cancel():
+                try:
+                    fut.result(timeout=2.0)
+                except Exception:
+                    pass
+
+    def _pop_prefetch(self, key: str):
+        with self._prefetch_lock:
+            slot = self._prefetch_slot
+            if slot is None:
+                return None
+            self._prefetch_slot = None
+        if slot[0] == key:
+            return slot[1]
+        slot[1].cancel()
+        return None
 
     def _load_entry(self, key: str) -> Optional[Tuple[List[Any], bool]]:
         if self._dir is None:
             return None
+        prefetched_fut = self._pop_prefetch(key)
+        prefetched_pair = None
+        if prefetched_fut is not None:
+            try:
+                prefetched_pair = prefetched_fut.result()
+            except Exception:
+                prefetched_pair = None
         data_path, side_path = self._entry_paths(key)
         if not data_path.exists() or not side_path.exists():
             return None
         try:
-            sidecar = json.loads(side_path.read_text())
+            sidecar = json.loads(
+                prefetched_pair[0] if prefetched_pair is not None else side_path.read_text()
+            )
         except (OSError, ValueError) as e:
             logger.debug("SSM disk store sidecar parse failed %s: %s", key, e)
             return None
@@ -885,15 +983,34 @@ class SSMCompanionDiskStore:
                     delete_on_reject=False,
                 ):
                     return None
-            from .fast_safetensors_reader import fast_load_safetensors
+            from .fast_safetensors_reader import (
+                fast_load_safetensors,
+                fast_materialize_raw_tensors,
+                ssd_direct_io_enabled,
+            )
 
-            loaded, tensor_metadata = fast_load_safetensors(data_path)
-            if tensor_metadata.get(_RECORD_ID_METADATA_KEY) != record_id:
-                logger.info(
-                    "SSM disk cache data/sidecar generation mismatch; "
-                    "treating as miss"
+            if prefetched_pair is not None:
+                _side_raw, raw_tensors, tensor_metadata = prefetched_pair
+                if tensor_metadata.get(_RECORD_ID_METADATA_KEY) != record_id:
+                    logger.info(
+                        "SSM disk cache data/sidecar generation mismatch; "
+                        "treating as miss"
+                    )
+                    return None
+                loaded = fast_materialize_raw_tensors(
+                    raw_tensors, evaluate=True, source_name=data_path.name
                 )
-                return None
+                del raw_tensors
+            else:
+                loaded, tensor_metadata = fast_load_safetensors(
+                    data_path, nocache=ssd_direct_io_enabled()
+                )
+                if tensor_metadata.get(_RECORD_ID_METADATA_KEY) != record_id:
+                    logger.info(
+                        "SSM disk cache data/sidecar generation mismatch; "
+                        "treating as miss"
+                    )
+                    return None
             flat = loaded  # type: ignore[assignment]
         except Exception as e:
             logger.debug("SSM disk store load failed %s: %s", key, e)
@@ -1322,6 +1439,7 @@ class SSMCompanionDiskStore:
         return entry
 
     def delete(self, key: str) -> None:
+        self.clear_prefetch()
         if self._dir is None:
             return
         if not self.wait_for_write(str(key), timeout=5.0):
@@ -1349,6 +1467,7 @@ class SSMCompanionDiskStore:
         self._token_lengths = None
 
     def clear(self) -> None:
+        self.clear_prefetch()
         if self._dir is None:
             return
         if not self.wait_for_pending(timeout=5.0):

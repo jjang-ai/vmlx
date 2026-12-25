@@ -64,13 +64,73 @@ def _patch_dsv41_bundlespecs() -> None:
         logger.debug("DSV4.1: BundleSpecs jangtq2 patch skipped: %s", exc)
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def _dsv41_direct_io_load_ctx():
+    """Route DSV4.1 `.safetensors` shard loads through F_NOCACHE zero-copy preadv.
+
+    JANGHT1.4/3.0 bundles store 99-195 GB of 16 KiB page-aligned shards plus a
+    2.8 GB DSpark file. Bypassing the XNU UBC page cache during load prevents
+    faulting 100+ GB of file cache alongside wired GPU weights on 128 GB Macs
+    while reading in 8-worker parallel preadv waves (<= 512 MiB staging RAM).
+    Opt-out: ``VMLX_DSV41_DIRECT_LOAD=0``.
+    """
+    import os
+
+    if os.environ.get("VMLX_DSV41_DIRECT_LOAD", "1").strip().lower() in _OFF_VALUES:
+        yield
+        return
+    try:
+        import mlx.core as mx
+        from vmlx_engine.utils.fast_safetensors_reader import fast_load_safetensors
+    except Exception:
+        yield
+        return
+
+    orig_load = mx.load
+    stats = {"files": 0, "fallbacks": 0}
+
+    def _direct_mx_load(file, *args, **kwargs):
+        # Only intercept plain safetensors path loads (no format/stream overrides)
+        if (
+            not args
+            and isinstance(file, (str, Path))
+            and str(file).endswith(".safetensors")
+            and set(kwargs.keys()).issubset({"return_metadata"})
+        ):
+            ret_meta = bool(kwargs.get("return_metadata", False))
+            try:
+                arrs, meta = fast_load_safetensors(file, nocache=True)
+                stats["files"] += 1
+                return (arrs, meta) if ret_meta else arrs
+            except Exception as exc:
+                stats["fallbacks"] += 1
+                logger.debug("DSV4.1 direct-IO load fallback for %s: %s", file, exc)
+        return orig_load(file, *args, **kwargs)
+
+    mx.load = _direct_mx_load
+    try:
+        yield
+    finally:
+        mx.load = orig_load
+        if stats["files"]:
+            logger.info(
+                "DSV4.1: direct-IO F_NOCACHE preadv loaded %d safetensors shards (fallbacks=%d, 0 B UBC bloat)",
+                stats["files"],
+                stats["fallbacks"],
+            )
+
+
 def load_jangtq_dsv41_model(model_path: str, *, skip_params_eval: bool = False) -> Tuple[Any, Any]:
     """Return ``(model, tokenizer)`` for a DeepSeek-V4.1-Flash JANG bundle."""
     _patch_dsv41_bundlespecs()
     from jang_tools.dsv4_1.mlx_model import load_deepseek_v41
 
-    model, raw_tokenizer = load_deepseek_v41(model_path, skip_params_eval=skip_params_eval)
-    _maybe_load_dsv41_dspark(model, Path(model_path))
+    with _dsv41_direct_io_load_ctx():
+        model, raw_tokenizer = load_deepseek_v41(model_path, skip_params_eval=skip_params_eval)
+        _maybe_load_dsv41_dspark(model, Path(model_path))
     _install_dsv41_fast_hooks(model)
 
     # A standard engine tokenizer (chat template / eos / detokenizer) over the bundle files.
@@ -118,11 +178,16 @@ def _maybe_warmup_dsv41(model) -> None:
     t0 = time.perf_counter()
     try:
         sess = rt.new_session()
-        # 1056-token scratch prefill (1056 // compress_ratio(2) = 528 > topk=512 so BOTH
-        # dense window_pool_mqa_nax AND sparse dsa_pool_index_scores_mpp + 2-phase dsv41_prefill_mla_nax
-        # + JANGT/JANGH NAX + mHC unsort_post_mix_norm compile at load -> ZERO Request #1 cold-JIT spike!)
-        pf_ids = [100 + (i * 17) % 1000 for i in range(1056)]
+        # 1344-token scratch prefill (1344 * 6 = 8064 > 20 * 384 = 7680 -> compiles BM=64
+        # prefill_int8 AND 1344 // 2 = 672 > topk=512 -> compiles sparse dsa_pool_index_scores_mpp
+        # + 2-phase dsv41_prefill_mla_nax + mHC unsort_post_mix_norm!), followed by a 576-token
+        # continuation chunk (576 * 6 = 3456 -> compiles BM=32 prefill_int8 + non-zero start_pos
+        # continuation MLA!) -> ZERO Request #1 cold-JIT spike at ANY prompt length!
+        pf_ids = [100 + (i * 17) % 1000 for i in range(1344)]
         lg = rt.forward(pf_ids, sess, all_logits=False)
+        mx.eval(lg)
+        pf_ids2 = [200 + (i * 23) % 1000 for i in range(576)]
+        lg = rt.forward(pf_ids2, sess, all_logits=False)
         mx.eval(lg)
         tok_id = int(mx.argmax(lg.reshape(-1)).item())
         # Compile decode/verify pure-Metal3 PSOs (R=1 AR + every DSpark verify width R=2..6)
@@ -349,7 +414,8 @@ def _attach_chat_encoder(tokenizer, bundle: Path) -> None:
         hit_len = 0
         hit_prompt = ""
         hit_ids = None
-        if not has_media and len(msgs) >= 4:
+        _can_incremental_prefix = hasattr(enc, "find_last_user_index")
+        if _can_incremental_prefix and not has_media and len(msgs) >= 4:
             # Check cached immutable prefixes (longest match first)
             best_hit = None
             for ck, cv in reversed(list(_prefix_cache.items())):
@@ -406,7 +472,7 @@ def _attach_chat_encoder(tokenizer, bundle: Path) -> None:
 
         # Save an immutable prefix checkpoint for the next turn in this conversation.
         # Compute incrementally from hit_len -> split so even checkpoint creation is O(delta)!
-        if not has_media:
+        if _can_incremental_prefix and not has_media:
             split = _safe_split_idx(msgs, has_tools)
             if split >= 2:
                 ck = (mode, eff, has_tools, split)
@@ -854,14 +920,30 @@ def _install_dsv41_fast_hooks(model) -> None:
                     # Scores ONLY the ~16,384 candidate rows from layer 20 instead of all T rows (up to 1M)!
                     cand_key = (id(shared.index_k.wq), T, int(start_pos), int(S)) if is_q4_buf else None
                     lens_dec = ((start_pos + mx.arange(0, S, dtype=mx.int32) + 1) // r)[:, None]
+                    _dec_cand_rows = getattr(shared, "_vmlx_cand_rows", None)
+                    if (
+                        self.uses_candidates
+                        and _dec_cand_rows is None
+                        and getattr(shared, "_vmlx_cand_rows_key", None) == cand_key
+                        and getattr(shared, "_vmlx_cand_blocks", None) is not None
+                    ):
+                        # SUFFIX_PRUNE shrank S from >16 down to <=16 between layer 20 and layer 24/28/32/36:
+                        # expand compact [S, cand_blocks] into [S, cand_blocks * cand_size] candidate row indices!
+                        _cb = shared._vmlx_cand_blocks
+                        _bs = int(self.cand_size)
+                        _dec_cand_rows = mx.where(
+                            _cb[:, :, None] >= 0,
+                            _cb[:, :, None] * _bs + mx.arange(_bs, dtype=mx.int32)[None, None, :],
+                            mx.array(-1, dtype=mx.int32),
+                        ).reshape(S, -1)
                     if (
                         self.uses_candidates
                         and is_q4_buf
                         and T > 2 * cand_cap
                         and getattr(shared, "_vmlx_cand_rows_key", None) == cand_key
-                        and getattr(shared, "_vmlx_cand_rows", None) is not None
+                        and _dec_cand_rows is not None
                     ):
-                        cand_rows = shared._vmlx_cand_rows
+                        cand_rows = _dec_cand_rows
                         sc_c = dsa_decode_index_scores_q4_cand(
                             q[None],
                             shared.index_k.wq,
@@ -950,6 +1032,16 @@ def _install_dsv41_fast_hooks(model) -> None:
                         elif self.uses_candidates:
                             if shared.candidates is not None:
                                 sc = mx.where(shared.candidates, sc, -mx.inf)
+                                b16_dec = None
+                            elif getattr(shared, "_vmlx_cand_blocks", None) is not None:
+                                _cb = shared._vmlx_cand_blocks
+                                _bs = int(self.cand_size)
+                                _nb = (T + _bs - 1) // _bs
+                                _valid = (_cb >= 0) & (_cb < _nb)
+                                _safe = mx.where(_valid, _cb, mx.array(0, dtype=mx.int32))
+                                _keep = mx.put_along_axis(mx.zeros((S, _nb), dtype=mx.bool_), _safe, _valid, axis=-1)
+                                _cmask = mx.repeat(_keep, _bs, axis=-1)[:, :T]
+                                sc = mx.where(_cmask, sc, -mx.inf)
                                 b16_dec = None
                         idx = None
                         try:
@@ -1095,7 +1187,23 @@ def _install_dsv41_fast_hooks(model) -> None:
                     used_fast = True
                     for c in range(0, S, chunk):
                         c_end = min(S, c + chunk)
-                        cand_sl = shared.candidates[c:c_end] if self.uses_candidates else None
+                        if self.uses_candidates:
+                            if shared.candidates is not None:
+                                cand_sl = shared.candidates[c:c_end]
+                            elif getattr(shared, "_vmlx_cand_blocks", None) is not None:
+                                _cb_sl = shared._vmlx_cand_blocks[c:c_end]
+                                _bs = int(self.cand_size)
+                                _nb = (T + _bs - 1) // _bs
+                                _valid = (_cb_sl >= 0) & (_cb_sl < _nb)
+                                _safe = mx.where(_valid, _cb_sl, mx.array(0, dtype=mx.int32))
+                                _keep = mx.put_along_axis(
+                                    mx.zeros((c_end - c, _nb), dtype=mx.bool_), _safe, _valid, axis=-1
+                                )
+                                cand_sl = mx.repeat(_keep, _bs, axis=-1)[:, :T]
+                            else:
+                                cand_sl = None
+                        else:
+                            cand_sl = None
                         sc_b = dsa_pool_index_scores_mpp(
                             q[None, c:c_end],
                             index_k[None],
@@ -1117,7 +1225,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                         lens = ((start_pos + mx.arange(c, c + (sc.shape[0])) + 1) // r)[:, None]
                         if not pre_masked:
                             sc = mx.where(mx.arange(T)[None] >= lens, -mx.inf, sc)
-                            if self.uses_candidates:
+                            if self.uses_candidates and cand_sl is not None:
                                 sc = mx.where(cand_sl, sc, -mx.inf)
                         if self.is_candidate_source:
                             out_cand.append(dm.select_candidate_blocks(sc, lens, self.cand_blocks, self.cand_size))
@@ -1886,11 +1994,19 @@ def _install_dsv41_fast_hooks(model) -> None:
                             if image_mask is not None:
                                 image_mask = image_mask[:, -n:]
                             sh = seg0.shared
+                            new_start = seg0.start + N - n
                             if sh.topk_idxs is not None:
                                 sh.topk_idxs = sh.topk_idxs[:, -n:]
                             if sh.candidates is not None:
                                 sh.candidates = sh.candidates[-n:]
-                            seg = dm.Seg(0, n, seg0.start + N - n, seg0.caches)
+                            if getattr(sh, "_vmlx_cand_blocks", None) is not None:
+                                sh._vmlx_cand_blocks = sh._vmlx_cand_blocks[-n:]
+                            if getattr(sh, "_vmlx_cand_rows", None) is not None:
+                                sh._vmlx_cand_rows = sh._vmlx_cand_rows[-n:]
+                            _ck = getattr(sh, "_vmlx_cand_rows_key", None)
+                            if _ck is not None and len(_ck) == 4:
+                                sh._vmlx_cand_rows_key = (_ck[0], _ck[1], int(new_start), int(n))
+                            seg = dm.Seg(0, n, new_start, seg0.caches)
                             seg.shared = sh
                             segs, cur = [seg], n
                     if i in engram_rows:
@@ -2534,11 +2650,13 @@ def _install_dsv41_fast_hooks(model) -> None:
     # 7. DSparkRunner.prefill (conditional clear_cache) + DSparkRunner.decode_stream (k==0 no-refeed,
     #    carry truth[k] to kill duplicate argmax/sync, confidence-guided W*, non-locking governor)
     try:
+        import functools
         import jang_tools.dsv41.dspark as ds
 
         if hasattr(ds, "DSparkRunner") and not getattr(ds.DSparkRunner.decode_stream, "_vmlx_turbo_patched", False):
             orig_prefill = ds.DSparkRunner.prefill
 
+            @functools.wraps(orig_prefill)
             def _turbo_prefill(self, *args, clear_cache=True, **kwargs):
                 # Avoid unconditional mx.clear_cache() slab-thrash when plenty of allocator headroom exists,
                 # and cap Metal allocator cache to 256 MiB during multi-chunk prefill on tight-headroom
@@ -2700,8 +2818,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                         last = ("ar", 1, now)
                         yield p0
                         n_emitted += 1
+                        _rec()
                         if (eos_ids and p0 in eos_ids) or n_emitted >= max_new:
-                            _rec()
                             return
                         continue
 
@@ -2838,8 +2956,8 @@ def _install_dsv41_fast_hooks(model) -> None:
                     for t in emit:
                         yield t
                         n_emitted += 1
+                        _rec()
                         if (eos_ids and t in eos_ids) or n_emitted >= max_new:
-                            _rec()
                             return
                 _rec()
 
@@ -2904,6 +3022,8 @@ def _install_dsv41_fast_hooks(model) -> None:
             import shutil
             import subprocess
             import tempfile
+            import threading
+            import weakref
 
             _libc = ctypes.CDLL("libc.dylib")
             _libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
@@ -2912,7 +3032,8 @@ def _install_dsv41_fast_hooks(model) -> None:
             _libc.mincore.restype = ctypes.c_int
             _PAGE_SIZE = int(os.sysconf("SC_PAGESIZE"))
             _PAGE_MASK = ~(_PAGE_SIZE - 1)
-            _F_RDAHEAD = 45  # macOS fcntl.h
+            _F_RDAHEAD = getattr(fcntl, "F_RDAHEAD", 45)
+            _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
             _PREAD_LANES = 32
             _PREAD_POOL = ThreadPoolExecutor(_PREAD_LANES, thread_name_prefix="engram-pread")
             _orig_gather = _eng.DiskEngramTable._gather
@@ -2985,25 +3106,172 @@ def _install_dsv41_fast_hooks(model) -> None:
                         res += 1
                 return res * 2 >= len(sample)
 
-            def _table_fd(tbl):
-                fd = getattr(tbl, "_vmlx_pread_fd", None)
+            def _engram_direct_io_enabled() -> bool:
+                return os.environ.get("VMLX_DSV41_ENGRAM_DIRECT_IO", "1").strip().lower() not in _OFF_VALUES
+
+            def _table_fd(tbl, *, direct_io: bool):
+                attr = "_vmlx_direct_fd" if direct_io else "_vmlx_pread_fd"
+                fd = getattr(tbl, attr, None)
                 if fd is None:
                     fname = getattr(tbl.rows, "filename", None)
                     if not fname:
-                        tbl._vmlx_pread_fd = -1
+                        setattr(tbl, attr, -1)
                         return -1
                     fd = os.open(fname, os.O_RDONLY)
                     try:
                         fcntl.fcntl(fd, _F_RDAHEAD, 0)
                     except OSError:
                         pass
-                    tbl._vmlx_pread_fd = fd
+                    if direct_io:
+                        try:
+                            fcntl.fcntl(fd, _F_NOCACHE, 1)
+                        except OSError:
+                            pass
+                    setattr(tbl, attr, fd)
+                    try:
+                        weakref.finalize(tbl, os.close, fd)
+                    except Exception:
+                        pass
                 return fd
+
+            def _engram_hot_cache(tbl):
+                """Fixed bounded direct-mapped hot-row cache per Engram table (MFlashKV flat-RAM tier).
+
+                Default 131,072 slots/layer (~35.6 MiB host RAM/layer, ~71 MiB total across both
+                Engram layers, 0 B GPU RAM, 0 B OS UBC bloat). Set ``VMLX_DSV41_ENGRAM_CACHE_SLOTS=0``
+                to disable.
+                """
+                cache = getattr(tbl, "_vmlx_hot_cache", None)
+                if cache is not None:
+                    return cache
+                try:
+                    raw_slots = int(os.environ.get("VMLX_DSV41_ENGRAM_CACHE_SLOTS", "131072"))
+                except ValueError:
+                    raw_slots = 131072
+                if raw_slots <= 0:
+                    tbl._vmlx_hot_cache = False
+                    return False
+                # Round down to power of 2 >= 256 for zero-mod bitmask indexing
+                n_slots = 1 << max(8, raw_slots.bit_length() - 1)
+                shift = np.uint64(64 - (n_slots.bit_length() - 1))
+                mask = np.uint64(n_slots - 1)
+                cache = {
+                    "lock": threading.Lock(),
+                    "keys": np.full(n_slots, -1, dtype=np.int64),
+                    "rows": np.empty((n_slots, int(tbl.dim)), dtype=np.uint8),
+                    "scales": np.empty((n_slots, int(tbl.sdim)), dtype=np.uint8),
+                    "shift": shift,
+                    "mask": mask,
+                    "hits": 0,
+                    "misses": 0,
+                }
+                tbl._vmlx_hot_cache = cache
+                return cache
+
+            def _pread_rows_scales(fd: int, uniq_ids: np.ndarray, rows: np.ndarray, scales: np.ndarray, dim: int, sdim: int, w_off: int, s_off: int) -> None:
+                n = len(uniq_ids)
+                if n == 0:
+                    return
+                r_ptr = rows.ctypes.data
+                s_ptr = scales.ctypes.data
+                lanes = min(_PREAD_LANES, n)
+                step = max(1, -(-n // lanes))
+                if _batch_pread_fn is not None:
+                    uniq_c = np.ascontiguousarray(uniq_ids, dtype=np.int64)
+                    u_ptr = uniq_c.ctypes.data
+
+                    def _c_worker(lo):
+                        cnt = min(step, n - lo)
+                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, r_ptr + lo * dim, dim, w_off)
+                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, s_ptr + lo * sdim, sdim, s_off)
+
+                    if lanes == 1:
+                        _c_worker(0)
+                    else:
+                        list(_PREAD_POOL.map(_c_worker, range(0, n, step)))
+                    return
+
+                pread_fn = _libc.pread
+
+                def _worker(lo):
+                    hi = min(n, lo + step)
+                    u_list = uniq_ids[lo:hi].tolist()
+                    # Separate ascending weight-table reads from scale-table reads so
+                    # GB-apart tables do not thrash NVMe queues and 8B scale rows coalesce!
+                    for idx_i, row_id in enumerate(u_list):
+                        k = lo + idx_i
+                        pread_fn(fd, r_ptr + k * dim, dim, w_off + row_id * dim)
+                    for idx_i, row_id in enumerate(u_list):
+                        k = lo + idx_i
+                        pread_fn(fd, s_ptr + k * sdim, sdim, s_off + row_id * sdim)
+
+                if lanes == 1:
+                    _worker(0)
+                else:
+                    list(_PREAD_POOL.map(_worker, range(0, n, step)))
 
             def _fast_gather(self, uniq):
                 n = len(uniq)
                 dim = self.dim
                 sdim = self.sdim
+                if n == 0:
+                    return np.empty((0, dim), np.uint8), np.empty((0, sdim), np.uint8)
+                direct_io = _engram_direct_io_enabled()
+                if direct_io:
+                    # MFlashKV Direct-SSD Engram: NEVER fault the 203 GB np.memmap into
+                    # macOS UBC page cache! Serve Zipf-hot n-grams from the bounded ~35.6 MiB
+                    # direct-mapped host cache and stream misses via F_NOCACHE + F_RDAHEAD=0
+                    # 32-lane zero-GIL C pread.
+                    fd = _table_fd(self, direct_io=True)
+                    if fd >= 0:
+                        w_off = int(self.rows.offset)
+                        s_off = int(self.scales.offset)
+                        uniq_i64 = np.ascontiguousarray(uniq, dtype=np.int64)
+                        hot = _engram_hot_cache(self)
+                        if hot:
+                            with np.errstate(over="ignore"):
+                                slots = ((uniq_i64.view(np.uint64) * np.uint64(11400714819323198485)) >> hot["shift"]) & hot["mask"]
+                            with hot["lock"]:
+                                hit_mask = hot["keys"][slots] == uniq_i64
+                                n_hits = int(hit_mask.sum())
+                                if n_hits == n:
+                                    hot["hits"] += n
+                                    return hot["rows"][slots].copy(), hot["scales"][slots].copy()
+                                rows = np.empty((n, dim), np.uint8)
+                                scales = np.empty((n, sdim), np.uint8)
+                                if n_hits > 0:
+                                    hit_idx = np.flatnonzero(hit_mask)
+                                    hit_slots = slots[hit_idx]
+                                    rows[hit_idx] = hot["rows"][hit_slots]
+                                    scales[hit_idx] = hot["scales"][hit_slots]
+                            miss_idx = np.flatnonzero(~hit_mask)
+                            miss_uniq = uniq_i64[miss_idx]
+                            miss_slots = slots[miss_idx]
+                            if n_hits == 0:
+                                _pread_rows_scales(fd, uniq_i64, rows, scales, dim, sdim, w_off, s_off)
+                                with hot["lock"]:
+                                    hot["keys"][slots] = uniq_i64
+                                    hot["rows"][slots] = rows
+                                    hot["scales"][slots] = scales
+                                    hot["misses"] += n
+                                return rows, scales
+                            miss_rows = np.empty((len(miss_uniq), dim), np.uint8)
+                            miss_scales = np.empty((len(miss_uniq), sdim), np.uint8)
+                            _pread_rows_scales(fd, miss_uniq, miss_rows, miss_scales, dim, sdim, w_off, s_off)
+                            rows[miss_idx] = miss_rows
+                            scales[miss_idx] = miss_scales
+                            with hot["lock"]:
+                                hot["keys"][miss_slots] = miss_uniq
+                                hot["rows"][miss_slots] = miss_rows
+                                hot["scales"][miss_slots] = miss_scales
+                                hot["hits"] += n_hits
+                                hot["misses"] += len(miss_uniq)
+                            return rows, scales
+                        rows = np.empty((n, dim), np.uint8)
+                        scales = np.empty((n, sdim), np.uint8)
+                        _pread_rows_scales(fd, uniq_i64, rows, scales, dim, sdim, w_off, s_off)
+                        return rows, scales
+
                 if (
                     os.environ.get("VMLX_DSV41_ENGRAM_PREAD", "1").strip().lower() in _OFF_VALUES
                     or _is_warm_mmap(self, uniq)
@@ -3015,7 +3283,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                         np.take(self.scales, uniq, axis=0, out=scales)
                         return rows, scales
                     return _orig_gather(self, uniq)
-                fd = _table_fd(self)
+                fd = _table_fd(self, direct_io=False)
                 if fd < 0:
                     if n <= 256:
                         rows = np.empty((n, dim), np.uint8)
@@ -3026,40 +3294,7 @@ def _install_dsv41_fast_hooks(model) -> None:
                     return _orig_gather(self, uniq)
                 rows = np.empty((n, dim), np.uint8)
                 scales = np.empty((n, sdim), np.uint8)
-                r_ptr = rows.ctypes.data
-                s_ptr = scales.ctypes.data
-                w_off = int(self.rows.offset)
-                s_off = int(self.scales.offset)
-                lanes = min(_PREAD_LANES, n)
-                step = max(1, -(-n // lanes))
-
-                if _batch_pread_fn is not None:
-                    uniq_c = np.ascontiguousarray(uniq, dtype=np.int64)
-                    u_ptr = uniq_c.ctypes.data
-
-                    def _c_worker(lo):
-                        cnt = min(step, n - lo)
-                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, r_ptr + lo * dim, dim, w_off)
-                        _batch_pread_fn(fd, u_ptr + lo * 8, cnt, s_ptr + lo * sdim, sdim, s_off)
-
-                    list(_PREAD_POOL.map(_c_worker, range(0, n, step)))
-                    return rows, scales
-
-                pread_fn = _libc.pread
-
-                def _worker(lo):
-                    hi = min(n, lo + step)
-                    u_list = uniq[lo:hi].tolist()
-                    # Separate ascending weight-table reads from scale-table reads so
-                    # GB-apart tables do not thrash NVMe queues and 8B scale rows coalesce!
-                    for idx_i, row_id in enumerate(u_list):
-                        k = lo + idx_i
-                        pread_fn(fd, r_ptr + k * dim, dim, w_off + row_id * dim)
-                    for idx_i, row_id in enumerate(u_list):
-                        k = lo + idx_i
-                        pread_fn(fd, s_ptr + k * sdim, sdim, s_off + row_id * sdim)
-
-                list(_PREAD_POOL.map(_worker, range(0, n, step)))
+                _pread_rows_scales(fd, np.ascontiguousarray(uniq, dtype=np.int64), rows, scales, dim, sdim, int(self.rows.offset), int(self.scales.offset))
                 return rows, scales
 
             _fast_gather._vmlx_pread_patched = True

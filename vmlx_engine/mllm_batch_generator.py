@@ -15956,6 +15956,14 @@ class MLLMBatchGenerator:
                                         req, list(token_list), int(block_table.num_tokens),
                                     ):
                                         continue
+                                    # MFlashKV issue-early overlap: start async F_NOCACHE
+                                    # NVMe preadv reads for the matched KV group files NOW
+                                    # so they overlap concurrently with SSM companion fetch!
+                                    _prefetch_bt = getattr(
+                                        self.block_aware_cache, "prefetch_block_table", None
+                                    )
+                                    if callable(_prefetch_bt):
+                                        _prefetch_bt(block_table)
                                     # Check companion SSM state cache BEFORE reconstruction.
                                     # Use actual prompt token count (not block-aligned) to match
                                     # the store key which also uses len(all_tokens).
@@ -16084,6 +16092,8 @@ class MLLMBatchGenerator:
                                                     int(getattr(block_table, "num_tokens", 0) or 0),
                                                 )
                                                 self._adjust_paged_hit_credit(req.request_id, 0)
+                                                if hasattr(self.block_aware_cache, "release_block_prefetch"):
+                                                    self.block_aware_cache.release_block_prefetch()
                                                 self.block_aware_cache.release_cache(req.request_id)
                                                 continue
                                             _requested_kv_tokens = int(
@@ -16178,6 +16188,8 @@ class MLLMBatchGenerator:
                                                     int(getattr(block_table, "num_tokens", 0) or 0),
                                                 )
                                                 self._adjust_paged_hit_credit(req.request_id, 0)
+                                                if hasattr(self.block_aware_cache, "release_block_prefetch"):
+                                                    self.block_aware_cache.release_block_prefetch()
                                                 self.block_aware_cache.release_cache(req.request_id)
                                                 continue
                                             if trimmed is not None and trimmed.num_tokens > 0:
@@ -16239,6 +16251,8 @@ class MLLMBatchGenerator:
                                                     int(getattr(block_table, "num_tokens", 0) or 0),
                                                 )
                                                 self._adjust_paged_hit_credit(req.request_id, 0)
+                                                if hasattr(self.block_aware_cache, "release_block_prefetch"):
+                                                    self.block_aware_cache.release_block_prefetch()
                                                 self.block_aware_cache.release_cache(req.request_id)
                                                 continue
                                         else:
@@ -16287,6 +16301,8 @@ class MLLMBatchGenerator:
                                                 int(getattr(block_table, "num_tokens", 0) or 0),
                                             )
                                             self._adjust_paged_hit_credit(req.request_id, 0)
+                                            if hasattr(self.block_aware_cache, "release_block_prefetch"):
+                                                self.block_aware_cache.release_block_prefetch()
                                             self.block_aware_cache.release_cache(req.request_id)
                                             continue  # Skip reconstruction
 

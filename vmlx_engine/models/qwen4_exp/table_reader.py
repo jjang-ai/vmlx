@@ -104,6 +104,23 @@ def _ple_direct_io_requested() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _ple_hot_cache_slots() -> int:
+    """Bounded power-of-2 direct-mapped host-RAM hot-row cache for flat-RAM direct-IO PLE.
+
+    Default 65,536 packed rows (~9.4 MiB host RAM, 0 B GPU RAM, 0 B OS UBC page cache)
+    captures Zipf-hot bigrams/trigrams during decode & multi-turn prefill while keeping
+    27-58 GB PLE tables strictly on SSD. Set ``VMLX_PLE_HOT_CACHE_SLOTS=0`` to disable.
+    """
+    raw = os.environ.get("VMLX_PLE_HOT_CACHE_SLOTS", "65536").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return 65536
+    if val <= 0:
+        return 0
+    return 1 << (val.bit_length() - 1)
+
+
 def _parallel_ple_read_requested() -> bool:
     # Default ON (2026-10-04). Novel text pages PLE rows in from SSD on the
     # decode critical path; serial memmap faults cost ~4.5 ms/token on Flash-Next
@@ -873,6 +890,17 @@ class FileBackedQuantizedNGramTable:
             "calls": 0, "rows": 0, "unique_rows": 0,
             "shards": 0, "layout_groups": 0,
         }
+        # MFlashKV flat-RAM bounded direct-mapped hot-row cache (lazily initialized only
+        # when VMLX_PLE_DIRECT_IO=1 and all shards share a uniform affine layout).
+        self._hot_cache_lock = threading.Lock()
+        self._hot_cache_init = False
+        self._hot_cache_slots = 0
+        self._hot_cache_mask = np.int64(0)
+        self._hot_keys: np.ndarray | None = None
+        self._hot_w: np.ndarray | None = None
+        self._hot_s: np.ndarray | None = None
+        self._hot_b: np.ndarray | None = None
+        self.hot_cache_stats = {"hits": 0, "misses": 0, "slots": 0}
         self._read_pool = (
             ThreadPoolExecutor(
                 max_workers=min(_PARALLEL_READ_MAX_WORKERS, n_shards),
@@ -902,6 +930,15 @@ class FileBackedQuantizedNGramTable:
             self._read_pool = None
         for pread_file in getattr(self, "_pread_files", {}).values():
             pread_file.close()
+        hot_lock = getattr(self, "_hot_cache_lock", None)
+        if hot_lock is not None:
+            with hot_lock:
+                self._hot_keys = None
+                self._hot_w = None
+                self._hot_s = None
+                self._hot_b = None
+                self._hot_cache_slots = 0
+                self._hot_cache_init = False
 
     def __del__(self):
         try:
@@ -1111,14 +1148,145 @@ class FileBackedQuantizedNGramTable:
         with _ForegroundRead():
             return self._read_host_assembled_impl(flat_rows, profile=profile, use_pread=use_pread)
 
+    def _ensure_hot_cache(self) -> bool:
+        """Lazily allocate bounded direct-mapped hot-row cache for uniform-layout direct-IO PLE."""
+        if getattr(self, "_hot_cache_init", False):
+            return self._hot_keys is not None
+        lock = getattr(self, "_hot_cache_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            if self._hot_cache_init:
+                return self._hot_keys is not None
+            slots = _ple_hot_cache_slots()
+            if slots <= 0 or not self.shards:
+                self._hot_cache_init = True
+                return False
+            first = self.shards[0]
+            sig0 = first.layout_signature
+            if not (
+                hasattr(first, "weight")
+                and hasattr(first, "scales")
+                and hasattr(first, "biases")
+                and all(sh.layout_signature == sig0 for sh in self.shards)
+            ):
+                self._hot_cache_init = True
+                return False
+            self._hot_keys = np.full((slots,), -1, dtype=np.int64)
+            self._hot_w = np.empty((slots, *first.weight.shape[1:]), dtype=_DTYPES[first.weight.dtype_tag])
+            self._hot_s = np.empty((slots, *first.scales.shape[1:]), dtype=_DTYPES[first.scales.dtype_tag])
+            self._hot_b = np.empty((slots, *first.biases.shape[1:]), dtype=_DTYPES[first.biases.dtype_tag])
+            self._hot_cache_slots = slots
+            self._hot_cache_mask = np.int64(slots - 1)
+            self.hot_cache_stats["slots"] = slots
+            self._hot_cache_init = True
+            return True
+
     def _read_host_assembled_impl(self, flat_rows: np.ndarray, *,
                                   profile=None, use_pread: bool = False):
         """Host-only preparation, shared by sync and bounded prefetch paths."""
         started = time.perf_counter() if profile is not None else None
         unique_rows, inverse = np.unique(flat_rows, return_inverse=True)
+        n_uniq = int(unique_rows.size)
+        direct_ple = _ple_direct_io_requested()
+
+        # MFlashKV flat-RAM bounded hot-row cache path (VMLX_PLE_DIRECT_IO=1):
+        # Captures Zipf-hot bigrams/trigrams in ~9.4 MiB fixed host RAM (0 B GPU RAM,
+        # 0 B OS page-cache bloat) so repeated decode/multi-turn n-grams hit in <0.05 ms
+        # with 0 SSD syscalls while cold rows stream via parallel zero-GIL C F_NOCACHE pread.
+        if direct_ple and n_uniq > 0 and self._ensure_hot_cache():
+            first_shard = self.shards[0]
+            with np.errstate(over="ignore"):
+                slots = ((unique_rows * np.int64(2654435761)) >> np.int64(8)) & self._hot_cache_mask
+            with self._hot_cache_lock:
+                hit_mask = self._hot_keys[slots] == unique_rows
+                n_hits = int(hit_mask.sum())
+                if n_hits == n_uniq:
+                    w_out = self._hot_w[slots].copy()
+                    s_out = self._hot_s[slots].copy()
+                    b_out = self._hot_b[slots].copy()
+                    self.hot_cache_stats["hits"] += n_hits
+                    if profile is not None:
+                        profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
+                            time.perf_counter() - started
+                        ) * 1000.0
+                    selected_all = np.arange(n_uniq, dtype=np.intp)
+                    return inverse, n_uniq, 0, [(first_shard, selected_all, (w_out, s_out, b_out))]
+                w_out = np.empty((n_uniq, *first_shard.weight.shape[1:]), dtype=self._hot_w.dtype)
+                s_out = np.empty((n_uniq, *first_shard.scales.shape[1:]), dtype=self._hot_s.dtype)
+                b_out = np.empty((n_uniq, *first_shard.biases.shape[1:]), dtype=self._hot_b.dtype)
+                if n_hits > 0:
+                    hit_slots = slots[hit_mask]
+                    w_out[hit_mask] = self._hot_w[hit_slots]
+                    s_out[hit_mask] = self._hot_s[hit_slots]
+                    b_out[hit_mask] = self._hot_b[hit_slots]
+            miss_pos = np.flatnonzero(~hit_mask) if n_hits > 0 else np.arange(n_uniq, dtype=np.intp)
+            miss_rows = unique_rows[miss_pos]
+            miss_slots = slots[miss_pos]
+            n_miss = int(miss_rows.size)
+            self.hot_cache_stats["hits"] += n_hits
+            self.hot_cache_stats["misses"] += n_miss
+            m_shard_ids = miss_rows // self.per
+            m_local_rows = miss_rows % self.per
+            if n_miss == 1:
+                m_ranges = [(int(m_shard_ids[0]), 0, 1)]
+            else:
+                m_chg = np.flatnonzero(m_shard_ids[1:] != m_shard_ids[:-1]) + 1
+                m_starts = np.empty(m_chg.size + 1, dtype=np.intp)
+                m_starts[0] = 0
+                m_starts[1:] = m_chg
+                m_ends = np.empty(m_chg.size + 1, dtype=np.intp)
+                m_ends[:-1] = m_chg
+                m_ends[-1] = n_miss
+                m_ranges = [
+                    (int(m_shard_ids[int(lo)]), int(lo), int(hi))
+                    for lo, hi in zip(m_starts.tolist(), m_ends.tolist())
+                ]
+            m_selections = [(sid, np.arange(lo, hi, dtype=np.intp)) for sid, lo, hi in m_ranges]
+            pool = getattr(self, "_read_pool", None)
+            if pool is not None and len(m_selections) > 1 and n_miss <= _PARALLEL_READ_MAX_ROWS:
+                m_batches = _read_parallel_shards(
+                    pool, self.shards, m_local_rows, m_selections,
+                    use_pread=True,
+                    max_workers=_PARALLEL_READ_MAX_WORKERS,
+                    preserve_bits=True, already_unique=True,
+                )
+            else:
+                m_batches = {
+                    sid: self.shards[sid].read_rows(
+                        m_local_rows[sel],
+                        use_pread=True,
+                        preserve_bits=True,
+                        already_unique=True,
+                    )
+                    for sid, sel in m_selections
+                }
+            mw = np.empty((n_miss, *first_shard.weight.shape[1:]), dtype=w_out.dtype)
+            ms = np.empty((n_miss, *first_shard.scales.shape[1:]), dtype=s_out.dtype)
+            mb = np.empty((n_miss, *first_shard.biases.shape[1:]), dtype=b_out.dtype)
+            for sid, lo, hi in m_ranges:
+                bw, bs, bb = m_batches[sid]
+                mw[lo:hi] = bw
+                ms[lo:hi] = bs
+                mb[lo:hi] = bb
+            w_out[miss_pos] = mw
+            s_out[miss_pos] = ms
+            b_out[miss_pos] = mb
+            with self._hot_cache_lock:
+                if self._hot_keys is not None:
+                    self._hot_keys[miss_slots] = miss_rows
+                    self._hot_w[miss_slots] = mw
+                    self._hot_s[miss_slots] = ms
+                    self._hot_b[miss_slots] = mb
+            if profile is not None:
+                profile["ssd_rows_cpu_ms"] = profile.get("ssd_rows_cpu_ms", 0.0) + (
+                    time.perf_counter() - started
+                ) * 1000.0
+            selected_all = np.arange(n_uniq, dtype=np.intp)
+            return inverse, n_uniq, len(m_ranges), [(first_shard, selected_all, (w_out, s_out, b_out))]
+
         shard_ids = unique_rows // self.per
         local_rows = unique_rows % self.per
-        n_uniq = int(unique_rows.size)
         # unique_rows is strictly ascending so shard_ids is monotonically non-decreasing:
         # locate each shard's contiguous [lo:hi) slice in one vectorized pass instead of
         # scanning shard_ids once per shard.
@@ -1139,7 +1307,6 @@ class FileBackedQuantizedNGramTable:
                 for lo, hi in zip(starts.tolist(), ends.tolist())
             ]
 
-        direct_ple = _ple_direct_io_requested()
         force_parallel = os.environ.get("VMLX_QWEN4_PLE_PARALLEL_FORCE", "0").strip().lower() in {
             "1", "true", "yes", "on"
         } or direct_ple
