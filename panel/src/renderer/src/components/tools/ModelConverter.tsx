@@ -33,8 +33,10 @@ interface PlanPreview {
     has_audio?: boolean
     has_mtp?: boolean
     has_dflash2?: boolean
+    has_dfly2?: boolean
     has_dspark?: boolean
     has_ple_or_engram?: boolean
+    native_fp4_source?: boolean
   } | null
   capabilities?: {
     reasoning_parser?: string | null
@@ -114,6 +116,39 @@ const JANGHT_PRESETS: Record<string, { profile: string; bpw: number; label: stri
   janght_3_0: { profile: 'JANGHT3.0', bpw: 3.0, label: 'JANGHT 3.0', desc: 'Near-lossless MoE + 8-bit head/attn', avgBits: '3.0 bpw' },
 }
 
+const PROJECTION_SPEC_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: '', label: 'Auto' },
+  { value: 'affine:2', label: 'Affine 2-bit' },
+  { value: 'affine:3', label: 'Affine 3-bit' },
+  { value: 'affine:4', label: 'Affine 4-bit' },
+  { value: 'affine:6', label: 'Affine 6-bit' },
+  { value: 'affine:8', label: 'Affine 8-bit' },
+  { value: 'jangtq2:2', label: 'JANGH 2-bit (H32)' },
+  { value: 'jangtq2:3', label: 'JANGH 3-bit (H32)' },
+  { value: 'jangtq2:4', label: 'JANGH 4-bit (H32)' },
+  { value: 'jangt:1.0', label: 'JANGT 1.0 bpw (H128)' },
+  { value: 'jangt:1.5', label: 'JANGT 1.5 bpw (H128)' },
+  { value: 'jangt:2.0', label: 'JANGT 2.0 bpw (H128)' },
+  { value: 'jangt:2.5', label: 'JANGT 2.5 bpw (H128)' },
+  { value: 'jangt:3.0', label: 'JANGT 3.0 bpw (H128)' },
+  { value: 'keep', label: 'BF16 / Keep' },
+]
+
+const JANG_PROFILE_PREVIEW_BPW: Record<string, number> = {
+  jang_1l: 2.4,
+  jang_2s: 2.4,
+  jang_2m: 2.6,
+  jang_2l: 2.8,
+  jang_3s: 3.1,
+  jang_3m: 3.3,
+  jang_3l: 3.5,
+  jang_4s: 4.1,
+  jang_4m: 4.5,
+  jang_4l: 4.7,
+  jang_4k: 4.2,
+  jang_6m: 6.2,
+}
+
 interface ModelConverterProps {
   initialModelPath?: string | null
   onBack: () => void
@@ -140,15 +175,49 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
   const [targetGib, setTargetGib] = useState('')
   const [v2Fractional, setV2Fractional] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
+  const [showProjections, setShowProjections] = useState(false)
+  const [showDraftersModalities, setShowDraftersModalities] = useState(false)
   const [macInt8, setMacInt8] = useState(true)
   const [hadamard, setHadamard] = useState(false)
   const [smoothquant, setSmoothquant] = useState(false)
+  const [smoothquantMode, setSmoothquantMode] = useState<'smoothquant' | 'awq' | 'hybrid'>('smoothquant')
+  const [smoothquantAlpha, setSmoothquantAlpha] = useState('0.5')
   const [calibrationMode, setCalibrationMode] = useState<'weights' | 'activations'>('weights')
+  const [captureHessians, setCaptureHessians] = useState(false)
+  const [calibrationTargets, setCalibrationTargets] = useState<'all' | 'experts' | 'up_down' | 'down_only' | 'up_only' | 'mlp' | 'attn_mlp'>('all')
+  const [calibrationSamples, setCalibrationSamples] = useState(32)
   const [imatrixPath, setImatrixPath] = useState('')
   const [smoothquantStats, setSmoothquantStats] = useState('')
   const [hessiansDir, setHessiansDir] = useState('')
   const [jangBlockSize, setJangBlockSize] = useState(0)
   const [pageAlign16k, setPageAlign16k] = useState(true)
+  const [noMseClip, setNoMseClip] = useState(false)
+  const [noUnitGain, setNoUnitGain] = useState(false)
+  const [preserveFp4Int8, setPreserveFp4Int8] = useState(false)
+
+  // Per-component projection overrides (up/down/gate/experts/attn/head)
+  const [gateUpSpec, setGateUpSpec] = useState('')
+  const [gateSpec, setGateSpec] = useState('')
+  const [upSpec, setUpSpec] = useState('')
+  const [downSpec, setDownSpec] = useState('')
+  const [attnBits, setAttnBits] = useState(0)
+  const [sharedExpertBits, setSharedExpertBits] = useState(0)
+  const [embedBits, setEmbedBits] = useState(0)
+  const [lmHeadBits, setLmHeadBits] = useState(0)
+  const [upDownFoldAlpha, setUpDownFoldAlpha] = useState('')
+  const [vOFoldAlpha, setVOFoldAlpha] = useState('')
+
+  // Modalities & speculative drafter sidecars (VL / MTP / DFlash-2 / DFly2 / DSpark / SSD PLE)
+  const [visionMode, setVisionMode] = useState<'auto' | 'keep' | 'q8' | 'q6' | 'q4' | 'strip'>('auto')
+  const [mtpMode, setMtpMode] = useState<'preserve' | 'q8' | 'q6' | 'q4' | 'strip'>('preserve')
+  const [pleMode, setPleMode] = useState<'auto' | 'q4' | 'q8' | 'keep'>('auto')
+  const [dflashMode, setDflashMode] = useState<'preserve' | 'q4' | 'q8' | 'strip'>('preserve')
+  const [dflashPath, setDflashPath] = useState('')
+  const [dflyMode, setDflyMode] = useState<'preserve' | 'q4' | 'q8' | 'strip'>('preserve')
+  const [dflyPath, setDflyPath] = useState('')
+  const [dsparkMode, setDsparkMode] = useState<'preserve' | 'jangt' | 'strip'>('preserve')
+  const [dsparkPath, setDsparkPath] = useState('')
+  const [dsparkKbits, setDsparkKbits] = useState(1.0)
   const [opKind, setOpKind] = useState<'convert' | 'calibrate'>('convert')
 
   const [outputDir, setOutputDir] = useState('')
@@ -193,7 +262,9 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
           ? JANGHT_PRESETS[preset].bpw
           : quantMode === 'jangh' && preset in JANGH_PRESETS
             ? JANGH_PRESETS[preset].bits
-            : (parseFloat(targetBpw) || undefined)
+            : quantMode === 'jang' && preset in JANG_PROFILE_PREVIEW_BPW
+              ? JANG_PROFILE_PREVIEW_BPW[preset]
+              : (parseFloat(targetBpw) || undefined)
       const parsedGib = parseFloat(targetGib) || undefined
       devApi.plan({
         model: trimmed,
@@ -313,6 +384,10 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
       setSmoothquantStats(sqLine.replace(/^\s*SmoothQuant\s+stats\s+path:\s*/i, '').trim())
       setSmoothquant(true)
     }
+    const hessLine = logLines.find((l: string) => l.match(/^\s*GPTQ\s+Hessians\s+path:\s/i))
+    if (hessLine) {
+      setHessiansDir(hessLine.replace(/^\s*GPTQ\s+Hessians\s+path:\s*/i, '').trim())
+    }
   }, [completion, logLines])
 
   const progressStatus = (() => {
@@ -381,6 +456,9 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
         model: modelPath.trim(),
         mode: calibrationMode,
         backend: 'auto',
+        captureHessians: calibrationMode === 'activations' && captureHessians,
+        targets: calibrationTargets,
+        samples: calibrationSamples,
         blockSize: jangBlockSize || undefined,
       })
     )
@@ -397,6 +475,8 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
           setSmoothquantStats(sqLine.replace(/^\s*SmoothQuant\s+stats\s+path:\s*/i, '').trim())
           setSmoothquant(true)
         }
+        const hLine = allLines.find((l: string) => l.match(/^\s*GPTQ\s+Hessians\s+path:\s/i))
+        if (hLine) setHessiansDir(hLine.replace(/^\s*GPTQ\s+Hessians\s+path:\s*/i, '').trim())
       }
     }
   }
@@ -422,7 +502,7 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
         preset === 'jang_custom'
           ? `CUSTOM_${customCritical}_${customImportant}_${customCompress}`
           : (JANG_PRESETS[preset]?.profile || 'JANG_4M')
-      jangPipeline = 'legacy'
+      jangPipeline = 'auto'
     } else if (isJangh) {
       jangPipeline = 'jangh'
       if (preset in JANGH_PRESETS) {
@@ -466,7 +546,32 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
         hadamard: isJangLegacy ? hadamard : undefined,
         smoothquant: !isJangLegacy ? undefined : smoothquant,
         smoothquantStats: smoothquantStats.trim() || undefined,
+        smoothquantMode,
+        smoothquantAlpha: parseFloat(smoothquantAlpha) || undefined,
         hessians: hessiansDir.trim() || undefined,
+        upDownFoldAlpha: upDownFoldAlpha.trim() !== '' ? parseFloat(upDownFoldAlpha) : undefined,
+        vOFoldAlpha: vOFoldAlpha.trim() !== '' ? parseFloat(vOFoldAlpha) : undefined,
+        noMseClip: noMseClip || undefined,
+        noUnitGain: noUnitGain || undefined,
+        preserveFp4Int8: preserveFp4Int8 || undefined,
+        gateUpSpec: gateUpSpec || undefined,
+        gateSpec: gateSpec || undefined,
+        upSpec: upSpec || undefined,
+        downSpec: downSpec || undefined,
+        attnBits: attnBits > 0 ? attnBits : undefined,
+        sharedExpertBits: sharedExpertBits > 0 ? sharedExpertBits : undefined,
+        embedBits: embedBits > 0 ? embedBits : undefined,
+        lmHeadBits: lmHeadBits > 0 ? lmHeadBits : undefined,
+        visionMode: visionMode !== 'auto' ? visionMode : undefined,
+        mtpMode: mtpMode !== 'preserve' ? mtpMode : undefined,
+        pleMode: pleMode !== 'auto' ? pleMode : undefined,
+        dflashMode: dflashMode !== 'preserve' ? dflashMode : undefined,
+        dflashPath: dflashPath.trim() || undefined,
+        dflyMode: dflyMode !== 'preserve' ? dflyMode : undefined,
+        dflyPath: dflyPath.trim() || undefined,
+        dsparkMode: dsparkMode !== 'preserve' ? dsparkMode : undefined,
+        dsparkPath: dsparkPath.trim() || undefined,
+        dsparkKbits: dsparkKbits !== 1.0 ? dsparkKbits : undefined,
         macInt8,
         pageAlign: pageAlign16k ? 16384 : 0,
         blockSize: jangBlockSize > 0 ? jangBlockSize : undefined,
@@ -653,6 +758,28 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
                     </span>
                   </div>
                 ) : null}
+              </div>
+            )}
+            {planPreview?.family && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {[
+                  planPreview.is_moe ? `MoE${planPreview.n_routed_experts ? ` (${planPreview.n_routed_experts})` : ''}` : null,
+                  planPreview.family.has_vision ? 'VL' : null,
+                  planPreview.family.has_audio ? 'Audio' : null,
+                  planPreview.family.has_mtp ? 'Native MTP' : null,
+                  planPreview.family.has_dflash2 ? 'DFlash-2' : null,
+                  planPreview.family.has_dfly2 ? 'DFly2' : null,
+                  planPreview.family.has_dspark ? 'DSpark' : null,
+                  planPreview.family.has_ple_or_engram ? 'SSD PLE / Engram' : null,
+                  planPreview.family.native_fp4_source ? 'MXFP4 / NVFP4' : null,
+                ].filter((tag): tag is string => Boolean(tag)).map(tag => (
+                  <span
+                    key={tag}
+                    className="px-1.5 py-0.5 text-[10px] font-mono rounded border border-border bg-muted/50 text-foreground/85"
+                  >
+                    {tag}
+                  </span>
+                ))}
               </div>
             )}
           </div>
@@ -937,42 +1064,133 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted-foreground">{t('tools.converter.calibrationModeLabel')}</label>
-                    <div className="flex gap-1.5">
-                      <select
-                        value={calibrationMode}
-                        onChange={e => setCalibrationMode(e.target.value as 'weights' | 'activations')}
-                        disabled={running}
-                        className="flex-1 px-2.5 py-1.5 bg-background border border-input rounded text-xs"
-                      >
-                        <option value="weights">{t('tools.converter.calibWeights')}</option>
-                        <option value="activations">{t('tools.converter.calibActivations')}</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={runCalibration}
-                        disabled={running || !modelPath.trim()}
-                        className="px-2.5 py-1.5 text-xs border border-border rounded hover:bg-accent text-foreground disabled:opacity-50 whitespace-nowrap"
-                      >
-                        {running && opKind === 'calibrate' ? t('tools.converter.calibratingNow') : t('tools.converter.runCalibration')}
-                      </button>
-                    </div>
+                    <select
+                      value={calibrationMode}
+                      onChange={e => setCalibrationMode(e.target.value as 'weights' | 'activations')}
+                      disabled={running}
+                      className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs"
+                    >
+                      <option value="weights">{t('tools.converter.calibWeights')}</option>
+                      <option value="activations">{t('tools.converter.calibActivations')}</option>
+                    </select>
                   </div>
-                  {quantMode === 'jang' && (
-                    <div className="space-y-1">
-                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.blockSizeLabel')}</label>
-                      <select
-                        value={jangBlockSize}
-                        onChange={e => setJangBlockSize(Number(e.target.value))}
-                        disabled={running}
-                        className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs"
-                      >
-                        <option value={0}>{t('tools.converter.autoOption')}</option>
-                        <option value={32}>32</option>
-                        <option value={64}>64</option>
-                        <option value={128}>128</option>
-                      </select>
-                    </div>
-                  )}
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.calibTargetsLabel')}</label>
+                    <select
+                      data-vmlx-control="converter-calib-targets"
+                      value={calibrationTargets}
+                      onChange={e => setCalibrationTargets(e.target.value as any)}
+                      disabled={running}
+                      className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs"
+                    >
+                      <option value="all">{t('tools.converter.calibTargetAll')}</option>
+                      <option value="experts">{t('tools.converter.calibTargetExperts')}</option>
+                      <option value="up_down">{t('tools.converter.calibTargetUpDown')}</option>
+                      <option value="down_only">{t('tools.converter.calibTargetDownOnly')}</option>
+                      <option value="up_only">{t('tools.converter.calibTargetUpOnly')}</option>
+                      <option value="mlp">{t('tools.converter.calibTargetMlp')}</option>
+                      <option value="attn_mlp">{t('tools.converter.calibTargetAttnMlp')}</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {calibrationMode === 'activations' && (
+                      <>
+                        <label className="flex items-center gap-1.5 text-xs">
+                          <input
+                            type="checkbox"
+                            data-vmlx-control="converter-capture-hessians"
+                            checked={captureHessians}
+                            onChange={e => setCaptureHessians(e.target.checked)}
+                            disabled={running}
+                            className="rounded border-input"
+                          />
+                          <span className="text-foreground">{t('tools.converter.captureGptqHessians')}</span>
+                        </label>
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="text-muted-foreground">{t('tools.converter.calibSamplesLabel')}</span>
+                          <input
+                            type="number"
+                            min={4}
+                            max={256}
+                            value={calibrationSamples}
+                            onChange={e => setCalibrationSamples(Math.max(4, Math.min(256, Number(e.target.value) || 32)))}
+                            disabled={running}
+                            className="w-16 px-2 py-1 bg-background border border-input rounded text-xs font-mono"
+                          />
+                        </div>
+                      </>
+                    )}
+                    {quantMode === 'jang' && (
+                      <div className="flex items-center gap-1.5 text-xs">
+                        <span className="text-muted-foreground">{t('tools.converter.blockSizeLabel')}</span>
+                        <select
+                          value={jangBlockSize}
+                          onChange={e => setJangBlockSize(Number(e.target.value))}
+                          disabled={running}
+                          className="px-2 py-1 bg-background border border-input rounded text-xs"
+                        >
+                          <option value={0}>{t('tools.converter.autoOption')}</option>
+                          {[32, 64, 128].map(sz => <option key={sz} value={sz}>{sz}</option>)}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-vmlx-control="converter-run-calibration"
+                    onClick={runCalibration}
+                    disabled={running || !modelPath.trim()}
+                    className="px-3 py-1.5 text-xs border border-border rounded hover:bg-accent text-foreground disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {running && opKind === 'calibrate' ? t('tools.converter.calibratingNow') : t('tools.converter.runCalibration')}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.smoothquantModeLabel')}</label>
+                    <select
+                      value={smoothquantMode}
+                      onChange={e => setSmoothquantMode(e.target.value as any)}
+                      disabled={running}
+                      className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs"
+                    >
+                      {(['smoothquant', 'awq', 'hybrid'] as const).map(m => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.smoothquantAlphaLabel')}</label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      max="1"
+                      value={smoothquantAlpha}
+                      onChange={e => setSmoothquantAlpha(e.target.value)}
+                      disabled={running}
+                      className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5">
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input type="checkbox" checked={preserveFp4Int8} onChange={e => setPreserveFp4Int8(e.target.checked)} disabled={running} className="rounded border-input" />
+                    <span className="text-muted-foreground">{t('tools.converter.preserveFp4Int8')}</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input type="checkbox" checked={noMseClip} onChange={e => setNoMseClip(e.target.checked)} disabled={running} className="rounded border-input" />
+                    <span className="text-muted-foreground">{t('tools.converter.disableMseClip')}</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input type="checkbox" checked={noUnitGain} onChange={e => setNoUnitGain(e.target.checked)} disabled={running} className="rounded border-input" />
+                    <span className="text-muted-foreground">{t('tools.converter.disableUnitGain')}</span>
+                  </label>
                 </div>
 
                 {quantMode === 'jang' && (
@@ -1004,6 +1222,203 @@ export function ModelConverter({ initialModelPath, onBack, onServe, models = [] 
                       <button type="button" onClick={() => handleBrowseFile(setHessiansDir, true)} disabled={running} className="px-2.5 py-1.5 border border-input rounded hover:bg-accent" title={t('tools.converter.browseTitle')}>
                         <FolderOpen className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Per-Projection Overrides (Up / Down / Gate / Experts / Attention / Head) */}
+        {quantMode !== 'mlx' && (
+          <div className="border border-border rounded-lg overflow-hidden bg-card">
+            <button
+              type="button"
+              data-vmlx-control="converter-toggle-projections"
+              onClick={() => setShowProjections(prev => !prev)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium text-foreground hover:bg-accent/50 transition-colors"
+            >
+              <span>{t('tools.converter.projectionsAndExperts')}</span>
+              {showProjections ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
+            </button>
+            {showProjections && (
+              <div className="p-4 border-t border-border space-y-3 bg-background">
+                <p className="text-[11px] text-muted-foreground">{t('tools.converter.projectionsHelp')}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.gateUpSpecLabel')}</label>
+                    <select data-vmlx-control="converter-gate-up-spec" value={gateUpSpec} onChange={e => setGateUpSpec(e.target.value)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      {PROJECTION_SPEC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.value === '' ? t('tools.converter.autoOption') : o.label}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.downSpecLabel')}</label>
+                    <select data-vmlx-control="converter-down-spec" value={downSpec} onChange={e => setDownSpec(e.target.value)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      {PROJECTION_SPEC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.value === '' ? t('tools.converter.autoOption') : o.label}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.splitGateSpecLabel')}</label>
+                    <select value={gateSpec} onChange={e => setGateSpec(e.target.value)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      {PROJECTION_SPEC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.value === '' ? t('tools.converter.autoOption') : o.label}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.splitUpSpecLabel')}</label>
+                    <select value={upSpec} onChange={e => setUpSpec(e.target.value)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      {PROJECTION_SPEC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.value === '' ? t('tools.converter.autoOption') : o.label}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                  {([
+                    { label: t('tools.converter.attnBitsLabel'), value: attnBits, setter: setAttnBits },
+                    { label: t('tools.converter.sharedExpertBitsLabel'), value: sharedExpertBits, setter: setSharedExpertBits },
+                    { label: t('tools.converter.embedBitsLabel'), value: embedBits, setter: setEmbedBits },
+                    { label: t('tools.converter.lmHeadBitsLabel'), value: lmHeadBits, setter: setLmHeadBits },
+                  ]).map(item => (
+                    <div key={item.label} className="space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{item.label}</label>
+                      <select value={item.value} onChange={e => item.setter(Number(e.target.value))} disabled={running} className="w-full px-2 py-1.5 bg-background border border-input rounded text-xs">
+                        <option value={0}>{t('tools.converter.autoOption')}</option>
+                        {[4, 6, 8].map(b => <option key={b} value={b}>{`${b}-bit`}</option>)}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.upDownFoldLabel')}</label>
+                    <input type="number" step="0.05" min="0" max="1" value={upDownFoldAlpha} onChange={e => setUpDownFoldAlpha(e.target.value)} placeholder={t('tools.converter.autoOption')} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono" />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.vOFoldLabel')}</label>
+                    <input type="number" step="0.05" min="0" max="1" value={vOFoldAlpha} onChange={e => setVOFoldAlpha(e.target.value)} placeholder={t('tools.converter.autoOption')} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono" />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Drafters & Modalities (VL / Native MTP / DFlash-2 / DFly2 / DSpark / SSD PLE) */}
+        {quantMode !== 'mlx' && (
+          <div className="border border-border rounded-lg overflow-hidden bg-card">
+            <button
+              type="button"
+              data-vmlx-control="converter-toggle-drafters"
+              onClick={() => setShowDraftersModalities(prev => !prev)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium text-foreground hover:bg-accent/50 transition-colors"
+            >
+              <span>{t('tools.converter.draftersAndModalities')}</span>
+              {showDraftersModalities ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}
+            </button>
+            {showDraftersModalities && (
+              <div className="p-4 border-t border-border space-y-3 bg-background">
+                <p className="text-[11px] text-muted-foreground">{t('tools.converter.draftersHelp')}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.visionModeLabel')}</label>
+                    <select data-vmlx-control="converter-vision-mode" value={visionMode} onChange={e => setVisionMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      <option value="auto">{t('tools.converter.autoOption')}</option>
+                      <option value="keep">{t('tools.converter.modeKeepLossless')}</option>
+                      <option value="q8">{t('tools.converter.modeQuant8')}</option>
+                      <option value="q6">{t('tools.converter.modeQuant6Slim')}</option>
+                      <option value="q4">{t('tools.converter.modeQuant4')}</option>
+                      <option value="strip">{t('tools.converter.modeStrip')}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.mtpModeLabel')}</label>
+                    <select data-vmlx-control="converter-mtp-mode" value={mtpMode} onChange={e => setMtpMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      <option value="preserve">{t('tools.converter.modePreserveAuto')}</option>
+                      <option value="q8">{t('tools.converter.modeQuant8')}</option>
+                      <option value="q6">{t('tools.converter.modeQuant6Slim')}</option>
+                      <option value="q4">{t('tools.converter.modeQuant4')}</option>
+                      <option value="strip">{t('tools.converter.modeStrip')}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">{t('tools.converter.pleModeLabel')}</label>
+                    <select value={pleMode} onChange={e => setPleMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                      <option value="auto">{t('tools.converter.autoOption')}</option>
+                      <option value="q4">{t('tools.converter.modeQuant4')}</option>
+                      <option value="q8">{t('tools.converter.modeQuant8')}</option>
+                      <option value="keep">{t('tools.converter.modeKeepLossless')}</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Speculative drafters: DFlash-2, DFly2, DSpark */}
+                <div className="space-y-2.5 pt-2 border-t border-border">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dflashModeLabel')}</label>
+                      <select data-vmlx-control="converter-dflash-mode" value={dflashMode} onChange={e => setDflashMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                        <option value="preserve">{t('tools.converter.modePreserveAuto')}</option>
+                        <option value="q4">{t('tools.converter.modeDrafterQ4Slim')}</option>
+                        <option value="q8">{t('tools.converter.modeDrafterQ8')}</option>
+                        <option value="strip">{t('tools.converter.modeStrip')}</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2 space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dflashPathLabel')}</label>
+                      <div className="flex gap-1.5">
+                        <input type="text" value={dflashPath} onChange={e => setDflashPath(e.target.value)} disabled={running || dflashMode === 'strip'} className="flex-1 px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono" />
+                        <button type="button" onClick={() => handleBrowseFile(setDflashPath, true)} disabled={running || dflashMode === 'strip'} className="px-2.5 py-1.5 border border-input rounded hover:bg-accent" title={t('tools.converter.browseTitle')}>
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dflyModeLabel')}</label>
+                      <select data-vmlx-control="converter-dfly-mode" value={dflyMode} onChange={e => setDflyMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                        <option value="preserve">{t('tools.converter.modePreserveAuto')}</option>
+                        <option value="q4">{t('tools.converter.modeDrafterQ4Slim')}</option>
+                        <option value="q8">{t('tools.converter.modeDrafterQ8')}</option>
+                        <option value="strip">{t('tools.converter.modeStrip')}</option>
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2 space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dflyPathLabel')}</label>
+                      <div className="flex gap-1.5">
+                        <input type="text" value={dflyPath} onChange={e => setDflyPath(e.target.value)} disabled={running || dflyMode === 'strip'} className="flex-1 px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono" />
+                        <button type="button" onClick={() => handleBrowseFile(setDflyPath, true)} disabled={running || dflyMode === 'strip'} className="px-2.5 py-1.5 border border-input rounded hover:bg-accent" title={t('tools.converter.browseTitle')}>
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dsparkModeLabel')}</label>
+                      <select data-vmlx-control="converter-dspark-mode" value={dsparkMode} onChange={e => setDsparkMode(e.target.value as any)} disabled={running} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs">
+                        <option value="preserve">{t('tools.converter.modePreserveAuto')}</option>
+                        <option value="jangt">{t('tools.converter.modeDsparkJangt')}</option>
+                        <option value="strip">{t('tools.converter.modeStrip')}</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dsparkKbitsLabel')}</label>
+                      <select value={dsparkKbits} onChange={e => setDsparkKbits(Number(e.target.value))} disabled={running || dsparkMode === 'strip'} className="w-full px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono">
+                        {[1.0, 1.5, 2.0, 2.5].map(k => <option key={k} value={k}>{`${k.toFixed(1)} bpw`}</option>)}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-2 space-y-1">
+                      <label className="text-[11px] text-muted-foreground">{t('tools.converter.dsparkPathLabel')}</label>
+                      <div className="flex gap-1.5">
+                        <input type="text" value={dsparkPath} onChange={e => setDsparkPath(e.target.value)} disabled={running || dsparkMode === 'strip'} className="flex-1 px-2.5 py-1.5 bg-background border border-input rounded text-xs font-mono" />
+                        <button type="button" onClick={() => handleBrowseFile(setDsparkPath, true)} disabled={running || dsparkMode === 'strip'} className="px-2.5 py-1.5 border border-input rounded hover:bg-accent" title={t('tools.converter.browseTitle')}>
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

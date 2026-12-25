@@ -27,6 +27,7 @@ export interface ChatSettingsResetOverrides {
   toolResultMaxChars?: number
   gitEnabled?: boolean
   utilityToolsEnabled?: boolean
+  disabledTools?: string[]
 }
 
 export interface ChatSettingsGenerationDefaults {
@@ -51,6 +52,7 @@ export const CHAT_SETTINGS_RESET_PRESERVE_KEYS = [
   'shellEnabled',
   'gitEnabled',
   'utilityToolsEnabled',
+  'disabledTools',
   'hideToolStatus',
   'maxToolIterations',
   'toolResultMaxChars',

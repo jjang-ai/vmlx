@@ -1,6 +1,8 @@
 import type { BundleGenerationDefaults } from "../../../../shared/sessionGenerationDefaults"
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { AlertTriangle, X, Save, Trash2, Star } from 'lucide-react'
+import { AlertTriangle, X, Save, Trash2, Star, ChevronDown, ChevronRight, Globe } from 'lucide-react'
+import { BUILTIN_TOOL_CATEGORIES } from '../../../../shared/toolDefaults'
+import type { WebSearchProvider } from '../../../../shared/webSearchProviders'
 import { useToast } from '../Toast'
 import { useTranslation } from '../../i18n'
 import { buildChatSettingsCompatibilityWarnings } from './chatSettingsCompatibility'
@@ -73,6 +75,7 @@ interface ChatOverrides {
   toolResultMaxChars?: number
   gitEnabled?: boolean
   utilityToolsEnabled?: boolean
+  disabledTools?: string[]
 }
 
 interface SessionInfo {
@@ -1144,52 +1147,13 @@ function statusToneClass(status: string): string {
                   </p>
 
                   <div className="mt-3 pt-3 border-t border-border space-y-2">
-                    <p className="text-xs font-medium text-muted-foreground">{t('chat.settings.toolCategories')}</p>
-                    <ToolToggle
-                      label={t('chat.settings.toolFileIO')}
-                      checked={overrides.fileToolsEnabled !== false}
-                      onChange={v => update('fileToolsEnabled', v)}
-                      help={t('chat.settings.toolFileIOHelp')}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolSearch')}
-                      checked={overrides.searchToolsEnabled !== false}
-                      onChange={v => update('searchToolsEnabled', v)}
-                      help={t('chat.settings.toolSearchHelp')}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolShell')}
-                      checked={overrides.shellEnabled !== false}
-                      onChange={v => update('shellEnabled', v)}
-                      help={t('chat.settings.toolShellHelp')}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolWebSearch')}
-                      checked={overrides.webSearchEnabled !== false}
-                      onChange={v => update('webSearchEnabled', v)}
-                      help={t('chat.settings.toolWebSearchHelp')}
-                    />
-                    <BraveSearchToggle
-                      checked={overrides.braveSearchEnabled === true}
-                      onChange={v => update('braveSearchEnabled', v)}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolUrlFetch')}
-                      checked={overrides.fetchUrlEnabled !== false}
-                      onChange={v => update('fetchUrlEnabled', v)}
-                      help={t('chat.settings.toolUrlFetchHelp')}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolGit')}
-                      checked={overrides.gitEnabled !== false}
-                      onChange={v => update('gitEnabled', v)}
-                      help={t('chat.settings.toolGitHelp')}
-                    />
-                    <ToolToggle
-                      label={t('chat.settings.toolUtilities')}
-                      checked={overrides.utilityToolsEnabled !== false}
-                      onChange={v => update('utilityToolsEnabled', v)}
-                      help={t('chat.settings.toolUtilitiesHelp')}
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-medium text-muted-foreground">{t('chat.settings.toolCategories')}</p>
+                      <SaveAsGlobalDefaultToolsButton overrides={overrides} />
+                    </div>
+                    <PerChatToolCategories
+                      overrides={overrides}
+                      onUpdate={update}
                     />
                   </div>
 
@@ -1424,6 +1388,213 @@ function BraveSearchToggle({ checked, onChange }: { checked: boolean; onChange: 
           {t('chat.settings.braveGetKey')}
         </a>
       </div>
+    </div>
+  )
+}
+
+function SaveAsGlobalDefaultToolsButton({ overrides }: { overrides: ChatOverrides }) {
+  const { t } = useTranslation()
+  const [saved, setSaved] = useState(false)
+
+  const handleSaveGlobal = async () => {
+    try {
+      await window.api.settings.setDefaultTools({
+        enabled: true,
+        builtinToolsEnabled: overrides.builtinToolsEnabled === true,
+        workingDirectory: overrides.workingDirectory?.trim() || undefined,
+        maxToolIterations: overrides.maxToolIterations,
+        toolResultMaxChars: overrides.toolResultMaxChars,
+        hideToolStatus: overrides.hideToolStatus === true,
+        fileToolsEnabled: overrides.fileToolsEnabled !== false,
+        searchToolsEnabled: overrides.searchToolsEnabled !== false,
+        shellEnabled: overrides.shellEnabled !== false,
+        webSearchEnabled: overrides.webSearchEnabled !== false,
+        braveSearchEnabled: overrides.braveSearchEnabled === true,
+        fetchUrlEnabled: overrides.fetchUrlEnabled !== false,
+        gitEnabled: overrides.gitEnabled !== false,
+        utilityToolsEnabled: overrides.utilityToolsEnabled !== false,
+        disabledTools: Array.isArray(overrides.disabledTools) ? overrides.disabledTools : [],
+      })
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } catch (err) {
+      console.error('Failed to save global default tools:', err)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      data-vmlx-control="chat-settings-save-global-default-tools"
+      onClick={() => void handleSaveGlobal()}
+      className="text-[11px] text-primary hover:underline"
+    >
+      {saved ? t('app.about.saved') : t('chat.settings.saveAsGlobalDefault')}
+    </button>
+  )
+}
+
+function PerChatToolCategories({
+  overrides,
+  onUpdate,
+}: {
+  overrides: ChatOverrides
+  onUpdate: <K extends keyof ChatOverrides>(key: K, value: ChatOverrides[K]) => void
+}) {
+  const { t } = useTranslation()
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [activeProvider, setActiveProvider] = useState<WebSearchProvider | null>(null)
+
+  useEffect(() => {
+    window.api.settings
+      .getSearchProviders()
+      .then((res) => {
+        const found = res?.providers?.find((p) => p.id === res.activeProviderId) || null
+        setActiveProvider(found)
+      })
+      .catch(() => {})
+  }, [])
+
+  const disabledSet = new Set(overrides.disabledTools || [])
+
+  const toggleTool = (toolName: string, enabled: boolean) => {
+    const next = new Set(disabledSet)
+    if (enabled) next.delete(toolName)
+    else next.add(toolName)
+    const arr = [...next]
+    onUpdate('disabledTools', arr.length > 0 ? arr : undefined)
+  }
+
+  const openProviderPrefs = () => {
+    window.dispatchEvent(
+      new CustomEvent('vmlx:navigate', { detail: { mode: 'server', panel: 'about' } }),
+    )
+  }
+
+  const categoryLabel = (id: (typeof BUILTIN_TOOL_CATEGORIES)[number]['id']): { label: string; help: string } => {
+    switch (id) {
+      case 'file':
+        return { label: t('chat.settings.toolFileIO'), help: t('chat.settings.toolFileIOHelp') }
+      case 'search':
+        return { label: t('chat.settings.toolSearch'), help: t('chat.settings.toolSearchHelp') }
+      case 'shell':
+        return { label: t('chat.settings.toolShell'), help: t('chat.settings.toolShellHelp') }
+      case 'webSearch':
+        return { label: t('chat.settings.toolWebSearch'), help: t('chat.settings.toolWebSearchHelp') }
+      case 'fetchUrl':
+        return { label: t('chat.settings.toolUrlFetch'), help: t('chat.settings.toolUrlFetchHelp') }
+      case 'git':
+        return { label: t('chat.settings.toolGit'), help: t('chat.settings.toolGitHelp') }
+      case 'utilities':
+        return { label: t('chat.settings.toolUtilities'), help: t('chat.settings.toolUtilitiesHelp') }
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      {BUILTIN_TOOL_CATEGORIES.map((category) => {
+        const { label, help } = categoryLabel(category.id)
+        const catChecked = overrides[category.overrideKey] !== false
+        const isExpanded = !!expanded[category.id]
+        const enabledCount = catChecked
+          ? category.tools.filter((name) => !disabledSet.has(name)).length
+          : 0
+        const hasMultipleTools = category.tools.length > 1
+
+        return (
+          <div key={category.id} className="space-y-1">
+            <div className="flex items-start justify-between gap-1.5">
+              <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                {hasMultipleTools ? (
+                  <button
+                    type="button"
+                    data-vmlx-control={`chat-tool-expand-${category.id}`}
+                    onClick={() =>
+                      setExpanded((prev) => ({ ...prev, [category.id]: !prev[category.id] }))
+                    }
+                    className="mt-0.5 text-muted-foreground hover:text-foreground shrink-0"
+                    aria-label={isExpanded ? 'Collapse' : 'Expand'}
+                  >
+                    {isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                ) : (
+                  <span className="w-3.5 shrink-0" />
+                )}
+                <ToolToggle
+                  label={label}
+                  checked={catChecked}
+                  onChange={(v) => onUpdate(category.overrideKey, v)}
+                  help={help}
+                />
+              </div>
+              {hasMultipleTools && (
+                <span className="text-[10px] font-mono tabular-nums text-muted-foreground shrink-0 mt-0.5">
+                  {enabledCount}/{category.tools.length}
+                </span>
+              )}
+            </div>
+
+            {hasMultipleTools && isExpanded && (
+              <div className="ml-6 pl-2 border-l border-border/70 grid grid-cols-2 gap-1 py-1">
+                {category.tools.map((toolName) => {
+                  const checked = catChecked && !disabledSet.has(toolName)
+                  return (
+                    <label
+                      key={toolName}
+                      className={`flex items-center gap-1.5 text-[11px] cursor-pointer ${
+                        !catChecked ? 'opacity-45' : ''
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        data-vmlx-control={`chat-tool-item-${toolName}`}
+                        checked={checked}
+                        disabled={!catChecked}
+                        onChange={(e) => toggleTool(toolName, e.target.checked)}
+                        className="w-3 h-3 accent-primary"
+                      />
+                      <code className="font-mono text-[10px] truncate">{toolName}</code>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+
+            {category.id === 'webSearch' && (
+              <div className="ml-5 space-y-1.5 pt-0.5">
+                {activeProvider && (
+                  <div className="flex items-center justify-between gap-2 px-2 py-1 rounded border border-border bg-muted/30 text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 truncate text-muted-foreground">
+                      <Globe className="h-3 w-3 shrink-0" />
+                      <span className="truncate">
+                        {t('chat.settings.activeSearchProvider', { name: activeProvider.name })}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      data-vmlx-control="chat-settings-manage-search-providers"
+                      onClick={openProviderPrefs}
+                      className="text-primary hover:underline shrink-0"
+                    >
+                      {t('chat.settings.manageSearchProviders')}
+                    </button>
+                  </div>
+                )}
+                {(!activeProvider || activeProvider.id === 'builtin') && (
+                  <BraveSearchToggle
+                    checked={overrides.braveSearchEnabled === true}
+                    onChange={(v) => onUpdate('braveSearchEnabled', v)}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

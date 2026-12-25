@@ -5434,6 +5434,104 @@ Examples:
         help="Optional directory of per-layer/module Hessians for GPTQ quantization.",
     )
     convert_parser.add_argument(
+        "--up-down-fold-alpha", type=float, default=None,
+        help="Exact up_proj->down_proj fold alpha (0 disables; default auto).",
+    )
+    convert_parser.add_argument(
+        "--v-o-fold-alpha", type=float, default=None,
+        help="Exact GQA v_proj->o_proj fold alpha (0 disables; default auto).",
+    )
+    convert_parser.add_argument(
+        "--no-mse-clip", action="store_true", default=False,
+        help="Disable MSE-Clip+LS for calibration-free affine tensors.",
+    )
+    convert_parser.add_argument(
+        "--no-unit-gain", action="store_true", default=False,
+        help="Disable variance-preserving unit-gain fold on JANGH.",
+    )
+    convert_parser.add_argument(
+        "--preserve-fp4-int8", action="store_true", default=False,
+        help="Preserve native MXFP4 weights as exact MXFP4-INT8 where eligible.",
+    )
+    convert_parser.add_argument(
+        "--gate-up-spec", type=str, default=None,
+        help="Override gate_proj & up_proj format/bits (e.g. affine:4, jangtq2:3, jangt:2.0).",
+    )
+    convert_parser.add_argument(
+        "--gate-spec", type=str, default=None,
+        help="Override gate_proj format/bits independently (split gate/up).",
+    )
+    convert_parser.add_argument(
+        "--up-spec", type=str, default=None,
+        help="Override up_proj format/bits independently (split gate/up).",
+    )
+    convert_parser.add_argument(
+        "--down-spec", type=str, default=None,
+        help="Override down_proj format/bits (e.g. affine:4, jangtq2:3, jangt:2.5).",
+    )
+    convert_parser.add_argument(
+        "--attn-bits", type=int, choices=[4, 6, 8], default=None,
+        help="Override attention projection bit-width.",
+    )
+    convert_parser.add_argument(
+        "--shared-expert-bits", type=int, choices=[4, 6, 8], default=None,
+        help="Override shared expert bit-width.",
+    )
+    convert_parser.add_argument(
+        "--embed-bits", type=int, choices=[4, 6, 8], default=None,
+        help="Override embedding bit-width.",
+    )
+    convert_parser.add_argument(
+        "--lm-head-bits", type=int, choices=[4, 6, 8], default=None,
+        help="Override lm_head bit-width.",
+    )
+    convert_parser.add_argument(
+        "--vision-mode", type=str, default="auto",
+        choices=["auto", "keep", "q8", "q6", "q4", "strip"],
+        help="Vision/VL tower policy: auto, keep (BF16), q8/q6/q4 (slim VL), or strip (text-only).",
+    )
+    convert_parser.add_argument(
+        "--mtp-mode", type=str, default="preserve",
+        choices=["preserve", "q8", "q6", "q4", "strip"],
+        help="Native MTP head policy: preserve, q8/q6/q4, or strip.",
+    )
+    convert_parser.add_argument(
+        "--ple-mode", type=str, default="auto",
+        choices=["auto", "q4", "q8", "keep"],
+        help="SSD PLE/Engram table policy: auto, q4, q8, or keep.",
+    )
+    convert_parser.add_argument(
+        "--dflash-mode", type=str, default="preserve",
+        choices=["preserve", "q4", "q8", "strip"],
+        help="DFlash-2 drafter policy: preserve, q4/q8 (slim linears + BF16 codebooks), or strip.",
+    )
+    convert_parser.add_argument(
+        "--dflash-path", type=str, default=None,
+        help="Optional external DFlash-2 drafter directory to bundle.",
+    )
+    convert_parser.add_argument(
+        "--dfly-mode", type=str, default="preserve",
+        choices=["preserve", "q4", "q8", "strip"],
+        help="DFly2 drafter policy: preserve, q4/q8, or strip.",
+    )
+    convert_parser.add_argument(
+        "--dfly-path", type=str, default=None,
+        help="Optional external DFly2 drafter directory to bundle.",
+    )
+    convert_parser.add_argument(
+        "--dspark-mode", type=str, default="preserve",
+        choices=["preserve", "jangt", "strip"],
+        help="DSpark drafter policy: preserve/jangt or strip.",
+    )
+    convert_parser.add_argument(
+        "--dspark-path", type=str, default=None,
+        help="Optional external DSpark drafter directory to bundle.",
+    )
+    convert_parser.add_argument(
+        "--dspark-kbits", type=float, default=1.0,
+        help="JANGT bitrate for DSpark drafter experts (default: 1.0).",
+    )
+    convert_parser.add_argument(
         "--mac-int8", action=argparse.BooleanOptionalAction, default=True,
         help="Enable Apple Silicon Mac INT8 NAX prefill optimizations (crest guard & folding; default: enabled).",
     )
@@ -5532,6 +5630,13 @@ Examples:
     calibrate_parser.add_argument("--backend", choices=["auto", "mlx", "torch"], default="auto")
     calibrate_parser.add_argument("-o", "--output", type=str, default=None)
     calibrate_parser.add_argument("--stats-out", type=str, default=None)
+    calibrate_parser.add_argument("--capture-hessians", action="store_true", default=False)
+    calibrate_parser.add_argument("--hessians-out", type=str, default=None)
+    calibrate_parser.add_argument(
+        "--targets",
+        choices=["all", "experts", "up_down", "down_only", "up_only", "mlp", "attn_mlp"],
+        default="all",
+    )
     calibrate_parser.add_argument("--corpus", type=str, default=None)
     calibrate_parser.add_argument("--samples", type=int, default=32)
     calibrate_parser.add_argument("--seq-len", type=int, default=512)

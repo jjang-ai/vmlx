@@ -9,6 +9,15 @@ import { execFileSync, spawn, ChildProcess } from 'child_process'
 import { clipboard } from 'electron'
 import { db } from '../database'
 import { attachChildProcessStreamErrorGuard } from '../childProcessStreamGuards'
+import {
+  getActiveWebSearchProvider,
+  getWebSearchProvidersState,
+  runHttpSearchProvider,
+} from './webSearch'
+import {
+  BRAVE_SEARCH_PROVIDER_ID,
+  BUILTIN_SEARCH_PROVIDER_ID,
+} from '../../shared/webSearchProviders'
 
 // ─── Spawned Process Tracking ────────────────────────────────────────────────
 
@@ -906,15 +915,32 @@ function getBraveApiKey(): string | null {
 
 async function webSearch(query: string, count?: number): Promise<ToolResult> {
   if (!query) return { content: 'Missing required parameter: query', is_error: true }
-  const apiKey = getBraveApiKey()
-  if (!apiKey) {
-    return {
-      content: 'Brave Search API key not configured. Go to About → API Keys in the app to set your Brave Search API key.',
-      is_error: true
-    }
+
+  const active = getActiveWebSearchProvider()
+  const numResults = Math.min(count || 5, 20)
+
+  // If the user configured a custom/preset default search provider (Tavily, Exa,
+  // SearXNG, Ace Data Cloud, Brave, or Custom HTTP API), execute through it directly.
+  if (active.id !== BUILTIN_SEARCH_PROVIDER_ID) {
+    const outcome = await runHttpSearchProvider(active, query, numResults)
+    return { content: outcome.formattedText, is_error: !outcome.ok }
   }
 
-  const numResults = Math.min(count || 5, 20)
+  // Backward-compatible path when active provider is Built-in and Brave Search
+  // was explicitly enabled with a Brave API key.
+  const apiKey = getBraveApiKey()
+  if (!apiKey) {
+    return ddgSearch(query, numResults)
+  }
+
+  const braveProvider = getWebSearchProvidersState().providers.find(
+    (p) => p.id === BRAVE_SEARCH_PROVIDER_ID,
+  )
+  if (braveProvider) {
+    const outcome = await runHttpSearchProvider(braveProvider, query, numResults, apiKey)
+    return { content: outcome.formattedText, is_error: !outcome.ok }
+  }
+
   const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${numResults}`
 
   try {
@@ -1162,6 +1188,11 @@ async function ddgSearch(query: string, count?: number): Promise<ToolResult> {
       failures.map((f) => `  - ${f}`).join('\n'),
     is_error: true,
   }
+}
+
+/** Exported helper for Preferences → Web Search Providers "Test" action on the Built-in backend. */
+export async function runBuiltinWebSearch(query: string, count?: number): Promise<ToolResult> {
+  return ddgSearch(query, count)
 }
 
 // ─── Line-Based Editing ──────────────────────────────────────────────────────

@@ -5,6 +5,8 @@ import { ConsoleSubnavigation } from './components/layout/ConsoleSubnavigation'
 import { DownloadTab } from './components/sessions/DownloadTab'
 import { ConsoleSidebar } from './components/layout/ConsoleSidebar'
 import { SingleModelPreference } from './components/layout/SingleModelPreference'
+import { DefaultToolsSettingsSection } from './components/settings/DefaultToolsSettings'
+import { WebSearchProvidersSection } from './components/settings/WebSearchProviders'
 import { SessionDashboard } from './components/sessions/SessionDashboard'
 import { CreateSession } from './components/sessions/CreateSession'
 import { SessionView } from './components/sessions/SessionView'
@@ -511,6 +513,8 @@ function ServerModeContent() {
               </div>
             </div>
             <ApiKeysSection />
+            <DefaultToolsSettingsSection />
+            <WebSearchProvidersSection />
             <section className="border-t border-border pt-5 space-y-3">
               <h3 className="text-sm font-semibold">{t('app.about.title')}</h3>
               <p className="text-sm text-muted-foreground">{t('app.about.desc')}</p>

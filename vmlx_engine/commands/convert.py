@@ -63,6 +63,80 @@ def _validate_mlx_quantization_contract(mode: str, bits: int, group_size: int) -
         )
 
 
+def _is_qwen4_model_dir(model_path: str | Path) -> bool:
+    """Return True for Qwen4 MoE / Qwen4-Exp source or converted bundles (strictly via config.json)."""
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except Exception:
+        return False
+    mt = str(cfg.get("model_type") or "").lower()
+    tmt = str((cfg.get("text_config") or {}).get("model_type") or "").lower()
+    archs = " ".join(str(a) for a in (cfg.get("architectures") or [])).lower()
+    return (
+        mt in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+        or tmt in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+        or "qwen4" in archs
+    )
+
+
+_UNIFIED_PIPELINE_MODEL_FAMILIES = frozenset({
+    "qwen4_moe",
+    "deepseek_v4",
+    "glm5_next",
+    "muse_glimmer",
+    "hy_v4_flash",
+    "hy3",
+    "inkling2",
+    "ling3",
+    "minimax_m3",
+    "mimo_v2",
+    "ernie5_5",
+    "step37",
+    "laguna",
+    "spark25",
+    "nanbeige",
+    "kolibri1",
+    "k2_horizon",
+    "dots3",
+    "ergo",
+    "minicpm5",
+})
+
+_JANG_PROFILE_TARGET_BPW: dict[str, float] = {
+    "JANG_1L": 2.4,
+    "JANG_2S": 2.4,
+    "JANG_2M": 2.6,
+    "JANG_2L": 2.8,
+    "JANG_2K": 2.5,
+    "JANG_3S": 3.1,
+    "JANG_3M": 3.3,
+    "JANG_3L": 3.5,
+    "JANG_3K": 3.2,
+    "JANG_4S": 4.1,
+    "JANG_4M": 4.5,
+    "JANG_4L": 4.7,
+    "JANG_4K": 4.2,
+    "JANG_6M": 6.2,
+    "JANG_6K": 6.0,
+    "JANG_8M": 8.0,
+}
+
+
+def _needs_unified_jang_pipeline(model_path: str | Path) -> bool:
+    """Return True when the checkpoint's family requires the unified streaming JANG pipeline."""
+    if _is_qwen4_model_dir(model_path):
+        return True
+    try:
+        from jang_tools.pipeline.families import detect_family
+
+        return detect_family(model_path).family in _UNIFIED_PIPELINE_MODEL_FAMILIES
+    except Exception:
+        return False
+
+
 def _is_zaya_model_dir(model_path: str | Path) -> bool:
     """Return True for Zyphra/ZAYA source or converted bundles.
 
@@ -249,6 +323,22 @@ def convert_command(args: argparse.Namespace) -> None:
     elif str(model_path).lower().endswith('.gguf'):
         print(f"\nError: Single GGUF files cannot be converted. Provide a HuggingFace model directory instead.")
         sys.exit(1)
+
+    # Qwen4 MoE / Qwen4-Exp is not supported by stock mlx_lm.convert (requires fused
+    # gate_up_proj splitting, isolated 128-shard SSD PLE, and runtime_plus1_applied norms).
+    # Route cleanly through the unified streaming affine JANG pipeline instead of crashing.
+    if _is_qwen4_model_dir(model_path):
+        print(
+            "Qwen4 MoE detected — routing through the unified streaming JANG affine "
+            "pipeline to handle fused experts, 128-shard SSD PLE, and zero-centered norms."
+        )
+        args.target_bpw = float(args.bits)
+        return _run_modern_jang_pipeline(
+            args,
+            model_path=model_path,
+            pipeline_mode="affine",
+            raw_profile=f"JANG_{int(args.bits)}M",
+        )
 
     # --- 2. Inspect model ---
     try:
@@ -549,6 +639,36 @@ def _jang_smoke_test(
 ) -> tuple[bool, str]:
     """Load a JANG model and generate a few tokens to verify it works."""
     try:
+        from ..models.qwen4_exp.loader import is_qwen4_exp_bundle, load_qwen4_exp_vlm_model
+
+        if is_qwen4_exp_bundle(model_path):
+            import mlx.core as mx
+
+            model, processor = load_qwen4_exp_vlm_model(model_path)
+            tokenizer = getattr(processor, "tokenizer", processor)
+            prompt_text = "The capital of France is"
+            prompt_tokens = tokenizer.encode(prompt_text)
+            lm = model.language_model
+            cache = lm.make_cache()
+            y = mx.array([prompt_tokens], dtype=mx.int32)
+            generated: list[int] = []
+            for _ in range(5):
+                out = lm(y, cache=cache)
+                logits = out.logits if hasattr(out, "logits") else out
+                nxt = int(mx.argmax(logits[:, -1, :], axis=-1).item())
+                generated.append(nxt)
+                y = mx.array([[nxt]], dtype=mx.int32)
+            if not generated:
+                return False, "Qwen4 model loaded but generated no tokens"
+            output_text = tokenizer.decode(generated)
+            if len(output_text.strip()) == 0:
+                return False, "Qwen4 model generated empty output"
+            return True, f"Generated (qwen4_moe): '{prompt_text}{output_text.rstrip()}'"
+    except Exception as e:
+        if _is_qwen4_model_dir(model_path):
+            return False, f"Qwen4 JANG smoke test failed: {e}"
+
+    try:
         from ..utils.jang_loader import load_jang_model
 
         if trust_remote_code:
@@ -621,20 +741,45 @@ def _run_modern_jang_pipeline(
 
     if target_bpw is None and target_gib is None:
         if pipeline_mode == "affine":
-            target_bpw = 4.0
+            target_bpw = _JANG_PROFILE_TARGET_BPW.get(prof_up, 4.5)
         elif pipeline_mode == "jangh":
-            target_bpw = float(jangh_bits) if jangh_bits is not None else 3.0
+            target_bpw = (
+                float(jangh_bits)
+                if jangh_bits is not None
+                else _JANG_PROFILE_TARGET_BPW.get(prof_up, 3.0)
+            )
         else:
             target_bpw = 2.3
 
+    component_overrides = {
+        k: v
+        for k, v in {
+            "gate_up_spec": getattr(args, "gate_up_spec", None),
+            "gate_spec": getattr(args, "gate_spec", None),
+            "up_spec": getattr(args, "up_spec", None),
+            "down_spec": getattr(args, "down_spec", None),
+            "attn_bits": getattr(args, "attn_bits", None),
+            "shared_expert_bits": getattr(args, "shared_expert_bits", None),
+            "embed_bits": getattr(args, "embed_bits", None),
+            "lm_head_bits": getattr(args, "lm_head_bits", None),
+            "vision_mode": getattr(args, "vision_mode", "auto"),
+            "mtp_mode": getattr(args, "mtp_mode", "preserve"),
+            "ple_mode": getattr(args, "ple_mode", "auto"),
+        }.items()
+        if v is not None and v not in ("", "auto")
+    }
+
     print(f"Planning {pipeline_mode.upper()} allocation from checkpoint headers...")
-    plan = plan_model_janght(
-        model_path,
-        target_bpw=target_bpw,
-        target_gib=target_gib,
-        mode=pipeline_mode,
-        allow_v2_fractional=v2_fractional,
-    )
+    plan_kwargs: dict[str, object] = {
+        "target_bpw": target_bpw,
+        "target_gib": target_gib,
+        "mode": pipeline_mode,
+        "allow_v2_fractional": v2_fractional,
+        "preserve_fp4_int8": bool(getattr(args, "preserve_fp4_int8", False)),
+    }
+    if component_overrides and _callable_accepts_kwarg(plan_model_janght, "component_overrides"):
+        plan_kwargs["component_overrides"] = component_overrides
+    plan = plan_model_janght(model_path, **plan_kwargs)
 
     if pipeline_mode == "jangh" and jangh_bits is not None:
         fam = detect_family(model_path)
@@ -685,17 +830,38 @@ def _run_modern_jang_pipeline(
 
     start_time = time.time()
     try:
+        conv_kwargs: dict[str, object] = {
+            "device": "auto",
+            "page_align": page_align,
+            "hessian_dir": hessians,
+            "smoothquant_stats": smoothquant_stats,
+            "smoothquant_alpha": float(getattr(args, "smoothquant_alpha", 0.5) or 0.5),
+            "smoothquant_mode": str(getattr(args, "smoothquant_mode", "smoothquant") or "smoothquant"),
+            "mac_int8_opt": mac_int8,
+            "use_mse_clip": not bool(getattr(args, "no_mse_clip", False)),
+            "unit_gain": not bool(getattr(args, "no_unit_gain", False)),
+            "dspark_kbits": float(getattr(args, "dspark_kbits", 1.0) or 1.0),
+        }
+        _extra_conv = {
+            "up_down_fold_alpha": getattr(args, "up_down_fold_alpha", None),
+            "v_o_fold_alpha": getattr(args, "v_o_fold_alpha", None),
+            "vision_mode": getattr(args, "vision_mode", "auto"),
+            "mtp_mode": getattr(args, "mtp_mode", "preserve"),
+            "dflash_mode": getattr(args, "dflash_mode", "preserve"),
+            "dflash_path": getattr(args, "dflash_path", None),
+            "dfly_mode": getattr(args, "dfly_mode", "preserve"),
+            "dfly_path": getattr(args, "dfly_path", None),
+            "dspark_mode": getattr(args, "dspark_mode", "preserve"),
+            "dspark_path": getattr(args, "dspark_path", None),
+        }
+        for _ek, _ev in _extra_conv.items():
+            if _ev is not None and _callable_accepts_kwarg(convert_model_janght, _ek):
+                conv_kwargs[_ek] = _ev
         res = convert_model_janght(
             model_path,
             output_dir,
             plan,
-            device="auto",
-            page_align=page_align,
-            hessian_dir=hessians,
-            smoothquant_stats=smoothquant_stats,
-            smoothquant_alpha=float(getattr(args, "smoothquant_alpha", 0.5) or 0.5),
-            smoothquant_mode=str(getattr(args, "smoothquant_mode", "smoothquant") or "smoothquant"),
-            mac_int8_opt=mac_int8,
+            **conv_kwargs,
         )
     except Exception as exc:
         elapsed = time.time() - start_time
@@ -747,7 +913,8 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
     pipeline_req = (getattr(args, "jang_pipeline", None) or "auto").strip().lower()
     prof_up = raw_profile.upper()
 
-    # Auto-detect modern unified pipeline (JANGHT / JANGH / AFFINE v2)
+    # Auto-detect modern unified pipeline (JANGHT / JANGH / AFFINE v2, or any modern
+    # multi-family architecture like Qwen4 MoE, DeepSeek V4, Hy4, GLM-5 Next, Muse, etc.)
     modern_mode: str | None = None
     if pipeline_req in ("janght", "jangh", "affine"):
         modern_mode = pipeline_req
@@ -758,6 +925,40 @@ def _jang_convert_command(args: argparse.Namespace) -> None:
             modern_mode = "jangh"
         elif prof_up == "AFFINE":
             modern_mode = "affine"
+
+    # Also auto-upgrade to the unified pipeline when component/modality/sidecar overrides
+    # are supplied or when the checkpoint family requires unified handling (Qwen4, DSV4, Hy4, etc.)
+    _has_unified_flags = any(
+        getattr(args, attr, None) not in (None, "", "auto", "preserve", False)
+        for attr in (
+            "gate_up_spec",
+            "gate_spec",
+            "up_spec",
+            "down_spec",
+            "attn_bits",
+            "shared_expert_bits",
+            "embed_bits",
+            "lm_head_bits",
+            "vision_mode",
+            "mtp_mode",
+            "ple_mode",
+            "dflash_mode",
+            "dflash_path",
+            "dfly_mode",
+            "dfly_path",
+            "dspark_mode",
+            "dspark_path",
+            "preserve_fp4_int8",
+        )
+    )
+
+    if modern_mode is None and (pipeline_req in ("auto", "legacy")):
+        try:
+            _probe_path = resolve_model_path(model_input)
+            if _has_unified_flags or _needs_unified_jang_pipeline(_probe_path):
+                modern_mode = "jangh" if bool(getattr(args, "hadamard", False)) else "affine"
+        except Exception:
+            pass
 
     if modern_mode is not None:
         print(f"Resolving model: {model_input}")

@@ -23,6 +23,16 @@ import { registerDistributedHandlers } from './ipc/distributed'
 import { sessionManager } from './sessions'
 import { apiGateway } from './api-gateway'
 import { GATEWAY_SINGLE_MODEL_MODE_KEY, isGatewaySettingEnabled } from '../shared/gatewaySettingsKeys'
+import {
+  deleteWebSearchProvider,
+  getGlobalDefaultToolsConfig,
+  getWebSearchProvidersState,
+  saveWebSearchProvider,
+  setActiveWebSearchProvider,
+  setGlobalDefaultToolsConfig,
+  testWebSearchProvider,
+} from './tools/webSearch'
+import { runBuiltinWebSearch } from './tools/executor'
 import { buildContentSecurityPolicy } from './csp'
 import {
   installTrustedIpcGuard,
@@ -371,6 +381,35 @@ function createWindow(): void {
       db.deleteSetting(key)
       return { success: true }
     })
+    // Global Default Tools for New Chats (mlxstudio#152)
+    ipcMain.handle('settings:getDefaultTools', () => {
+      return getGlobalDefaultToolsConfig()
+    })
+    ipcMain.handle('settings:setDefaultTools', (_e, config: unknown) => {
+      return setGlobalDefaultToolsConfig(config)
+    })
+    // Extensible Web Search Providers (mlxstudio#152)
+    ipcMain.handle('settings:getSearchProviders', () => {
+      return getWebSearchProvidersState()
+    })
+    ipcMain.handle(
+      'settings:saveSearchProvider',
+      (_e, input: { provider: any; apiKey?: string; clearApiKey?: boolean }) => {
+        return saveWebSearchProvider(input)
+      }
+    )
+    ipcMain.handle('settings:deleteSearchProvider', (_e, providerId: string) => {
+      return deleteWebSearchProvider(providerId)
+    })
+    ipcMain.handle('settings:setActiveSearchProvider', (_e, providerId: string) => {
+      return setActiveWebSearchProvider(providerId)
+    })
+    ipcMain.handle(
+      'settings:testSearchProvider',
+      async (_e, input: { providerId?: string; provider?: any; apiKey?: string; query?: string }) => {
+        return testWebSearchProvider(input || {}, runBuiltinWebSearch)
+      }
+    )
     ipcMain.handle(
       'models:dismissMtpComponentUpdate',
       (_e, repoId: string, remoteFingerprint: string) => {

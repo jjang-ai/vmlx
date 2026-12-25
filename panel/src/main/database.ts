@@ -184,6 +184,7 @@ export interface ChatOverrides {
   toolResultMaxChars?: number;
   gitEnabled?: boolean;
   utilityToolsEnabled?: boolean;
+  disabledTools?: string[];
 }
 
 class DatabaseManager {
@@ -548,6 +549,11 @@ class DatabaseManager {
       if (!overrideColumns.find((c) => c.name === "presence_penalty")) {
         this.db.exec(
           "ALTER TABLE chat_overrides ADD COLUMN presence_penalty REAL",
+        );
+      }
+      if (!overrideColumns.find((c) => c.name === "disabled_tools_json")) {
+        this.db.exec(
+          "ALTER TABLE chat_overrides ADD COLUMN disabled_tools_json TEXT",
         );
       }
 
@@ -1754,8 +1760,8 @@ class DatabaseManager {
        hide_tool_status,
        web_search_enabled, brave_search_enabled, fetch_url_enabled, file_tools_enabled,
        search_tools_enabled, shell_enabled, tool_result_max_chars,
-       git_enabled, utility_tools_enabled)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       git_enabled, utility_tools_enabled, disabled_tools_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
       // enable_thinking tri-state: undefined/null → NULL (Auto), true → 1, false → 0
       const enableThinkingVal =
@@ -1764,6 +1770,10 @@ class DatabaseManager {
           : overrides.enableThinking === false
             ? 0
             : null; // Auto
+      const disabledToolsJson =
+        Array.isArray(overrides.disabledTools) && overrides.disabledTools.length > 0
+          ? JSON.stringify(overrides.disabledTools)
+          : null;
       stmt.run(
         overrides.chatId,
         overrides.temperature,
@@ -1794,6 +1804,7 @@ class DatabaseManager {
         overrides.toolResultMaxChars || null,
         overrides.gitEnabled === false ? 0 : 1,
         overrides.utilityToolsEnabled === false ? 0 : 1,
+        disabledToolsJson,
       );
     }); // end upsert transaction
     upsert();
@@ -1843,6 +1854,15 @@ class DatabaseManager {
       toolResultMaxChars: row.tool_result_max_chars || undefined,
       gitEnabled: row.git_enabled !== 0,
       utilityToolsEnabled: row.utility_tools_enabled !== 0,
+      disabledTools: (() => {
+        if (!row.disabled_tools_json) return undefined;
+        try {
+          const parsed = JSON.parse(row.disabled_tools_json);
+          return Array.isArray(parsed) && parsed.length > 0 ? parsed : undefined;
+        } catch {
+          return undefined;
+        }
+      })(),
     };
   }
 

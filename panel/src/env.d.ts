@@ -391,6 +391,22 @@ declare global {
         has: (key: string) => Promise<boolean>;
         set: (key: string, value: string) => Promise<{ success: boolean; value?: string }>;
         delete: (key: string) => Promise<{ success: boolean }>;
+        getDefaultTools: () => Promise<import('./shared/toolDefaults').GlobalDefaultToolsConfig>;
+        setDefaultTools: (config: import('./shared/toolDefaults').GlobalDefaultToolsConfig) => Promise<import('./shared/toolDefaults').GlobalDefaultToolsConfig>;
+        getSearchProviders: () => Promise<import('./shared/webSearchProviders').WebSearchProvidersState>;
+        saveSearchProvider: (input: {
+          provider: Partial<import('./shared/webSearchProviders').WebSearchProvider>;
+          apiKey?: string;
+          clearApiKey?: boolean;
+        }) => Promise<import('./shared/webSearchProviders').WebSearchProvidersState>;
+        deleteSearchProvider: (providerId: string) => Promise<import('./shared/webSearchProviders').WebSearchProvidersState>;
+        setActiveSearchProvider: (providerId: string) => Promise<import('./shared/webSearchProviders').WebSearchProvidersState>;
+        testSearchProvider: (input?: {
+          providerId?: string;
+          provider?: Partial<import('./shared/webSearchProviders').WebSearchProvider>;
+          apiKey?: string;
+          query?: string;
+        }) => Promise<import('./shared/webSearchProviders').WebSearchTestResult>;
       };
       app: {
         getPowerMode: () => Promise<import('./shared/powerMode').PowerModeStatus>;
@@ -446,6 +462,30 @@ declare global {
         info: (
           modelPath: string,
         ) => Promise<{ success: boolean; output: string; error?: string }>;
+        plan: (args: {
+          model: string;
+          mode?: 'janght' | 'jangh' | 'jangt' | 'affine';
+          targetBpw?: number;
+          targetGib?: number;
+          v2Fractional?: boolean;
+        }) => Promise<{ success: boolean; plan?: any; error?: string }>;
+        auditInt8: (
+          modelPath: string,
+        ) => Promise<{ success: boolean; audit?: any; error?: string }>;
+        calibrate: (args: {
+          model: string;
+          mode?: 'weights' | 'activations';
+          backend?: 'auto' | 'mlx' | 'torch';
+          output?: string;
+          statsOut?: string;
+          captureHessians?: boolean;
+          hessiansOut?: string;
+          targets?: 'all' | 'experts' | 'up_down' | 'down_only' | 'up_only' | 'mlp' | 'attn_mlp';
+          corpus?: string;
+          samples?: number;
+          seqLen?: number;
+          blockSize?: number;
+        }) => Promise<{ success: boolean; cancelled?: boolean; error?: string }>;
         doctor: (
           modelPath: string,
           options?: { noInference?: boolean },
@@ -462,11 +502,48 @@ declare global {
           trustRemoteCode?: boolean;
           jangProfile?: string;
           jangMethod?: string;
+          jangPipeline?: 'auto' | 'legacy' | 'affine' | 'jangh' | 'janght';
+          targetBpw?: number;
+          targetGib?: number;
+          v2Fractional?: boolean;
+          janghBits?: number;
+          hadamard?: boolean;
+          smoothquant?: boolean;
+          smoothquantStats?: string;
+          smoothquantAlpha?: number;
+          smoothquantMode?: 'smoothquant' | 'awq' | 'hybrid';
+          hessians?: string;
+          upDownFoldAlpha?: number;
+          vOFoldAlpha?: number;
+          noMseClip?: boolean;
+          noUnitGain?: boolean;
+          preserveFp4Int8?: boolean;
+          gateUpSpec?: string;
+          gateSpec?: string;
+          upSpec?: string;
+          downSpec?: string;
+          attnBits?: number;
+          sharedExpertBits?: number;
+          embedBits?: number;
+          lmHeadBits?: number;
+          visionMode?: 'auto' | 'keep' | 'q8' | 'q6' | 'q4' | 'strip';
+          mtpMode?: 'preserve' | 'q8' | 'q6' | 'q4' | 'strip';
+          pleMode?: 'auto' | 'q4' | 'q8' | 'keep';
+          dflashMode?: 'preserve' | 'q4' | 'q8' | 'strip';
+          dflashPath?: string;
+          dflyMode?: 'preserve' | 'q4' | 'q8' | 'strip';
+          dflyPath?: string;
+          dsparkMode?: 'preserve' | 'jangt' | 'strip';
+          dsparkPath?: string;
+          dsparkKbits?: number;
+          macInt8?: boolean;
+          pageAlign?: number;
+          blockSize?: number;
           calibrationMethod?: string;
           imatrixPath?: string;
           useAwq?: boolean;
           awqAlpha?: number;
-        }) => Promise<{ success: boolean; error?: string }>;
+        }) => Promise<{ success: boolean; cancelled?: boolean; error?: string }>;
         cancelOp: () => Promise<{ success: boolean; error?: string }>;
         isRunning: () => Promise<{ running: boolean }>;
         getBufferedLogs: () => Promise<{
@@ -476,6 +553,12 @@ declare global {
           operation: { command: string; args: string[] } | null;
         }>;
         browseOutputDir: () => Promise<string | null>;
+        browseModelDir: () => Promise<string | null>;
+        browseFile: (options?: {
+          title?: string;
+          extensions?: string[];
+          directory?: boolean;
+        }) => Promise<string | null>;
         onLog: (callback: (data: { data: string }) => void) => () => void;
         onComplete: (
           callback: (data: {

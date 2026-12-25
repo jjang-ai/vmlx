@@ -9,6 +9,7 @@ import {
   sanitizeTopPOverride,
 } from '../shared/samplingParameterDomain'
 import { ALL_REASONING_EFFORT_LEVELS } from '../shared/reasoningEffortPolicy'
+import { normalizeDisabledTools } from '../shared/toolDefaults'
 
 export interface ChatOverridePolicyInput {
   chatId: string
@@ -40,6 +41,7 @@ export interface ChatOverridePolicyInput {
   toolResultMaxChars?: number
   gitEnabled?: boolean
   utilityToolsEnabled?: boolean
+  disabledTools?: string[]
 }
 
 const NEW_CHAT_TOOL_INHERIT_KEYS = [
@@ -52,6 +54,7 @@ const NEW_CHAT_TOOL_INHERIT_KEYS = [
   'shellEnabled',
   'gitEnabled',
   'utilityToolsEnabled',
+  'disabledTools',
   'maxToolIterations',
   'workingDirectory',
   'hideToolStatus',
@@ -166,6 +169,12 @@ export function sanitizeChatOverrides<T extends ChatOverridePolicyInput>(overrid
   for (const key of CHAT_OVERRIDE_BOOLEAN_KEYS) {
     if (typeof source[key] === 'boolean') {
       sanitizedRecord[key] = source[key]
+    }
+  }
+  if (Array.isArray(source.disabledTools)) {
+    const cleanDisabled = normalizeDisabledTools(source.disabledTools)
+    if (cleanDisabled.length > 0) {
+      sanitized.disabledTools = cleanDisabled
     }
   }
   if (

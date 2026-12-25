@@ -27,6 +27,11 @@ import {
   executeBuiltinTool,
   WORKING_DIR_INDEPENDENT_TOOLS,
 } from "../tools/executor";
+import {
+  getActiveWebSearchProvider,
+  getGlobalDefaultToolsConfig,
+} from "../tools/webSearch";
+import { BUILTIN_SEARCH_PROVIDER_ID } from "../../shared/webSearchProviders";
 import { detectModelConfigFromDir } from "../model-config-registry";
 import { localEngineReadyFromHealthBody } from "../engineReadiness";
 import { getAuthHeaders } from "./utils";
@@ -659,7 +664,7 @@ const UTILITY_TOOLS = new Set([
 // ask_user is intentionally excluded from UTILITY_TOOLS — it's a core IPC tool that should
 // always be available regardless of the utilityToolsEnabled toggle.
 
-/** Build set of disabled tool names based on per-category toggle overrides */
+/** Build set of disabled tool names based on per-category and per-tool overrides */
 function getDisabledTools(overrides: any): Set<string> {
   const disabled = new Set<string>();
   if (overrides.fileToolsEnabled === false)
@@ -668,27 +673,52 @@ function getDisabledTools(overrides: any): Set<string> {
     SEARCH_TOOLS.forEach((t) => disabled.add(t));
   if (overrides.shellEnabled === false)
     SHELL_TOOLS.forEach((t) => disabled.add(t));
-  if (overrides.webSearchEnabled === false)
-    DDG_SEARCH_TOOLS.forEach((t) => disabled.add(t));
   if (overrides.fetchUrlEnabled === false)
     FETCH_TOOLS.forEach((t) => disabled.add(t));
   if (overrides.gitEnabled === false) GIT_TOOLS.forEach((t) => disabled.add(t));
   if (overrides.utilityToolsEnabled === false)
     UTILITY_TOOLS.forEach((t) => disabled.add(t));
-  // Brave web_search requires API key — always disable if no key configured
-  // (user must explicitly enable Brave search via braveSearchEnabled toggle)
-  if (overrides.braveSearchEnabled === false) {
-    disabled.add("web_search");
-  } else {
-    const braveKey = db.getSetting("braveApiKey");
-    if (!braveKey && !process.env.BRAVE_API_KEY) {
+
+  const activeSearchProvider = getActiveWebSearchProvider();
+  const hasCustomActiveSearch =
+    activeSearchProvider.id !== BUILTIN_SEARCH_PROVIDER_ID;
+
+  if (hasCustomActiveSearch) {
+    // User explicitly chose a configured provider (Tavily, Exa, SearXNG,
+    // Ace Data Cloud, Brave, or Custom) as their default web search backend.
+    // Expose `web_search` under the standard webSearchEnabled toggle and hide
+    // `ddg_search` so the model routes cleanly through the configured provider.
+    disabled.add("ddg_search");
+    if (overrides.webSearchEnabled === false) {
       disabled.add("web_search");
     }
+  } else {
+    if (overrides.webSearchEnabled === false)
+      DDG_SEARCH_TOOLS.forEach((t) => disabled.add(t));
+    // Legacy Brave web_search when active provider is Built-in: requires API key
+    if (overrides.braveSearchEnabled === false) {
+      disabled.add("web_search");
+    } else {
+      const braveKey = db.getSetting("braveApiKey");
+      if (!braveKey && !process.env.BRAVE_API_KEY) {
+        disabled.add("web_search");
+      }
+    }
   }
+
+  // Per-tool granular disables (mlxstudio#152)
+  if (Array.isArray(overrides.disabledTools)) {
+    for (const name of overrides.disabledTools) {
+      if (typeof name === "string" && name.trim()) {
+        disabled.add(name.trim());
+      }
+    }
+  }
+
   return disabled;
 }
 
-/** Filter BUILTIN_TOOLS based on per-category toggle overrides */
+/** Filter BUILTIN_TOOLS based on per-category & per-tool overrides */
 function filterTools(
   overrides: any,
   context: {
@@ -699,8 +729,25 @@ function filterTools(
     ? BUILTIN_TOOLS.filter((t: any) => t.function.name === "run_applescript")
     : BUILTIN_TOOLS;
   const disabled = getDisabledTools(overrides);
-  if (disabled.size === 0) return availableTools;
-  return availableTools.filter((t: any) => !disabled.has(t.function.name));
+  const filtered =
+    disabled.size === 0
+      ? availableTools
+      : availableTools.filter((t: any) => !disabled.has(t.function.name));
+
+  const activeSearchProvider = getActiveWebSearchProvider();
+  if (activeSearchProvider.id === BUILTIN_SEARCH_PROVIDER_ID) {
+    return filtered;
+  }
+  return filtered.map((t: any) => {
+    if (t?.function?.name !== "web_search") return t;
+    return {
+      ...t,
+      function: {
+        ...t.function,
+        description: `Search the web using the configured search provider (${activeSearchProvider.name}). Returns titles, URLs, and snippets.`,
+      },
+    };
+  });
 }
 
 // Track active requests per chat for abort/concurrency (B5/B6)
@@ -858,8 +905,19 @@ export function registerChatHandlers(
       // ergonomics into a clean chat, but sampling/reasoning/system prompts are
       // intentionally excluded so bundle generation defaults stay authoritative.
       try {
+        const globalDefaultTools = getGlobalDefaultToolsConfig();
         const defaultProfile = db.getDefaultChatProfile();
-        if (defaultProfile) {
+        if (globalDefaultTools.enabled) {
+          const existing = db.getChatOverrides(chat.id) || { chatId: chat.id };
+          const merged = buildNewChatInheritedOverrides(
+            existing as any,
+            globalDefaultTools as any,
+          );
+          db.setChatOverrides(merged as any);
+          console.log(
+            `[CHAT] Applied Global Default Tools settings to new chat ${chat.id}; generation/reasoning defaults stayed model-derived`,
+          );
+        } else if (defaultProfile) {
           const existing = db.getChatOverrides(chat.id) || { chatId: chat.id };
           // Default profiles are auto-applied at chat creation time, so treat
           // them as coding/tool presets. Manual profile loads can still apply

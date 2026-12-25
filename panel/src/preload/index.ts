@@ -283,8 +283,9 @@ const api = {
     auditInt8: (modelPath: string) => ipcRenderer.invoke('developer:auditInt8', modelPath),
     calibrate: (args: {
       model: string; mode?: 'weights' | 'activations'; backend?: 'auto' | 'mlx' | 'torch';
-      output?: string; statsOut?: string; corpus?: string;
-      samples?: number; seqLen?: number; blockSize?: number;
+      output?: string; statsOut?: string; captureHessians?: boolean; hessiansOut?: string;
+      targets?: 'all' | 'experts' | 'up_down' | 'down_only' | 'up_only' | 'mlp' | 'attn_mlp';
+      corpus?: string; samples?: number; seqLen?: number; blockSize?: number;
     }) => ipcRenderer.invoke('developer:calibrate', args),
     doctor: (modelPath: string, options?: { noInference?: boolean }) =>
       ipcRenderer.invoke('developer:doctor', modelPath, options || {}),
@@ -296,7 +297,17 @@ const api = {
       targetBpw?: number; targetGib?: number; v2Fractional?: boolean; janghBits?: number;
       hadamard?: boolean; smoothquant?: boolean; smoothquantStats?: string;
       smoothquantAlpha?: number; smoothquantMode?: 'smoothquant' | 'awq' | 'hybrid';
-      hessians?: string; macInt8?: boolean; pageAlign?: number; blockSize?: number;
+      hessians?: string; upDownFoldAlpha?: number; vOFoldAlpha?: number;
+      noMseClip?: boolean; noUnitGain?: boolean; preserveFp4Int8?: boolean;
+      gateUpSpec?: string; gateSpec?: string; upSpec?: string; downSpec?: string;
+      attnBits?: number; sharedExpertBits?: number; embedBits?: number; lmHeadBits?: number;
+      visionMode?: 'auto' | 'keep' | 'q8' | 'q6' | 'q4' | 'strip';
+      mtpMode?: 'preserve' | 'q8' | 'q6' | 'q4' | 'strip';
+      pleMode?: 'auto' | 'q4' | 'q8' | 'keep';
+      dflashMode?: 'preserve' | 'q4' | 'q8' | 'strip'; dflashPath?: string;
+      dflyMode?: 'preserve' | 'q4' | 'q8' | 'strip'; dflyPath?: string;
+      dsparkMode?: 'preserve' | 'jangt' | 'strip'; dsparkPath?: string; dsparkKbits?: number;
+      macInt8?: boolean; pageAlign?: number; blockSize?: number;
       calibrationMethod?: string; imatrixPath?: string; useAwq?: boolean; awqAlpha?: number
     }) => ipcRenderer.invoke('developer:convert', args),
     cancelOp: () => ipcRenderer.invoke('developer:cancelOp'),
@@ -362,12 +373,35 @@ const api = {
     },
   },
 
-  // App-level settings (API keys, preferences)
+  // App-level settings (API keys, preferences, default tools, web search providers)
   settings: {
     get: (key: string) => ipcRenderer.invoke('settings:get', key),
     has: (key: string) => ipcRenderer.invoke('settings:has', key),
     set: (key: string, value: string) => ipcRenderer.invoke('settings:set', key, value),
     delete: (key: string) => ipcRenderer.invoke('settings:delete', key),
+    getDefaultTools: () =>
+      ipcRenderer.invoke('settings:getDefaultTools') as Promise<import('../shared/toolDefaults').GlobalDefaultToolsConfig>,
+    setDefaultTools: (config: import('../shared/toolDefaults').GlobalDefaultToolsConfig) =>
+      ipcRenderer.invoke('settings:setDefaultTools', config) as Promise<import('../shared/toolDefaults').GlobalDefaultToolsConfig>,
+    getSearchProviders: () =>
+      ipcRenderer.invoke('settings:getSearchProviders') as Promise<import('../shared/webSearchProviders').WebSearchProvidersState>,
+    saveSearchProvider: (input: {
+      provider: Partial<import('../shared/webSearchProviders').WebSearchProvider>
+      apiKey?: string
+      clearApiKey?: boolean
+    }) =>
+      ipcRenderer.invoke('settings:saveSearchProvider', input) as Promise<import('../shared/webSearchProviders').WebSearchProvidersState>,
+    deleteSearchProvider: (providerId: string) =>
+      ipcRenderer.invoke('settings:deleteSearchProvider', providerId) as Promise<import('../shared/webSearchProviders').WebSearchProvidersState>,
+    setActiveSearchProvider: (providerId: string) =>
+      ipcRenderer.invoke('settings:setActiveSearchProvider', providerId) as Promise<import('../shared/webSearchProviders').WebSearchProvidersState>,
+    testSearchProvider: (input?: {
+      providerId?: string
+      provider?: Partial<import('../shared/webSearchProviders').WebSearchProvider>
+      apiKey?: string
+      query?: string
+    }) =>
+      ipcRenderer.invoke('settings:testSearchProvider', input) as Promise<import('../shared/webSearchProviders').WebSearchTestResult>,
   },
 
   // Per-model settings

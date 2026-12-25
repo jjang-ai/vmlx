@@ -217,6 +217,44 @@ vmlx-engine-chat --model mlx-community/Qwen3-VL-4B-Instruct-3bit
 vmlx-engine-chat --model mlx-community/Llama-3.2-3B-Instruct-4bit --text-only
 ```
 
+## `vmlx-engine plan`, `calibrate`, `convert`, and `audit-int8`
+
+Inspect architectures, run targeted weight/activation calibration (with optional GPTQ Hessian capture), convert HuggingFace checkpoints across 33+ model families (including `qwen4_moe` / `Qwen/Qwen4-35B-A3B`, DeepSeek-V4.1, Muse-Glimmer, Hy4.1, Gemma 4, Qwen 3.5/3.6/3.8, Nemotron-H, GLM-5 Next, MiniMax M3, Ling 3, MiMo V2, and generic dense/MoE models) to JANG Affine, JANGH, JANGHT, or MLX formats, and audit Mac INT8 NAX readiness.
+
+### Examples
+
+```bash
+# Header-only O(1)-RAM family detection & allocation plan
+vmlx-engine plan /path/to/Qwen4-35B-A3B --mode janght --target-bpw 2.3 --json
+
+# Targeted calibration + GPTQ Hessian & SmoothQuant activation stats capture
+vmlx-engine calibrate /path/to/Qwen4-35B-A3B --mode activations --targets up_down \
+  --capture-hessians --hessians-out ./hessians --stats-out ./stats.safetensors
+
+# Convert Qwen4 MoE (or any modern family) with optional projection, modality & drafter controls
+vmlx-engine convert /path/to/Qwen4-35B-A3B --jang-profile JANG_4M --output ./Qwen4-35B-A3B-JANG_4M
+vmlx-engine convert /path/to/Qwen4-35B-A3B --jang-pipeline janght --target-bpw 2.3 \
+  --gate-up-spec jangt:2.0 --down-spec jangh:3 --vision-mode q6 --dflash-mode q4 \
+  --output ./Qwen4-35B-A3B-JANGHT2.3
+
+# Verify 16 KiB APFS alignment, capabilities, and Mac INT8 NAX readiness
+vmlx-engine audit-int8 ./Qwen4-35B-A3B-JANG_4M --json
+```
+
+### Key `convert` & `calibrate` Options
+
+| Option | Description |
+|--------|-------------|
+| `--jang-pipeline {auto,legacy,affine,jangh,janght}` | Select unified streaming JANG / JANGH / JANGHT pipeline (auto-enabled for Qwen4 and modern families) |
+| `--target-bpw` / `--target-gib` / `--v2-fractional` | Exact resident bit-width or GiB budget and optional 0.25-bpw v2 trellis rates |
+| `--targets {all,experts,up_down,down_only,up_only,mlp,attn_mlp}` | Filter which projections to calibrate (`vmlx-engine calibrate`) |
+| `--capture-hessians` / `--hessians-out` / `--hessians` | Capture and supply per-module `X^T X` Hessians for mismatch-corrected GPTQ |
+| `--smoothquant-stats` / `--smoothquant-mode` / `--up-down-fold-alpha` / `--v-o-fold-alpha` | SmoothQuant / AWQ / hybrid norm folding & pair folding |
+| `--gate-up-spec` / `--gate-spec` / `--up-spec` / `--down-spec` | Per-projection format/bit overrides (`affine:4`, `jangh:3`, `jangt:2.0`, `keep`) |
+| `--attn-bits` / `--shared-expert-bits` / `--embed-bits` / `--lm-head-bits` | Per-role precision overrides |
+| `--vision-mode` / `--mtp-mode` / `--ple-mode` | Control VL tower (`auto/keep/q8/q6/q4/strip`), Native MTP (`preserve/q8/q6/q4/strip`), and SSD PLE/Engram (`auto/q4/q8/keep`) |
+| `--dflash-mode` / `--dfly-mode` / `--dspark-mode` (+ `--*-path`, `--dspark-kbits`) | Bundle, slim-quantize (`q4`/`q8` keeping BF16 Markov codebooks), or strip speculative drafter sidecars |
+
 ## Environment Variables
 
 | Variable | Description |

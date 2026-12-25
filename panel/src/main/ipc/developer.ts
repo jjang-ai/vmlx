@@ -226,6 +226,9 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     backend?: 'auto' | 'mlx' | 'torch'
     output?: string
     statsOut?: string
+    captureHessians?: boolean
+    hessiansOut?: string
+    targets?: 'all' | 'experts' | 'up_down' | 'down_only' | 'up_only' | 'mlp' | 'attn_mlp'
     corpus?: string
     samples?: number
     seqLen?: number
@@ -236,6 +239,9 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     if (args.backend) cliArgs.push('--backend', args.backend)
     if (args.output) cliArgs.push('--output', args.output)
     if (args.statsOut) cliArgs.push('--stats-out', args.statsOut)
+    if (args.captureHessians) cliArgs.push('--capture-hessians')
+    if (args.hessiansOut) cliArgs.push('--hessians-out', args.hessiansOut)
+    if (args.targets && args.targets !== 'all') cliArgs.push('--targets', args.targets)
     if (args.corpus) cliArgs.push('--corpus', args.corpus)
     if (args.samples) cliArgs.push('--samples', String(args.samples))
     if (args.seqLen) cliArgs.push('--seq-len', String(args.seqLen))
@@ -272,6 +278,29 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
     smoothquantAlpha?: number
     smoothquantMode?: 'smoothquant' | 'awq' | 'hybrid'
     hessians?: string
+    upDownFoldAlpha?: number
+    vOFoldAlpha?: number
+    noMseClip?: boolean
+    noUnitGain?: boolean
+    preserveFp4Int8?: boolean
+    gateUpSpec?: string
+    gateSpec?: string
+    upSpec?: string
+    downSpec?: string
+    attnBits?: number
+    sharedExpertBits?: number
+    embedBits?: number
+    lmHeadBits?: number
+    visionMode?: 'auto' | 'keep' | 'q8' | 'q6' | 'q4' | 'strip'
+    mtpMode?: 'preserve' | 'q8' | 'q6' | 'q4' | 'strip'
+    pleMode?: 'auto' | 'q4' | 'q8' | 'keep'
+    dflashMode?: 'preserve' | 'q4' | 'q8' | 'strip'
+    dflashPath?: string
+    dflyMode?: 'preserve' | 'q4' | 'q8' | 'strip'
+    dflyPath?: string
+    dsparkMode?: 'preserve' | 'jangt' | 'strip'
+    dsparkPath?: string
+    dsparkKbits?: number
     macInt8?: boolean
     pageAlign?: number
     blockSize?: number
@@ -310,6 +339,35 @@ export function registerDeveloperHandlers(getWin: () => BrowserWindow | null) {
         cliArgs.push('--smoothquant-mode', args.smoothquantMode)
       }
       if (args.hessians) cliArgs.push('--hessians', args.hessians)
+      if (args.upDownFoldAlpha !== undefined && Number.isFinite(args.upDownFoldAlpha)) {
+        cliArgs.push('--up-down-fold-alpha', String(args.upDownFoldAlpha))
+      }
+      if (args.vOFoldAlpha !== undefined && Number.isFinite(args.vOFoldAlpha)) {
+        cliArgs.push('--v-o-fold-alpha', String(args.vOFoldAlpha))
+      }
+      if (args.noMseClip) cliArgs.push('--no-mse-clip')
+      if (args.noUnitGain) cliArgs.push('--no-unit-gain')
+      if (args.preserveFp4Int8) cliArgs.push('--preserve-fp4-int8')
+      if (args.gateUpSpec) cliArgs.push('--gate-up-spec', args.gateUpSpec)
+      if (args.gateSpec) cliArgs.push('--gate-spec', args.gateSpec)
+      if (args.upSpec) cliArgs.push('--up-spec', args.upSpec)
+      if (args.downSpec) cliArgs.push('--down-spec', args.downSpec)
+      if (args.attnBits) cliArgs.push('--attn-bits', String(args.attnBits))
+      if (args.sharedExpertBits) cliArgs.push('--shared-expert-bits', String(args.sharedExpertBits))
+      if (args.embedBits) cliArgs.push('--embed-bits', String(args.embedBits))
+      if (args.lmHeadBits) cliArgs.push('--lm-head-bits', String(args.lmHeadBits))
+      if (args.visionMode && args.visionMode !== 'auto') cliArgs.push('--vision-mode', args.visionMode)
+      if (args.mtpMode && args.mtpMode !== 'preserve') cliArgs.push('--mtp-mode', args.mtpMode)
+      if (args.pleMode && args.pleMode !== 'auto') cliArgs.push('--ple-mode', args.pleMode)
+      if (args.dflashMode && args.dflashMode !== 'preserve') cliArgs.push('--dflash-mode', args.dflashMode)
+      if (args.dflashPath) cliArgs.push('--dflash-path', args.dflashPath)
+      if (args.dflyMode && args.dflyMode !== 'preserve') cliArgs.push('--dfly-mode', args.dflyMode)
+      if (args.dflyPath) cliArgs.push('--dfly-path', args.dflyPath)
+      if (args.dsparkMode && args.dsparkMode !== 'preserve') cliArgs.push('--dspark-mode', args.dsparkMode)
+      if (args.dsparkPath) cliArgs.push('--dspark-path', args.dsparkPath)
+      if (args.dsparkKbits !== undefined && args.dsparkKbits !== 1.0) {
+        cliArgs.push('--dspark-kbits', String(args.dsparkKbits))
+      }
       if (args.macInt8 === false) cliArgs.push('--no-mac-int8')
       if (args.pageAlign !== undefined && args.pageAlign !== 16384) {
         cliArgs.push('--page-align', String(args.pageAlign))
