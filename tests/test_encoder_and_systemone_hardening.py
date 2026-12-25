@@ -71,7 +71,8 @@ def test_encoder_session_engine_recovers_after_unloaded_state(tmp_path):
         def __init__(self):
             super().__init__("fake")
 
-        def count_tokens(self, texts):
+        def count_tokens(self, texts, *, require_fit=False):
+            assert not require_fit
             return len(texts)
 
         def embed(self, texts):
@@ -126,11 +127,64 @@ def test_dedicated_reranker_maps_unsupported_error_to_400_and_health_omits_llm_f
     assert chat_resp.status_code == 404
 
 
+@pytest.mark.parametrize("dedicated", [False, True])
+def test_ollama_embed_rejects_only_overlong_inputs_when_truncation_is_disabled(
+    monkeypatch, tmp_path, dedicated
+):
+    class Tokenizer:
+        model_max_length = 5
+
+        def __call__(self, text, *, truncation):
+            assert truncation is False
+            return {"input_ids": self.encode(text)}
+
+        def encode(self, text):
+            # Include the start and end tokens in the context budget.
+            return [101, *range(len(text.split())), 102]
+
+    encoder = EmbeddingEngine("test-embed")
+    encoder._model = object()
+    encoder._tokenizer = Tokenizer()
+    calls = []
+
+    def embed(texts):
+        calls.append(texts)
+        return [[0.5] for _ in texts]
+
+    monkeypatch.setattr(encoder, "embed", embed)
+    monkeypatch.setattr(server, "_model_name", encoder.model_name)
+    monkeypatch.setattr(server, "_served_model_name", encoder.model_name)
+    monkeypatch.setattr(server, "_model_type", "embedding" if dedicated else "llm")
+    monkeypatch.setattr(server, "_standby_state", None)
+    monkeypatch.setattr(server, "_embedding_engine", encoder)
+    session = EncoderSessionEngine(tmp_path, "embedding")
+    session._encoder = encoder
+    monkeypatch.setattr(server.app.state, "encoder_engine", session, raising=False)
+    client = TestClient(server.app)
+    body = {"model": encoder.model_name, "input": ["short", "a b c d"]}
+    try:
+        rejected = client.post("/api/embed", json={**body, "truncate": False})
+        assert rejected.status_code == 400
+        assert "index 1" in rejected.text
+        assert "a b c d" not in rejected.text
+        assert not calls
+
+        for options in ({}, {"truncate": True}):
+            assert client.post("/api/embed", json={**body, **options}).status_code == 200
+        fits = {**body, "input": ["short", "a b c"], "truncate": False}
+        assert client.post("/api/embed", json=fits).status_code == 200
+        assert calls == [body["input"], body["input"], fits["input"]]
+        assert client.post("/v1/embeddings", json={**body, "truncate": None}).status_code == 200
+    finally:
+        asyncio.run(session.unload())
+
+
 def test_dedicated_embedding_allows_ollama_embed_and_blocks_chat(monkeypatch):
     class _FakeEncoderEngine:
         loaded = True
 
-        async def embed(self, texts):
+        async def embed(self, texts, *, require_fit=False):
+            assert not require_fit
             return len(texts), [[0.1, 0.2] for _ in texts]
 
     monkeypatch.setattr(server, "_model_type", "embedding")

@@ -56,8 +56,8 @@ class EncoderSessionEngine:
         finally:
             self._executor.shutdown(wait=False)
 
-    async def embed(self, texts):
-        return await self._run(self._embed, texts)
+    async def embed(self, texts, *, require_fit: bool = False):
+        return await self._run(self._embed, texts, require_fit=require_fit)
 
     async def rerank(self, **kwargs):
         return await self._run(self._rerank, **kwargs)
@@ -80,13 +80,14 @@ class EncoderSessionEngine:
         gc.collect()
         clear_mlx_memory_cache()
 
-    def _embed(self, texts):
+    def _embed(self, texts, *, require_fit: bool = False):
         if self._encoder is None:
             self._load()
         encoder = self._encoder
         if not isinstance(encoder, EmbeddingEngine):
             raise RuntimeError("Embedding encoder is not loaded")
-        return encoder.count_tokens(texts), encoder.embed(texts)
+        prompt_tokens = encoder.count_tokens(texts, require_fit=require_fit)
+        return prompt_tokens, encoder.embed(texts)
 
     def _rerank(self, **kwargs):
         if self._encoder is None:

@@ -3358,6 +3358,7 @@ export class ApiGateway extends EventEmitter {
     const openaiBody = JSON.stringify({
       model: embedModel,
       input: hasExplicitInput ? parsed.input : (parsed.prompt ?? ""),
+      ...(parsed.truncate === false ? { truncate: false } : {}),
     });
 
     const proxyOpts = {

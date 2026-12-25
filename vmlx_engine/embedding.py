@@ -12,7 +12,11 @@ import time
 
 import mlx.core as mx
 
-from .encoder_compat import apply_modernbert_attention_compat, encoder_sequence_limit
+from .encoder_compat import (
+    EmbeddingInputTooLong,
+    apply_modernbert_attention_compat,
+    encoder_sequence_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -226,8 +230,8 @@ class EmbeddingEngine:
             mx.clear_cache()
         return results
 
-    def count_tokens(self, texts: str | list[str]) -> int:
-        """Approximate token count for usage reporting."""
+    def count_tokens(self, texts: str | list[str], *, require_fit: bool = False) -> int:
+        """Count usage and, when requested, check each input before inference."""
         self._ensure_loaded()
 
         if isinstance(texts, str):
@@ -235,8 +239,20 @@ class EmbeddingEngine:
 
         # Use the same inner tokenizer as embed() for consistency
         inner_tok = getattr(self._tokenizer, "_tokenizer", self._tokenizer)
+        limit = self._max_sequence_length() if require_fit else None
         total = 0
-        for text in texts:
+        for index, text in enumerate(texts):
+            if limit is not None:
+                # Use the untruncated length, including special tokens. The
+                # usage estimate below cannot tell us whether a row fits.
+                length = len(inner_tok(text, truncation=False)["input_ids"])
+                if length > limit:
+                    raise EmbeddingInputTooLong(
+                        f"Input at index {index} has {length} tokens, "
+                        f"exceeding the model's {limit}-token limit"
+                    )
+                total += length
+                continue
             try:
                 tokens = inner_tok.encode(text)
                 if isinstance(tokens, list):

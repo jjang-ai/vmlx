@@ -349,7 +349,7 @@ The gateway supports **OpenAI**, **Anthropic**, and **Ollama** wire formats. Con
 | `POST` | `/api/generate` | Text generation (NDJSON streaming) |
 | `GET` | `/api/tags` | List loaded models |
 | `POST` | `/api/show` | Model details |
-| `POST` | `/api/embed` | Send a string or batch in `input` and read the vectors from `embeddings` |
+| `POST` | `/api/embed` | Send a string or batch in `input` and read the vectors from `embeddings`. Set `truncate` to `false` to reject the request if any input exceeds the model context window. |
 | `POST` | `/api/embeddings` | Send a single `prompt` to receive both the legacy `embedding` vector and `embeddings` |
 
 Ollama terminal responses preserve available backend cache and phase measurements

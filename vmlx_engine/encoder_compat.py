@@ -5,6 +5,10 @@ from types import MethodType
 import weakref
 
 
+class EmbeddingInputTooLong(ValueError):
+    """An embedding request disallowed truncation and exceeded the model limit."""
+
+
 def encoder_sequence_limit(tokenizer, config, fallback: int = 512) -> int:
     """Use the smallest declared ceiling, ignoring tokenizer sentinels."""
     tokenizer = getattr(tokenizer, "_tokenizer", tokenizer)
