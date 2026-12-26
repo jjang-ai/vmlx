@@ -935,18 +935,18 @@ def test_ssm_aggregate_accounting_failure_stops_later_publications(
         global_budget=budget,
     )
     save_calls = 0
-    original_save = ssm_module.mx.save_safetensors
+    original_serialize = store._freeze_safetensors_bytes
     original_account = budget.account_finalized_write_locked
 
-    def counted_save(*args, **kwargs):
+    def counted_serialize(*args, **kwargs):
         nonlocal save_calls
         save_calls += 1
-        return original_save(*args, **kwargs)
+        return original_serialize(*args, **kwargs)
 
     def fail_accounting(*_args, **_kwargs):
         raise OSError("forced aggregate accounting failure")
 
-    monkeypatch.setattr(ssm_module.mx, "save_safetensors", counted_save)
+    monkeypatch.setattr(store, "_freeze_safetensors_bytes", counted_serialize)
     monkeypatch.setattr(
         budget,
         "account_finalized_write_locked",

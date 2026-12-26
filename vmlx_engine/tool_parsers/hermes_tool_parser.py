@@ -150,13 +150,19 @@ class HermesToolParser(ToolParser):
                     name = data.get("name", name)
                     arguments = data.get("arguments", {})
                     valid_tool = True
-                    if request and "tools" in request:
-                        tool_names = [
-                            t.get("function", {}).get("name", "")
-                            for t in request.get("tools", [])
-                            if isinstance(t, dict)
-                        ]
-                        valid_tool = name in tool_names
+                    if isinstance(request, dict) and "tools" in request:
+                        raw_tools = request.get("tools")
+                        if isinstance(raw_tools, (list, tuple)):
+                            tool_names = [
+                                fn.get("name", "")
+                                for t in raw_tools
+                                if isinstance(t, dict)
+                                for fn in (t.get("function"),)
+                                if isinstance(fn, dict)
+                            ]
+                            valid_tool = name in tool_names
+                        else:
+                            valid_tool = False
 
                     args_json = coerce_strict_json_arguments(arguments)
                     if valid_tool and name and args_json is not None:

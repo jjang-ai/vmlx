@@ -1044,7 +1044,10 @@ async function webSearch(query: string, count?: number): Promise<ToolResult> {
 
     return { content: `Search: "${query}" (${results.length} results)\n\n${formatted}`, is_error: false }
   } catch (err: any) {
-    return { content: `Web search failed: ${err.message}`, is_error: true }
+    const msg = err?.message || String(err)
+    const cause = err?.cause?.message || err?.cause?.code
+    const detail = cause && !String(msg).includes(String(cause)) ? `${msg}: ${cause}` : msg
+    return { content: `Web search failed: ${detail}`, is_error: true }
   }
 }
 
@@ -1124,7 +1127,10 @@ async function fetchUrl(url: string, maxLength?: number): Promise<ToolResult> {
 
     return { content: `${header}\n\n${text}${footer}`, is_error: false }
   } catch (err: any) {
-    return { content: `Fetch failed: ${err.message}`, is_error: true }
+    const msg = err?.message || String(err)
+    const cause = err?.cause?.message || err?.cause?.code
+    const detail = cause && !String(msg).includes(String(cause)) ? `${msg}: ${cause}` : msg
+    return { content: `Fetch failed: ${detail}`, is_error: true }
   }
 }
 

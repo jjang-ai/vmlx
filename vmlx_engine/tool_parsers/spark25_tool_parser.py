@@ -64,8 +64,9 @@ class Spark25ToolParser(ToolParser):
             arguments_text = "" if start < 0 else block[start:]
             if not name or "<" in name or ">" in name:
                 raise ValueError("Malformed Spark tool function name")
-            schema = self._function_schema_for_tool(request, name) or {}
-            properties = schema.get("properties") or {}
+            schema = self._function_schema_for_tool(request, name)
+            raw_props = schema.get("properties") if isinstance(schema, dict) else None
+            properties = raw_props if isinstance(raw_props, dict) else {}
             arguments = {}
             cursor = 0
             for arg in self._ARG.finditer(arguments_text):

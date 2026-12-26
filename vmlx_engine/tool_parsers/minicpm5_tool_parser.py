@@ -91,8 +91,9 @@ class MiniCPM5ToolParser(ToolParser):
                     continue
                 if node.text and node.text.strip():
                     continue
-                schema = self._function_schema_for_tool(request, node.attrib["name"]) or {}
-                props = schema.get("properties") or {}
+                schema = self._function_schema_for_tool(request, node.attrib["name"])
+                raw_props = schema.get("properties") if isinstance(schema, dict) else None
+                props = raw_props if isinstance(raw_props, dict) else {}
                 args = {}
                 for param in node:
                     if (param.tag != "param" or set(param.attrib) != {"name"}

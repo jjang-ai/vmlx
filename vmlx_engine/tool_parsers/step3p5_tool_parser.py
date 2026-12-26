@@ -102,7 +102,7 @@ class Step3p5ToolParser(ToolParser):
         if not isinstance(request, dict):
             return None
         tools = request.get("tools")
-        if not tools:
+        if not isinstance(tools, (list, tuple)) or not tools:
             return None
         for tool in tools:
             if not isinstance(tool, dict):

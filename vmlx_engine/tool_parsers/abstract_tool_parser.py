@@ -447,9 +447,12 @@ class ToolParser(ABC):
     def _function_schema_for_tool(
         request: dict[str, Any] | None, tool_name: str
     ) -> dict[str, Any] | None:
-        if not request:
+        if not isinstance(request, dict):
             return None
-        for tool in request.get("tools") or []:
+        tools = request.get("tools")
+        if not isinstance(tools, (list, tuple)):
+            return None
+        for tool in tools:
             if not isinstance(tool, dict):
                 continue
             # Chat Completions templates expose tools as
@@ -474,8 +477,11 @@ class ToolParser(ABC):
         same reason as _function_schema_for_tool above."""
         if not isinstance(request, dict):
             return set()
+        tools = request.get("tools")
+        if not isinstance(tools, (list, tuple)):
+            return set()
         names: set[str] = set()
-        for tool in request.get("tools") or []:
+        for tool in tools:
             if not isinstance(tool, dict):
                 continue
             fn = tool.get("function")

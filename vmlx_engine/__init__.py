@@ -28,7 +28,7 @@ Features:
 # code for Loyal.ai / Underdog.ai.
 
 
-__version__ = "1.6.105"
+__version__ = "1.6.106"
 
 # Shared text/VLM expert matmul correctness. Installation is allocation-free;
 # hardware qualification happens only on the worker's first affected call.

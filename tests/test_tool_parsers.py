@@ -2094,3 +2094,57 @@ def test_non_string_tool_name_is_not_a_tool_call():
 
         accepted = parser.extract_tool_calls(valid, None)
         assert accepted.tools_called, f"{parser_name} rejected a valid tool call"
+
+
+def test_qwen_xml_string_preserves_trailing_newlines():
+    """PR #453 regression: framing newlines are stripped without eating payload trailing newlines."""
+    import json
+    from vmlx_engine.tool_parsers.qwen_tool_parser import QwenToolParser
+
+    parser = QwenToolParser(None)
+    cases = [
+        ("\nreport\n", "report"),
+        ("\nreport\n\n", "report\n"),
+        ("\n\nreport\n\n", "\nreport\n"),
+        ("report\n\n", "report\n"),
+        ("  \nhello  \n\n  ", "hello  \n"),
+    ]
+    for raw_val, expected in cases:
+        text = (
+            f"<tool_call>\n<function=write_file>\n"
+            f"<parameter=content>{raw_val}</parameter>\n"
+            f"</function>\n</tool_call>"
+        )
+        res = parser.extract_tool_calls(text, None)
+        assert res.tools_called is True
+        args = json.loads(res.tool_calls[0]["arguments"])
+        assert args["content"] == expected, f"raw={raw_val!r} got={args['content']!r} expected={expected!r}"
+
+
+def test_sibling_parsers_guard_null_and_nondict_tool_schemas():
+    """Post-PR #449 hardening: hermes, step3p5, spark25, and minicpm5 must not crash on null/non-dict schemas."""
+    from vmlx_engine.tool_parsers.hermes_tool_parser import HermesToolParser
+    from vmlx_engine.tool_parsers.minicpm5_tool_parser import MiniCPM5ToolParser
+    from vmlx_engine.tool_parsers.spark25_tool_parser import Spark25ToolParser
+    from vmlx_engine.tool_parsers.step3p5_tool_parser import Step3p5ToolParser
+
+    bad_requests = [
+        {"tools": None},
+        {"tools": 123},
+        {"tools": [{"type": "function", "function": None}]},
+        {"tools": [{"type": "function", "function": {"name": "ping", "parameters": {"properties": True}}}]},
+    ]
+    for req in bad_requests:
+        HermesToolParser(None).extract_tool_calls('{"name": "ping", "arguments": {"host": "a"}}', req)
+        s = Step3p5ToolParser(None).extract_tool_calls(
+            "<tool_call><function=ping><parameter=host>a</parameter></function></tool_call>", req
+        )
+        assert s.tools_called is True
+        sp = Spark25ToolParser(None).extract_tool_calls(
+            "<tool_call>ping<arg_key>host</arg_key><arg_value>a</arg_value></tool_call>", req
+        )
+        assert sp.tools_called is True
+        mc = MiniCPM5ToolParser(None).extract_tool_calls(
+            '<function name="ping"><param name="host">a</param></function>', req
+        )
+        assert mc.tools_called is True

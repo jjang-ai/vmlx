@@ -31,7 +31,7 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 | DeepSeek V3, R1 | 7B, 33B, 67B | 4-bit |
 | Gemma 2, 3, 4 | 2B, 9B, 12B, 26B-A4B, 27B, 31B | 4-bit / JANG_4M / MXFP4 (NAX SWA + GeGLU MoE prefill) |
 | Qwen4 (`qwen4_moe` / `qwen4_exp`) | 35B-A3B, 125B-A6B, Flash-Next | JANG_4M / JANGH4 / JANGHT (O(1) sparse QSA + NVMe PLE + DFlash2 / Adaptive Native MTP) |
-| Ling-3.2-Air (`bailing_moe_v3_vl`) | 16B-A3B / Air | JANGHT2.5 / MXFP4 / FP8 (1-launch KDA + NAX MLA + Adaptive Native MTP) |
+| Ling-3.2-Air / Ling-3.3-Flash (`bailing_moe_v3_vl`) | 16B-A3B / 100B+ | JANGT1.5 / JANGHT2.5 / MXFP4 / FP8 (1-launch KDA + Q8 CSA MLA + Adaptive DSpark / Native MTP + VL) |
 | Ripple (`ricursive`) | 65B | JANGH2 / JANG_4D (Split-K Ring FlashDecode + Adaptive DFlash2) |
 | GLM-4.7 | Flash, Base | 4-bit, 8-bit |
 | Kimi K2 | Various | 4-bit |
@@ -41,7 +41,7 @@ Browse thousands of pre-optimized models at: **https://huggingface.co/mlx-commun
 | ERNIE 5.5 Flash (`ernie5_5_moe`) | JANGHT / MXFP8 / MXFP4 | Native MXFP8/MXFP4 + JANGHT + external/inline DSpark + HCA/MLA SSD cache |
 | ERNIE 4.5 MoE (`ernie4_5_moe`) | 21B-A3B, 300B-A47B | 4-bit / 8-bit / JANG + guarded Adaptive Native MTP + SwiGLU |
 | GPT-OSS (`gpt_oss`) | 20B, 120B | 4-bit / MXFP4 + Harmony `analysis`/`commentary`/`final` channels |
-| Hy4-flash (`hy_v4_flash`) | 220B (MXFP4 / FP8 / BF16) | Text + Vision (`vit`), Disk-backed NVMe Engram (`0 GiB` GPU RAM), IndexPool DSA/SWA MLA, inline Adaptive DFly2, 1M context |
+| Hy4 / Hy4.1-flash (`hy_v4_flash`) | 220B (JANG_4M / JANGH2 / NVFP4 / MXFP4 / FP8 / BF16) | Text + Vision (`vit`), Disk-backed NVMe Engram (`0 GiB` GPU RAM), default Q8 IndexPool DSA/SWA MLA, inline Adaptive DFly2, 1M context |
 | Lyber HY4 (`lyber_hy4_text`) | JANGHT / MXFP8 / FP8 | Packed JANGHT MLA + LightningIndexer, single-pass bit-exact Adaptive `DFly2`, zero-RAM `_OnDemandTokenProjection`, RAM/SSD tool-turn delta chains |
 | Wide FP8 / Mixed Precision | 0.5B to 600B+ | `[128,128]` block FP8 (M5 NAX `#5017`), OCP MXFP8, per-channel/row/tensor FP8, `FP8+MXFP4`, `FP8+NVFP4`, `MXFP8+affine`, and Native E4M3FN `Fp8KVCache` |
 | Bonsai 2.5 (`qwen3_5`) | 27B | 1.75-bit / Ternary JANG + mixed-dtype fused GDN + Adaptive Native MTP |
@@ -118,7 +118,8 @@ Draft depths and verification widths remain adaptive at runtime rather than fixe
 |--------------------------------|--------|
 | Qwen3 / Qwen3.5 / Bonsai 2.5 / Holo4 | `qwen3` |
 | ERNIE 5.5 Flash (`ernie5_5_moe`) | `ernie` |
-| Hy4-flash (`hy_v4_flash`) | `hy4` |
+| Hy4 / Hy4.1-flash (`hy_v4_flash`) | `hy4` |
+| Ling-3.2-Air / Ling-3.3-Flash (`bailing_moe_v3_vl`) | `qwen3` |
 | Inkling 2 (`inkling2` / `inkling2_loop`) | `inkling` |
 | DeepSeek-R1 | `deepseek_r1` |
 | GPT-OSS (`gpt_oss`) / Harmony | `openai_gptoss` |
@@ -129,7 +130,8 @@ Draft depths and verification widths remain adaptive at runtime rather than fixe
 | Qwen / Qwen2 / Qwen3 | `qwen` |
 | Qwen3.5 / Bonsai 2.5 / Holo4 | `xml_function` (`qwen3_coder`) |
 | ERNIE 5.5 Flash (`ernie5_5_moe`) | `ernie` |
-| Hy4-flash (`hy_v4_flash`) | `hunyuan` (`hy_v4_flash`) |
+| Hy4 / Hy4.1-flash (`hy_v4_flash`) | `hunyuan` (`hy_v4_flash`) |
+| Ling-3.2-Air / Ling-3.3-Flash (`bailing_moe_v3_vl`) | `glm47` |
 | Inkling 2 (`inkling2` / `inkling2_loop`) | `inkling` |
 | Mistral / Devstral | `mistral` |
 | Llama | `llama` |

@@ -29,13 +29,16 @@ export function trustSystemCertificateAuthorities(): void {
   }
 
   try {
-    store.setDefaultCACertificates([
+    const certs = [
       ...new Set([
         ...store.getCACertificates('bundled'),
         ...store.getCACertificates('extra'),
         ...store.getCACertificates('system'),
       ]),
-    ])
+    ]
+    if (certs.length > 0) {
+      store.setDefaultCACertificates(certs)
+    }
   } catch (err) {
     console.warn('[TLS] Could not load system certificate authorities:', err)
   }
