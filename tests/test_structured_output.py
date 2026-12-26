@@ -114,6 +114,19 @@ class TestExtractJsonFromText:
         result = extract_json_from_text(text)
         assert result == ["red", "green", "blue"]
 
+    def test_embedded_array_keeps_all_objects(self):
+        rows = [{"label": "a ] in a string"}, {"label": "second"}]
+        assert extract_json_from_text(f"Results: {json.dumps(rows)}.") == rows
+
+    @pytest.mark.parametrize("prefix", ["See [1]", 'Ignore the token ["{"]'])
+    def test_standalone_array_before_an_object_is_not_the_result(self, prefix):
+        assert extract_json_from_text(prefix + ': {"id": 42}.') == {"id": 42}
+
+    @pytest.mark.parametrize("prefix", ['The 19" result is ', 'He wrote "Results: '])
+    def test_prose_quote_before_records_does_not_hide_the_first_key(self, prefix):
+        rows = [{"id": 1}, {"id": 2}]
+        assert extract_json_from_text(prefix + json.dumps(rows)) == rows
+
     def test_no_json(self):
         """Test returns None when no JSON found."""
         text = "This is just plain text with no JSON."
@@ -453,6 +466,133 @@ class TestRepairJsonOutput:
         assert report["raw_json_ok"] is False
         assert report["repair_needed"] is True
         assert "extract_json_block" in report["repair_actions"]
+
+    def test_embedded_array_is_not_coerced_from_its_first_object(self):
+        report = repair_json_output(
+            'Results: [{"id": 1}, {"id": 2}].',
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "rows",
+                    "schema": {
+                        "type": "array",
+                        "items": {"type": "object", "required": ["id"]},
+                    },
+                },
+            },
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == [{"id": 1}, {"id": 2}]
+        assert report["repair_actions"] == ["extract_json_block"]
+
+    @pytest.mark.parametrize(
+        "text, schema, expected",
+        [
+            ('See [1]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See ["~~~"]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See ["{}"]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See "test ] {". Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            (
+                'See ["[id] {key}"]. Answer: [{"id":42}].',
+                {"type": "object"},
+                {"id": 42},
+            ),
+            ('Answer: [[{"id":42}]].', {"type": "object"}, {"id": 42}),
+            (
+                'Row: [{"labels":"x"}].',
+                {"type": "object", "properties": {"labels": {"type": "array"}}},
+                {"labels": ["x"]},
+            ),
+            (
+                'Answer: [[{"id":42}]].',
+                {"type": "array", "items": {"type": "object"}},
+                [{"id": 42}],
+            ),
+        ],
+    )
+    def test_embedded_singleton_can_still_match_schema(self, text, schema, expected):
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == expected
+        assert report["repair_actions"] == ["extract_json_block", "schema_type_coercion"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Rows: [{"id":1},{"id":2}].',
+            'Rows: [{"id":1}]. More: [{"id":2}].',
+            'Incomplete: [[{"id":1}], bad].',
+            'Rows: [{"id":1}]. Other: {"id":',
+            'Example: [{"id":1}].\n~~~json\n[{"id":2},{"id":3}]\n~~~',
+            'Example: [{"id":1}].\n```json\nRows: [{"id":2}]\n```',
+            'Result: ~~~json\n[{"id":1}]\n~~~',
+            'See ["~~~"]. Result: ~~~json\n[{"id":1}]\n~~~',
+            'Result: ```json\nRows: [{"id":1}]\n```',
+            '[{"id":1}]',
+            'Result: ```json\n[{"id":1}]\n```',
+            'Result: [{"other":1}].',
+        ],
+    )
+    def test_no_partial_rows_or_unwrapping_explicit_json(self, text):
+        schema = {"type": "object", "required": ["id"]}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is False
+        assert isinstance(report["parsed"], list)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('Groups: [[{"id":1}],[{"id":bad}]].', None),
+            ('Groups: [[undefined],[{"id":2}]].', None),
+            ('Groups: [[{"id":1}],[{"id":bad}]', None),
+            ('Groups: [[{"id":1}],[{"id":2}]', [[{"id": 1}], [{"id": 2}]]),
+            ('Groups: [[{"id":1}]\n\n,[{"id":2}]', [[{"id": 1}], [{"id": 2}]]),
+            (
+                'Bad: [[{"id":bad}],[{"id":bad}]; final: [[{"id":1}],[{"id":2}]].',
+                [[{"id": 1}], [{"id": 2}]],
+            ),
+        ],
+    )
+    def test_nested_array_repair_keeps_sibling_groups(self, text, expected):
+        rows = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+        schema = {"type": "array", "items": rows}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is (expected is not None)
+        assert report["parsed"] == expected
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('Rows: [{"id":1},{"id":bad}].', None),
+            ('Rows: [{"id":1},{"id":', None),
+            ('Rows: [{"id":1},{"id":2}', [{"id": 1}, {"id": 2}]),
+            ('Rows: [{"id":1},{"id":2}.', [{"id": 1}, {"id": 2}]),
+            ('Rows: [{"id":1}\n\n,{"id":bad}', None),
+            ('See ["{}"]. Rows: [{"id":1},{"id":2}', [{"id": 1}, {"id": 2}]),
+        ],
+    )
+    def test_embedded_batch_does_not_silently_lose_a_row(self, text, expected):
+        schema = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is (expected is not None)
+        assert report["parsed"] == expected
+
+    def test_nested_number_arrays_are_not_object_wrappers(self):
+        schema = {"type": "array", "items": {"type": "integer"}}
+        report = repair_json_output(
+            'Matrix: [[1, 2]].',
+            {"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+        assert report["is_valid"] is False
+        assert report["parsed"] == [[1, 2]]
 
     def test_reports_syntax_repair_for_trailing_comma_and_python_literals(self):
         report = repair_json_output(

@@ -3444,44 +3444,143 @@ def _response_format_to_dict(
     return response_format
 
 
-def _balanced_json_substrings(text: str) -> List[str]:
+_QUOTED_JSON_TEXT = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_ROWS_START = re.compile(r'\[\s*\{\s*["}]')
+_GROUP_START = re.compile(r"\[\s*\[")
+_AFTER_ITEM = re.compile(r"(\s*)([^\s,\]}])")
+
+
+def _prose_follows_item(text: str, end: int) -> bool:
+    # A comma after whitespace (even a blank line) continues the same batch.
+    match = _AFTER_ITEM.match(text, end)
+    if not match:
+        return False
+    gap, token = match.groups()
+    return token in ".;。；—" or (
+        "\n" in gap and (token != "[" or gap.count("\n") > 1)
+    )
+
+
+def _balanced_json_substrings(
+    text: str, *, item_type: str | None = None
+) -> Tuple[List[str], Optional[str]]:
+    # Try enclosing arrays before their objects, but keep standalone arrays
+    # (e.g. a [1] citation before an object) as fallbacks.
     candidates: List[str] = []
-    for opener, closer in (("{", "}"), ("[", "]")):
-        starts = [i for i, ch in enumerate(text) if ch == opener]
-        for start in starts:
-            depth = 0
-            in_string = False
-            escape = False
-            for i in range(start, len(text)):
-                ch = text[i]
-                if escape:
-                    escape = False
-                    continue
-                if ch == "\\" and in_string:
-                    escape = True
-                    continue
-                if ch == '"':
-                    in_string = not in_string
-                    continue
-                if in_string:
-                    continue
-                if ch == opener:
-                    depth += 1
-                elif ch == closer:
-                    depth -= 1
-                    if depth == 0:
-                        candidates.append(text[start : i + 1])
-                        break
-    return candidates
+    standalone_arrays: List[str] = []
+    outer_blocks: Dict[str, int] = {}
+    covered_until = 0
+    closers = {"{": "}", "[": "]"}
+    skip_until = quote_end = 0
+    for start, opener in enumerate(text):
+        if start < skip_until:
+            continue
+        if opener == '"' and start >= quote_end:
+            if quoted := _QUOTED_JSON_TEXT.match(text, start):
+                quote_end = quoted.end()
+            continue
+        if opener not in closers:
+            continue
+        closer = closers[opener]
+        group = item_type == "array" and _GROUP_START.match(text, start)
+        rows = item_type == "object" and _ROWS_START.match(text, start)
+        prose_start = 0
+        saw_item = False
+        contains_object = False
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == "{":
+                contains_object = True
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    break
+            if depth == 1 and not prose_start and (
+                (group and ch == "]") or (rows and ch == "}")
+            ):
+                if _prose_follows_item(text, i + 1):
+                    prose_start = i + 1
+                else:
+                    saw_item = True
+
+        # Quotes in prose can enclose punctuation, but also denote inches
+        # or introduce a whole answer. Never skip a complete JSON value
+        # just because its first key appears to close a quotation.
+        if start < quote_end and (depth or i < quote_end):
+            continue
+
+        # Only an unclosed batch may end early at a prose boundary.
+        end = prose_start if depth and prose_start else i + 1
+        if not depth:
+            block = text[start:end]
+            target = candidates if contains_object else standalone_arrays
+            target.append(block)
+        if start < covered_until:
+            continue
+        covered_until = end
+        if contains_object:
+            if depth:
+                block = text[start:end]
+            outer_blocks.setdefault(block, start)
+            # Do not coerce a single child into a successful batch when
+            # its siblings are malformed. Try repairing the whole batch.
+            # Keep the existing singleton fallback for "Rows: [{...}.".
+            if group or (rows and (not depth or not prose_start or saw_item)):
+                if depth:
+                    candidates.append(block)
+                skip_until = end
+                continue
+        if not depth:
+            # A valid outer value always wins over its children. Avoid
+            # rescanning every nested bracket and every string literal.
+            try:
+                json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            skip_until = end
+
+    # Only a single balanced array of records in prose can be unwrapped.
+    prose_array = None
+    if len(outer_blocks) == 1:
+        block, start = next(iter(outer_blocks.items()))
+        prefix = _QUOTED_JSON_TEXT.sub(" ", text[:start])
+        if (
+            block.startswith("[")
+            and block in candidates
+            and not any(prefix.count(fence) % 2 for fence in ("```", "~~~"))
+        ):
+            prose_array = block
+    return candidates + standalone_arrays, prose_array
 
 
-def _json_candidates_from_text(text: str) -> List[str]:
+def _json_candidates_from_text(
+    text: str, *, item_type: str | None = None
+) -> Tuple[List[str], Optional[str]]:
     stripped = text.strip()
     candidates: List[str] = [stripped]
 
     code_block_pattern = r"```(?:json|JSON)?\s*([\s\S]*?)\s*```"
     candidates.extend(match.strip() for match in re.findall(code_block_pattern, stripped))
-    candidates.extend(_balanced_json_substrings(stripped))
+    blocks, prose_array = _balanced_json_substrings(stripped, item_type=item_type)
+    if prose_array in candidates:
+        prose_array = None
+    candidates.extend(blocks)
     for marker in ("{", "["):
         idx = stripped.find(marker)
         if idx >= 0:
@@ -3493,7 +3592,7 @@ def _json_candidates_from_text(text: str) -> List[str]:
         if candidate and candidate not in seen:
             seen.add(candidate)
             deduped.append(candidate)
-    return deduped
+    return deduped, prose_array
 
 
 def _schema_object_properties(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -3675,7 +3774,15 @@ def _parse_json_with_repair_report(
     except json.JSONDecodeError:
         pass
 
-    for candidate in _json_candidates_from_text(text):
+    items = (
+        schema.get("items")
+        if isinstance(schema, dict) and schema.get("type") == "array"
+        else None
+    )
+    candidates, prose_array = _json_candidates_from_text(
+        text, item_type=items.get("type") if isinstance(items, dict) else None
+    )
+    for candidate in candidates:
         attempts: List[Tuple[str, str]] = [("raw_candidate", candidate)]
         repaired_candidate = _repair_json_candidate(candidate, schema)
         if repaired_candidate != candidate:
@@ -3689,6 +3796,17 @@ def _parse_json_with_repair_report(
 
             coerced = _coerce_json_schema_value(parsed, schema)
             schema_ok, schema_error = _validate_parsed_json_for_schema(coerced, schema)
+            if not schema_ok and candidate == prose_array:
+                # Only remove singleton wrappers. A failed attempt must keep
+                # the complete candidate and its original validation error.
+                inner = parsed
+                while isinstance(inner, list) and len(inner) == 1:
+                    inner = inner[0]
+                    value = _coerce_json_schema_value(inner, schema)
+                    if _validate_parsed_json_for_schema(value, schema)[0]:
+                        coerced, schema_ok, schema_error = value, True, None
+                        break
+
             actions: List[str] = []
             if candidate.strip() != stripped:
                 actions.append("extract_json_block")
