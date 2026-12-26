@@ -455,8 +455,8 @@ def test_default_kernels_are_unchanged_and_variants_get_their_own_names(monkeypa
     cases = [
         (MK._gu_v3, (D, I, 2, 12, 3, 100, "float", "float", 0.0)),
         (MK._gu_v3, (D, I, 2.5, 12, 3, 100, "float", "float", LIMIT, True)),          # clamped, rot_out
-        (PF._kernel, (2, 100, True, "bfloat16_t", True, True)),
-        (PF._kernel_out, (2, 100, 3, "bfloat16_t", True, False, "half")),
+        (PF._kernel, (2, True, "bfloat16_t", True, True)),
+        (PF._kernel_out, (2, "bfloat16_t", True, False, "half")),
         (FM._gu_kernel, (D, I, 2, 12, 3, 100, 4, LIMIT, True)),
     ]
     for factory, args in cases:

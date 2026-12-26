@@ -20,12 +20,13 @@ def test_stop_ends_at_chunk_boundary_and_next_request_runs(monkeypatch, method, 
     target = MiniCPMDSparkTarget.__new__(MiniCPMDSparkTarget)
     cancel_first = True
 
-    def stock(ids, cache, taps, logits):
+    def stock(ids, cache, taps, logits, last_row_only=False):
         calls.append((ids.tolist(), threading.get_ident()))
         if cancel_first and len(calls) == 1:
             started.set()
             assert release.wait(5), "abort was never delivered"
-        return mx.zeros((1, ids.shape[1], 2)), None
+        rows = 1 if (logits and last_row_only and ids.shape[1] > 1) else int(ids.shape[1])
+        return mx.zeros((1, rows, 2)), None
 
     target._stock = stock
 

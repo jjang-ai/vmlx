@@ -1807,6 +1807,8 @@ def install_affine_prefill_int8_nax_hook() -> bool:
         return True
 
     def _affine_i8_nax_call(self, x):
+        if getattr(self, "_lane_tiled", False):
+            return orig_call(self, x)
         bits = int(self.bits)
         mode = getattr(self, "mode", "affine")
         biases = getattr(self, "biases", None)

@@ -820,13 +820,11 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
         if self.bits == 8 and self.mode == "affine" and 2 <= rows <= 16 and mx.default_device() == mx.gpu:
             from .q8_multirow_gemv import q8_verify_fast_matmul
 
-            fast_q8 = q8_verify_fast_matmul(
-                x, self["weight"], self["scales"], self["biases"],
+            y = q8_verify_fast_matmul(
+                x, w_s, s_s, b_s,
                 group_size=self.group_size, bits=8, mode="affine",
             )
-            if fast_q8 is not None:
-                return fast_q8
-        if not _mlx_has_native_033_qmm():
+        if y is None and not _mlx_has_native_033_qmm():
             if self.bits == 8 and mx.default_device() == mx.gpu:
                 y = q8_multirow_matmul(
                     x, w_s, s_s, b_s,

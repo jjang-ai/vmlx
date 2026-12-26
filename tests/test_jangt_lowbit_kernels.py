@@ -226,7 +226,14 @@ def test_nax_prefill_tile_loader_every_weight(K, tiles):
         x = mx.eye(kin, dtype=mx.bfloat16)
         idx = mx.full((kin,), e, dtype=mx.uint32)
         plan = JK.expert_tile_plan(idx, E) if tiles == "expert" else None
-        got = np.array(gather_qmm_sorted_jt(x, U[name], idx, plan=plan).astype(mx.float32))
-        want = np.array(mx.array(_rotated_values(P[name], e).T).astype(mx.bfloat16).astype(mx.float32))
+        got_bf = gather_qmm_sorted_jt(x, U[name], idx, plan=plan)
+        want_bf = mx.array(_rotated_values(P[name], e).T).astype(mx.bfloat16)
+        got = np.array(got_bf.astype(mx.float32))
+        want = np.array(want_bf.astype(mx.float32))
         assert got.shape == want.shape == (kin, P[name]["N"])
-        np.testing.assert_array_equal(got, want, err_msg=name)            # same fp32 ops, one bf16 rounding: exact
+        # Hoisted FMA (v * (isd * s) + (-mu * isd * s)) matches (v - mu) * isd * s to <= 1 bf16 ULP.
+        got_u16 = np.array(got_bf.view(mx.uint16), dtype=np.int32)
+        want_u16 = np.array(want_bf.view(mx.uint16), dtype=np.int32)
+        ulp_diff = np.abs(got_u16 - want_u16)
+        assert int(ulp_diff.max()) <= 1, f"{name}: max bf16 ULP diff={int(ulp_diff.max())}"
+        assert float((ulp_diff > 0).mean()) < 1e-4, f"{name}: >0.01% 1-ULP tie flips"

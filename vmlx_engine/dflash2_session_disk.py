@@ -1009,15 +1009,21 @@ class DFlash2SessionSSD:
         import mlx.core as mx
 
         while True:
-            with self._compact_lock:
-                has_compact = bool(self._compact_candidates)
+            compact_lock = getattr(self, "_compact_lock", None)
+            if compact_lock is not None:
+                with compact_lock:
+                    has_compact = bool(getattr(self, "_compact_candidates", None))
+            else:
+                has_compact = False
             try:
                 item = self._q.get(timeout=0.25) if has_compact else self._q.get()
             except queue.Empty:
-                with self._compact_lock:
-                    cand = self._compact_candidates.pop() if self._compact_candidates else None
-                if cand is not None and self._q.empty():
-                    self._compact_chain_host_only(*cand)
+                if compact_lock is not None:
+                    with compact_lock:
+                        cands = getattr(self, "_compact_candidates", None)
+                        cand = cands.pop() if cands else None
+                    if cand is not None and self._q.empty():
+                        self._compact_chain_host_only(*cand)
                 continue
             if item is None:
                 self._q.task_done()
@@ -1028,6 +1034,7 @@ class DFlash2SessionSSD:
             t0 = time.perf_counter()
             outcome = {"outcome": "failed", "durable": False,
                        "retained_tokens": 0, "detail": "DFlash2 SSD write failed"}
+            _write_direct = None
             try:
                 parent = meta.get("parent")
                 if parent is not None and not self._parent_durable(parent["sig"], parent_receipt):
@@ -1059,7 +1066,7 @@ class DFlash2SessionSSD:
                             fsync=False,
                             align_4k=True,
                         )
-                    except TypeError:
+                    except (TypeError, AttributeError):
                         mx.save_safetensors(str(tmp), arrays, meta_dict)
 
                 path = self.store.save(sig, _write_direct)
@@ -1098,7 +1105,7 @@ class DFlash2SessionSSD:
                 # A daemon waiting in get() otherwise retains the last full
                 # snapshot indefinitely through these loop-local references.
                 # Release completed payloads before signalling the write done.
-                del arrays, meta, parent_receipt
+                del _write_direct, arrays, meta, parent_receipt
                 self._q.task_done()
                 if not receipt.cancelled():
                     receipt.set_result(outcome)

@@ -317,6 +317,9 @@ def test_quantized_kv_paged_blocks_are_independent_and_evict_under_budget():
         return Scheduler.__new__(Scheduler)._extract_cache_states(caches)
 
     budget_bytes = 24 * 1024 * 1024  # holds ~1 prompt (17 MB), forces eviction on 2nd/3rd
+    gc.collect()
+    mx.clear_cache()
+    baseline_active = mx.get_active_memory()
     mgr = PagedCacheManager(block_size=64, max_blocks=256, max_resident_bytes=budget_bytes)
     cache = BlockAwarePrefixCache(model=None, paged_cache_manager=mgr)
 
@@ -332,10 +335,10 @@ def test_quantized_kv_paged_blocks_are_independent_and_evict_under_budget():
     assert mgr.resident_bytes <= budget_bytes, (
         f"Paged Q8 RAM exceeded budget: resident={mgr.resident_bytes} > budget={budget_bytes}"
     )
-    # Verify MLX active memory did NOT retain 3x parent buffers (should stay near <= 2x budget)
-    active = mx.get_active_memory()
-    assert active < budget_bytes * 2.5, (
-        f"MLX active memory {active / (1024**2):.1f}MB suggests parent-buffer retention "
+    # Verify MLX active memory delta did NOT retain 3x parent buffers (should stay near <= 2.5x budget)
+    active_delta = max(0, mx.get_active_memory() - baseline_active)
+    assert active_delta < budget_bytes * 2.5, (
+        f"MLX active memory delta {active_delta / (1024**2):.1f}MB suggests parent-buffer retention "
         f"(budget={budget_bytes / (1024**2):.1f}MB)"
     )
 

@@ -134,13 +134,18 @@ class DSparkTextGenerator(SingleBatchGenerator):
         cached = 0
         if req.cache:
             for _lc in req.cache:
-                offset = getattr(_lc, "offset", 0) or 0
-                _off_i = int(offset.reshape(-1)[0].item()) if isinstance(offset, mx.array) else int(offset)
+                offset = getattr(_lc, "offset", 0)
+                if offset is None:
+                    _off_i = 0
+                elif isinstance(offset, mx.array):
+                    _off_i = int(offset.reshape(-1)[0].item()) if offset.size > 0 else 0
+                else:
+                    _off_i = int(offset or 0)
                 if _off_i > cached:
                     cached = _off_i
             if cached > 0:
                 for _lc in req.cache:
-                    if hasattr(_lc, "offset") and int(getattr(_lc, "offset", 0) or 0) == 0:
+                    if type(_lc).__name__ == "Ling32KDACache" and int(getattr(_lc, "offset", 0) or 0) == 0:
                         _lc.offset = cached
         if cached != len(req.context_tokens):
             logger.warning("DSpark text lane: restored cache holds %d tokens but the request context has %d; "

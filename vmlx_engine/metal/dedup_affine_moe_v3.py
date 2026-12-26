@@ -2023,9 +2023,9 @@ def direct_affine_projs_reduced(
     out_dtype: mx.Dtype | None = None,
     shared_out: mx.array | None = None,
 ) -> mx.array | None:
-    """Direct zero-sort multi-bit (2/3/4-bit) affine MoE + weighted reduction (pure Metal 3).
+    """Direct zero-sort multi-bit (2/3/4/6/8-bit) affine MoE + weighted reduction (pure Metal 3).
 
-    Supports independent ``gate/up/down`` bit widths in ``{2, 3, 4}``, ``group_size in {64, 128}``,
+    Supports independent ``gate/up/down`` bit widths in ``{2, 3, 4, 6, 8}``, ``group_size in {32, 64, 128}``,
     ``K % 256 == 0`` (including ``I = 2304``), ``E <= 512``, ``1 <= rows`` (``1 <= n_tok <= 256``),
     both ``QuantizedSwitchLinear`` and ``SwitchProj``, and optional fused ``shared_out`` addition.
 
