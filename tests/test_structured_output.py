@@ -114,6 +114,14 @@ class TestExtractJsonFromText:
         result = extract_json_from_text(text)
         assert result == ["red", "green", "blue"]
 
+    def test_embedded_array_keeps_all_objects(self):
+        rows = [{"label": "a ] in a string"}, {"label": "second"}]
+        assert extract_json_from_text(f"Results: {json.dumps(rows)}.") == rows
+
+    @pytest.mark.parametrize("prefix", ["See [1]", 'Ignore the token ["{"]'])
+    def test_standalone_array_before_an_object_is_not_the_result(self, prefix):
+        assert extract_json_from_text(prefix + ': {"id": 42}.') == {"id": 42}
+
     def test_no_json(self):
         """Test returns None when no JSON found."""
         text = "This is just plain text with no JSON."
@@ -453,6 +461,24 @@ class TestRepairJsonOutput:
         assert report["raw_json_ok"] is False
         assert report["repair_needed"] is True
         assert "extract_json_block" in report["repair_actions"]
+
+    def test_embedded_array_is_not_coerced_from_its_first_object(self):
+        report = repair_json_output(
+            'Results: [{"id": 1}, {"id": 2}].',
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "rows",
+                    "schema": {
+                        "type": "array",
+                        "items": {"type": "object", "required": ["id"]},
+                    },
+                },
+            },
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == [{"id": 1}, {"id": 2}]
+        assert report["repair_actions"] == ["extract_json_block"]
 
     def test_reports_syntax_repair_for_trailing_comma_and_python_literals(self):
         report = repair_json_output(

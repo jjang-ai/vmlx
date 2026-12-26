@@ -3445,34 +3445,43 @@ def _response_format_to_dict(
 
 
 def _balanced_json_substrings(text: str) -> List[str]:
+    # Try enclosing arrays before their objects, but keep standalone arrays
+    # (e.g. a [1] citation before an object) as fallbacks.
     candidates: List[str] = []
-    for opener, closer in (("{", "}"), ("[", "]")):
-        starts = [i for i, ch in enumerate(text) if ch == opener]
-        for start in starts:
-            depth = 0
-            in_string = False
-            escape = False
-            for i in range(start, len(text)):
-                ch = text[i]
-                if escape:
-                    escape = False
-                    continue
-                if ch == "\\" and in_string:
-                    escape = True
-                    continue
-                if ch == '"':
-                    in_string = not in_string
-                    continue
-                if in_string:
-                    continue
-                if ch == opener:
-                    depth += 1
-                elif ch == closer:
-                    depth -= 1
-                    if depth == 0:
-                        candidates.append(text[start : i + 1])
-                        break
-    return candidates
+    standalone_arrays: List[str] = []
+    closers = {"{": "}", "[": "]"}
+    for start, opener in enumerate(text):
+        if opener not in closers:
+            continue
+        closer = closers[opener]
+        contains_object = False
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_string:
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == "{":
+                contains_object = True
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    target = candidates if contains_object else standalone_arrays
+                    target.append(text[start : i + 1])
+                    break
+    return candidates + standalone_arrays
 
 
 def _json_candidates_from_text(text: str) -> List[str]:
