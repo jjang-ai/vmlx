@@ -3444,11 +3444,13 @@ def _response_format_to_dict(
     return response_format
 
 
-def _balanced_json_substrings(text: str) -> List[str]:
+def _balanced_json_substrings(text: str) -> Tuple[List[str], Optional[str]]:
     # Try enclosing arrays before their objects, but keep standalone arrays
     # (e.g. a [1] citation before an object) as fallbacks.
     candidates: List[str] = []
     standalone_arrays: List[str] = []
+    outer_blocks: Dict[str, int] = {}
+    covered_until = 0
     closers = {"{": "}", "[": "]"}
     for start, opener in enumerate(text):
         if opener not in closers:
@@ -3481,16 +3483,36 @@ def _balanced_json_substrings(text: str) -> List[str]:
                     target = candidates if contains_object else standalone_arrays
                     target.append(text[start : i + 1])
                     break
-    return candidates + standalone_arrays
+
+        # Count distinct outer blocks, including malformed ones. A nested
+        # match in a broken parent is not an independent answer.
+        if start >= covered_until:
+            covered_until = i + 1
+            if contains_object:
+                outer_blocks.setdefault(text[start:covered_until], start)
+
+    # Only a single balanced array of records in prose can be unwrapped.
+    prose_array = None
+    if len(outer_blocks) == 1 and candidates and candidates[0] in outer_blocks:
+        block = candidates[0]
+        prefix = text[: outer_blocks[block]]
+        if block.startswith("[") and not any(
+            prefix.count(fence) % 2 for fence in ("```", "~~~")
+        ):
+            prose_array = block
+    return candidates + standalone_arrays, prose_array
 
 
-def _json_candidates_from_text(text: str) -> List[str]:
+def _json_candidates_from_text(text: str) -> Tuple[List[str], Optional[str]]:
     stripped = text.strip()
     candidates: List[str] = [stripped]
 
     code_block_pattern = r"```(?:json|JSON)?\s*([\s\S]*?)\s*```"
     candidates.extend(match.strip() for match in re.findall(code_block_pattern, stripped))
-    candidates.extend(_balanced_json_substrings(stripped))
+    blocks, prose_array = _balanced_json_substrings(stripped)
+    if prose_array in candidates:
+        prose_array = None
+    candidates.extend(blocks)
     for marker in ("{", "["):
         idx = stripped.find(marker)
         if idx >= 0:
@@ -3502,7 +3524,7 @@ def _json_candidates_from_text(text: str) -> List[str]:
         if candidate and candidate not in seen:
             seen.add(candidate)
             deduped.append(candidate)
-    return deduped
+    return deduped, prose_array
 
 
 def _schema_object_properties(schema: Dict[str, Any]) -> Dict[str, Any]:
@@ -3684,7 +3706,8 @@ def _parse_json_with_repair_report(
     except json.JSONDecodeError:
         pass
 
-    for candidate in _json_candidates_from_text(text):
+    candidates, prose_array = _json_candidates_from_text(text)
+    for candidate in candidates:
         attempts: List[Tuple[str, str]] = [("raw_candidate", candidate)]
         repaired_candidate = _repair_json_candidate(candidate, schema)
         if repaired_candidate != candidate:
@@ -3698,6 +3721,17 @@ def _parse_json_with_repair_report(
 
             coerced = _coerce_json_schema_value(parsed, schema)
             schema_ok, schema_error = _validate_parsed_json_for_schema(coerced, schema)
+            if not schema_ok and candidate == prose_array:
+                # Only remove singleton wrappers. A failed attempt must keep
+                # the complete candidate and its original validation error.
+                inner = parsed
+                while isinstance(inner, list) and len(inner) == 1:
+                    inner = inner[0]
+                    value = _coerce_json_schema_value(inner, schema)
+                    if _validate_parsed_json_for_schema(value, schema)[0]:
+                        coerced, schema_ok, schema_error = value, True, None
+                        break
+
             actions: List[str] = []
             if candidate.strip() != stripped:
                 actions.append("extract_json_block")

@@ -480,6 +480,64 @@ class TestRepairJsonOutput:
         assert report["parsed"] == [{"id": 1}, {"id": 2}]
         assert report["repair_actions"] == ["extract_json_block"]
 
+    @pytest.mark.parametrize(
+        "text, schema, expected",
+        [
+            ('See [1]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('Answer: [[{"id":42}]].', {"type": "object"}, {"id": 42}),
+            (
+                'Row: [{"labels":"x"}].',
+                {"type": "object", "properties": {"labels": {"type": "array"}}},
+                {"labels": ["x"]},
+            ),
+            (
+                'Answer: [[{"id":42}]].',
+                {"type": "array", "items": {"type": "object"}},
+                [{"id": 42}],
+            ),
+        ],
+    )
+    def test_embedded_singleton_can_still_match_schema(self, text, schema, expected):
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == expected
+        assert report["repair_actions"] == ["extract_json_block", "schema_type_coercion"]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'Rows: [{"id":1},{"id":2}].',
+            'Rows: [{"id":1}]. More: [{"id":2}].',
+            'Incomplete: [[{"id":1}], bad].',
+            'Rows: [{"id":1}]. Other: {"id":',
+            'Example: [{"id":1}].\n~~~json\n[{"id":2},{"id":3}]\n~~~',
+            'Example: [{"id":1}].\n```json\nRows: [{"id":2}]\n```',
+            'Result: ~~~json\n[{"id":1}]\n~~~',
+            'Result: ```json\nRows: [{"id":1}]\n```',
+            '[{"id":1}]',
+            'Result: ```json\n[{"id":1}]\n```',
+            'Result: [{"other":1}].',
+        ],
+    )
+    def test_no_partial_rows_or_unwrapping_explicit_json(self, text):
+        schema = {"type": "object", "required": ["id"]}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is False
+        assert isinstance(report["parsed"], list)
+
+    def test_nested_number_arrays_are_not_object_wrappers(self):
+        schema = {"type": "array", "items": {"type": "integer"}}
+        report = repair_json_output(
+            'Matrix: [[1, 2]].',
+            {"type": "json_schema", "json_schema": {"schema": schema}},
+        )
+        assert report["is_valid"] is False
+        assert report["parsed"] == [[1, 2]]
+
     def test_reports_syntax_repair_for_trailing_comma_and_python_literals(self):
         report = repair_json_output(
             '{"ok": True, "items": ["a", "b",],}',
