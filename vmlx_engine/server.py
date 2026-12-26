@@ -34383,6 +34383,9 @@ async def stream_responses_api(
         if _eos_content is not None:
             accumulated_content = _eos_content
             accumulated_reasoning = ""
+            # Close the provisional item without repeating the reclassified
+            # answer or native tool envelope in its final summary.
+            current_reasoning_item_text = ""
 
     # Tool calls may share the reasoning rail (DSV4 emits canonical DSML there).
     # Preserve the raw accumulator for final tool parsing, but expose only the
