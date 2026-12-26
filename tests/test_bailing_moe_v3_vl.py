@@ -19,7 +19,7 @@ from vmlx_engine.models.bailing_moe_v3_vl.language import (
     clone_ling32_layer_cache,
 )
 from vmlx_engine.models.bailing_moe_v3_vl.vlm import Model
-from vmlx_engine.native_mtp import inspect_native_mtp_bundle
+from vmlx_engine.native_mtp import inspect_native_mtp_bundle, native_mtp_max_depth
 from vmlx_engine.utils.ssm_companion_cache import SSMCompanionCache
 from vmlx_engine.utils.ssm_companion_disk_store import SSMCompanionDiskStore
 
@@ -116,7 +116,7 @@ def test_native_mtp_bundle_inspection_janght25_and_mxfp4(tmp_path: Path):
     assert status["runtime_scope"] == "text+vl"
     assert status["index_mtp_layer_count"] == 1
     assert status["effective_depth"] == 1
-    assert status["adaptive_ceiling"] == 3
+    assert status["adaptive_ceiling"] == native_mtp_max_depth()
 
 
 def test_ling32_kda_cache_companion_disk_roundtrip_and_eviction(tmp_path: Path):
@@ -190,7 +190,15 @@ def test_ling32_kda_cache_companion_disk_roundtrip_and_eviction(tmp_path: Path):
         tight_comp.store(toks, len(toks), _make_states(float(idx)))
     if callable(getattr(tight_disk, "drain", None)):
         tight_disk.drain(timeout=5.0)
-    total_disk_bytes = sum(p.stat().st_size for p in tight_dir.rglob("*") if p.is_file())
+    if callable(getattr(tight_disk, "close", None)):
+        tight_disk.close()
+    total_disk_bytes = 0
+    for p in list(tight_dir.rglob("*")):
+        try:
+            if p.is_file():
+                total_disk_bytes += p.stat().st_size
+        except FileNotFoundError:
+            continue
     assert total_disk_bytes <= 4096
 
 

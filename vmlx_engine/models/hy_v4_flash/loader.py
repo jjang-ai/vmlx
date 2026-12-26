@@ -49,7 +49,12 @@ import numpy as np
 from .config import HyV4FlashConfig
 from .dfly2 import HyV4DFly2Drafter
 from .engram import HyV4DiskEngramTable, HyV4EngramHasher
-from .kernels import HyV4MXFP4SwitchGLU, HyV4NVFP4SwitchGLU
+from .kernels import (
+    HyV4AffineSwitchGLU,
+    HyV4JANGHSwitchGLU,
+    HyV4MXFP4SwitchGLU,
+    HyV4NVFP4SwitchGLU,
+)
 from .language import HyV4FlashForCausalLM
 
 logger = logging.getLogger(__name__)
@@ -111,6 +116,203 @@ def _install_mxfp4_linear(w_packed: mx.array, w_scale: mx.array) -> nn.Quantized
     lin.scales = s_u8
     lin.freeze()
     return lin
+
+
+def _infer_affine_bits_gs(w: mx.array, s: mx.array, in_dims: int) -> Tuple[int, int]:
+    """Infer exact `(bits, group_size)` strictly from tensor shapes and `in_dims`."""
+    w_cols = int(w.shape[-1])
+    n_groups = int(s.shape[-1])
+    if in_dims <= 0 or (w_cols * 32) % in_dims != 0 or (in_dims % n_groups) != 0:
+        raise ValueError(f"Cannot infer affine bits/group_size from w={w.shape}, s={s.shape}, in_dims={in_dims}")
+    bits = (w_cols * 32) // in_dims
+    gs = in_dims // n_groups
+    return int(bits), int(gs)
+
+
+def _install_affine_linear(
+    w: mx.array,
+    s: mx.array,
+    b: mx.array,
+    in_dims: int,
+    *,
+    bias: Optional[mx.array] = None,
+) -> nn.QuantizedLinear:
+    """Install an MLX affine `QuantizedLinear` (2/3/4/6/8-bit, g32/g64/g128) with optional additive `.bias`."""
+    bits, gs = _infer_affine_bits_gs(w, s, in_dims)
+    out_d = int(w.shape[0])
+    lin = nn.QuantizedLinear(in_dims, out_d, bias=(bias is not None), group_size=gs, bits=bits, mode="affine")
+    lin.weight = mx.contiguous(w)
+    lin.scales = mx.contiguous(s)
+    lin.biases = mx.contiguous(b)
+    if bias is not None:
+        lin.bias = bias.astype(mx.bfloat16)
+    lin.freeze()
+    return lin
+
+
+def _install_quant_or_fp8_or_bf16_linear(
+    raw: Dict[str, mx.array],
+    key_prefix: str,
+    in_dims: int,
+    *,
+    keep_exact_mxfp8: bool = True,
+    allow_bias: bool = False,
+) -> nn.Module:
+    """Install affine QuantizedLinear, MXFP4 QuantizedLinear, MXFP8/FP8, or BF16 Linear."""
+    pk = key_prefix + ".weight_packed"
+    if pk in raw:
+        return _install_mxfp4_linear(raw[pk], raw[key_prefix + ".weight_scale"])
+    wk = key_prefix + ".weight"
+    sk = key_prefix + ".scales"
+    bk = key_prefix + ".biases"
+    bias_arr = raw.get(key_prefix + ".bias") if allow_bias else None
+    if sk in raw and bk in raw:
+        return _install_affine_linear(raw[wk], raw[sk], raw[bk], in_dims, bias=bias_arr)
+    scale_fp8 = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
+    mod = _install_fp8_or_bf16_linear(raw[wk], scale_fp8, keep_exact_mxfp8=keep_exact_mxfp8)
+    if bias_arr is not None:
+        mod.bias = bias_arr.astype(mx.bfloat16)
+    return mod
+
+
+def _load_kv_b_bf16(raw: Dict[str, mx.array], key_prefix: str, in_dims: int) -> mx.array:
+    """Return BF16 `[H*(192+256), 512]` kv_b_proj weight (dequantizing if stored affine-quantized)."""
+    wk = key_prefix + ".weight"
+    sk = key_prefix + ".scales"
+    bk = key_prefix + ".biases"
+    if sk in raw and bk in raw:
+        bits, gs = _infer_affine_bits_gs(raw[wk], raw[sk], in_dims)
+        return mx.dequantize(raw[wk], raw[sk], raw[bk], group_size=gs, bits=bits).astype(mx.bfloat16)
+    return raw[wk].astype(mx.bfloat16)
+
+
+def _install_qkv_a_pair(sa: Any, raw: Dict[str, mx.array], sp: str, in_dims: int) -> bool:
+    """Fuse `[q_a_proj; kv_a_proj_with_mqa]` (BF16 or matched Affine Q8) with 0 B extra RAM.
+
+    Returns True if affine weights were installed.
+    """
+    q_s = raw.get(sp + "q_a_proj.scales")
+    q_b = raw.get(sp + "q_a_proj.biases")
+    kv_s = raw.get(sp + "kv_a_proj_with_mqa.scales")
+    kv_b = raw.get(sp + "kv_a_proj_with_mqa.biases")
+    if q_s is not None and q_b is not None and kv_s is not None and kv_b is not None:
+        q_w = raw[sp + "q_a_proj.weight"]
+        kv_w = raw[sp + "kv_a_proj_with_mqa.weight"]
+        qb, qg = _infer_affine_bits_gs(q_w, q_s, in_dims)
+        kvb, kvg = _infer_affine_bits_gs(kv_w, kv_s, in_dims)
+        if qb == kvb and qg == kvg:
+            out_d = int(q_w.shape[0]) + int(kv_w.shape[0])
+            fused = nn.QuantizedLinear(in_dims, out_d, bias=False, group_size=qg, bits=qb, mode="affine")
+            fused.weight = mx.contiguous(mx.concatenate([q_w, kv_w], axis=0))
+            fused.scales = mx.contiguous(mx.concatenate([q_s, kv_s], axis=0))
+            fused.biases = mx.contiguous(mx.concatenate([q_b, kv_b], axis=0))
+            fused.freeze()
+            sa._qkv_a_proj = fused
+            sa._qkv_a_weight = None
+            sa.q_a_proj = nn.Linear(1, 1, bias=False)
+            sa.kv_a_proj_with_mqa = nn.Linear(1, 1, bias=False)
+            return True
+        sa.q_a_proj = _install_affine_linear(q_w, q_s, q_b, in_dims)
+        sa.kv_a_proj_with_mqa = _install_affine_linear(kv_w, kv_s, kv_b, in_dims)
+        sa._qkv_a_proj = None
+        sa._qkv_a_weight = None
+        return True
+    q_a_w = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
+    kv_a_w = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
+    sa._qkv_a_weight = mx.concatenate([q_a_w, kv_a_w], axis=0)
+    sa._qkv_a_proj = None
+    sa.q_a_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+    sa.kv_a_proj_with_mqa.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+    return False
+
+
+def _pack_hy4_affine_experts(
+    expert_raw: Dict[str, mx.array],
+    expert_prefix: str,
+    n_experts: int,
+    latent_dim: int,
+    intermediate_dim: int,
+    *,
+    swiglu_limit: float = 10.0,
+) -> HyV4AffineSwitchGLU:
+    """Pack stacked 3-D MLX affine experts (`JANG_4M`: mixed 4b/6b, g32/g64/g128) with 0 B extra RAM."""
+    gu_w = expert_raw[expert_prefix + "gate_up_proj.weight"]
+    gu_s = expert_raw[expert_prefix + "gate_up_proj.scales"]
+    gu_b = expert_raw[expert_prefix + "gate_up_proj.biases"]
+    dn_w = expert_raw[expert_prefix + "down_proj.weight"]
+    dn_s = expert_raw[expert_prefix + "down_proj.scales"]
+    dn_b = expert_raw[expert_prefix + "down_proj.biases"]
+
+    gu_bits, gu_gs = _infer_affine_bits_gs(gu_w, gu_s, latent_dim)
+    dn_bits, dn_gs = _infer_affine_bits_gs(dn_w, dn_s, intermediate_dim)
+    mod = HyV4AffineSwitchGLU(
+        n_experts,
+        latent_dim,
+        intermediate_dim,
+        bits_gate_up=gu_bits,
+        group_size_gate_up=gu_gs,
+        bits_down=dn_bits,
+        group_size_down=dn_gs,
+        swiglu_limit=swiglu_limit,
+    )
+    I = int(intermediate_dim)
+    mod.gate_proj.weight = mx.contiguous(gu_w[:, :I, :])
+    mod.gate_proj.scales = mx.contiguous(gu_s[:, :I, :])
+    mod.gate_proj.biases = mx.contiguous(gu_b[:, :I, :])
+    mod.up_proj.weight = mx.contiguous(gu_w[:, I:, :])
+    mod.up_proj.scales = mx.contiguous(gu_s[:, I:, :])
+    mod.up_proj.biases = mx.contiguous(gu_b[:, I:, :])
+    mod.down_proj.weight = mx.contiguous(dn_w)
+    mod.down_proj.scales = mx.contiguous(dn_s)
+    mod.down_proj.biases = mx.contiguous(dn_b)
+    mx.eval(
+        mod.gate_proj.weight, mod.gate_proj.scales, mod.gate_proj.biases,
+        mod.up_proj.weight, mod.up_proj.scales, mod.up_proj.biases,
+        mod.down_proj.weight, mod.down_proj.scales, mod.down_proj.biases,
+    )
+    return mod
+
+
+def _pack_hy4_jangh_experts(
+    expert_raw: Dict[str, mx.array],
+    expert_prefix: str,
+    n_experts: int,
+    latent_dim: int,
+    intermediate_dim: int,
+    *,
+    swiglu_limit: float = 10.0,
+    rotation: str = "hadamard32",
+) -> HyV4JANGHSwitchGLU:
+    """Pack stacked 3-D JANGH v2 H32 odd-cubic experts (`JANGH2`: 2b/3b `tq2_packed` + `tq2_scales`)."""
+    gu_p = expert_raw[expert_prefix + "gate_up_proj.tq2_packed"]
+    gu_s = expert_raw[expert_prefix + "gate_up_proj.tq2_scales"]
+    dn_p = expert_raw[expert_prefix + "down_proj.tq2_packed"]
+    dn_s = expert_raw[expert_prefix + "down_proj.tq2_scales"]
+
+    gu_bits = (int(gu_p.shape[-1]) * 32) // int(latent_dim)
+    dn_bits = (int(dn_p.shape[-1]) * 32) // int(intermediate_dim)
+    mod = HyV4JANGHSwitchGLU(
+        n_experts,
+        latent_dim,
+        intermediate_dim,
+        bits_gate_up=gu_bits,
+        bits_down=dn_bits,
+        swiglu_limit=swiglu_limit,
+        rotation=rotation,
+    )
+    I = int(intermediate_dim)
+    mod.tq.gate_proj.tq2_packed = mx.contiguous(gu_p[:, :I, :])
+    mod.tq.gate_proj.tq2_scales = mx.contiguous(gu_s[:, :I]).astype(mx.float16)
+    mod.tq.up_proj.tq2_packed = mx.contiguous(gu_p[:, I:, :])
+    mod.tq.up_proj.tq2_scales = mx.contiguous(gu_s[:, I:]).astype(mx.float16)
+    mod.tq.down_proj.tq2_packed = mx.contiguous(dn_p)
+    mod.tq.down_proj.tq2_scales = mx.contiguous(dn_s).astype(mx.float16)
+    mx.eval(
+        mod.tq.gate_proj.tq2_packed, mod.tq.gate_proj.tq2_scales,
+        mod.tq.up_proj.tq2_packed, mod.tq.up_proj.tq2_scales,
+        mod.tq.down_proj.tq2_packed, mod.tq.down_proj.tq2_scales,
+    )
+    return mod
 
 
 def _install_fp8_or_bf16_linear(
@@ -336,14 +538,10 @@ def _load_inline_dfly2(
 
         sa = dlayer.self_attn
         sp = pfx + "self_attn."
-        q_a_w = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
-        kv_a_w = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
-        sa._qkv_a_weight = mx.concatenate([q_a_w, kv_a_w], axis=0)
-        sa.q_a_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
-        sa.kv_a_proj_with_mqa.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+        _install_qkv_a_pair(sa, raw, sp, config.hidden_size)
         sa.q_a_layernorm.weight = raw[sp + "q_a_layernorm.weight"].astype(mx.bfloat16)
         sa.kv_a_layernorm.weight = raw[sp + "kv_a_layernorm.weight"].astype(mx.bfloat16)
-        sa.set_kv_b_weight(raw[sp + "kv_b_proj.weight"].astype(mx.bfloat16))
+        sa.set_kv_b_weight(_load_kv_b_bf16(raw, sp + "kv_b_proj", sa.kv_lora_rank))
         sa.learnable_sink_param = raw[sp + "learnable_sink_param"].astype(mx.float32)
         sa._sinks_bf16 = sa.learnable_sink_param.astype(mx.bfloat16)
         if sa.post_proj_norm is not None and (sp + "post_proj_norm.weight") in raw:
@@ -351,20 +549,37 @@ def _load_inline_dfly2(
         elif (sp + "post_proj_norm.weight") not in raw:
             sa.post_proj_norm = None
 
-        for attr in ("q_b_proj", "linear_gate", "o_proj"):
-            wk = sp + f"{attr}.weight"
-            sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
-            setattr(sa, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
+        sa.q_b_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "q_b_proj", sa.q_lora_rank, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        sa.linear_gate = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "linear_gate", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        sa.o_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "o_proj", sa.n_heads * sa.v_head_dim, keep_exact_mxfp8=keep_exact_mxfp8
+        )
 
         mp = pfx + "mlp."
-        for attr in ("gate_proj", "up_proj", "down_proj"):
-            wk = mp + f"{attr}.weight"
-            sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
-            setattr(dlayer.mlp, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
-        # Zero-RAM-delta pack [gate_proj; up_proj] in DFly2 dense MLP (cuts 5 dispatches + 2x x-reads/round!)
+        dlayer.mlp.gate_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, mp + "gate_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        dlayer.mlp.up_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, mp + "up_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        dlayer.mlp.down_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, mp + "down_proj", inter_dim, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        # Keep 8-bit affine gate/up separate so fused q8_multirow_gate_up_swiglu + NAX INT8 fire directly;
+        # pack [gate_proj; up_proj] for BF16/MXFP4/MXFP8 with 0 B RAM delta.
         dmlp = dlayer.mlp
+        is_q8_aff = (
+            isinstance(dmlp.gate_proj, nn.QuantizedLinear)
+            and getattr(dmlp.gate_proj, "mode", "affine") == "affine"
+            and int(dmlp.gate_proj.bits) == 8
+        )
         if (
-            type(dmlp.gate_proj) is type(dmlp.up_proj)
+            not is_q8_aff
+            and type(dmlp.gate_proj) is type(dmlp.up_proj)
             and isinstance(dmlp.gate_proj, nn.QuantizedLinear)
             and dmlp.gate_proj.bits == dmlp.up_proj.bits
             and dmlp.gate_proj.group_size == dmlp.up_proj.group_size
@@ -486,22 +701,46 @@ def load_hy_v4_flash(
     config = HyV4FlashConfig.from_dict(raw_cfg)
     weight_map: Dict[str, str] = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
 
-    # Detect NVFP4 vs MXFP4 experts strictly from checkpoint keys / quantization_config (zero model-name regex!)
+    # Detect JANGH2 / JANG_4M (Affine) / NVFP4 / MXFP4 / FP8-BF16 strictly from checkpoint keys (zero model-name regex!)
     qcfg_str = json.dumps(config.quantization_config).lower()
-    is_nvfp4 = (
+    is_jangh = any(k.endswith(".tq2_packed") and ".mlp.experts." in k for k in weight_map)
+    is_nvfp4 = (not is_jangh) and (
         "nvfp4" in qcfg_str
         or any(
             (k.endswith(".weight_global_scale") or k.endswith(".weight_scale_2")) and ".mlp.experts." in k
             for k in weight_map
         )
     )
-    is_mxfp4 = (not is_nvfp4) and (
+    is_mxfp4 = (not is_jangh) and (not is_nvfp4) and (
         "mxfp4" in qcfg_str
         or any(k.endswith(".weight_packed") and ".mlp." in k for k in weight_map)
         or any("gate_up_proj_packed" in k for k in weight_map)
     )
+    is_affine = (not is_jangh) and (not is_nvfp4) and (not is_mxfp4) and any(
+        k.endswith(".scales") and ".mlp.experts." in k for k in weight_map
+    )
+    has_any_affine = is_affine or any(k.endswith(".scales") and (k + "x") != "" for k in weight_map)
 
-    model = HyV4FlashForCausalLM(config, mxfp4=is_mxfp4, nvfp4=is_nvfp4)
+    # Read optional JANGH rotation metadata from jang_config.json (default hadamard32)
+    jangh_rotation = "hadamard32"
+    jang_cfg_path = root / "jang_config.json"
+    if jang_cfg_path.is_file():
+        try:
+            jc = json.loads(jang_cfg_path.read_text())
+            rot = (jc.get("quantization") or {}).get("rotation") or jc.get("rotation")
+            if isinstance(rot, str) and rot in ("none", "hadamard32"):
+                jangh_rotation = rot
+        except Exception:
+            pass
+
+    expert_mode = (
+        "jangh" if is_jangh else
+        "affine" if is_affine else
+        "nvfp4" if is_nvfp4 else
+        "mxfp4" if is_mxfp4 else
+        "dense"
+    )
+    model = HyV4FlashForCausalLM(config, mxfp4=is_mxfp4, nvfp4=is_nvfp4, expert_mode=expert_mode)
 
     # 1. Load global trunk tensors (embed_tokens, hc_head, norm, lm_head) — exclude layers, vit, dfly
     global_keys = [
@@ -515,7 +754,21 @@ def load_hy_v4_flash(
         and "confidence_head" not in k
     ]
     g_raw = _read_tensors(root, weight_map, global_keys)
-    model.model.embed_tokens.weight = g_raw["model.embed_tokens.weight"].astype(mx.bfloat16)
+    if "model.embed_tokens.scales" in g_raw and "model.embed_tokens.biases" in g_raw:
+        ew = g_raw["model.embed_tokens.weight"]
+        es = g_raw["model.embed_tokens.scales"]
+        eb = g_raw["model.embed_tokens.biases"]
+        ebits, egs = _infer_affine_bits_gs(ew, es, config.hidden_size)
+        qemb = nn.QuantizedEmbedding(
+            int(ew.shape[0]), config.hidden_size, group_size=egs, bits=ebits, mode="affine"
+        )
+        qemb.weight = mx.contiguous(ew)
+        qemb.scales = mx.contiguous(es)
+        qemb.biases = mx.contiguous(eb)
+        qemb.freeze()
+        model.model.embed_tokens = qemb
+    else:
+        model.model.embed_tokens.weight = g_raw["model.embed_tokens.weight"].astype(mx.bfloat16)
     model.model.norm.weight = g_raw["model.norm.weight"].astype(mx.bfloat16)
     model.lm_head.weight = g_raw["lm_head.weight"].astype(mx.bfloat16)
     model.model.hc_head.hc_head_fn = g_raw["model.hc_head.hc_head_fn"].astype(mx.float32)
@@ -585,23 +838,23 @@ def load_hy_v4_flash(
         # 2c. Self-Attention (DSA or SWA Gated MLA)
         sa = block.self_attn
         sp = prefix + "self_attn."
-        q_a_w = raw[sp + "q_a_proj.weight"].astype(mx.bfloat16)
-        kv_a_w = raw[sp + "kv_a_proj_with_mqa.weight"].astype(mx.bfloat16)
-        sa._qkv_a_weight = mx.concatenate([q_a_w, kv_a_w], axis=0)
-        # Keep zero-RAM-delta: release individual copies once packed into _qkv_a_weight
-        sa.q_a_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
-        sa.kv_a_proj_with_mqa.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+        _install_qkv_a_pair(sa, raw, sp, config.hidden_size)
         sa.q_a_layernorm.weight = raw[sp + "q_a_layernorm.weight"].astype(mx.bfloat16)
         sa.kv_a_layernorm.weight = raw[sp + "kv_a_layernorm.weight"].astype(mx.bfloat16)
-        sa.set_kv_b_weight(raw[sp + "kv_b_proj.weight"].astype(mx.bfloat16))
+        sa.set_kv_b_weight(_load_kv_b_bf16(raw, sp + "kv_b_proj", sa.kv_lora_rank))
         sa.learnable_sink_param = raw[sp + "learnable_sink_param"].astype(mx.float32)
         sa._sinks_bf16 = sa.learnable_sink_param.astype(mx.bfloat16)
         sa.post_proj_norm.weight = raw[sp + "post_proj_norm.weight"].astype(mx.bfloat16)
 
-        for attr in ("q_b_proj", "linear_gate", "o_proj"):
-            wk = sp + f"{attr}.weight"
-            sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
-            setattr(sa, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
+        sa.q_b_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "q_b_proj", sa.q_lora_rank, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        sa.linear_gate = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "linear_gate", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+        )
+        sa.o_proj = _install_quant_or_fp8_or_bf16_linear(
+            raw, sp + "o_proj", sa.n_heads * sa.v_head_dim, keep_exact_mxfp8=keep_exact_mxfp8
+        )
 
         if sa.compressed_indexer is not None:
             ci = sa.compressed_indexer
@@ -618,40 +871,62 @@ def load_hy_v4_flash(
         # 2d. MLP (Dense Layer 0 vs LatentMoE Layers 1..41)
         mp = prefix + "mlp."
         if not block.is_moe:
-            gu_dense = nn.Linear(1, 1, bias=False)
-            gu_dense.weight = mx.concatenate(
-                [raw[mp + "gate_proj.weight"].astype(mx.bfloat16), raw[mp + "up_proj.weight"].astype(mx.bfloat16)],
-                axis=0,
+            block.mlp.gate_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, mp + "gate_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
             )
-            block.mlp._gate_up_proj = gu_dense
-            block.mlp.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
-            block.mlp.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
-            block.mlp.down_proj.weight = raw[mp + "down_proj.weight"].astype(mx.bfloat16)
+            block.mlp.up_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, mp + "up_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
+            block.mlp.down_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, mp + "down_proj", config.intermediate_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
+            if type(block.mlp.gate_proj) is nn.Linear and type(block.mlp.up_proj) is nn.Linear:
+                gu_dense = nn.Linear(1, 1, bias=False)
+                gu_dense.weight = mx.concatenate([block.mlp.gate_proj.weight, block.mlp.up_proj.weight], axis=0)
+                block.mlp._gate_up_proj = gu_dense
+                block.mlp.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+                block.mlp.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
             block.mlp.post_fc2_norm.weight = raw[mp + "post_fc2_norm.weight"].astype(mx.bfloat16)
         else:
             moe = block.mlp
             gate_w = raw[mp + "gate.weight"].astype(mx.bfloat16)
-            down_w = raw[mp + "routed_expert_down_proj.weight"].astype(mx.bfloat16)
-            moe._gate_down_weight = mx.concatenate([gate_w, down_w], axis=0)
-            # Zero-RAM-delta: drop duplicate un-packed weight buffers once packed into _gate_down_weight
-            moe.gate.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
-            moe.routed_expert_down_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+            if (mp + "routed_expert_down_proj.scales") in raw:
+                moe.gate.weight = gate_w
+                moe.routed_expert_down_proj = _install_quant_or_fp8_or_bf16_linear(
+                    raw, mp + "routed_expert_down_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+                )
+                moe._gate_down_weight = None
+            else:
+                down_w = raw[mp + "routed_expert_down_proj.weight"].astype(mx.bfloat16)
+                moe._gate_down_weight = mx.concatenate([gate_w, down_w], axis=0)
+                # Zero-RAM-delta: drop duplicate un-packed weight buffers once packed into _gate_down_weight
+                moe.gate.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
+                moe.routed_expert_down_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
             moe.e_score_correction_bias = raw[mp + "gate.e_score_correction_bias"].astype(mx.float32)
-            moe.routed_expert_up_proj.weight = raw[mp + "routed_expert_up_proj.weight"].astype(mx.bfloat16)
+            moe.routed_expert_up_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, mp + "routed_expert_up_proj", config.routed_expert_hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
             moe.combine_output_norm.weight = raw[mp + "combine_output_norm.weight"].astype(mx.bfloat16)
 
-            # Shared experts (MXFP4 or BF16) — pack [gate_proj; up_proj] for 0 B RAM delta!
+            # Shared experts (Affine Q8, MXFP4, or BF16)
             sh = moe.shared_experts
-            for attr in ("gate_proj", "up_proj", "down_proj"):
-                pk = f"{mp}shared_experts.{attr}.weight_packed"
-                if pk in raw:
-                    setattr(sh, attr, _install_mxfp4_linear(raw[pk], raw[f"{mp}shared_experts.{attr}.weight_scale"]))
-                else:
-                    wk = f"{mp}shared_experts.{attr}.weight"
-                    sk = raw.get(wk + "_scale_inv", raw.get(wk + "_scale"))
-                    setattr(sh, attr, _install_fp8_or_bf16_linear(raw[wk], sk, keep_exact_mxfp8=keep_exact_mxfp8))
+            sh.gate_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, f"{mp}shared_experts.gate_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
+            sh.up_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, f"{mp}shared_experts.up_proj", config.hidden_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
+            sh.down_proj = _install_quant_or_fp8_or_bf16_linear(
+                raw, f"{mp}shared_experts.down_proj", config.moe_intermediate_size, keep_exact_mxfp8=keep_exact_mxfp8
+            )
+            is_sh_q8_aff = (
+                isinstance(sh.gate_proj, nn.QuantizedLinear)
+                and getattr(sh.gate_proj, "mode", "affine") == "affine"
+                and int(sh.gate_proj.bits) == 8
+            )
             if (
-                type(sh.gate_proj) is type(sh.up_proj)
+                not is_sh_q8_aff
+                and type(sh.gate_proj) is type(sh.up_proj)
                 and isinstance(sh.gate_proj, nn.QuantizedLinear)
                 and sh.gate_proj.bits == sh.up_proj.bits
                 and sh.gate_proj.group_size == sh.up_proj.group_size
@@ -679,10 +954,29 @@ def load_hy_v4_flash(
                 sh.gate_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
                 sh.up_proj.weight = mx.zeros((1, 1), dtype=mx.bfloat16)
 
-            # Routed experts (NVFP4, MXFP4, or FP8/BF16)
+            # Routed experts (JANGH2, JANG_4M Affine, NVFP4, MXFP4, or FP8/BF16)
             exp_pfx = mp + "experts."
             exp_raw = {k: v for k, v in raw.items() if k.startswith(exp_pfx)}
-            if is_nvfp4:
+            if is_jangh:
+                moe.switch_mlp = _pack_hy4_jangh_experts(
+                    exp_raw,
+                    exp_pfx,
+                    config.n_routed_experts,
+                    config.routed_expert_hidden_size,
+                    config.moe_intermediate_size,
+                    swiglu_limit=config.swiglu_limit,
+                    rotation=jangh_rotation,
+                )
+            elif is_affine:
+                moe.switch_mlp = _pack_hy4_affine_experts(
+                    exp_raw,
+                    exp_pfx,
+                    config.n_routed_experts,
+                    config.routed_expert_hidden_size,
+                    config.moe_intermediate_size,
+                    swiglu_limit=config.swiglu_limit,
+                )
+            elif is_nvfp4:
                 moe.switch_mlp = _pack_hy4_nvfp4_experts(
                     exp_raw,
                     exp_pfx,
@@ -758,12 +1052,27 @@ def load_hy_v4_flash(
     if vit_keys and config.vision_config and os.environ.get("VMLX_HY4_VL", "1").strip().lower() not in {"0", "false", "off", "no"}:
         model.vision_tower = _load_vision_tower(root, weight_map, vit_keys, config.vision_config)
 
+    if has_any_affine:
+        try:
+            from vmlx_engine.metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+            install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
+
     model.eval()
     gc.collect()
     mx.clear_cache()
+    fmt_label = (
+        "JANGH2" if is_jangh else
+        "JANG_4M" if is_affine else
+        "NVFP4" if is_nvfp4 else
+        "MXFP4" if is_mxfp4 else
+        "FP8/BF16"
+    )
     logger.info(
         "Hy4-flash (%s) loaded: resident_gpu=%.2f GiB | disk_engram_mmap=%.2f GiB | inline_dfly2=%s | vision=%s",
-        "NVFP4" if is_nvfp4 else ("MXFP4" if is_mxfp4 else "FP8/BF16"),
+        fmt_label,
         mx.get_active_memory() / 2**30,
         disk_engram_bytes / 2**30,
         model._dfly_drafter is not None,
@@ -800,6 +1109,8 @@ def _load_vision_tower(
     vt.embeddings.patch_embedding.bias = raw["vit.embeddings.patch_embedding.bias"].astype(mx.bfloat16)
     vt.embeddings.position_embedding.weight = raw["vit.embeddings.position_embedding.weight"].astype(mx.bfloat16)
 
+    h_dim = int(vision_config.get("hidden_size", 1152))
+    inter_dim = int(vision_config.get("intermediate_size", 4304))
     for idx, blk in enumerate(vt.layers):
         p = f"vit.layers.{idx}."
         blk.input_layernorm.weight = raw[p + "input_layernorm.weight"].astype(mx.bfloat16)
@@ -807,13 +1118,19 @@ def _load_vision_tower(
         blk.post_attention_layernorm.weight = raw[p + "post_attention_layernorm.weight"].astype(mx.bfloat16)
         blk.post_attention_layernorm.bias = raw[p + "post_attention_layernorm.bias"].astype(mx.bfloat16)
         for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            mod = getattr(blk.self_attn, proj)
-            mod.weight = raw[p + f"self_attn.{proj}.weight"].astype(mx.bfloat16)
-            mod.bias = raw[p + f"self_attn.{proj}.bias"].astype(mx.bfloat16)
-        for proj in ("dense_h_to_4h", "dense_4h_to_h"):
-            mod = getattr(blk.mlp, proj)
-            mod.weight = raw[p + f"mlp.{proj}.weight"].astype(mx.bfloat16)
-            mod.bias = raw[p + f"mlp.{proj}.bias"].astype(mx.bfloat16)
+            setattr(
+                blk.self_attn,
+                proj,
+                _install_quant_or_fp8_or_bf16_linear(
+                    raw, p + f"self_attn.{proj}", h_dim, keep_exact_mxfp8=False, allow_bias=True
+                ),
+            )
+        blk.mlp.dense_h_to_4h = _install_quant_or_fp8_or_bf16_linear(
+            raw, p + "mlp.dense_h_to_4h", h_dim, keep_exact_mxfp8=False, allow_bias=True
+        )
+        blk.mlp.dense_4h_to_h = _install_quant_or_fp8_or_bf16_linear(
+            raw, p + "mlp.dense_4h_to_h", inter_dim, keep_exact_mxfp8=False, allow_bias=True
+        )
 
     if "vit.perceive.norm.weight" in raw:
         vt.perceive.norm.weight = raw["vit.perceive.norm.weight"].astype(mx.bfloat16)

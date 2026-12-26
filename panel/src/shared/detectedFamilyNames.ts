@@ -160,3 +160,12 @@ export function usesExactTypedPromptDiskCache(family?: string, nativeGlmSsd = fa
   // infer it just from the family or a persisted experimental flag.
   return normalized === 'openpangu_v2' || normalized === 'ernie5_5' || normalized === 'hy4-flash' || (normalized === 'glm5-next' && !nativeGlmSsd)
 }
+
+/**
+ * Exact typed prompt-snapshot families that ALSO support an optional In-RAM
+ * Q8/typed L1 cache in front of SSD L2 (default OFF -> Pure-SSD; toggle ON ->
+ * RAM + SSD with linear Q8 growth & LRU eviction at `--cache-memory-percent`).
+ */
+export function supportsHybridExactTypedRamSsd(family?: string): boolean {
+  return normalizeDetectedFamilyName(family) === 'hy4-flash'
+}

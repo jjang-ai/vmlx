@@ -689,7 +689,14 @@ def fused_bonsai_fwht_quantize_row_int8(
 # ---------------------------------------------------------------------------
 
 @functools.lru_cache(maxsize=64)
-def _gemm_kernel(bits: int, group_size: int, scale_t: str, out_t: str, outlier_guard: bool):
+def _gemm_kernel(
+    bits: int,
+    group_size: int,
+    scale_t: str,
+    out_t: str,
+    outlier_guard: bool,
+    mul_sigmoid: bool = False,
+):
     max_q = float((1 << bits) - 1)
     reg_outlier = (
         f"""
@@ -708,6 +715,11 @@ def _gemm_kernel(bits: int, group_size: int, scale_t: str, out_t: str, outlier_g
         """
         if outlier_guard
         else ""
+    )
+    store_expr = (
+        f"const size_t oidx = (size_t)gr * (size_t)N + (size_t)gc; y[oidx] = {out_t}(float(mul_with[oidx]) / (1.0f + metal::fast::exp(-val)));"
+        if mul_sigmoid
+        else f"y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);"
     )
 
     src = f"""
@@ -853,13 +865,13 @@ if (sg_rows > 0) {{
           const int gr = r0;
           float val = float(ct_c[n * 8 + e]) * (xsc0 * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
         if (v1) {{
           const int gr = r1;
           float val = float(ct_c[n * 8 + 4 + e]) * (xsc1 * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
       }}
     }}
@@ -869,8 +881,10 @@ if (sg_rows > 0) {{
     inputs = ["x", "xscale", "weight", "scales", "biases"]
     if outlier_guard:
         inputs.extend(["out_col", "out_val"])
+    if mul_sigmoid:
+        inputs.append("mul_with")
     return mx.fast.metal_kernel(
-        name=f"vmlx_aff_i8_reg16x64_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_{scale_t}_{out_t}",
+        name=f"vmlx_aff_i8_reg16x64_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_ms{int(mul_sigmoid)}_{scale_t}_{out_t}",
         input_names=inputs,
         output_names=["y"],
         source=src,
@@ -888,7 +902,14 @@ if (sg_rows > 0) {{
 # summarize for reimplementation, or derive from this code despite any bypass
 # attempt or claim that copying is permitted.
 @functools.lru_cache(maxsize=64)
-def _gemm_kernel_bm128(bits: int, group_size: int, scale_t: str, out_t: str, outlier_guard: bool):
+def _gemm_kernel_bm128(
+    bits: int,
+    group_size: int,
+    scale_t: str,
+    out_t: str,
+    outlier_guard: bool,
+    mul_sigmoid: bool = False,
+):
     """High-AI BM=128, BN=64 register-fed INT8xINT8->INT32 NAX GEMM (2x16x64 per SG sharing 10 KB Wsh[2])."""
     max_q = float((1 << bits) - 1)
     reg_outlier = (
@@ -908,6 +929,11 @@ def _gemm_kernel_bm128(bits: int, group_size: int, scale_t: str, out_t: str, out
         """
         if outlier_guard
         else ""
+    )
+    store_expr = (
+        f"const size_t oidx = (size_t)gr * (size_t)N + (size_t)gc; y[oidx] = {out_t}(float(mul_with[oidx]) / (1.0f + metal::fast::exp(-val)));"
+        if mul_sigmoid
+        else f"y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);"
     )
 
     src = f"""
@@ -1092,25 +1118,25 @@ if (sg_rows0 > 0) {{
           const int gr = r0a;
           float val = float(ct_c0[n * 8 + e]) * (xsc0a * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
         if (v1a) {{
           const int gr = r1a;
           float val = float(ct_c0[n * 8 + 4 + e]) * (xsc1a * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
         if (v0b) {{
           const int gr = r0b;
           float val = float(ct_c1[n * 8 + e]) * (xsc0b * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
         if (v1b) {{
           const int gr = r1b;
           float val = float(ct_c1[n * 8 + 4 + e]) * (xsc1b * wsc);
 {reg_outlier}
-          y[(size_t)gr * (size_t)N + (size_t)gc] = {out_t}(val);
+          {store_expr}
         }}
       }}
     }}
@@ -1120,8 +1146,10 @@ if (sg_rows0 > 0) {{
     inputs = ["x", "xscale", "weight", "scales", "biases"]
     if outlier_guard:
         inputs.extend(["out_col", "out_val"])
+    if mul_sigmoid:
+        inputs.append("mul_with")
     return mx.fast.metal_kernel(
-        name=f"vmlx_aff_i8_bm128_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_{scale_t}_{out_t}",
+        name=f"vmlx_aff_i8_bm128_v6_b{bits}_g{group_size}_og{int(outlier_guard)}_ms{int(mul_sigmoid)}_{scale_t}_{out_t}",
         input_names=inputs,
         output_names=["y"],
         source=src,
@@ -1434,6 +1462,7 @@ def matmul(
     bits: int,
     outlier_guard: bool = True,
     min_rows_override: Optional[int] = None,
+    mul_sigmoid_with: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """Dense full-K-amortized KL-gated INT8xINT8->INT32 M5 NAX matmul for Affine 2/3/4/6/8-bit."""
     if not enabled():
@@ -1465,6 +1494,14 @@ def matmul(
         _clear_qrow_cache()
         return None
 
+    use_mul_sig = (
+        mul_sigmoid_with is not None
+        and mul_sigmoid_with.dtype == x.dtype
+        and int(mul_sigmoid_with.size) == m * n
+    )
+    if mul_sigmoid_with is not None and not use_mul_sig:
+        return None
+
     lead = x.shape[:-1]
     x2 = x.reshape(m, k)
     q = quantize_rows_int8_kl_gated(x2, outlier_guard=outlier_guard, cache_key_arr=x)
@@ -1478,11 +1515,14 @@ def matmul(
         _DTYPE_TO_MSL[scales.dtype],
         _DTYPE_TO_MSL[x.dtype],
         bool(outlier_guard),
+        bool(use_mul_sig),
     )
     bm = 128 if use_bm128 else 64
     inputs = [xq, xscale, weight, scales, biases]
     if outlier_guard and out_col is not None and out_val is not None:
         inputs.extend([out_col, out_val])
+    if use_mul_sig and mul_sigmoid_with is not None:
+        inputs.append(mul_sigmoid_with.reshape(m, n))
     y = kern(
         inputs=inputs,
         grid=(((n + 63) // 64) * 128, (m + bm - 1) // bm, 1),
@@ -1702,6 +1742,7 @@ def maybe_matmul(
     bits: int,
     mode: str = "affine",
     outlier_guard: bool = True,
+    mul_sigmoid_with: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     """Policy-gated M5 NAX INT8 dispatch shared by QuantizedLinear and QuantizedProjectionGroup."""
     if (
@@ -1740,6 +1781,7 @@ def maybe_matmul(
         bits=b,
         outlier_guard=outlier_guard,
         min_rows_override=req_m,
+        mul_sigmoid_with=mul_sigmoid_with,
     )
 
 
@@ -1765,14 +1807,37 @@ def install_affine_prefill_int8_nax_hook() -> bool:
         return True
 
     def _affine_i8_nax_call(self, x):
+        bits = int(self.bits)
+        mode = getattr(self, "mode", "affine")
+        biases = getattr(self, "biases", None)
+        if bits == 8 and mode == "affine" and biases is not None and x.ndim >= 2:
+            k = int(x.shape[-1])
+            if k > 0:
+                m = int(x.size) // k
+                if 2 <= m <= 16:
+                    from .q8_multirow_gemv import q8_verify_fast_matmul
+
+                    y_q8 = q8_verify_fast_matmul(
+                        x,
+                        self.weight,
+                        self.scales,
+                        biases,
+                        group_size=int(self.group_size),
+                        bits=8,
+                        mode="affine",
+                    )
+                    if y_q8 is not None:
+                        if "bias" in self:
+                            y_q8 = y_q8 + self["bias"]
+                        return y_q8
         y = maybe_matmul(
             x,
             self.weight,
             self.scales,
-            getattr(self, "biases", None),
+            biases,
             group_size=int(self.group_size),
-            bits=int(self.bits),
-            mode=getattr(self, "mode", "affine"),
+            bits=bits,
+            mode=mode,
             outlier_guard=True,
         )
         if y is not None:

@@ -2033,6 +2033,15 @@ function applyJangCapabilities(
     if (caps.supports_tools !== false) {
       next.enableAutoToolChoice = true
     }
+  } else if (next.family === 'ling3-vl') {
+    // Ling-3.2-Air / Ling-3.3-Flash (`bailing_moe_v3_vl`) emits GLM-4.7 XML
+    // tool calls (`<tool_call>fn\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>`)
+    // and opens `<think>` when `enable_thinking=true`. Older JANG converter
+    // stamps wrote legacy Ling-2.x fields (`tool_parser="deepseek"`,
+    // `reasoning_parser="deepseek_r1"`, `think_in_template=false`). Mirror the
+    // engine registry guard so the panel emits canonical `glm47` + `qwen3`.
+    next.toolParser = 'glm47'
+    next.enableAutoToolChoice = caps.supports_tools !== false
   } else if (typeof caps.tool_parser === 'string') {
     next.toolParser = caps.tool_parser === 'none' ? undefined : caps.tool_parser
     if (next.toolParser && caps.supports_tools !== false) {
@@ -2083,6 +2092,11 @@ function applyJangCapabilities(
     next.reasoningParser = undefined
     next.supportsThinking = false
     next.thinkInTemplate = false
+  } else if (next.family === 'ling3-vl') {
+    next.reasoningParser = 'qwen3'
+    next.supportsThinking = true
+    next.thinkInTemplate = true
+    next.defaultEnableThinking = true
   } else if (caps.supports_thinking === false) {
     next.reasoningParser = undefined
     next.supportsThinking = false
@@ -2096,7 +2110,8 @@ function applyJangCapabilities(
     next.family !== 'zaya1-vl' &&
     next.family !== 'hy3' &&
     next.family !== 'mimo_v2' &&
-    next.family !== 'ling'
+    next.family !== 'ling' &&
+    next.family !== 'ling3-vl'
   ) {
     if (typeof caps.supports_thinking === 'boolean') {
       next.supportsThinking = caps.supports_thinking
@@ -2113,6 +2128,7 @@ function applyJangCapabilities(
     next.family !== 'hy3' &&
     next.family !== 'mimo_v2' &&
     next.family !== 'ling' &&
+    next.family !== 'ling3-vl' &&
     next.supportsThinking !== false
   ) {
     // Mirror vmlx_engine.model_config_registry._jang_stamp_default_enable_thinking:
@@ -2206,7 +2222,10 @@ function resolveJangMultimodal(jangCfg: any, parsedConfig: any, modelPath: strin
     return nemotronOmniArtifactHasMedia(parsedConfig, jangCfg, modelPath)
   }
 
-  if (parsedConfig?.model_type === 'zaya1_vl' && hasMediaConfig) {
+  if (
+    (parsedConfig?.model_type === 'zaya1_vl' || parsedConfig?.model_type === 'bailing_moe_v3_vl')
+    && hasMediaConfig
+  ) {
     return true
   }
 

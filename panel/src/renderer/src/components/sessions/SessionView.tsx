@@ -564,6 +564,7 @@ export function SessionView({ sessionId, onBack }: SessionViewProps) {
               sessionId={session.id}
               sessionStatus={session.status}
               overridesVersion={overridesVersion}
+              onOverridesChanged={() => setOverridesVersion(v => v + 1)}
             />
           )}
         </div>

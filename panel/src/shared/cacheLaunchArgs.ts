@@ -100,10 +100,11 @@ export function buildCacheLaunchArgs(input: CacheLaunchArgsInput): CacheLaunchAr
     if (!input.nativeSpeculativeCache) return { args, policy, blockDiskOnly }
   }
 
-  if (policy.enableLegacyDiskCache || (input.nativeRamCache && !policy.ramCacheActive)) {
+  if ((policy.enableLegacyDiskCache && !policy.ramCacheActive) || (input.nativeRamCache && !policy.ramCacheActive)) {
     // Exact typed prompt snapshots use the memory-aware restore adapter, but
-    // completed payloads belong on SSD just like native block records. Zero
-    // explicitly disables its retained L1; omitting it enables the RAM default.
+    // completed payloads belong on SSD when RAM caching is OFF. Zero explicitly
+    // disables its retained L1; when RAM caching is ON (`ramCacheActive`), the
+    // `--cache-memory-percent` branch below bounds the in-RAM Q8/typed L1 cache!
     args.push('--cache-memory-mb', '0')
   } else if (policy.ramCacheActive) {
     // RAM only: MemoryCacheConfig.max_memory_percent (memory_cache.py) = this share of the RAM available at startup,

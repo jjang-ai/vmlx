@@ -83,9 +83,12 @@ class DSparkTextGenerator(SingleBatchGenerator):
         if self._dspark is None or req.logits_processors or self._logprobs_required(req):
             return None
         if self._is_media(req):
-            # Hy4-flash inline DFly2 supports VL prefill (pixel_values + image_grid_thw) + DFly2 decode!
-            can_hy4_vl = (
-                self._dspark.get("kind") == "dfly2"
+            # Hy4-flash inline DFly2 and Ling-3.3 DSpark support VL prefill (pixel_values + image_grid_thw) + spec decode!
+            can_native_vl = (
+                (
+                    self._dspark.get("kind") == "dfly2"
+                    or self._dspark.get("model_type") == "bailing_moe_v3_vl"
+                )
                 and getattr(req, "pixel_values", None) is not None
                 and getattr(req, "image_grid_thw", None) is not None
                 and getattr(req, "pixel_values_videos", None) is None
@@ -93,7 +96,7 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 and hasattr(self._dspark.get("model"), "build_vl_inputs")
                 and getattr(self._dspark.get("model"), "vision_tower", None) is not None
             )
-            if not can_hy4_vl:
+            if not can_native_vl:
                 return None
         sampler = req.sampler or self.sampler
         greedy = bool(getattr(sampler, "_vmlx_is_greedy", False) or getattr(sampler, "_vmlx_greedy", False)
@@ -130,8 +133,15 @@ class DSparkTextGenerator(SingleBatchGenerator):
             req.cache = self._make_new_cache()
         cached = 0
         if req.cache:
-            offset = getattr(req.cache[0], "offset", 0) or 0
-            cached = int(offset.reshape(-1)[0].item()) if isinstance(offset, mx.array) else int(offset)
+            for _lc in req.cache:
+                offset = getattr(_lc, "offset", 0) or 0
+                _off_i = int(offset.reshape(-1)[0].item()) if isinstance(offset, mx.array) else int(offset)
+                if _off_i > cached:
+                    cached = _off_i
+            if cached > 0:
+                for _lc in req.cache:
+                    if hasattr(_lc, "offset") and int(getattr(_lc, "offset", 0) or 0) == 0:
+                        _lc.offset = cached
         if cached != len(req.context_tokens):
             logger.warning("DSpark text lane: restored cache holds %d tokens but the request context has %d; "
                            "plain decoding for request %s", cached, len(req.context_tokens), req.uid)
@@ -154,7 +164,8 @@ class DSparkTextGenerator(SingleBatchGenerator):
         is_dfly2 = rt.get("kind") == "dfly2"
         uses_ernie55 = self._cache_uses_ernie55(req.cache)
         uses_hy4 = self._cache_uses_hy4(req.cache)
-        uses_n_minus_1 = uses_ernie55 or uses_hy4
+        uses_ling3 = self._cache_uses_ling3(req.cache)
+        uses_n_minus_1 = uses_ernie55 or uses_hy4 or uses_ling3
         _pw_costs = rt.get("prewarm_costs") if isinstance(rt, dict) else None
         if _off("VMLX_DSPARK_AR_FALLBACK"):
             policy = None
@@ -220,9 +231,19 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 req.pixel_values = None
                 req.image_grid_thw = None
                 with self._stream_context():
-                    vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
-                        mx.array([prompt_ids], dtype=mx.int32), pv, grid
-                    )
+                    if cached > 0:
+                        prev_delta = int(getattr(req.cache[0], "rope_delta", 0) or 0) if req.cache else 0
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids[cached:]], dtype=mx.int32),
+                            pv,
+                            grid,
+                            base_pos=cached + prev_delta,
+                            total_len=len(prompt_ids),
+                        )
+                    else:
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids], dtype=mx.int32), pv, grid
+                        )
                     mx.eval(vl_embeds, vl_pos3d)
                 req._dfly2_had_media = True
 
@@ -250,6 +271,36 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 rope_delta=vl_rope_delta,
             )
         else:
+            if (
+                rt.get("model_type") == "bailing_moe_v3_vl"
+                and getattr(req, "pixel_values", None) is not None
+                and getattr(req, "image_grid_thw", None) is not None
+            ):
+                pv = self._rehome_on_stream(req.pixel_values)
+                grid = self._rehome_on_stream(req.image_grid_thw)
+                req.pixel_values = None
+                req.image_grid_thw = None
+                with self._stream_context():
+                    if cached > 0:
+                        lm_ref = getattr(rt["model"], "language_model", rt["model"])
+                        rd_arr = getattr(lm_ref, "_rope_deltas", None)
+                        prev_delta = int(rd_arr.reshape(-1)[0].item()) if rd_arr is not None else 0
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids[cached:]], dtype=mx.int32),
+                            pv,
+                            grid,
+                            base_pos=cached + prev_delta,
+                            total_len=len(prompt_ids),
+                        )
+                    else:
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids], dtype=mx.int32), pv, grid
+                        )
+                    mx.eval(vl_embeds, vl_pos3d)
+                rt["target"].set_media(vl_embeds, vl_pos3d, vl_rope_delta)
+                req._dspark_had_media = True
+            elif rt.get("model_type") == "bailing_moe_v3_vl":
+                rt["target"].set_media(None, None, 0)
             req._dspark_stats = stats
             req._dspark_iter = iter_dspark(
                 rt["target"], rt["drafter"], prompt_ids, max(1, int(req.max_tokens)), eos,
@@ -343,6 +394,8 @@ class DSparkTextGenerator(SingleBatchGenerator):
             rt_kind = str((self._dspark or {}).get("kind") or "dspark")
             if rt_model_type == "hy_v4_flash":
                 lane_name = "hy_v4_flash-media" if getattr(req, "_dfly2_had_media", False) else "hy_v4_flash-text"
+            elif rt_model_type == "bailing_moe_v3_vl":
+                lane_name = "ling3-media" if getattr(req, "_dspark_had_media", False) else "ling3-text"
             elif rt_model_type == "ernie5_5_moe":
                 lane_name = "ernie5_5-text"
             else:

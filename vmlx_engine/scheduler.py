@@ -946,6 +946,7 @@ class Scheduler:
         self._uses_openpangu_cache = self._model_type_for_runtime == "openpangu_v2"
         self._uses_ernie55_cache = self._model_type_for_runtime == "ernie5_5_moe"
         self._uses_hy4_cache = self._model_type_for_runtime == "hy_v4_flash"
+        self._uses_ling3_cache = self._model_type_for_runtime == "bailing_moe_v3_vl"
         self._uses_glm5_next_cache = (
             self._model_type_for_runtime in ("glm5_next", "glm5_next_text")
         )
@@ -1009,6 +1010,25 @@ class Scheduler:
                 logger.info(
                     "hy_v4_flash exact typed prefix cache enabled: snapshots "
                     "round-trip SWA/DSA/IndexPool and Engram state to RAM and SSD"
+                )
+        if self._uses_ling3_cache:
+            # Ling-3.3 (`bailing_moe_v3_vl`) uses 63 cumulative KDA recurrent+conv layers
+            # + 9 Q8 compressed MLA + 4-token CSA IndexPool layers (~6.5 KB/tok).
+            # Generic paged/block splitting cannot reconstruct KDA recurrent state; use exact
+            # typed RAM/SSD 4K-delta prompt-cache persistence.
+            if self.config.use_paged_cache or self.config.enable_block_disk_cache:
+                logger.warning(
+                    "bailing_moe_v3_vl native KDA/MLA-Q8 cache does not support generic "
+                    "paged/block reuse; disabling paged and block-disk while "
+                    "preserving exact typed memory/prompt-disk SSD reuse"
+                )
+            self.config.use_paged_cache = False
+            self.config.enable_block_disk_cache = False
+            self.config.use_memory_aware_cache = True
+            if self.config.enable_prefix_cache:
+                logger.info(
+                    "bailing_moe_v3_vl exact typed prefix cache enabled: snapshots "
+                    "round-trip KDA conv/recurrent and Q8 MLA/CSA-IndexPool state to RAM and SSD"
                 )
         if self._uses_openpangu_cache:
             # OpenPanguV2LayerCache contains path-dependent convolution state in
@@ -1168,6 +1188,7 @@ class Scheduler:
             in {
                 "ernie5_5_moe",
                 "hy_v4_flash",
+                "bailing_moe_v3_vl",
                 "glm5_next",
                 "glm5_next_text",
                 "openpangu_v2",
@@ -1293,7 +1314,10 @@ class Scheduler:
         try:
             self._mixed_attention_cache_model = (
                 False
-                if getattr(self, "_uses_hy4_cache", False)
+                if (
+                    getattr(self, "_uses_hy4_cache", False)
+                    or getattr(self, "_uses_ling3_cache", False)
+                )
                 else self._model_has_mixed_attention(model)
             )
             if self._mixed_attention_cache_model:
@@ -1609,6 +1633,7 @@ class Scheduler:
                 or self._uses_glm5_next_cache
                 or self._uses_ernie55_cache
                 or self._uses_hy4_cache
+                or self._uses_ling3_cache
             )
             and self.config.kv_cache_quantization != "none"
         ):
@@ -1616,7 +1641,7 @@ class Scheduler:
                 "%s native mixed cache detected — forcing generic KV cache "
                 "quantization off (was: %s). MLA/HCA state must round-trip "
                 "through the typed native codec.",
-                "hy_v4_flash" if self._uses_hy4_cache else ("ernie5_5_moe" if self._uses_ernie55_cache else ("glm5_next" if self._uses_glm5_next_cache else "openPangu")),
+                "bailing_moe_v3_vl" if self._uses_ling3_cache else ("hy_v4_flash" if self._uses_hy4_cache else ("ernie5_5_moe" if self._uses_ernie55_cache else ("glm5_next" if self._uses_glm5_next_cache else "openPangu"))),
                 self.config.kv_cache_quantization,
             )
             self.config.kv_cache_quantization = "none"
@@ -1717,6 +1742,7 @@ class Scheduler:
             and not self._uses_glm5_next_cache
             and not self._uses_ernie55_cache
             and not self._uses_hy4_cache
+            and not self._uses_ling3_cache
             and (int(getattr(self.config, "max_num_seqs", 1) or 1) <= 1 or self._is_hybrid)
         ):
             # Default live INT8 (Q8) KV cache for qualifying non-MLA / non-composite models:
@@ -2221,6 +2247,8 @@ class Scheduler:
                 required_cache_classes=(
                     ("Glm5KDACache", "Glm5MLACache")
                     if self._uses_glm5_next_cache
+                    else ("Ling32KDACache", "Ling33SparseMLACache")
+                    if self._uses_ling3_cache
                     else None
                 ),
             )
@@ -2534,6 +2562,8 @@ class Scheduler:
             if "OpenPanguV2LayerCache" in cache_types or cache_types & {
                 "ErnieLayerCache",
                 "HyV4LayerCache",
+                "Ling32KDACache",
+                "Ling33SparseMLACache",
                 "Glm5KDACache",
                 "Glm5MLACache",
             }:
@@ -4198,6 +4228,7 @@ class Scheduler:
             getattr(self, "_uses_glm5_next_cache", False)
             or getattr(self, "_uses_ernie55_cache", False)
             or getattr(self, "_uses_hy4_cache", False)
+            or getattr(self, "_uses_ling3_cache", False)
             or getattr(self, "_uses_openpangu_cache", False)
             or getattr(self, "_uses_dsv41_cache", False)
             or getattr(self, "_uses_zaya_cache", False)
@@ -8137,6 +8168,17 @@ class Scheduler:
                     _disk_fetch_tokens,
                     cache_extra_keys=_cache_extra_keys,
                 )
+                if disk_cache is None and _cache_extra_keys:
+                    from .cache_key import per_item_key_fallbacks
+
+                    for _earlier_keys in per_item_key_fallbacks(_cache_extra_keys):
+                        disk_cache, _disk_matched_tokens = _call_with_optional_cache_extra(
+                            self.disk_cache.fetch_longest_prefix,
+                            _disk_fetch_tokens,
+                            cache_extra_keys=_earlier_keys,
+                        )
+                        if disk_cache is not None:
+                            break
                 _disk_matched_tokens = list(_disk_matched_tokens or [])
             else:
                 if _cache_extra_keys is None:
@@ -8146,6 +8188,16 @@ class Scheduler:
                         _disk_fetch_tokens,
                         cache_extra_keys=_cache_extra_keys,
                     )
+                    if disk_cache is None:
+                        from .cache_key import per_item_key_fallbacks
+
+                        for _earlier_keys in per_item_key_fallbacks(_cache_extra_keys):
+                            disk_cache = self.disk_cache.fetch(
+                                _disk_fetch_tokens,
+                                cache_extra_keys=_earlier_keys,
+                            )
+                            if disk_cache is not None:
+                                break
             if disk_cache is not None:
                 # Disk cache stores full-precision N-1 tokens (last prompt token re-fed on hit)
                 # Dequantize if KV cache quantization is active (disk stores full precision
@@ -10286,12 +10338,42 @@ class Scheduler:
                 from .models.minimax_m3 import prefill_geometry as _m3_geometry
 
                 if _m3_geometry.has_per_image_keys(getattr(request, "_cache_extra_keys", None)):
-                    _m3vl_tail = _m3_geometry.tail_pixels(
-                        request.prompt_token_ids,
-                        int(getattr(request, "cached_tokens", 0) or 0),
-                        _m3vl_pv,
-                        _m3vl_grid,
-                    )
+                    if getattr(self, "_uses_hy4_cache", False):
+                        from .models.hy_v4_flash.vision import hy4_tail_pixels
+
+                        _cfg = getattr(self.model, "config", None)
+                        _img_tok = int(getattr(_cfg, "image_token_id", 120120))
+                        _msz = int(((getattr(_cfg, "vision_config", None) or {}).get("spatial_merge_size", 2)))
+                        _m3vl_tail = hy4_tail_pixels(
+                            request.prompt_token_ids,
+                            int(getattr(request, "cached_tokens", 0) or 0),
+                            _m3vl_pv,
+                            _m3vl_grid,
+                            image_token_id=_img_tok,
+                            merge_size=_msz,
+                        )
+                    elif getattr(self, "_uses_ling3_cache", False):
+                        from .models.bailing_moe_v3_vl.processing import ling3_tail_pixels
+
+                        _cfg = getattr(self.model, "config", None)
+                        _img_tok = int(getattr(_cfg, "image_token_id", 157157))
+                        _vcfg = getattr(_cfg, "vision_config", None)
+                        _msz = int(getattr(_vcfg, "spatial_merge_size", 2) if _vcfg is not None else 2)
+                        _m3vl_tail = ling3_tail_pixels(
+                            request.prompt_token_ids,
+                            int(getattr(request, "cached_tokens", 0) or 0),
+                            _m3vl_pv,
+                            _m3vl_grid,
+                            image_token_id=_img_tok,
+                            merge_size=_msz,
+                        )
+                    else:
+                        _m3vl_tail = _m3_geometry.tail_pixels(
+                            request.prompt_token_ids,
+                            int(getattr(request, "cached_tokens", 0) or 0),
+                            _m3vl_pv,
+                            _m3vl_grid,
+                        )
             if _m3vl_active and cache_to_use is not None and not _m3vl_cache_replay and _m3vl_tail is None:
                 logger.info(
                     "Request %s: M3 VL cache prefix ends before the final media "
@@ -11889,10 +11971,13 @@ class Scheduler:
                                     getattr(self, "_uses_openpangu_cache", False)
                                     or getattr(self, "_uses_ernie55_cache", False)
                                     or getattr(self, "_uses_hy4_cache", False)
+                                    or getattr(self, "_uses_ling3_cache", False)
                                     or getattr(self, "_uses_glm5_next_cache", False)
                                 ):
                                     _typed_family = (
-                                        "hy_v4_flash"
+                                        "bailing_moe_v3_vl"
+                                        if getattr(self, "_uses_ling3_cache", False)
+                                        else "hy_v4_flash"
                                         if getattr(self, "_uses_hy4_cache", False)
                                         else "ernie5_5_moe"
                                         if getattr(self, "_uses_ernie55_cache", False)
@@ -11904,8 +11989,15 @@ class Scheduler:
                                     )
                                     if snapshot_cache is not None:
                                         request._extracted_cache = snapshot_cache
-                                        if getattr(self, "_uses_ernie55_cache", False) or getattr(self, "_uses_hy4_cache", False):
-                                            _snap_off = int(getattr(snapshot_cache[0], "offset", 0) or 0)
+                                        if (
+                                            getattr(self, "_uses_ernie55_cache", False)
+                                            or getattr(self, "_uses_hy4_cache", False)
+                                            or getattr(self, "_uses_ling3_cache", False)
+                                        ):
+                                            _snap_off = max(
+                                                (int(getattr(_sc, "offset", 0) or 0) for _sc in snapshot_cache),
+                                                default=0,
+                                            )
                                             _snap_len = (
                                                 _snap_off
                                                 if 0 < _snap_off <= len(request.prompt_token_ids)
@@ -13491,12 +13583,15 @@ class Scheduler:
                                         getattr(self, "_uses_openpangu_cache", False)
                                         or getattr(self, "_uses_ernie55_cache", False)
                                         or getattr(self, "_uses_hy4_cache", False)
+                                        or getattr(self, "_uses_ling3_cache", False)
                                         or getattr(
                                             self, "_uses_glm5_next_cache", False
                                         )
                                     ):
                                         _typed_family = (
-                                            "hy_v4_flash"
+                                            "bailing_moe_v3_vl"
+                                            if getattr(self, "_uses_ling3_cache", False)
+                                            else "hy_v4_flash"
                                             if getattr(self, "_uses_hy4_cache", False)
                                             else "ernie5_5_moe"
                                             if getattr(self, "_uses_ernie55_cache", False)

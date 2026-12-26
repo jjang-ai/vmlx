@@ -107,7 +107,7 @@ _ENV_NAMESPACE = "VMLX_SSM_DISK_CACHE_NAMESPACE"
 _DEFAULT_BUDGET_GB = 10.0
 _RECORD_VERSION = 3
 _RECORD_ID_METADATA_KEY = "vmlx_ssm_record_id"
-_GLM5_NATIVE_CLASSES = frozenset({"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"})
+_GLM5_NATIVE_CLASSES = frozenset({"Glm5KDACache", "Glm5MLACache", "Ling32KDACache", "Ling33SparseMLACache"})
 
 
 def _glm5_native_class(name: str):
@@ -118,6 +118,10 @@ def _glm5_native_class(name: str):
         from ..models.bailing_moe_v3_vl.language import Ling32KDACache
 
         return Ling32KDACache
+    if name == "Ling33SparseMLACache":
+        from ..models.bailing_moe_v3_vl.language import Ling33SparseMLACache
+
+        return Ling33SparseMLACache
     from ..models.glm5_next.glm5_next import Glm5KDACache, Glm5MLACache
 
     return {"Glm5KDACache": Glm5KDACache, "Glm5MLACache": Glm5MLACache}[name]

@@ -540,7 +540,8 @@ def preprocess_hy4_vl(
 
     rendered = tokenizer.apply_chat_template(norm_msgs, **tpl_kwargs)
     tok = getattr(tokenizer, "_tokenizer", tokenizer)
-    raw_ids = list(tok.encode(rendered, add_special_tokens=False))
+    enc = tok.encode(rendered, add_special_tokens=False)
+    raw_ids = list(enc.ids if hasattr(enc, "ids") else enc)
 
     # 3. Expand each single `image_token_id` placeholder into `merged_h * (merged_w + 1)` tokens
     expanded: List[int] = []
@@ -575,14 +576,16 @@ def compute_hy4_mrope_positions(
     *,
     image_token_id: int = 120120,
     merge_size: int = 2,
+    base_pos: int = 0,
+    total_len: Optional[int] = None,
 ) -> Tuple[mx.array, int]:
-    """Build exact 3D M-RoPE `position_ids_3d [3, 1, L]` and `rope_delta = max_pos + 1 - L`."""
+    """Build exact 3D M-RoPE `position_ids_3d [3, 1, L]` and `rope_delta = max_pos + 1 - total_len`."""
     L = len(input_ids)
     pos_t = np.zeros(L, dtype=np.int32)
     pos_h = np.zeros(L, dtype=np.int32)
     pos_w = np.zeros(L, dtype=np.int32)
 
-    cur_pos = 0
+    cur_pos = int(base_pos)
     i = 0
     img_idx = 0
     grids = [tuple(int(x) for x in g) for g in image_grid_thw]
@@ -612,5 +615,104 @@ def compute_hy4_mrope_positions(
             i += 1
 
     pos_3d = mx.array(np.stack([pos_t, pos_h, pos_w], axis=0)[:, None, :], dtype=mx.int32)  # [3, 1, L]
-    rope_delta = cur_pos - L
+    eff_total = L if total_len is None else int(total_len)
+    rope_delta = cur_pos - eff_total
     return pos_3d, int(rope_delta)
+
+
+def _hy4_image_slices(
+    tokens: Sequence[int],
+    pixel_values: Any,
+    image_grid_thw: Any,
+    *,
+    image_token_id: int = 120120,
+    merge_size: int = 2,
+) -> Optional[List[Tuple[Tuple[int, int], int, int]]]:
+    """Map each contiguous Hy4 image placeholder run `(start, end)` to its `[a:b]` slice of `pixel_values`."""
+    if pixel_values is None or image_grid_thw is None:
+        return None
+    grids = [tuple(int(v) for v in row) for row in image_grid_thw.tolist()]
+    if not grids:
+        return None
+    runs: List[Tuple[int, int]] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        if int(tokens[i]) == image_token_id:
+            s = i
+            while i < n and int(tokens[i]) == image_token_id:
+                i += 1
+            runs.append((s, i))
+        else:
+            i += 1
+    if len(runs) != len(grids):
+        return None
+    out: List[Tuple[Tuple[int, int], int, int]] = []
+    at = 0
+    for run, (gt, gh, gw) in zip(runs, grids):
+        mh = gh // merge_size
+        mw = gw // merge_size
+        expected_vis = mh * (mw + 1)
+        n_patches = gt * gh * gw
+        if (run[1] - run[0]) != expected_vis or n_patches <= 0:
+            return None
+        out.append((run, at, at + n_patches))
+        at += n_patches
+    if at != int(pixel_values.shape[0]):
+        return None
+    return out
+
+
+def hy4_per_image_cache_keys(
+    tokens: Sequence[int],
+    pixel_values: Any,
+    image_grid_thw: Any,
+    *,
+    image_token_id: int = 120120,
+    merge_size: int = 2,
+) -> Optional[dict]:
+    """Per-image scoped SHA-256 cache keys for Hy4-flash VL (prevents image collisions & enables prefix reuse)."""
+    import hashlib
+    from ...cache_key import MEDIA_ITEM_PREFIX, scope_cache_extra_key
+
+    slices = _hy4_image_slices(
+        tokens, pixel_values, image_grid_thw, image_token_id=image_token_id, merge_size=merge_size
+    )
+    if slices is None:
+        return None
+    arr = pixel_values
+    if arr.dtype in (mx.bfloat16, mx.float16):
+        arr = arr.view(mx.uint16)
+    data = np.asarray(arr)
+    grids = image_grid_thw.tolist()
+    keys: dict = {"mllm_media": "per_image"}
+    for idx, ((start, _), a, b) in enumerate(slices):
+        h = hashlib.sha256(b"vmlx-hy4-image-v1")
+        h.update(repr((str(pixel_values.dtype), tuple(pixel_values.shape[1:]), grids[idx])).encode())
+        h.update(data[a:b].tobytes())
+        name = f"{MEDIA_ITEM_PREFIX}{idx}"
+        keys[name] = h.hexdigest()[:32]
+        keys = scope_cache_extra_key(keys, name, start)
+    return keys
+
+
+def hy4_tail_pixels(
+    tokens: Sequence[int],
+    cached: int,
+    pixel_values: Any,
+    image_grid_thw: Any,
+    *,
+    image_token_id: int = 120120,
+    merge_size: int = 2,
+):
+    """Return `(tail_pixel_values, tail_grid)` for images strictly after `cached` restored rows, else None."""
+    slices = _hy4_image_slices(
+        tokens, pixel_values, image_grid_thw, image_token_id=image_token_id, merge_size=merge_size
+    )
+    cached = int(cached)
+    if slices is None or any(s < cached < e for (s, e), _, _ in slices):
+        return None
+    left = [i for i, ((s, _), _, _) in enumerate(slices) if s >= cached]
+    if not left:
+        return None
+    first = slices[left[0]][1]
+    return pixel_values[first:], mx.array(image_grid_thw.tolist()[left[0] :], dtype=image_grid_thw.dtype)

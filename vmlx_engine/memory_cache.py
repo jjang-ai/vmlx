@@ -622,7 +622,7 @@ class MemoryAwarePrefixCache:
             _CacheList = ()
 
         def _safe(layer) -> bool:
-            if type(layer).__name__ in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache"}:
+            if type(layer).__name__ in {"Glm5KDACache", "Glm5MLACache", "Ling32KDACache", "Ling33SparseMLACache"}:
                 return True
             # DeepSeek-V4.1: _truncate_cache copies the whole layer list as one unit (shared sequence
             # state) at the stored boundary, so the hit never aliases the stored entry.
@@ -773,7 +773,7 @@ class MemoryAwarePrefixCache:
         arrays: list[Any] = []
 
         def _collect(obj) -> None:
-            if type(obj).__name__ in {"ErnieLayerCache", "HyV4LayerCache"}:
+            if type(obj).__name__ in {"ErnieLayerCache", "HyV4LayerCache", "Ling33SparseMLACache"}:
                 for arr in getattr(obj, "state", ()):
                     if isinstance(arr, mx.array):
                         arrays.append(arr)
@@ -996,7 +996,7 @@ class MemoryAwarePrefixCache:
 
         truncated = []
         for layer_cache in cache:
-            if type(layer_cache).__name__ == "Ling32KDACache":
+            if type(layer_cache).__name__ in {"Ling32KDACache", "Ling33SparseMLACache"}:
                 if not allow_cumulative_clone:
                     return None
                 try:
@@ -1011,7 +1011,8 @@ class MemoryAwarePrefixCache:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Ling32KDACache clone failed (%s); forcing miss",
+                        "%s clone failed (%s); forcing miss",
+                        type(layer_cache).__name__,
                         exc,
                     )
                     return None

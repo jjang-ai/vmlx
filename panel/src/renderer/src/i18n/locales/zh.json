@@ -563,7 +563,10 @@
       "resetToModelDefault": "重置为模型默认值",
       "saveAsGlobalDefault": "保存为全局默认",
       "activeSearchProvider": "搜索引擎：{{name}}",
-      "manageSearchProviders": "管理"
+      "manageSearchProviders": "管理",
+      "reasoningQuickLabel": "推理",
+      "effortNone": "无",
+      "effortMinimal": "最低"
     },
     "input": {
       "dropOverlay": "拖放图像、视频、音频或文本文件以附加",
@@ -1106,7 +1109,8 @@
       "lilicorrTopAvailable": "此模型包包含 LiLiCorr 草稿模型，当前已关闭。可在推测解码中启用。",
       "nativeMtpTopActive": "已检测到内置原生 MTP 并默认启用（自适应深度）。可在推测解码中调整。",
       "nativeMtpTopAvailable": "已检测到内置原生 MTP（当前已关闭）。可在推测解码中启用自适应 MTP。",
-      "additionalArgsIgnoredNote": "已忽略受管标志：{{flags}}。受管标志由上方的会话设置或每次请求选项自动控制。"
+      "additionalArgsIgnoredNote": "已忽略受管标志：{{flags}}。受管标志由上方的会话设置或每次请求选项自动控制。",
+      "hy4Q8CacheNote": "Hy4-flash 默认对 SSD L2 与可选 RAM L1（默认关闭，随上下文线性增长并在达到 RAM 上限时淘汰最旧条目）均启用 Q8 (INT8) 潜在 KV 压缩（12 个 DSA 层约 8 KB/token）。"
     },
     "create": {
       "title": "创建会话",

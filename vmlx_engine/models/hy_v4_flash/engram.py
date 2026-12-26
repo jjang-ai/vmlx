@@ -719,7 +719,14 @@ class HyV4EngramLayer(nn.Module):
             and self._hc_scales_stack is not None
             and C == self.hc_mult
         ):
-            vk = (e @ self._vk_weight.T) + self._vk_bias  # [B, L, (1 + C) * D]
+            vk_lin = None
+            if L <= 16:
+                from vmlx_engine.metal.bf16_multi_gemv import bf16_multi_gemv
+                vk_lin = bf16_multi_gemv(e, self._vk_weight, allow_r1=True)
+            else:
+                from vmlx_engine.metal.bf16_prefill_int8_nax import bf16_prefill_int8_matmul
+                vk_lin = bf16_prefill_int8_matmul(e, self._vk_weight)
+            vk = (vk_lin if vk_lin is not None else (e @ self._vk_weight.T)) + self._vk_bias  # [B, L, (1 + C) * D]
             val = vk[..., :D]
             keys = vk[..., D:].reshape(B, L, C, D)
             main = mx.fast.rms_norm(val, None, _ENGRAM_NORM_EPS) * self.unified_pre_gamma  # [B, L, D]

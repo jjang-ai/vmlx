@@ -41,6 +41,7 @@ import { buildToolLaunchArgs } from '../../../../shared/toolLaunchArgs'
 import {
   isZayaCcaFamily,
   normalizeDetectedFamilyName,
+  supportsHybridExactTypedRamSsd,
   usesExactTypedPromptDiskCache,
   usesGlmNativeSsdPool,
   resolveGlmDiskCacheControls,
@@ -128,6 +129,7 @@ export function buildCommandPreview(
   const m3Active = detectedFamily === 'minimax_m3'
   const nativeGlmSsd = usesGlmNativeSsdPool(detected, config)
   const exactTypedPromptDiskCache = usesExactTypedPromptDiskCache(detectedFamily, nativeGlmSsd)
+  const exactTypedRamSsd = supportsHybridExactTypedRamSsd(detectedFamily)
   const diskControls = resolveGlmDiskCacheControls(detectedFamily, nativeGlmSsd, config)
   const effectiveSmelt = !!(config as any).smelt && !dsv4Active
   // User explicitly toggled multimodal OFF (Force Off) — must beat detected VL.
@@ -267,7 +269,8 @@ export function buildCommandPreview(
     nativeRamCache: dsparkSingleRequest && detectedFamily === 'lyber-hy4',
     continuousBatching: cacheStackActive,
     enablePrefixCache: config.enablePrefixCache !== false,
-    usePagedCache: !exactTypedPromptDiskCache && config.usePagedCache === true,
+    usePagedCache: (!exactTypedPromptDiskCache || exactTypedRamSsd) && config.usePagedCache === true,
+    exactTypedRamSsd,
     enableDiskCache: !dflash2Speculative && !dsparkSingleRequest && !!diskControls.enableDiskCache,
     enableBlockDiskCache: dflash2Speculative || dsparkSingleRequest ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
     cacheMemoryPercent: config.cacheMemoryPercent,

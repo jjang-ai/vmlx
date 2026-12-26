@@ -288,11 +288,48 @@ class JTMixedSwitchGLU(nn.Module):
             U = {"L": 12, "gate": None, "up": None, "down": None, "K": None, "K_dn": None}
             if self.gu_fmt == "jangt":
                 g, u = self.gate_proj.unit(), self.up_proj.unit()
-                m = np.ones(self.D, np.float32); c = np.array(g["ocol"])[0]; m[c[c >= 0]] = 0.0
-                U.update(gate=g, up=u, K=g["K"], su_gu=g["su"] * mx.array(m))
-                # fused prefill epilogue needs layer-wide columns shared by gate and up (checked, else separate path)
                 cg, cu = np.array(g["ocol"]), np.array(u["ocol"])
-                if g["n_out"] and (cg == cg[0]).all() and (cg == cu).all() and (cg[0] >= 0).all():
+                g_shared_oc = bool((cg == cg[0]).all())
+                u_shared_oc = bool((cu == cu[0]).all())
+                same_oc = bool(np.array_equal(cg, cu))
+                same_su = bool(mx.all(g["su"] == u["su"]).item())
+
+                mg = np.ones((self.E, self.D), np.float32)
+                for e in range(self.E):
+                    c = cg[e][cg[e] >= 0]
+                    if len(c):
+                        mg[e, c] = 0.0
+                if same_oc:
+                    mu_m = mg
+                else:
+                    mu_m = np.ones((self.E, self.D), np.float32)
+                    for e in range(self.E):
+                        c = cu[e][cu[e] >= 0]
+                        if len(c):
+                            mu_m[e, c] = 0.0
+
+                su_g = g["su"] * mx.array(mg[0])
+                su_u = su_g if (same_su and same_oc and g_shared_oc) else (u["su"] * mx.array(mu_m[0]))
+                gu_shared_x = bool(same_su and same_oc and g_shared_oc and u_shared_oc)
+                U.update(
+                    gate=g,
+                    up=u,
+                    K=g["K"],
+                    su_gu=su_g,
+                    su_g=su_g,
+                    su_u=su_u,
+                    gu_same_su=same_su,
+                    gu_same_ocol=same_oc,
+                    gu_g_shared_ocol=g_shared_oc,
+                    gu_u_shared_ocol=u_shared_oc,
+                    gu_shared_x=gu_shared_x,
+                )
+                if not g_shared_oc:
+                    U["sv_g"] = g["su"][None, :] * mx.array(mg)
+                if not u_shared_oc:
+                    U["sv_u"] = u["su"][None, :] * mx.array(mu_m)
+                # fused prefill epilogue needs layer-wide columns shared by gate and up (checked, else per-expert path)
+                if g["n_out"] and g_shared_oc and same_oc and (cg[0] >= 0).all():
                     U["gu_cols"] = mx.array(cg[0].astype(np.int32))      # the epilogue widens the fp16 wout itself
             if self.dn_fmt == "jangt":
                 d = self.down_proj.unit()
@@ -314,6 +351,36 @@ class JTMixedSwitchGLU(nn.Module):
 
                 if FD.enabled(self) and FD.supported_gate_up(U, self.D, self.I):
                     return FD.routed_gate_up(x2, idx2, U, self.limit, self.act, self.alpha)
+            if not U.get("gu_shared_x", True):
+                # Independent gate/up signs or per-expert outlier columns:
+                # prefer fast_decode dual-X if supported, else exact sorted projection fallback.
+                from vmlx_engine.jangt import fast_decode as FD
+
+                if not rot_out and FD.supported_gate_up(U, self.D, self.I):
+                    return FD.routed_gate_up(x2, idx2, U, self.limit, self.act, self.alpha)
+                T, k = idx2.shape
+                flat = idx2.reshape(-1).astype(mx.uint32)
+                order = mx.argsort(flat)
+                idx_s = flat[order]
+                tok_s = (order // k).astype(mx.uint32)
+                xs_raw = x2[tok_s]
+                xr_g = (
+                    MK.rotate_rows(x2, U["su_g"], out_dtype=mx.bfloat16)[tok_s]
+                    if U.get("gu_g_shared_ocol", True)
+                    else MK.rotate_rows(xs_raw, U["sv_g"], idx_s, out_dtype=mx.bfloat16)
+                )
+                xr_u = (
+                    MK.rotate_rows(x2, U["su_u"], out_dtype=mx.bfloat16)[tok_s]
+                    if U.get("gu_u_shared_ocol", True)
+                    else MK.rotate_rows(xs_raw, U["sv_u"], idx_s, out_dtype=mx.bfloat16)
+                )
+                yg = self._jt_mm(xr_g, xs_raw, idx_s, U["gate"])
+                yu = self._jt_mm(xr_u, xs_raw, idx_s, U["up"])
+                h_out = MK.act_mlx(yg, yu, self.act, self.limit, self.alpha)[mx.argsort(order)]
+                if rot_out:
+                    from vmlx_engine.jangh import kernels as JK_h
+                    h_out = JK_h.h32_rows(h_out, mx.float32)
+                return h_out
             return MK.gather_gate_up_swiglu_v3(MK.rotate_rows(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32, limit=self.limit,
                                                rot_out=rot_out, slot_fastest=x2.shape[0] > 1, act=self.act, alpha=self.alpha)
         from vmlx_engine.jangh import kernels as K
@@ -410,7 +477,7 @@ class JTMixedSwitchGLU(nn.Module):
                 and self.dn_fmt == "jangt"
                 and (
                     (not use_jt_i8 and M < 40 * self.E)
-                    or (use_jt_i8 and jt_i8_bm32 and M <= 20 * self.E)
+                    or (use_jt_i8 and jt_i8_bm32 and M <= (36 * self.E if self.E >= 512 else 20 * self.E))
                 )
             )
         ) else 64
@@ -438,34 +505,52 @@ class JTMixedSwitchGLU(nn.Module):
             U = self._unit()
             ro = (plan is not None and self.dn_fmt == "jangtq2" and self.I % 64 == 0 and H32_EPILOGUE
                   and os.environ.get("JANGT_H32_EPILOGUE", "1") != "0")
+            gu_shared_x = U.get("gu_shared_x", True)
+            g_shared_oc = U.get("gu_g_shared_ocol", True)
+            u_shared_oc = U.get("gu_u_shared_ocol", True)
+            same_oc = U.get("gu_same_ocol", True)
             h_s = None
             if use_nax and plan is not None and bm in (32, 64) and FUSED_GU_PREFILL and use_jt_i8:
                 from vmlx_engine.jangt.prefill_int8 import project_gate_up_int8
-                h_s = project_gate_up_int8(
-                    x2, U["su_gu"], tok, U["gate"], U["up"], idx_s, plan,
-                    shared_outlier_cols=U.get("gu_cols"),
-                    limit=self.limit, act=self.act, alpha=self.alpha,
-                    rotate_h32=ro, out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
-                    bm=bm,
-                )
+                if gu_shared_x:
+                    h_s = project_gate_up_int8(
+                        x2, U["su_gu"], tok, U["gate"], U["up"], idx_s, plan,
+                        shared_outlier_cols=U.get("gu_cols"),
+                        limit=self.limit, act=self.act, alpha=self.alpha,
+                        rotate_h32=ro, out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
+                        bm=bm,
+                    )
+                elif same_oc:
+                    sg_i8 = U["su_g"] if g_shared_oc else U["sv_g"]
+                    su_i8 = U["su_u"] if u_shared_oc else U["sv_u"]
+                    per_exp_oc = (U["gate"]["n_out"] > 0) and (U.get("gu_cols") is None)
+                    h_s = project_gate_up_int8(
+                        x2, sg_i8, tok, U["gate"], U["up"], idx_s, plan,
+                        signs_u=su_i8,
+                        shared_outlier_cols=U.get("gu_cols"),
+                        per_expert_outliers=per_exp_oc,
+                        limit=self.limit, act=self.act, alpha=self.alpha,
+                        rotate_h32=ro, out_dtype=x2.dtype if x2.dtype in (mx.bfloat16, mx.float16) else mx.bfloat16,
+                        bm=bm,
+                    )
                 if h_s is not None:
                     h_rot = ro
             if h_s is not None:
                 pass
-            elif use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
+            elif gu_shared_x and use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] > 0 and U.get("gu_cols") is not None:
                 xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt
                 xo = x2[:, U["gu_cols"]].astype(mx.float32)
                 h_s = gather_gate_up_sorted_jt(xr, xo, U["gate"], U["up"], idx_s, limit=self.limit,
                                                plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm, row_idx=tok)
                 h_rot = ro
-            elif use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
+            elif gu_shared_x and use_nax and FUSED_GU_PREFILL and U["gate"]["n_out"] == 0:
                 xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt      # no outliers: plain fused SwiGLU pass
                 h_s = gather_qmm_sorted_jt(xr, U["gate"], idx_s, U["up"], limit=self.limit,
                                            plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, bm=bm, row_idx=tok)
                 h_rot = ro
-            elif (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] > 0 and U["gate"]["n_out"] <= 16 and U.get("gu_cols") is not None:
+            elif gu_shared_x and (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] > 0 and U["gate"]["n_out"] <= 16 and U.get("gu_cols") is not None:
                 xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)[tok]
                 xo = x2[:, U["gu_cols"]].astype(mx.float32)[tok]
                 from vmlx_engine.jangt.prefill import gather_gate_up_sorted_jt_steel
@@ -474,18 +559,29 @@ class JTMixedSwitchGLU(nn.Module):
                     plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha,
                 )
                 h_rot = ro
-            elif (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] == 0:
-                xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)[tok]
+            elif (not use_nax) and plan is not None and FUSED_GU_PREFILL and self.D % 32 == 0 and U["gate"]["n_out"] == 0 and U["up"]["n_out"] == 0:
                 from vmlx_engine.jangt.prefill import gather_qmm_sorted_jt_steel_v2
+                xr_g = MK.rotate_rows(x2, U["su_g"], out_dtype=mx.bfloat16)[tok]
+                xr_u = None if gu_shared_x else MK.rotate_rows(x2, U["su_u"], out_dtype=mx.bfloat16)[tok]
                 h_s = gather_qmm_sorted_jt_steel_v2(
-                    xr, U["gate"], idx_s, Pu=U["up"], limit=self.limit,
-                    plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha,
+                    xr_g, U["gate"], idx_s, Pu=U["up"], limit=self.limit,
+                    plan=plan, rotate_output=ro, act=self.act, alpha=self.alpha, x_u=xr_u,
                 )
                 h_rot = ro
             else:
-                xr = MK.rotate_rows(x2, U["su_gu"], out_dtype=mx.bfloat16)
-                xs_r, xs_x = xr[tok], x2[tok]
-                g = self._jt_mm(xs_r, xs_x, idx_s, U["gate"], plan, bm=bm); u = self._jt_mm(xs_r, xs_x, idx_s, U["up"], plan, bm=bm)
+                xs_x = x2[tok]
+                if g_shared_oc:
+                    xs_rg = MK.rotate_rows(x2, U["su_g"], out_dtype=mx.bfloat16)[tok]
+                else:
+                    xs_rg = MK.rotate_rows(xs_x, U["sv_g"], idx_s, out_dtype=mx.bfloat16)
+                if gu_shared_x:
+                    xs_ru = xs_rg
+                elif u_shared_oc:
+                    xs_ru = MK.rotate_rows(x2, U["su_u"], out_dtype=mx.bfloat16)[tok]
+                else:
+                    xs_ru = MK.rotate_rows(xs_x, U["sv_u"], idx_s, out_dtype=mx.bfloat16)
+                g = self._jt_mm(xs_rg, xs_x, idx_s, U["gate"], plan, bm=bm)
+                u = self._jt_mm(xs_ru, xs_x, idx_s, U["up"], plan, bm=bm)
                 h_s = MK.act_mlx(g, u, self.act, self.limit, self.alpha)
                 if ROUND_H_CONTROL:                                             # A/B control only: the fused kernels store bf16 h
                     h_s = h_s.astype(mx.bfloat16).astype(mx.float32)
@@ -636,10 +732,10 @@ class JTMixedSwitchGLU(nn.Module):
             if x2.shape[0] > 1 and self.gu_fmt == "jangt" and self.dn_fmt == "jangt":
                 from vmlx_engine.jangt import grouped_decode as GD
 
-                if GD.grouped_enabled():
+                U = self._unit()
+                if GD.grouped_enabled() and U.get("gu_shared_x", True):
                     # few rows (a speculative verify): each expert decoded once for every row that picked it,
                     # bit-identical to the per-(row, slot) v3 kernels below (tests/test_jangt_grouped_decode.py)
-                    U = self._unit()
                     h = GD.gate_up_swiglu_grouped(MK.rotate_rows(x2, U["su_gu"]), x2, idx2, U, out_dtype=mx.float32,
                                                   limit=self.limit, act=self.act, alpha=self.alpha)
                     y = GD.down_weighted_grouped(MK.rotate_rows(h, U["sv_dn"], idx2.reshape(-1)), h, idx2, w2, U)

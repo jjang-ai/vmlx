@@ -345,11 +345,12 @@ def _set_jang_compute_dtype(
     from vmlx_engine.jangh.switch import TQSwitchLinear
     from vmlx_engine.jangt.switch import JTSwitchLinear
 
-    glm_fp32 = (
-        {"A_log", "dt_bias", "e_score_correction_bias", "hc_base", "hc_scale"}
-        if _config_model_types(config).intersection({"glm5_next", "glm5_next_text"})
-        else set()
-    )
+    _mtypes = _config_model_types(config)
+    glm_fp32 = set()
+    if _mtypes.intersection({"glm5_next", "glm5_next_text"}):
+        glm_fp32.update({"A_log", "dt_bias", "e_score_correction_bias", "hc_base", "hc_scale"})
+    if _mtypes.intersection({"bailing_moe_v3_vl", "bailing_hybrid", "bailing_moe_v3"}):
+        glm_fp32.update({"A_log", "dt_bias", "expert_bias"})
     model.apply(
         lambda value: value.astype(dtype)
         if mx.issubdtype(value.dtype, mx.floating) else value,
@@ -6074,6 +6075,8 @@ def load_jang_vlm_model(
     # in addition to the {"format": "jang"|"jjqf"|"mxq"} legacy envelope.
     fmt = jang_cfg.get("format")
     weight_format = jang_cfg.get("weight_format")
+    if str(fmt or "").strip().lower().replace("_", "-") == "jang-v2":
+        fmt = "jang-v2"
     normalized_fmt = str(fmt or "").strip().lower().replace("_", "-")
     if normalized_fmt == "jang-v2":
         fmt = "jang-v2"
@@ -6209,6 +6212,35 @@ def load_jang_model(
         attach_text_lane(model, path)
         return model, tokenizer
 
+    # Ling-3.3 (`bailing_moe_v3_vl` JANGT1.5 + Q8 affine + Q6 vision + bundled DSpark MLA sidecar):
+    # load the full VLM via `_load_jang_v2_vlm`, prepare fused projections / MLA weights / INT8 NAX
+    # prefill hook, attach DSpark text+VL lane, and return the `mlx_lm` tokenizer wrapper.
+    if str(hf_config.get("model_type", "")).lower() == "bailing_moe_v3_vl":
+        from mlx_lm.tokenizer_utils import TokenizerWrapper
+        from ..dspark.runtime import attach_text_lane
+
+        model, _proc = load_jang_vlm_model(
+            path,
+            skip_eval=skip_eval,
+            filter_expert_keys=filter_expert_keys,
+            trust_remote_code=trust_remote_code,
+        )
+        prepare = getattr(model, "prepare_acceleration", None)
+        if callable(prepare):
+            prepare()
+        raw_tok = getattr(_proc, "tokenizer", _proc)
+        eos_extra = set()
+        for eos_tok in ("<|role_end|>", "<|endoftext|>"):
+            try:
+                tid = raw_tok.convert_tokens_to_ids(eos_tok)
+                if isinstance(tid, int) and tid >= 0:
+                    eos_extra.add(tid)
+            except Exception:
+                pass
+        tokenizer = TokenizerWrapper(raw_tok, eos_token_ids=eos_extra or None)
+        attach_text_lane(model, path)
+        return model, tokenizer
+
     def _finalize_loaded_jang(result):
         from ..models.ernie4_5.register import finalize_ernie4_5_runtime
         from .nanbeige_runtime import validate_nanbeige_loop_cache_contract
@@ -6227,6 +6259,8 @@ def load_jang_model(
     # in addition to the {"format": "jang"|"jjqf"|"mxq"} legacy envelope.
     fmt = jang_cfg.get("format")
     weight_format = jang_cfg.get("weight_format")
+    if str(fmt or "").strip().lower().replace("_", "-") == "jang-v2":
+        fmt = "jang-v2"
     if not fmt and weight_format in JANG_WEIGHT_FORMAT_VALUES:
         fmt = weight_format
     if not fmt and weight_format in JANG_FORMAT_VALUES:

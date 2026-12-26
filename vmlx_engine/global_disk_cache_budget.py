@@ -434,6 +434,8 @@ class GlobalDiskCacheBudget:
         self._active_pin_lock = threading.Lock()
         self._active_restore_pins: dict[tuple[Path, str], int] = {}
         self._active_conversation_pins: dict[str, tuple[float, set[tuple[Path, str]]]] = {}
+        self._active_restore_native_paths: dict[Path, int] = {}
+        self._active_conversation_native_paths: dict[str, tuple[float, set[Path]]] = {}
         self._active_conversation_ttl_seconds = float(
             os.environ.get("VMLX_SSD_ACTIVE_CONV_PIN_TTL_S", "900")
         )
@@ -544,6 +546,73 @@ class GlobalDiskCacheBudget:
             self._snapshot_restore_protected_blocks()
             | self._snapshot_active_conversation_blocks()
         )
+
+    @contextmanager
+    def protect_native_paths(
+        self,
+        paths: list[Path | str] | set[Path | str] | tuple[Path | str, ...],
+    ) -> Iterator[None]:
+        """Refcounted in-process protection for native_session/ssm files during multi-file publish or restore."""
+        resolved = [Path(p).resolve() for p in (paths or ()) if p]
+        if not resolved:
+            yield
+            return
+        with self._active_pin_lock:
+            for p in resolved:
+                self._active_restore_native_paths[p] = (
+                    self._active_restore_native_paths.get(p, 0) + 1
+                )
+        try:
+            yield
+        finally:
+            with self._active_pin_lock:
+                for p in resolved:
+                    cur = self._active_restore_native_paths.get(p, 0)
+                    if cur <= 1:
+                        self._active_restore_native_paths.pop(p, None)
+                    else:
+                        self._active_restore_native_paths[p] = cur - 1
+
+    def pin_active_native_paths(
+        self,
+        owner_key: str,
+        paths: list[Path | str] | set[Path | str] | tuple[Path | str, ...],
+    ) -> None:
+        """Protect the active conversation's native_session files (and 4K delta blocks) at Tier 1."""
+        resolved = {Path(p).resolve() for p in (paths or ()) if p}
+        now = time.monotonic()
+        with self._active_pin_lock:
+            if not resolved:
+                self._active_conversation_native_paths.pop(str(owner_key), None)
+            else:
+                self._active_conversation_native_paths[str(owner_key)] = (now, resolved)
+
+    def clear_active_native_paths(self, owner_key: str | None = None) -> None:
+        """Release active-conversation native_session protection for one owner or all owners."""
+        with self._active_pin_lock:
+            if owner_key is None:
+                self._active_conversation_native_paths.clear()
+            else:
+                self._active_conversation_native_paths.pop(str(owner_key), None)
+
+    def _snapshot_restore_protected_native_paths(self) -> set[Path]:
+        with self._active_pin_lock:
+            return set(self._active_restore_native_paths.keys())
+
+    def _snapshot_active_conversation_native_paths(self) -> set[Path]:
+        now = time.monotonic()
+        ttl = max(0.0, float(self._active_conversation_ttl_seconds))
+        out: set[Path] = set()
+        with self._active_pin_lock:
+            expired: list[str] = []
+            for owner_key, (ts, paths) in self._active_conversation_native_paths.items():
+                if ttl > 0 and (now - ts) > ttl:
+                    expired.append(owner_key)
+                else:
+                    out.update(paths)
+            for owner_key in expired:
+                self._active_conversation_native_paths.pop(owner_key, None)
+        return out
 
     def _open_lock(self) -> int:
         flags = os.O_CREAT | os.O_RDWR
@@ -2385,6 +2454,14 @@ class GlobalDiskCacheBudget:
         active_conv_keys = (
             set() if clear_eligible else self._snapshot_active_conversation_blocks()
         )
+        strict_protected_native = (
+            set() if clear_eligible else self._snapshot_restore_protected_native_paths()
+        )
+        active_conv_native = (
+            set()
+            if clear_eligible
+            else self._snapshot_active_conversation_native_paths()
+        ) - strict_protected_native
         protected_keys = set(strict_protected_keys)
 
         max_size_bytes = self._effective_max_size_bytes_locked()
@@ -2548,6 +2625,16 @@ class GlobalDiskCacheBudget:
                     if bkey in protected_keys:
                         return
                     if bkey in active_conv_keys:
+                        if is_proactive_only:
+                            return
+                        tier = 1
+                elif candidate.kind in {"native_session", "ssm"} and (
+                    strict_protected_native or active_conv_native
+                ):
+                    resolved_cand_paths = {p.resolve() for p in candidate.paths}
+                    if resolved_cand_paths & strict_protected_native:
+                        return
+                    if resolved_cand_paths & active_conv_native:
                         if is_proactive_only:
                             return
                         tier = 1

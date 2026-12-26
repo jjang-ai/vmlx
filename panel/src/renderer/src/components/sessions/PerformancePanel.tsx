@@ -644,7 +644,7 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                 value={typeof lastNativeMtp.timings_ms.avg_cycle === 'number' ? `${lastNativeMtp.timings_ms.avg_cycle.toFixed(1)} ms/cyc` : t('sessions.performance.notReported')}
               />
             )}
-            {(health.fp8_kv_cache?.enabled || health.kv_cache_quantization?.enabled) && (
+            {(health.fp8_kv_cache?.enabled || health.kv_cache_quantization?.enabled || (health.native_cache as any)?.kv_cache_quantization === 'q8') && (
               <InfoCard
                 label={t('sessions.performance.kvQuant')}
                 value={
@@ -653,17 +653,19 @@ export function PerformancePanel({ endpoint, sessionStatus }: PerformancePanelPr
                   health.kv_cache_quantization?.dtype === 'fp8_e4m3fn' ||
                   (health.kv_cache_quantization?.bits === 8 && Number(health.kv_cache_quantization?.group_size ?? -1) === 0)
                     ? 'FP8 (E4M3FN)'
-                    : `${health.kv_cache_quantization?.bits ?? 8}-bit`
+                    : (health.native_cache as any)?.kv_cache_quantization === 'q8' && !health.kv_cache_quantization?.enabled
+                      ? 'Q8 (INT8)'
+                      : `${health.kv_cache_quantization?.bits ?? 8}-bit`
                 }
               />
             )}
             {health.native_cache?.cache_type && (
               <InfoCard label={t('sessions.cache.nativeCache')} value={health.native_cache.cache_type} />
             )}
-            {health.native_cache && (health.native_cache.paged != null || health.native_cache.block_disk_l2 != null) && (
+            {health.native_cache && (health.native_cache.paged != null || health.native_cache.block_disk_l2 != null || (health.native_cache as any).prompt_disk_l2 != null) && (
               <InfoCard
                 label={t('sessions.performance.cacheStack')}
-                value={`${health.native_cache.paged ? t('sessions.performance.cacheStackRamPaged') : health.native_cache.prefix ? t('sessions.performance.cacheStackPrefix') : t('sessions.performance.cacheStackNoPrefix')}${health.native_cache.block_disk_l2 ? ' + SSD L2' : health.native_cache.native_checkpoint_ssd ? ' + SSD' : ''}`}
+                value={`${health.native_cache.paged ? t('sessions.performance.cacheStackRamPaged') : health.native_cache.prefix ? t('sessions.performance.cacheStackPrefix') : t('sessions.performance.cacheStackNoPrefix')}${health.native_cache.block_disk_l2 || (health.native_cache as any).prompt_disk_l2 ? ' + SSD L2' : health.native_cache.native_checkpoint_ssd ? ' + SSD' : ''}`}
               />
             )}
             {health.native_cache?.components?.length ? (

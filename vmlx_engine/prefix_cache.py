@@ -10611,6 +10611,12 @@ class BlockAwarePrefixCache:
                                 cache_cls = Ling32KDACache
                             except Exception:
                                 pass
+                        elif cache_cls is None and class_name == "Ling33SparseMLACache":
+                            try:
+                                from vmlx_engine.models.bailing_moe_v3_vl.language import Ling33SparseMLACache
+                                cache_cls = Ling33SparseMLACache
+                            except Exception:
+                                pass
                         
                         if cache_cls and hasattr(cache_cls, "from_state"):
                             try:

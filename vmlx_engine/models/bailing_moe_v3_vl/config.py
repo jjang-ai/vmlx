@@ -45,7 +45,7 @@ class TextConfig:
     rope_theta: float = 6_000_000.0
     rope_interleave: bool = True
     mrope_section: list[int] = field(default_factory=lambda: [8, 12, 12])
-    layer_group_size: int = 6
+    layer_group_size: int | list[int] = 6
     first_k_dense_replace: int = 2
     max_position_embeddings: int = 1_048_576
     # MoE
@@ -70,6 +70,15 @@ class TextConfig:
     v_head_dim: int = 128
     gated_attention_proj_granularity_type: str | None = "head_wise"
     use_qkv_bias: bool = False
+    # CSA Sparse Indexer (Ling-3.3-flash: 4-token compressed IndexPool DSA)
+    index_n_heads: int = 0
+    index_head_dim: int = 128
+    index_topk: int = 2048
+    index_compress_ratio: int = 1
+    index_weighted_pooling: bool = True
+    index_k_norm_type: str = "LayerNorm"
+    index_k_norm_eps: float = 1e-6
+    indexer_rope_interleave: bool = True
     # KDA
     short_conv_kernel_size: int = 4
     kda_lower_bound: float | None = -5.0
@@ -91,6 +100,27 @@ class TextConfig:
     video_end_token_id: int = 157161
     vision_spatial_merge_size: int = 2
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def is_full_attention_layer(self, layer_idx: int) -> bool:
+        """True if decoder layer `layer_idx` is MLA full attention (False = KDA linear attention).
+
+        Supports both scalar `layer_group_size` (Ling-3.2: `6`, every 6th layer is MLA)
+        and per-layer list `layer_group_size` (Ling-3.3: `0` = MLA, `1` = KDA).
+        """
+        lgs = self.layer_group_size
+        if isinstance(lgs, (list, tuple)):
+            if 0 <= layer_idx < len(lgs):
+                return int(lgs[layer_idx]) == 0
+            return False
+        g = max(1, int(lgs or 6))
+        n_groups = (int(self.num_hidden_layers) // g) * g
+        return ((layer_idx + 1) % g == 0) or (layer_idx >= n_groups)
+
+    def first_full_attention_layer(self) -> int:
+        for i in range(int(self.num_hidden_layers)):
+            if self.is_full_attention_layer(i):
+                return i
+        return max(0, int(self.num_hidden_layers) - 1)
 
     def __post_init__(self):
         # Canonicalize inner text_config.model_type so scheduler/prefix-cache MLA
@@ -146,6 +176,7 @@ class ModelConfig:
     quantization_config: dict[str, Any] = field(default_factory=dict)
     jangt: dict[str, Any] | None = None
     jangtq: dict[str, Any] | None = None
+    dspark_config: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, params: dict[str, Any]) -> "ModelConfig":
@@ -203,4 +234,5 @@ class ModelConfig:
             quantization_config=dict(params.get("quantization_config") or {}),
             jangt=dict(params["jangt"]) if isinstance(params.get("jangt"), dict) else None,
             jangtq=dict(params["jangtq"]) if isinstance(params.get("jangtq"), dict) else None,
+            dspark_config=dict(params["dspark_config"]) if isinstance(params.get("dspark_config"), dict) else None,
         )

@@ -57,6 +57,20 @@ class OmniSessionDiskStore:
         name = hashlib.sha256(str(signature).encode()).hexdigest()
         return self.directory / (name + ".safetensors"), self.directory / (name + ".json")
 
+    def protect_signatures(self, signatures):
+        """Refcounted strict protection so multi-file saves (4K delta blocks + manifest) never self-evict."""
+        return self.budget.protect_native_paths([self.paths(sig)[0] for sig in signatures if sig])
+
+    def pin_active_signatures(self, owner_key, signatures):
+        """Pin active conversation native_session files (manifest + 4K delta blocks) at Tier 1."""
+        self.budget.pin_active_native_paths(
+            owner_key, [self.paths(sig)[0] for sig in signatures if sig]
+        )
+
+    def clear_active_signatures(self, owner_key=None):
+        """Release active-conversation native_session protection."""
+        self.budget.clear_active_native_paths(owner_key)
+
     @staticmethod
     def _fsync_directory(directory):
         fd = os.open(directory, os.O_RDONLY)
@@ -107,23 +121,24 @@ class OmniSessionDiskStore:
             if self.max_size_bytes > 0 and size > self.max_size_bytes:
                 raise OSError(f"native snapshot {size} bytes exceeds configured SSD cap {self.max_size_bytes}")
 
-            with self.budget.exclusive_mutation_guard() as locked:
-                if not locked:
-                    raise OSError("native SSD publication lock unavailable")
-                for path in (data, side):
-                    if path.is_symlink():
-                        raise OSError("native SSD record must not be a symlink")
-                self._prune_expired_locked()
-                before = sum(p.stat().st_size for p in (data, side) if p.is_file())
-                os.replace(temp, data)
-                published = True
-                os.replace(temp_side, side)
-                self._fsync_directory(self.directory)
-                result = self.budget.account_finalized_write_locked(size - before)
-                if not result.accounted or not result.compliant or not data.is_file() or not side.is_file():
-                    raise OSError(result.error or "native snapshot could not fit the aggregate SSD budget")
-                self.last_path = data
-                return data
+            with self.protect_signatures([signature]):
+                with self.budget.exclusive_mutation_guard() as locked:
+                    if not locked:
+                        raise OSError("native SSD publication lock unavailable")
+                    for path in (data, side):
+                        if path.is_symlink():
+                            raise OSError("native SSD record must not be a symlink")
+                    self._prune_expired_locked()
+                    before = sum(p.stat().st_size for p in (data, side) if p.is_file())
+                    os.replace(temp, data)
+                    published = True
+                    os.replace(temp_side, side)
+                    self._fsync_directory(self.directory)
+                    result = self.budget.account_finalized_write_locked(size - before)
+                    if not result.accounted or not result.compliant or not data.is_file() or not side.is_file():
+                        raise OSError(result.error or "native snapshot could not fit the aggregate SSD budget")
+                    self.last_path = data
+                    return data
         except Exception:
             if published:
                 try:

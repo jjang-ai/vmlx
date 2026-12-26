@@ -50,6 +50,7 @@ class LanguageModel(_BaseLanguageModel):
         **kwargs,
     ):
         kwargs.pop("n_to_process", None)
+        tap_layers = kwargs.get("tap_layers")
         result = super().__call__(
             inputs,
             inputs_embeds=inputs_embeds,
@@ -57,6 +58,8 @@ class LanguageModel(_BaseLanguageModel):
             return_hidden=return_hidden,
             **kwargs,
         )
+        if tap_layers:
+            return result
         if return_hidden:
             logits, hidden = result
             return LanguageModelOutput(logits=logits, hidden_states=[hidden])
@@ -260,6 +263,38 @@ class Model(nn.Module):
         self.language_model._rope_deltas = rope_deltas
         return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
 
+    def build_vl_inputs(
+        self,
+        input_ids: mx.array,
+        pixel_values: mx.array,
+        image_grid_thw: mx.array,
+        *,
+        base_pos: int = 0,
+        total_len: int | None = None,
+    ) -> tuple[mx.array, mx.array, int]:
+        """Build `(inputs_embeds [1, L, H], position_ids_3d [3, 1, L], rope_delta: int)` for text-lane VL+DSpark."""
+        ids_2d = input_ids[None, :] if input_ids.ndim == 1 else input_ids
+        emb = self.get_input_embeddings(
+            ids_2d,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+        )
+        pos3d = self.language_model._position_ids
+        if pos3d is None:
+            L = int(ids_2d.shape[1])
+            pos1d = mx.arange(int(base_pos), int(base_pos) + L, dtype=mx.int32)[None, :]
+            pos3d = mx.broadcast_to(pos1d[None, :, :], (3, int(ids_2d.shape[0]), L))
+            rope_delta = 0
+        else:
+            if int(base_pos) > 0:
+                pos3d = pos3d + int(base_pos)
+            eff_total = int(total_len) if total_len is not None else (int(base_pos) + int(ids_2d.shape[1]))
+            max_p = int(mx.max(pos3d).item())
+            rope_delta = (max_p + 1) - eff_total
+        self.language_model._position_ids = pos3d
+        self.language_model._rope_deltas = mx.array([[rope_delta]], dtype=mx.int32)
+        return emb.inputs_embeds, pos3d, int(rope_delta)
+
     def __call__(
         self,
         input_ids: mx.array,
@@ -283,13 +318,21 @@ class Model(nn.Module):
         for media_kw in ("image_grid_thw", "video_grid_thw", "cached_image_features", "mm_token_type_ids"):
             kwargs.pop(media_kw, None)
 
-        return self.language_model(
+        out = self.language_model(
             ids_2d,
             inputs_embeds=embeddings.inputs_embeds,
             cache=cache,
             position_ids=position_ids,
             **kwargs,
         )
+        if (
+            getattr(self, "_text_lane_raw_logits", False)
+            and pixel_values is None
+            and pixel_values_videos is None
+            and hasattr(out, "logits")
+        ):
+            return out.logits
+        return out
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         mtp_layers = (

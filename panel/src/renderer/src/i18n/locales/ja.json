@@ -456,7 +456,7 @@
       "defaultsUnavailable": "サンプラー既定値を読み込めませんでした。架空の値を表示しないよう、コントロールを非表示にしています。",
       "remoteReasoningUnknown": "このエンドポイントは推論機能を公開していません。Auto は既定値を維持します。明示した設定はプロバイダーに送信され、未対応の場合は拒否されることがあります。On には対応する推論レベルが必要です。",
       "enableThinking": "思考を有効化",
-      "thinkingAdaptive": "適応型",
+      "thinkingAdaptive": "適応",
       "thinkingAdaptiveHelp": "適応型ではモデルが思考するタイミングを決めます。自動はサーバーとモデルの既定値を使用します。",
       "thinkingAuto": "自動",
       "thinkingOn": "オン",
@@ -563,7 +563,10 @@
       "resetToModelDefault": "モデル既定に戻す",
       "saveAsGlobalDefault": "グローバル既定として保存",
       "activeSearchProvider": "検索プロバイダー: {{name}}",
-      "manageSearchProviders": "管理"
+      "manageSearchProviders": "管理",
+      "reasoningQuickLabel": "推論",
+      "effortNone": "なし",
+      "effortMinimal": "最小"
     },
     "input": {
       "dropOverlay": "画像、動画、音声、またはテキストファイルをドロップして添付",
@@ -1106,7 +1109,8 @@
       "lilicorrTopAvailable": "このバンドルには LiLiCorr ドラフターが含まれています（現在オフ）。投機的デコードで有効化できます。",
       "nativeMtpTopActive": "内蔵ネイティブ MTP を検出しました（適応深度でデフォルト有効）。投機的デコードで調整できます。",
       "nativeMtpTopAvailable": "内蔵ネイティブ MTP を検出しました（現在オフ）。投機的デコードで適応 MTP を有効化できます。",
-      "additionalArgsIgnoredNote": "管理対象フラグは無視されました: {{flags}}。管理対象フラグは上のセッション設定またはリクエスト単位のオプションで制御されます。"
+      "additionalArgsIgnoredNote": "管理対象フラグは無視されました: {{flags}}。管理対象フラグは上のセッション設定またはリクエスト単位のオプションで制御されます。",
+      "hy4Q8CacheNote": "Hy4-flash は既定で Q8 (INT8) 潜在 KV 圧縮（12 DSA 層で約 8 KB/トークン）を SSD L2 と任意の RAM L1（既定オフ、線形増加・上限到達時に最古から破棄）の両方に使用します。"
     },
     "create": {
       "title": "セッションを作成",

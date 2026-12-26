@@ -1581,6 +1581,18 @@ def load_model_with_fallback(model_name: str, tokenizer_config: dict = None, ski
                 _inject_chat_template_if_missing(_t, local_model_path)
                 attach_text_lane(_m, local_model_path)
                 return _finalize_loaded_model(_m, _t)
+            if _mt_arch == "bailing_moe_v3_vl":
+                logger.info(
+                    "Ling-3 / bailing_moe_v3_vl bundle detected (early route) — native bailing_moe_v3_vl runtime (KDA + Q8 CSA MLA + VL + DSpark)."
+                )
+                from ..dspark.runtime import attach_text_lane
+                from .jang_loader import load_jang_model
+
+                _m, _t = load_jang_model(local_model_path)
+                object.__setattr__(_m, "_text_lane_raw_logits", True)
+                _inject_chat_template_if_missing(_t, local_model_path)
+                attach_text_lane(_m, local_model_path)
+                return _finalize_loaded_model(_m, _t)
             if _mt_arch == "laguna" or _tc_mt_arch == "laguna":
                 logger.info(
                     "Laguna bundle detected (early route) — load_laguna_model"

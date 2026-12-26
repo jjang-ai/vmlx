@@ -885,6 +885,7 @@ def _impl_steel_v2(
     alpha=0.0,
     wtname: str = "half",
     xtname: str = "float",
+    dual_x: bool = False,
 ) -> str:
     tag = _tag(K)
     out_t = "float" if down_out else "T"
@@ -1002,6 +1003,8 @@ def _impl_steel_v2(
   if (tgp_bm == BM && tgp_bn == BN) mma_g.store_result(y, N);
   else mma_g.store_result_slice(y, N, short2(0, 0), short2(tgp_bn, tgp_bm));"""
 
+    xu_param = ", const device T* xu" if (fused and dual_x) else ""
+    xu_tg_param = ", threadgroup T* Xu" if (fused and dual_x) else ""
     return f"""
 {_steel_act_fn(act, alpha) if fused else ""}
 template <typename T>
@@ -1010,8 +1013,8 @@ METAL_FUNC void jt_gather_qmm_steel_v2_K{tag}(
     const device uint32_t* wu, const device float* su,
     const device uint32_t* indices, device {out_t}* y,
     const int M, const int N, const int K, const int K_w, const int E, const float lim,
-    const device int* expert_offsets, const device int* tile_offsets{extra_params},
-    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu,
+    const device int* expert_offsets, const device int* tile_offsets{xu_param}{extra_params},
+    threadgroup T* Xs, threadgroup T* Wg, threadgroup T* Wu{xu_tg_param},
     uint3 tid, uint simd_group_id, uint simd_lane_id) {{
   constexpr int BM = 32, BN = 64, BK = 32, WM = 2, WN = 2;
   constexpr int BK_padded = (BK + 16 / sizeof(T));
@@ -1036,11 +1039,13 @@ METAL_FUNC void jt_gather_qmm_steel_v2_K{tag}(
   const int K_it = K / BK;
   const size_t stride_w = size_t(N) * size_t(K_w);
   x += size_t(y_row) * size_t(K);
+  {'xu += size_t(y_row) * size_t(K);' if (fused and dual_x) else ''}
   y += size_t(y_row) * size_t(N) + y_col;
 
   thread mma_t mma_g(simd_group_id, simd_lane_id);
   {'thread mma_t mma_u(simd_group_id, simd_lane_id);' if fused else ''}
   thread loader_x_t lx(x, K, Xs, simd_group_id, simd_lane_id);
+  {'thread loader_x_t lxu(xu, K, Xu, simd_group_id, simd_lane_id);' if (fused and dual_x) else ''}
   thread loader_w_t lg(wg + size_t(index) * stride_w + size_t(y_col) * size_t(K_w), sg + size_t(index) * size_t(N) + y_col, K_w, Wg, simd_group_id, simd_lane_id);
   {'thread loader_w_t lu(wu + size_t(index) * stride_w + size_t(y_col) * size_t(K_w), su + size_t(index) * size_t(N) + y_col, K_w, Wu, simd_group_id, simd_lane_id);' if fused else '(void)wu; (void)su; (void)Wu; (void)lim;'}
 
@@ -1049,17 +1054,20 @@ METAL_FUNC void jt_gather_qmm_steel_v2_K{tag}(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (aligned) {{
       lx.load_unsafe();
+      {'lxu.load_unsafe();' if (fused and dual_x) else ''}
       lg.load_unsafe();
       {'lu.load_unsafe();' if fused else ''}
     }} else {{
-      if (tgp_bm == BM) lx.load_unsafe(); else lx.load_safe(short2(BK, tgp_bm));
+      if (tgp_bm == BM) {{ lx.load_unsafe(); {'lxu.load_unsafe();' if (fused and dual_x) else ''} }}
+      else {{ lx.load_safe(short2(BK, tgp_bm)); {'lxu.load_safe(short2(BK, tgp_bm));' if (fused and dual_x) else ''} }}
       if (tgp_bn == BN) {{ lg.load_unsafe(); {'lu.load_unsafe();' if fused else ''} }}
       else {{ lg.load_safe(short2(BK, tgp_bn)); {'lu.load_safe(short2(BK, tgp_bn));' if fused else ''} }}
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     mma_g.mma(Xs, Wg);
-    {'mma_u.mma(Xs, Wu);' if fused else ''}
+    {'mma_u.mma(' + ('Xu' if dual_x else 'Xs') + ', Wu);' if fused else ''}
     lx.next();
+    {'lxu.next();' if (fused and dual_x) else ''}
     lg.next();
     {'lu.next();' if fused else ''}
   }}
@@ -1090,14 +1098,23 @@ def _kernel_steel_v2(
     alpha=0.0,
     wtname: str = "half",
     xtname: str = "float",
+    dual_x: bool = False,
 ):
     a = _act_suffix(act, alpha) if fused else ""
     header = (
         JK._mlx_headers(["steel/gemm/gemm.h", "quantized_utils.h", "quantized.h"])
         + _loader_steel(K, 12)
-        + _impl_steel_v2(K, fused, h32, gate_out, down_out, act, alpha, wtname, xtname)
+        + _impl_steel_v2(K, fused, h32, gate_out, down_out, act, alpha, wtname, xtname, dual_x=dual_x)
     )
     in_names = ["x", "wg", "sg", "wu", "su", "indices", "meta", "lim", "expert_offsets", "tile_offsets"]
+    xu_call = ""
+    xu_tg_decl = ""
+    xu_tg_call = ""
+    if fused and dual_x:
+        in_names.append("xu")
+        xu_call = ", xu"
+        xu_tg_decl = f"  threadgroup {tname} Xu[32 * BK_padded];\n"
+        xu_tg_call = ", Xu"
     extra_call = ""
     if gate_out:
         in_names += ["xo", "wog", "wou"]
@@ -1110,13 +1127,14 @@ def _kernel_steel_v2(
   threadgroup {tname} Xs[32 * BK_padded];
   threadgroup {tname} Wg[64 * BK_padded];
   threadgroup {tname} Wu[{64 if fused else 1} * BK_padded];
-  jt_gather_qmm_steel_v2_K{_tag(K)}<{tname}>(
+{xu_tg_decl}  jt_gather_qmm_steel_v2_K{_tag(K)}<{tname}>(
       x, wg, sg, wu, su, indices, y, meta[0], meta[1], meta[2], meta[3], meta[4], lim[0],
-      expert_offsets, tile_offsets{extra_call}, Xs, Wg, Wu,
+      expert_offsets, tile_offsets{xu_call}{extra_call}, Xs, Wg, Wu{xu_tg_call},
       threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
+    dx_tag = "_dx1" if (fused and dual_x) else ""
     return mx.fast.metal_kernel(
-        name=f"jt_qmm_steelv2_K{_tag(K)}_f{int(fused)}_h{int(h32)}_go{int(gate_out)}_do{int(down_out)}_{tname}_{wtname}_{xtname}{a}",
+        name=f"jt_qmm_steelv2_K{_tag(K)}_f{int(fused)}_h{int(h32)}_go{int(gate_out)}_do{int(down_out)}_{tname}_{wtname}_{xtname}{a}{dx_tag}",
         input_names=in_names,
         output_names=["y"],
         header=header,
@@ -1135,24 +1153,28 @@ def _pad_steel_plan(plan):
 
 def gather_qmm_sorted_jt_steel_v2(
     x, P: dict, idx_sorted, *, Pu: dict | None = None, limit: float = 0.0, plan=None,
-    rotate_output: bool = False, act: str = "silu", alpha=0.0,
+    rotate_output: bool = False, act: str = "silu", alpha=0.0, x_u=None,
 ):
     """128-thread 32x64x32 expert-aligned Metal 3 Steel JANGT projection (single or fused Gate+Up+H32)."""
     M, Kin = int(x.shape[0]), int(x.shape[1])
     E, N, W = P["packed"].shape
     fused = Pu is not None
+    dual_x = bool(fused and x_u is not None)
     ro = bool(rotate_output and fused and N % 64 == 0 and x.dtype in (mx.bfloat16, mx.float16))
     variant = MK.check_act(act) if fused else "silu"
     eff_alpha = MK.act_param(variant, alpha) if fused else 0.0
     starts, tiles = _pad_steel_plan(plan)
     idx = _pad_idx(idx_sorted)
-    k = _kernel_steel_v2(P["K"], JK._TNAME[x.dtype], fused, ro, False, False, variant, eff_alpha)
+    k = _kernel_steel_v2(P["K"], JK._TNAME[x.dtype], fused, ro, False, False, variant, eff_alpha, dual_x=dual_x)
+    ins = [
+        x, P["packed"], P["scale"], Pu["packed"] if fused else P["packed"], Pu["scale"] if fused else P["scale"],
+        idx, mx.array([M, N, Kin, W, E], dtype=mx.int32), mx.array([float(limit)], dtype=mx.float32),
+        starts, tiles,
+    ]
+    if dual_x:
+        ins.append(x_u)
     return k(
-        inputs=[
-            x, P["packed"], P["scale"], Pu["packed"] if fused else P["packed"], Pu["scale"] if fused else P["scale"],
-            idx, mx.array([M, N, Kin, W, E], dtype=mx.int32), mx.array([float(limit)], dtype=mx.float32),
-            starts, tiles,
-        ],
+        inputs=ins,
         grid=(((N + 63) // 64) * 128, (M + 31) // 32 + E, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(M, N)],

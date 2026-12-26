@@ -89,7 +89,7 @@ class QuantizedProjectionGroup(nn.Module):
                 return output
         from vmlx_engine.metal.q8_multirow_gemv import (
             lazy_matched_quantized_matmul,
-            q8_multirow_matmul,
+            q8_verify_fast_matmul,
         )
 
         if (
@@ -97,19 +97,14 @@ class QuantizedProjectionGroup(nn.Module):
             and self.mode == "affine"
             and x.ndim >= 2
             and int(x.shape[-1]) > 0
-            and (int(x.size) // int(x.shape[-1])) >= 2
+            and 2 <= (int(x.size) // int(x.shape[-1])) <= 16
         ):
-            from vmlx_engine.chip_caps import get_chip_caps
-
-            # On M1-M4 Metal 3 (!has_nax), zero-barrier Q8 multi-row GEMV beats tiled
-            # MLX qmm through M=4; on M5 Metal 4 NAX, native qmm_t_nax / lane_matmul wins.
-            if not get_chip_caps().has_nax:
-                fast_q8 = q8_multirow_matmul(
-                    x, self.weight, self.scales, self.biases,
-                    group_size=self.group_size, bits=8, mode="affine",
-                )
-                if fast_q8 is not None:
-                    return fast_q8
+            fast_q8 = q8_verify_fast_matmul(
+                x, self.weight, self.scales, self.biases,
+                group_size=self.group_size, bits=8, mode="affine",
+            )
+            if fast_q8 is not None:
+                return fast_q8
         from vmlx_engine.metal.affine_prefill_int8_nax import maybe_matmul as _aff_i8_maybe
 
         y_i8 = _aff_i8_maybe(

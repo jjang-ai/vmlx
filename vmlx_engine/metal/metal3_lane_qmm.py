@@ -748,6 +748,15 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
+        if self.bits == 8 and self.mode == "affine" and 2 <= rows <= 16 and mx.default_device() == mx.gpu:
+            from .q8_multirow_gemv import q8_verify_fast_matmul
+
+            fast_q8 = q8_verify_fast_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode="affine",
+            )
+            if fast_q8 is not None:
+                return fast_q8 + self["bias"] if "bias" in self else fast_q8
         if self.bits == 8 and mx.default_device() == mx.gpu and not _mlx_has_native_033_qmm():
             fast_q8 = q8_multirow_matmul(
                 x, self["weight"], self["scales"], self["biases"],
@@ -808,6 +817,15 @@ class Metal3QuantizedLinear(nn.QuantizedLinear):
             rows *= int(d)
         w_s, s_s, b_s = self["weight"][lo:hi], self["scales"][lo:hi], self["biases"][lo:hi]
         y = None
+        if self.bits == 8 and self.mode == "affine" and 2 <= rows <= 16 and mx.default_device() == mx.gpu:
+            from .q8_multirow_gemv import q8_verify_fast_matmul
+
+            fast_q8 = q8_verify_fast_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode="affine",
+            )
+            if fast_q8 is not None:
+                return fast_q8
         if not _mlx_has_native_033_qmm():
             if self.bits == 8 and mx.default_device() == mx.gpu:
                 y = q8_multirow_matmul(
@@ -840,6 +858,15 @@ class Metal3QuantizedProjectionGroup(QuantizedProjectionGroup):
         rows = 1
         for d in x.shape[:-1]:
             rows *= int(d)
+        if self.bits == 8 and self.mode == "affine" and 2 <= rows <= 16 and mx.default_device() == mx.gpu:
+            from .q8_multirow_gemv import q8_verify_fast_matmul
+
+            fast_q8 = q8_verify_fast_matmul(
+                x, self["weight"], self["scales"], self["biases"],
+                group_size=self.group_size, bits=8, mode="affine",
+            )
+            if fast_q8 is not None:
+                return fast_q8
         if not _mlx_has_native_033_qmm():
             if self.bits == 8 and mx.default_device() == mx.gpu:
                 fast_q8 = q8_multirow_matmul(

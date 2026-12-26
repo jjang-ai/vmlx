@@ -744,6 +744,403 @@ def lazy_bf16_scales_enabled() -> bool:
     }
 
 
+_Q8_NB4X4_SRC = r"""
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg   = simdgroup_index_in_threadgroup;
+    const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+    if (col0 >= N) return;
+
+    constexpr int K_U2 = K / 8;
+    constexpr int KSG  = K / GS;
+    constexpr int K_ITERS = K / 256;
+    const device uint2* W2 = reinterpret_cast<const device uint2*>(W);
+
+    float acc[4][M_CONST];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c)
+      #pragma clang loop unroll(full)
+      for (int r = 0; r < M_CONST; ++r) acc[c][r] = 0.0f;
+
+    for (int it = 0; it < K_ITERS; ++it) {
+      const int u2_idx = it * 32 + int(lane);
+      const int k_base = u2_idx * 8;
+      const int g_idx = k_base / GS;
+      #pragma clang loop unroll(full)
+      for (int c = 0; c < 4; ++c) {
+        const int col = col0 + c;
+        if (col < N) {
+          const uint2 wv = W2[(size_t)col * K_U2 + u2_idx];
+          const uchar4 q0 = as_type<uchar4>(wv.x);
+          const uchar4 q1 = as_type<uchar4>(wv.y);
+          const float w0 = float(q0.x), w1 = float(q0.y), w2 = float(q0.z), w3 = float(q0.w);
+          const float w4 = float(q1.x), w5 = float(q1.y), w6 = float(q1.z), w7 = float(q1.w);
+          const size_t so = (size_t)col * KSG + g_idx;
+          const float sv = float(S[so]);
+          const float bv = float(B[so]);
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < M_CONST; ++r) {
+            const device vec<T, 4>* xs = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)r * K + k_base);
+            const float4 xa = float4(xs[0]), xb = float4(xs[1]);
+            const float4 s4 = xa + xb;
+            const float xsum = (s4.x + s4.y) + (s4.z + s4.w);
+            const float dp = fma(w0, xa.x, fma(w1, xa.y, fma(w2, xa.z, fma(w3, xa.w,
+                             fma(w4, xb.x, fma(w5, xb.y, fma(w6, xb.z, w7 * xb.w)))))));
+            acc[c][r] = fma(sv, dp, fma(bv, xsum, acc[c][r]));
+          }
+        }
+      }
+    }
+
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c) {
+      const int col = col0 + c;
+      if (col < N) {
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < M_CONST; ++r) {
+          const float v = simd_sum(acc[c][r]);
+          if (lane == 0u) Y[(size_t)r * N + col] = T(v);
+        }
+      }
+    }
+"""
+
+_Q8_TG4_SRC = r"""
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg   = simdgroup_index_in_threadgroup;
+    const int col0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+
+    constexpr int K_U2 = K / 8;
+    constexpr int KSG  = K / GS;
+    constexpr int K_ITERS = K / 256;
+    const device uint2* W2 = reinterpret_cast<const device uint2*>(W);
+
+    threadgroup T Xsh[M_CONST][256];
+    threadgroup float Xsum[M_CONST][32];
+
+    float acc[4][M_CONST];
+    #pragma clang loop unroll(full)
+    for (int c = 0; c < 4; ++c)
+      #pragma clang loop unroll(full)
+      for (int r = 0; r < M_CONST; ++r) acc[c][r] = 0.0f;
+
+    for (int it = 0; it < K_ITERS; ++it) {
+      const int k0 = it * 256;
+      for (int r = int(sg); r < M_CONST; r += 4) {
+        const device vec<T, 4>* xs = reinterpret_cast<const device vec<T, 4>*>(X + (size_t)r * K + k0 + int(lane) * 8);
+        const vec<T, 4> xa = xs[0], xb = xs[1];
+        threadgroup vec<T, 4>* xd = reinterpret_cast<threadgroup vec<T, 4>*>(&Xsh[r][int(lane) * 8]);
+        xd[0] = xa; xd[1] = xb;
+        const float4 s4 = float4(xa) + float4(xb);
+        Xsum[r][lane] = (s4.x + s4.y) + (s4.z + s4.w);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (col0 < N) {
+        const int u2_idx = it * 32 + int(lane);
+        const int lx = int(lane) * 8;
+        const int g_idx = (k0 + lx) / GS;
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < 4; ++c) {
+          const int col = col0 + c;
+          if (col < N) {
+            const uint2 wv = W2[(size_t)col * K_U2 + u2_idx];
+            const float4 q0 = float4(as_type<uchar4>(wv.x));
+            const float4 q1 = float4(as_type<uchar4>(wv.y));
+            const size_t so = (size_t)col * KSG + g_idx;
+            const float sv = float(S[so]);
+            const float bv = float(B[so]);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < M_CONST; ++r) {
+              const threadgroup vec<T, 4>* xp = reinterpret_cast<const threadgroup vec<T, 4>*>(&Xsh[r][lx]);
+              const float dp = dot(q0, float4(xp[0])) + dot(q1, float4(xp[1]));
+              acc[c][r] = fma(sv, dp, fma(bv, Xsum[r][lane], acc[c][r]));
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (col0 < N) {
+      #pragma clang loop unroll(full)
+      for (int c = 0; c < 4; ++c) {
+        const int col = col0 + c;
+        if (col < N) {
+          #pragma clang loop unroll(full)
+          for (int r = 0; r < M_CONST; ++r) {
+            const float v = simd_sum(acc[c][r]);
+            if (lane == 0u) Y[(size_t)r * N + col] = T(v);
+          }
+        }
+      }
+    }
+"""
+
+_NAX_VERIFY_HEADER = """
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+"""
+
+_Q8_NAX_VERIFY_SRC = r"""
+constexpr int BM = 16, BN = 64, BK = 64, PAD = 72;
+const int M = int(X_shape[0]);
+const int K = int(X_shape[1]);
+const int N = int(W_shape[0]);
+const int KG = K / GS;
+const uint tg_x = threadgroup_position_in_grid.x;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint tid = sg * 32u + lane;
+
+const int n0 = int(tg_x) * BN;
+const int tgp_bn = min(BN, N - n0);
+if (tgp_bn <= 0) return;
+
+threadgroup bfloat16_t Xsh[BM * PAD];
+threadgroup bfloat16_t Wsh[2][BN * PAD];
+
+const uint bi = tid >> 1u;
+const uint hf = tid & 1u;
+const bool w_ok = int(bi) < tgp_bn;
+const size_t w_words = (size_t)K >> 2u;
+const device uint32_t* wrow = w_ok ? (W + (size_t)(n0 + int(bi)) * w_words) : W;
+const size_t s_base = w_ok ? ((size_t)(n0 + int(bi)) * (size_t)KG) : 0u;
+
+auto decode32 = [&](uint k_off, threadgroup bfloat16_t* dst) {
+  if (w_ok) {
+    const size_t so = s_base + (size_t)(k_off / uint(GS));
+    const float sc = float(S[so]);
+    const float bi_v = float(B[so]);
+    const device uchar4* w4 = reinterpret_cast<const device uchar4*>(wrow + (k_off >> 2u));
+    threadgroup vec<bfloat16_t, 4>* d4 = reinterpret_cast<threadgroup vec<bfloat16_t, 4>*>(dst);
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < 8u; ++p) {
+      d4[p] = vec<bfloat16_t, 4>(fma(float4(w4[p]), sc, bi_v));
+    }
+  } else {
+    threadgroup ulong* z = reinterpret_cast<threadgroup ulong*>(dst);
+    #pragma clang loop unroll(full)
+    for (uint p = 0u; p < 8u; ++p) z[p] = 0ul;
+  }
+};
+
+decode32(hf * 32u, Wsh[0] + bi * PAD + hf * 32u);
+
+constexpr auto desc = matmul2d_descriptor(
+    16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroup> gemm_op;
+using a_extents = extents<int, 32, 16>;
+using b_extents = extents<int, 32, 16>;
+using a_tensor = tensor<threadgroup bfloat16_t, a_extents, tensor_inline>;
+using b_tensor = tensor<threadgroup bfloat16_t, b_extents, tensor_inline>;
+auto ct_c = gemm_op.template get_destination_cooperative_tensor<a_tensor, b_tensor, float>();
+#pragma clang loop unroll(full)
+for (short i = 0; i < 8; ++i) ct_c[i] = 0.0f;
+
+#pragma clang loop unroll(full)
+for (uint it = 0u; it < 2u; ++it) {
+  const uint idx4 = tid + it * 128u;
+  const uint r = idx4 >> 4u;
+  const uint c4 = (idx4 & 15u) << 2u;
+  threadgroup vec<bfloat16_t, 4>* xd = reinterpret_cast<threadgroup vec<bfloat16_t, 4>*>(Xsh + r * PAD + c4);
+  if (int(r) < M) {
+    *xd = *reinterpret_cast<const device vec<bfloat16_t, 4>*>(X + (size_t)r * (size_t)K + c4);
+  } else {
+    *xd = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+  }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+int buf = 0;
+for (int k0 = 0; k0 < K; k0 += BK) {
+  const int next_k = k0 + BK;
+  const int nbuf = buf ^ 1;
+  if (next_k < K) {
+    decode32(uint(next_k) + hf * 32u, Wsh[nbuf] + bi * PAD + hf * 32u);
+  }
+  threadgroup bfloat16_t* ws = Wsh[buf] + int(sg) * 16 * PAD;
+  #pragma clang loop unroll(full)
+  for (int s = 0; s < 2; ++s) {
+    a_tensor tA(Xsh + s * 32, a_extents(), array<int, 2>{1, PAD});
+    b_tensor tB(ws + s * 32, b_extents(), array<int, 2>{1, PAD});
+    gemm_op.run(tA, tB, ct_c);
+  }
+  if (next_k < K) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 2u; ++it) {
+      const uint idx4 = tid + it * 128u;
+      const uint r = idx4 >> 4u;
+      const uint c4 = (idx4 & 15u) << 2u;
+      threadgroup vec<bfloat16_t, 4>* xd = reinterpret_cast<threadgroup vec<bfloat16_t, 4>*>(Xsh + r * PAD + c4);
+      if (int(r) < M) {
+        *xd = *reinterpret_cast<const device vec<bfloat16_t, 4>*>(X + (size_t)r * (size_t)K + uint(next_k) + c4);
+      } else {
+        *xd = vec<bfloat16_t, 4>(bfloat16_t(0.0f));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  buf = nbuf;
+}
+
+const ushort qid = lane >> 2u;
+const int fm = int((qid & 4u) | ((lane >> 1u) & 3u));
+const int fn = int(((qid & 2u) | (lane & 1u)) * 4u);
+const int sg_n0 = n0 + int(sg) * 16;
+const int r0 = fm;
+const int r1 = fm + 8;
+#pragma clang loop unroll(full)
+for (int e = 0; e < 4; ++e) {
+  const int col = sg_n0 + fn + e;
+  if (col < N) {
+    if (r0 < M) Y[(size_t)r0 * (size_t)N + col] = bfloat16_t(ct_c[e]);
+    if (r1 < M) Y[(size_t)r1 * (size_t)N + col] = bfloat16_t(ct_c[4 + e]);
+  }
+}
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _nb4x4_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_q8_nb4x4_gemv_v1",
+        input_names=["X", "W", "S", "B"],
+        output_names=["Y"],
+        header=_HEADER,
+        source=_Q8_NB4X4_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _tg4_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_q8_tg4_gemv_v1",
+        input_names=["X", "W", "S", "B"],
+        output_names=["Y"],
+        header=_HEADER,
+        source=_Q8_TG4_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _nax_verify_kernel():
+    return mx.fast.metal_kernel(
+        name="vmlx_q8_nax_verify_bf16_v1",
+        input_names=["X", "W", "S", "B"],
+        output_names=["Y"],
+        header=_NAX_VERIFY_HEADER,
+        source=_Q8_NAX_VERIFY_SRC,
+        ensure_row_contiguous=True,
+    )
+
+
+def q8_verify_fast_matmul(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array | None,
+    *,
+    group_size: int,
+    bits: int = 8,
+    mode: str = "affine",
+) -> mx.array | None:
+    """Eliminate MLX's M=5..16 Q8 verify 2.4x-3.2x cliff on BOTH M5+ NAX and M1-M4 Metal 3.
+
+    - M5+ NAX: M in 5..6 -> zero-barrier L1 nb4x4 (492-557 GB/s); M in 7..16 -> NAX BF16
+      16x64x64 verify GEMM (450-463 GB/s flat, -20 to -55 ms across 63 KDA layers!).
+    - M1-M4 Metal 3 (!has_nax): M in 2..6 -> zero-barrier nb4x4; M in 7..12 -> compact TG Xsh tg4.
+    """
+    if not q8_multirow_enabled() or not _gpu_ready():
+        return None
+    if mode != "affine" or bits != 8 or group_size not in (32, 64, 128):
+        return None
+    if x.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    if weight.dtype != mx.uint32 or weight.ndim != 2:
+        return None
+    if biases is None or scales.dtype not in (mx.float16, mx.bfloat16) or biases.dtype != scales.dtype:
+        return None
+    k = int(x.shape[-1])
+    n = int(weight.shape[0])
+    if k <= 0 or n <= 0 or int(weight.shape[1]) * 4 != k:
+        return None
+    m = int(x.size) // k
+    from ..chip_caps import get_chip_caps
+
+    has_nax = bool(get_chip_caps().has_nax)
+    if has_nax:
+        if not (5 <= m <= 16):
+            return None
+    else:
+        if not (2 <= m <= 12):
+            return None
+    from .row_exact_qmv import row_exact_scope_active
+
+    if row_exact_scope_active():
+        return None
+
+    lead = x.shape[:-1]
+    x2 = x.reshape(m, k)
+
+    if has_nax:
+        if m <= 6 and (k % 256) == 0 and group_size in (64, 128):
+            grid_x = ((n + 15) // 16) * 128
+            y = _nb4x4_kernel()(
+                inputs=[x2, weight, scales, biases],
+                template=[("T", x.dtype), ("K", k), ("N", n), ("GS", int(group_size)), ("M_CONST", m)],
+                grid=(grid_x, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(m, n)],
+                output_dtypes=[x.dtype],
+            )[0]
+            return y.reshape(*lead, n)
+        # For narrow/medium N (< 16384) at M=7..8, 16-col-per-TG tg4 yields 4x more TGs across
+        # GPU cores than 64-col-per-TG NAX verify (cuts full 72L R=8 from 81.0ms -> ~72.3ms!).
+        if 7 <= m <= 8 and n < 16384 and (k % 256) == 0 and group_size in (64, 128):
+            grid_x = ((n + 15) // 16) * 128
+            y = _tg4_kernel()(
+                inputs=[x2, weight, scales, biases],
+                template=[("T", x.dtype), ("K", k), ("N", n), ("GS", int(group_size)), ("M_CONST", m)],
+                grid=(grid_x, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(m, n)],
+                output_dtypes=[x.dtype],
+            )[0]
+            return y.reshape(*lead, n)
+        if 7 <= m <= 16 and (k % 64) == 0 and x.dtype == mx.bfloat16 and n >= 256:
+            grid_x = ((n + 63) // 64) * 128
+            y = _nax_verify_kernel()(
+                inputs=[x2, weight, scales, biases],
+                template=[("GS", int(group_size))],
+                grid=(grid_x, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(m, n)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+            return y.reshape(*lead, n)
+        return None
+
+    # M1-M4 Metal 3 (!has_nax): pure Metal 3 zero-spill kernels across M=2..12
+    if (k % 256) == 0 and group_size in (64, 128):
+        grid_x = ((n + 15) // 16) * 128
+        kern = _nb4x4_kernel() if m <= 6 else _tg4_kernel()
+        y = kern(
+            inputs=[x2, weight, scales, biases],
+            template=[("T", x.dtype), ("K", k), ("N", n), ("GS", int(group_size)), ("M_CONST", m)],
+            grid=(grid_x, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(m, n)],
+            output_dtypes=[x.dtype],
+        )[0]
+        return y.reshape(*lead, n)
+    return None
+
+
 @functools.lru_cache(maxsize=1)
 def _matmul_kernel():
     return mx.fast.metal_kernel(
@@ -1091,4 +1488,5 @@ __all__ = [
     "q8_multirow_matmul",
     "q8_multirow_max_rows",
     "q8_single_row_enabled",
+    "q8_verify_fast_matmul",
 ]

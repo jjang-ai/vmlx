@@ -56,6 +56,7 @@ _CLASS_NAME_MAP = {
     "BatchMambaCache": CacheType.MAMBA_CACHE,
     "ArraysCache": CacheType.ARRAYS_CACHE,
     "Ling32KDACache": CacheType.ARRAYS_CACHE,
+    "Ling33SparseMLACache": CacheType.QUANTIZED_KV_CACHE,
     "Glm5KDACache": CacheType.ARRAYS_CACHE,
     "CacheList": CacheType.CACHE_LIST,
     "TurboQuantKVCache": CacheType.KV_CACHE,  # TQ behaves like KVCache (positional, sliceable)
@@ -91,6 +92,7 @@ ATTENTION_CACHE_CLASS_NAMES = frozenset(
         "TurboQuantKVCache",
         "Fp8KVCache",
         "RotatingFp8KVCache",
+        "Ling33SparseMLACache",
     }
 )
 
@@ -290,7 +292,8 @@ def describe_runtime_cache_layout(
             "RotatingKVCache" in name for name in leaf_names
         )
         has_quantized = any(
-            "QuantizedKVCache" in name or name == "TurboQuantKVCache"
+            "QuantizedKVCache" in name
+            or name in {"TurboQuantKVCache", "Ling33SparseMLACache"}
             for name in leaf_names
         )
 
