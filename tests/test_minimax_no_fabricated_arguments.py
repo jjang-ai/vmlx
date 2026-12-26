@@ -34,3 +34,46 @@ def test_explicit_raw_parameter_remains_legitimate():
         '<minimax:tool_call><invoke name="inspect"><parameter name="raw">literal text</parameter></invoke></minimax:tool_call>')
     assert result.tools_called
     assert json.loads(result.tool_calls[0]['arguments'])=={'raw':'literal text'}
+
+
+@pytest.mark.parametrize("parser", ["minimax", "auto"])
+@pytest.mark.parametrize("arguments", ["[]", "123", "null", "true", '"text"'])
+@pytest.mark.parametrize("with_sibling", [False, True])
+def test_rejected_minimax_invoke_keeps_its_diagnostic(
+    monkeypatch, parser, arguments, with_sibling
+):
+    from vmlx_engine import server
+    from vmlx_engine.api.models import ChatCompletionRequest
+
+    monkeypatch.setenv("VMLX_TOOL_ARGS_SCHEMA_VALIDATION", "off")
+    monkeypatch.setattr(server, "_tool_call_parser", parser)
+    monkeypatch.setattr(server, "_tool_call_parser_disabled_explicitly", False)
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "Compare labels."}],
+        tools=[
+            {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+            for name in ("inspect", "label")
+        ],
+    )
+    invalid = f'<invoke name="inspect">{arguments}</invoke>'
+    sibling = '<invoke name="label">{"title":"blue"}</invoke>' if with_sibling else ""
+    text = f"Before. <minimax:tool_call>{invalid}{sibling}</minimax:tool_call>"
+    if not with_sibling:
+        text += " After."
+    server._begin_tool_call_drop_capture()
+    visible, calls = server._parse_tool_calls_with_parser(text, request)
+    warnings = server._take_tool_call_drop_diagnostics()
+    assert visible == "Before."
+    if with_sibling:
+        (call,) = calls
+        assert call.function.name == "label"
+        assert json.loads(call.function.arguments) == {"title": "blue"}
+    else:
+        assert not calls
+        if parser == "minimax":
+            assert any("generic argument repair was skipped" in w for w in warnings)
+    assert sum("inspect" in w and "valid JSON object" in w for w in warnings) == 1

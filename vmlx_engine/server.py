@@ -9588,8 +9588,6 @@ def _parse_tool_calls_with_parser(
         invalid_json_tools = getattr(result, "invalid_json_tools", ())
         for name in invalid_json_tools:
             _drop_invalid_json_arguments(name)
-        if invalid_json_tools and not result.tools_called:
-            return result.content or "", None
         # Raw model tool syntax -> parsed call is otherwise invisible: log a
         # bounded head/tail of the raw text whenever the parser saw a native
         # tool block (Muse ATEM multi-parameter values arrived mangled and
@@ -9679,6 +9677,10 @@ def _parse_tool_calls_with_parser(
                 return strip_marker_tokens_delta(
                     _visible_prefix_before_unparsed_tool_markup(output_text)
                 ), None
+            if invalid_json_tools:
+                # Preserve native rejection diagnostics and prefix handling
+                # above, but never repair a rejected invoke into an empty call.
+                return result.content or "", None
             # Specific parser found nothing — try generic parser as fallback
             # (handles Nemotron, Llama, raw JSON, etc.)
             return _generic_parse_filtered(output_text)

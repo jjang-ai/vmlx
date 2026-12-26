@@ -216,9 +216,13 @@ class AutoToolParser(ToolParser):
             minimax_result = minimax_parser.extract_tool_calls(
                 cleaned_text, request=request
             )
+            invalid_json_tools += minimax_result.invalid_json_tools
             if minimax_result.tools_called:
                 tool_calls.extend(minimax_result.tool_calls)
                 cleaned_text = minimax_result.content or ""
+            elif minimax_result.invalid_json_tools:
+                # Match the native rejection path: keep only the visible prefix.
+                cleaned_text = cleaned_text.partition("<minimax:tool_call>")[0].strip()
 
         # 3.8. Try Muse Glimmer ATEM pattern (<atem:function_calls> / <atem:invoke>)
         if "<atem:function_calls>" in cleaned_text or "<atem:invoke" in cleaned_text:
