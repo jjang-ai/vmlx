@@ -138,7 +138,22 @@ class HunyuanToolParser(ToolParser):
                 name = raw_call[: first_arg.start()]
                 args_blob = raw_call[first_arg.start() :]
             else:
-                name = raw_call.strip()
+                # Zero-argument Hy4-flash call is accepted only when it matches a
+                # declared tool in the active request; otherwise treat a separator-less
+                # blob as malformed and drop it defensively.
+                cand = raw_call.strip()
+                declared_names: set[str] = set()
+                if isinstance(request, dict):
+                    for item in request.get("tools") or ():
+                        if not isinstance(item, dict):
+                            continue
+                        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+                        fn_name = fn.get("name") if isinstance(fn, dict) else None
+                        if isinstance(fn_name, str) and fn_name.strip():
+                            declared_names.add(fn_name.strip())
+                if not cand or cand not in declared_names:
+                    return None
+                name = cand
                 args_blob = ""
             if not name.strip():
                 return None
@@ -243,7 +258,7 @@ class HunyuanToolParser(ToolParser):
         if prev_open is None:
             prev_safe = len(previous_text) - self._trailing_open_prefix_len(previous_text)
             prefix_prose = current_text[prev_safe : cur_open.start()]
-            if prefix_prose:
+            if prefix_prose.strip():
                 out["content"] = prefix_prose
 
         prev_calls = self._extract_completed_calls_prefix(previous_text, request=request) if prev_open else []

@@ -276,3 +276,27 @@ class TestHunyuanNativeSchema:
         assert len(result["tool_calls"]) == 1
         assert result["tool_calls"][0]["index"] == 1
         assert json.loads(result["tool_calls"][0]["function"]["arguments"]) == {"label": "false"}
+
+    def test_hy4_flash_without_tool_sep_with_args_and_zero_arg_declared(self, parser):
+        """Hy4.1-flash omits <tool_sep> before <arg_key:opensource>, and zero-arg calls
+        are honored when matching a declared tool in request."""
+        raw_args = (
+            "<tool_calls:opensource>"
+            "<tool_call:opensource>read_file"
+            "<arg_key:opensource>path</arg_key:opensource>"
+            "<arg_value:opensource>metrics.txt</arg_value:opensource>"
+            "</tool_call:opensource>"
+            "</tool_calls:opensource>"
+        )
+        out = parser.extract_tool_calls(raw_args)
+        assert out.tools_called is True
+        assert len(out.tool_calls) == 1
+        assert out.tool_calls[0]["name"] == "read_file"
+        assert json.loads(out.tool_calls[0]["arguments"]) == {"path": "metrics.txt"}
+
+        raw_zero = "<tool_calls:opensource><tool_call:opensource>get_time</tool_call:opensource></tool_calls:opensource>"
+        req = {"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}]}
+        out_zero = parser.extract_tool_calls(raw_zero, request=req)
+        assert out_zero.tools_called is True
+        assert out_zero.tool_calls[0]["name"] == "get_time"
+        assert json.loads(out_zero.tool_calls[0]["arguments"]) == {}
