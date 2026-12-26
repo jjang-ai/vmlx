@@ -37,9 +37,8 @@ from .abstract_tool_parser import (
     ExtractedToolCallInformation,
     ToolParser,
     ToolParserManager,
-    dumps_strict_json,
+    coerce_strict_json_arguments,
     generate_tool_id,
-    loads_strict_json,
     scan_delimited_blocks,
 )
 
@@ -189,7 +188,9 @@ class XMLFunctionToolParser(ToolParser):
         if candidate in ("True", "False") and cls._schema_is_boolean_or_null(prop_schema):
             return candidate == "True"
         try:
-            return loads_strict_json(candidate)
+            # Preserve JSON numeric types through strict serialization below.
+            # Rejecting NaN here would put it on the plain-text fallback path.
+            return json.loads(candidate)
         except (json.JSONDecodeError, ValueError):
             return raw
 
@@ -239,7 +240,7 @@ class XMLFunctionToolParser(ToolParser):
             # call's string `arguments` (and custom-tool `input`) verbatim inside <function=NAME>...</function>, so the
             # model emits it after such a history turn.
             try:
-                parsed = loads_strict_json(body.strip())
+                parsed = json.loads(body.strip())
             except (TypeError, ValueError):
                 parsed = None
             if isinstance(parsed, dict):
@@ -273,7 +274,7 @@ class XMLFunctionToolParser(ToolParser):
                 {
                     "id": generate_tool_id(),
                     "name": name,
-                    "arguments": dumps_strict_json(arguments),
+                    "arguments": arguments,
                 }
             )
         return tool_calls
@@ -302,7 +303,7 @@ class XMLFunctionToolParser(ToolParser):
                 {
                     "id": generate_tool_id(),
                     "name": name,
-                    "arguments": dumps_strict_json(arguments),
+                    "arguments": arguments,
                 }
             )
         return tool_calls
@@ -339,11 +340,7 @@ class XMLFunctionToolParser(ToolParser):
                 )
                 if repaired_calls:
                     cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
-                    return ExtractedToolCallInformation(
-                        tools_called=True,
-                        tool_calls=repaired_calls,
-                        content=cleaned_text if cleaned_text else None,
-                    )
+                    return self._finish_calls(repaired_calls, cleaned_text)
             return ExtractedToolCallInformation(
                 tools_called=False,
                 tool_calls=[],
@@ -392,11 +389,7 @@ class XMLFunctionToolParser(ToolParser):
                 )
                 if repaired_calls:
                     cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
-                    return ExtractedToolCallInformation(
-                        tools_called=True,
-                        tool_calls=repaired_calls,
-                        content=cleaned_text if cleaned_text else None,
-                    )
+                    return self._finish_calls(repaired_calls, cleaned_text)
             if allowed_names and "<tool_name>" in cleaned_input:
                 repaired_calls = self._parameter_parser._parse_nested_invoke_functions(
                     cleaned_input,
@@ -405,11 +398,7 @@ class XMLFunctionToolParser(ToolParser):
                 )
                 if repaired_calls:
                     cleaned_text = self._strip_repaired_function_blocks(cleaned_input)
-                    return ExtractedToolCallInformation(
-                        tools_called=True,
-                        tool_calls=repaired_calls,
-                        content=cleaned_text if cleaned_text else None,
-                    )
+                    return self._finish_calls(repaired_calls, cleaned_text)
         if tool_calls:
             # A length-limited parallel-call turn may end inside its next
             # envelope. It is neither executable nor visible prose. Keep
@@ -420,15 +409,35 @@ class XMLFunctionToolParser(ToolParser):
 
                 record("xml_function: incomplete trailing tool call omitted; completed calls retained")
                 cleaned_text = ""
-            return ExtractedToolCallInformation(
-                tools_called=True,
-                tool_calls=self._coerce_nullable_arguments(tool_calls, request),
-                content=cleaned_text if cleaned_text else None,
-            )
+            return self._finish_calls(tool_calls, cleaned_text, request)
         return ExtractedToolCallInformation(
             tools_called=False,
             tool_calls=[],
             content=cleaned_input,
+        )
+
+    def _finish_calls(
+        self,
+        calls: list[dict[str, Any]],
+        content: str,
+        request: dict[str, Any] | None = None,
+    ) -> ExtractedToolCallInformation:
+        # Check each complete argument object, including nested numeric values
+        # and the serialized form returned by doubled-wrapper recovery.
+        valid = []
+        invalid = []
+        for call in calls:
+            encoded = coerce_strict_json_arguments(call["arguments"])
+            if encoded is None:
+                invalid.append(call["name"])
+                continue
+            call["arguments"] = encoded
+            valid.append(call)
+        return ExtractedToolCallInformation(
+            tools_called=bool(valid),
+            tool_calls=self._coerce_nullable_arguments(valid, request),
+            content=content or None,
+            invalid_json_tools=tuple(invalid),
         )
 
     # XML parameter values are text: a model writes ``None``/``null`` for a

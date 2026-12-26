@@ -76,6 +76,7 @@ class AutoToolParser(ToolParser):
         Extract tool calls by trying all known formats.
         """
         tool_calls: list[dict[str, Any]] = []
+        invalid_json_tools: tuple[str, ...] = ()
         model_output = self.strip_think_tags(model_output)
         cleaned_text = model_output
 
@@ -188,7 +189,8 @@ class AutoToolParser(ToolParser):
             xml_fn_result = xml_fn_parser.extract_tool_calls(
                 cleaned_text, request=request
             )
-            if xml_fn_result.tools_called:
+            invalid_json_tools = xml_fn_result.invalid_json_tools
+            if xml_fn_result.tools_called or invalid_json_tools:
                 tool_calls.extend(xml_fn_result.tool_calls)
                 cleaned_text = xml_fn_result.content or ""
 
@@ -282,11 +284,12 @@ class AutoToolParser(ToolParser):
                 tool_calls.extend(raw_calls)
                 cleaned_text = ""
 
-        if tool_calls:
+        if tool_calls or invalid_json_tools:
             return ExtractedToolCallInformation(
-                tools_called=True,
+                tools_called=bool(tool_calls),
                 tool_calls=tool_calls,
                 content=cleaned_text if cleaned_text else None,
+                invalid_json_tools=invalid_json_tools,
             )
         else:
             return ExtractedToolCallInformation(

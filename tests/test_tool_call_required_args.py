@@ -266,6 +266,37 @@ def test_native_nonfinite_argument_is_dropped_before_delivery(monkeypatch, polic
     assert any("valid JSON object" in item for item in _take_tool_call_drop_diagnostics())
 
 
+@pytest.mark.parametrize("parser", ["xml_function", "auto"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_xml_rejects_only_the_nonfinite_call(monkeypatch, parser, value):
+    monkeypatch.setenv("VMLX_TOOL_ARGS_SCHEMA_VALIDATION", "off")
+    monkeypatch.setattr(_server, "_tool_call_parser_disabled_explicitly", False)
+    monkeypatch.setattr(_server, "_tool_call_parser", parser)
+    parameters = {
+        "type": "object",
+        "properties": {"value": {"type": "number"}, "label": {"type": "string"}},
+    }
+    function = {"name": "record", "parameters": parameters}
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "record"}],
+        tools=[{"type": "function", "function": function}],
+    )
+    raw = (
+        "Measurements:<tool_call><function=record>"
+        f"<parameter=value>{value}</parameter></function></tool_call>"
+        "<tool_call><function=record><parameter=value>1.5</parameter>"
+        f"<parameter=label>{value}</parameter></function></tool_call>"
+    )
+    _begin_tool_call_drop_capture()
+    text, calls = _parse_tool_calls_with_parser(raw, request)
+    assert text == "Measurements:"
+    assert len(calls) == 1
+    assert json.loads(calls[0].function.arguments) == {"value": 1.5, "label": value}
+    (warning,) = _take_tool_call_drop_diagnostics()
+    assert "record" in warning and "valid JSON object" in warning
+
+
 def test_output_validation_respects_declared_draft04():
     schema = {"name": "record", "parameters": {
         "$schema": "http://json-schema.org/draft-04/schema#", "type": "object",
