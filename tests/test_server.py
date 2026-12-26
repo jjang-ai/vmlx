@@ -6363,8 +6363,12 @@ class TestOpenAILogprobsFormatting:
         assert engine.calls[1]["kwargs"]["chat_template_kwargs"]["thinking_mode"] == "disabled"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("with_reasoning_parser", [False, True])
+    @pytest.mark.parametrize(
+        "shared_delta", [False, True], ids=["separate", "shared-delta"]
+    )
     async def test_streaming_responses_invalid_minimax_xml_keeps_only_visible_prefix(
-        self, monkeypatch
+        self, monkeypatch, with_reasoning_parser, shared_delta
     ):
         """A speculative M3 XML marker must not become text or a zero-tool success."""
         import json
@@ -6373,16 +6377,18 @@ class TestOpenAILogprobsFormatting:
         import vmlx_engine.server as server
         from vmlx_engine.api.models import ResponsesRequest
         from vmlx_engine.engine.base import GenerationOutput
+        from vmlx_engine.reasoning.minimax_m3_parser import MiniMaxM3ReasoningParser
 
         visible_prefix = "Based on the screenshot: Completion marker:"
+        boundary = len("Based on the") if shared_delta else len(visible_prefix)
 
         class _Engine:
             tokenizer = SimpleNamespace(has_thinking=False)
 
             async def stream_chat(self, *, messages, **kwargs):
                 chunks = (
-                    (visible_prefix, False, None),
-                    ("\n<tool_call>", True, "stop"),
+                    (visible_prefix[:boundary], False, None),
+                    (visible_prefix[boundary:] + "\n<tool_call>", True, "stop"),
                 )
                 text = ""
                 for idx, (delta, finished, reason) in enumerate(chunks, start=1):
@@ -6400,8 +6406,10 @@ class TestOpenAILogprobsFormatting:
         monkeypatch.setattr(server, "_default_timeout", 5.0)
         monkeypatch.setattr(server, "_model_name", "minimax-m3-test")
         monkeypatch.setattr(server, "_model_path", None)
-        monkeypatch.setattr(server, "_reasoning_parser", None)
+        parser = MiniMaxM3ReasoningParser() if with_reasoning_parser else None
+        monkeypatch.setattr(server, "_reasoning_parser", parser)
         monkeypatch.setattr(server, "_tool_call_parser", "minimax_m3")
+        monkeypatch.setattr(server, "_tool_call_parser_disabled_explicitly", False)
 
         request = ResponsesRequest(
             model="minimax-m3-test",
@@ -6454,13 +6462,24 @@ class TestOpenAILogprobsFormatting:
         )
 
         assert visible == visible_prefix
-        assert done[-1] == visible_prefix
+        assert done == [visible_prefix]
+        assert completed["output_text"] == visible_prefix
+        (message,) = completed["output"]
+        assert message["type"] == "message"
+        assert message["content"][0]["text"] == visible_prefix
+        assert [
+            event["part"]["text"]
+            for event in events
+            if event["type"] == "response.content_part.done"
+        ] == [visible_prefix]
         assert function_items == []
-        assert "<tool_call" not in json.dumps(completed)
-        assert any(
-            "usable function call" in warning
-            for warning in completed.get("warnings", [])
-        )
+        assert "<tool_call" not in json.dumps(events)
+        warnings = completed.get("warnings", [])
+        assert any("did not produce a schema-valid function call" in w for w in warnings)
+        if with_reasoning_parser:
+            # The content accumulator still holds the marker, so the buffer
+            # also reports discarding its control suffix.
+            assert any("usable function call" in w for w in warnings)
 
     @pytest.mark.asyncio
     async def test_streaming_responses_minimax_adaptive_holds_end_only_private_prefix(
