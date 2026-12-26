@@ -5911,8 +5911,11 @@ class TestOpenAILogprobsFormatting:
         assert "tools" in engine.calls[0]["kwargs"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "opener", ["<think>", ""], ids=["explicit-think", "native-eos"]
+    )
     async def test_streaming_responses_qwen4_exp_reasoning_only_stays_one_pass(
-        self, monkeypatch
+        self, monkeypatch, opener
     ):
         """qwen4_exp's answer-pass enrollment (f58c9c196) was corrected
         2026-08-28: it hard-split the first pass, then silently reran a
@@ -5922,9 +5925,9 @@ class TestOpenAILogprobsFormatting:
         never emits </think> must now: run generation exactly once, keep the
         caller's full output budget (no hard split), keep tools, never force
         enable_thinking=False, never emit the vmlx-answer-pass-start SSE
-        marker (structurally impossible without a second call), and surface
-        the honest reasoning_only_no_content incomplete signal instead of a
-        synthesized answer."""
+        marker (structurally impossible without a second call). An explicit
+        unclosed think block stays reasoning-only. A marker-free completion
+        at native EOS becomes the answer without a second generation."""
         from types import SimpleNamespace
 
         import vmlx_engine.model_config_registry as registry
@@ -5941,6 +5944,8 @@ class TestOpenAILogprobsFormatting:
             supports_thinking=True,
         )
 
+        generated_text = "I should check the weather data for this city."
+
         class _Engine:
             is_mllm = True
             preserve_native_tool_format = False
@@ -5951,10 +5956,7 @@ class TestOpenAILogprobsFormatting:
 
             async def stream_chat(self, *, messages, **kwargs):
                 self.calls.append({"messages": messages, "kwargs": dict(kwargs)})
-                # Answers INSIDE the open think block and EOSes -- never
-                # generates </think> -- the live-measured qwen4_exp disease
-                # this whole campaign root-causes.
-                deltas = ["I should check the weather data for this city."]
+                deltas = [opener + generated_text]
                 text = ""
                 for i, delta in enumerate(deltas, start=1):
                     text += delta
@@ -6018,11 +6020,6 @@ class TestOpenAILogprobsFormatting:
                 if line.startswith("data: "):
                     events.append(json.loads(line.removeprefix("data: ")))
 
-        incomplete = next(
-            event["response"] for event in events
-            if event.get("type") == "response.incomplete"
-        )
-
         # Exactly one generation, no hidden retry.
         assert len(engine.calls) == 1
         # Full output budget preserved -- not hard-split to reserve room for
@@ -6036,9 +6033,30 @@ class TestOpenAILogprobsFormatting:
         # The answer-pass SSE marker never appears -- structurally impossible
         # without a second call, checked directly against the raw stream too.
         assert "vmlx-answer-pass-start" not in "".join(raw_chunks)
-        # Honest incomplete signal, not a synthesized answer.
-        assert incomplete["output_text"] == ""
-        assert incomplete["incomplete_details"] == {"reason": "reasoning_only_no_content"}
+
+        end_types = {"response.incomplete", "response.completed", "response.failed"}
+        (terminal,) = [e for e in events if e["type"] in end_types]
+        response = terminal["response"]
+        (reasoning,) = [i for i in response["output"] if i["type"] == "reasoning"]
+        if opener:
+            assert terminal["type"] == "response.incomplete"
+            assert response["output_text"] == ""
+            assert response["incomplete_details"] == {
+                "reason": "reasoning_only_no_content"
+            }
+            assert reasoning["summary"] == [
+                {"type": "summary_text", "text": generated_text}
+            ]
+        else:
+            assert terminal["type"] == "response.completed"
+            assert response["reasoning_closed_by_eos"] is True
+            assert response["output_text"] == generated_text
+            assert reasoning["summary"] == []
+            assert [
+                event["text"]
+                for event in events
+                if event["type"] == "response.reasoning_summary_text.done"
+            ] == [""]
 
     @pytest.mark.asyncio
     async def test_streaming_chat_step_invalid_auto_tool_stays_fail_closed(
