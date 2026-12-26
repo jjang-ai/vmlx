@@ -204,6 +204,7 @@ class MiniMaxToolParser(ToolParser):
             )
 
         tool_calls: list[dict[str, Any]] = []
+        invalid_json_tools: list[str] = []
 
         # Find all <minimax:tool_call> blocks (tolerating embedded closing tags in payloads)
         matched_block_spans: list[tuple[int, int]] = []
@@ -227,6 +228,7 @@ class MiniMaxToolParser(ToolParser):
                     inv_body,
                     lenient=False,
                     request=request,
+                    invalid_json_tools=invalid_json_tools,
                 )
                 if tool_call:
                     tool_calls.append(tool_call)
@@ -284,12 +286,14 @@ class MiniMaxToolParser(ToolParser):
                 tools_called=True,
                 tool_calls=tool_calls,
                 content=content_text if content_text else None,
+                invalid_json_tools=tuple(invalid_json_tools),
             )
         else:
             return ExtractedToolCallInformation(
                 tools_called=False,
                 tool_calls=[],
                 content=self._safe_invalid_protocol_content(normalized_text),
+                invalid_json_tools=tuple(invalid_json_tools),
             )
 
     @classmethod
@@ -306,6 +310,7 @@ class MiniMaxToolParser(ToolParser):
         *,
         lenient: bool,
         request: dict[str, Any] | None,
+        invalid_json_tools: list[str] | None = None,
     ) -> dict[str, Any] | None:
         func_name = _extract_name(raw_func_name)
         if lenient:
@@ -353,6 +358,10 @@ class MiniMaxToolParser(ToolParser):
                 return None
             args_json = coerce_strict_json_arguments(raw_content)
             if args_json is None:
+                # Only a complete invoke identifies a rejected call. A partial
+                # stream may still be waiting for the rest of its arguments.
+                if invalid_json_tools is not None:
+                    invalid_json_tools.append(func_name)
                 return None
             return {
                 "id": generate_tool_id(),
