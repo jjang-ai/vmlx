@@ -35202,10 +35202,25 @@ async def stream_responses_api(
             display_text = _finalize_visible_text_for_request(display_text, request, minimum_partial=4)
 
         if display_text or message_item_started or _final_reasoning_item is None:
-            _message_was_started = message_item_started
+            final_delta = "" if message_item_started else display_text
+            if (
+                streamed_text
+                and tool_call_buffering
+                and _TOOL_CALL_REJECTED.get()
+                and not _buffered_reasoning_only
+                and not _suppress_markup_display
+                and not _response_was_cancelled
+            ):
+                # The last words of the visible answer can share a delta with
+                # a rejected call. Append only the parser-cleaned continuation
+                # of what the client already saw, never the raw tool buffer.
+                final_delta = _terminal_visible_stream_suffix(
+                    cleaned_text, streamed_text, request=request, tools_active=True
+                )
+                display_text = streamed_text + final_delta
             for _event in _start_message_item_events():
                 yield _event
-            if display_text and not _message_was_started:
+            if final_delta:
                 yield _sse(
                     "response.output_text.delta",
                     {
@@ -35213,7 +35228,7 @@ async def stream_responses_api(
                         "item_id": msg_id,
                         "output_index": message_output_index,
                         "content_index": 0,
-                        "delta": display_text,
+                        "delta": final_delta,
                     },
                 )
             yield _sse(
