@@ -208,6 +208,97 @@ class TestCompletionRequest:
         assert request.max_tokens is None  # uses _default_max_tokens when None
 
 
+class TestCompletionStreamUsage:
+    async def _stream(self, prompts, *, options=None, chat_rail=False):
+        from vmlx_engine import server
+        from vmlx_engine.engine.base import GenerationOutput
+
+        class Engine:
+            is_mllm = chat_rail
+
+            async def chat(self, messages, **kwargs):
+                if messages and messages[0]["content"] == "cancelled":
+                    return GenerationOutput(text="", finish_reason="cancelled")
+                return GenerationOutput(
+                    text="ok",
+                    new_text="k",
+                    prompt_tokens=3,
+                    completion_tokens=2,
+                    cached_tokens=1,
+                    cache_detail="prefix",
+                    reasoning_tokens=1,
+                )
+
+            async def stream_generate(self, prompt, **kwargs):
+                yield GenerationOutput(text="o", new_text="o", finished=False)
+                if prompt in {"aborted", "abort", "error"}:
+                    yield GenerationOutput(text="", finish_reason=prompt)
+                    if prompt != "abort":  # SimpleEngine may emit stop after abort.
+                        return
+                yield await self.chat([])
+                if prompt == "fail":
+                    raise RuntimeError("stream cleanup failed")
+
+        request = server.CompletionRequest(
+            model="test", prompt=prompts, stream=True, stream_options=options
+        )
+        lines = [
+            line
+            async for line in server.stream_completions_multi(
+                Engine(), prompts, request
+            )
+        ]
+        assert lines[-1] == "data: [DONE]\n\n"
+        return [json.loads(line.removeprefix("data: ")) for line in lines[:-1]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chat_rail", [False, True])
+    async def test_requested_usage_covers_all_prompts(self, chat_rail):
+        *chunks, tail = await self._stream(
+            ["one", "two"], options={"include_usage": True}, chat_rail=chat_rail
+        )
+        assert tail["choices"] == []
+        assert all(chunk["usage"] is None for chunk in chunks)
+        assert {chunk["choices"][0]["index"] for chunk in chunks} == {0, 1}
+        assert tail["id"] == chunks[0]["id"]
+        assert tail["usage"] == {
+            "prompt_tokens": 6,
+            "completion_tokens": 4,
+            "total_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 2, "cache_detail": "prefix"},
+            "completion_tokens_details": {"reasoning_tokens": 2},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "options", [None, {}, {"include_usage": None}, {"include_usage": False}]
+    )
+    async def test_default_usage_stays_on_final_choice(self, options):
+        first, final = await self._stream(["one"], options=options)
+        assert "usage" not in first
+        assert final["choices"][0]["finish_reason"] == "stop"
+        assert final["usage"]["total_tokens"] == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["aborted", "abort", "cancelled", "error"])
+    async def test_interrupted_batch_has_no_usage_total(self, reason):
+        chunks = await self._stream(
+            ["one", reason],
+            options={"include_usage": True},
+            chat_rail=reason == "cancelled",
+        )
+        assert any(c["choices"][0]["finish_reason"] == reason for c in chunks)
+        assert all(c["choices"] and c["usage"] is None for c in chunks)
+
+    @pytest.mark.asyncio
+    async def test_failed_batch_has_no_usage_total(self):
+        *chunks, error = await self._stream(
+            ["one", "fail"], options={"include_usage": True}
+        )
+        assert error["error"]["type"] == "server_error"
+        assert all(chunk["usage"] is None for chunk in chunks)
+
+
 # =============================================================================
 # Helper Function Tests
 # =============================================================================
