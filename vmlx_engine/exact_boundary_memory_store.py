@@ -101,7 +101,7 @@ def _clone_exact_layer(layer: Any) -> Any:
 
     cls_name = type(layer).__name__
 
-    if cls_name == "Ling32KDACache":
+    if cls_name in {"Ling32KDACache", "Ling33SparseMLACache"}:
         try:
             from .models.bailing_moe_v3_vl.language import clone_ling32_layer_cache
 

@@ -197,6 +197,134 @@ def rotate_and_quantize(
     return xq, xscale
 
 
+def _rot_quant_dual_source(width: int, per_row_signs: bool, has_src_rows: bool) -> str:
+    sidx = "sidx[r]" if per_row_signs else "0u"
+    xr_expr = "src_rows[r]" if has_src_rows else "r"
+    out_rows_expr = "uint(sidx_shape[0])" if per_row_signs else "uint(x_shape[0])"
+
+    def _pass(sv_name: str, xq_name: str, xsc_name: str) -> str:
+        return f"""
+  {{
+    float local_max = 0.0f;
+    for (uint blk = sg; blk < NBLK; blk += 8u) {{
+      const uint base = blk * 128u + lane * 4u;
+      float v[4];
+      #pragma clang loop unroll(full)
+      for (uint i = 0; i < 4u; ++i) {{
+        v[i] = float(x[in_row_off + base + i]) * {sv_name}[base + i];
+      }}
+      {{ float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; a = v[2]; b = v[3]; v[2] = a + b; v[3] = a - b; }}
+      {{ float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; a = v[1]; b = v[3]; v[1] = a + b; v[3] = a - b; }}
+      for (uint d = 1u; d < 32u; d <<= 1u) {{
+        bool upper = (lane & d) != 0u;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {{
+          float o = simd_shuffle_xor(v[i], d);
+          v[i] = upper ? (o - v[i]) : (v[i] + o);
+        }}
+      }}
+      #pragma clang loop unroll(full)
+      for (uint i = 0; i < 4u; ++i) {{
+        const float rv = clamp(v[i] * 0.08838834764831845f, -65504.0f, 65504.0f);
+        rot_tg[base + i] = half(rv);
+        local_max = max(local_max, abs(rv));
+      }}
+    }}
+    float sm = simd_max(local_max);
+    if (lane == 0u) sg_max[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = sg_max[0];
+    #pragma clang loop unroll(full)
+    for (int i = 1; i < 8; ++i) rmax = max(rmax, sg_max[i]);
+    const float safe_max = max(rmax, 1e-8f);
+    const float inv_sc = 127.0f / safe_max;
+    if (tid == 0u) {xsc_name}[r] = safe_max * (1.0f / 127.0f);
+    const threadgroup half4* rh4 = reinterpret_cast<const threadgroup half4*>(rot_tg);
+    device char4* dst4 = reinterpret_cast<device char4*>({xq_name} + out_row_off);
+    constexpr uint K4 = K / 4u;
+    for (uint c4 = tid; c4 < K4; c4 += 256u) {{
+      float4 fv = clamp(rint(float4(rh4[c4]) * inv_sc), -127.0f, 127.0f);
+      dst4[c4] = char4(fv);
+    }}
+  }}"""
+
+    return f"""
+  constexpr uint K = {width}u;
+  constexpr uint NBLK = K / 128u;
+  const uint lane = thread_index_in_simdgroup;
+  const uint sg = simdgroup_index_in_threadgroup;
+  const uint tid = sg * 32u + lane;
+  const uint r = threadgroup_position_in_grid.y;
+  if (r >= {out_rows_expr}) return;
+  const uint xr = {xr_expr};
+
+  threadgroup half rot_tg[K];
+  threadgroup float sg_max[8];
+
+  const device float* svg = sg_s + size_t({sidx}) * K;
+  const device float* svu = su_s + size_t({sidx}) * K;
+  const size_t in_row_off = size_t(xr) * K;
+  const size_t out_row_off = size_t(r) * K;
+  {_pass("svg", "xqg", "xscaleg")}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  {_pass("svu", "xqu", "xscaleu")}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _rot_quant_dual_kernel(width: int, in_tname: str, per_row_signs: bool, has_src_rows: bool):
+    name = f"vmlx_jt_rot_q8_dual_k{width}_{in_tname}_{int(per_row_signs)}_{int(has_src_rows)}"
+    ins = ["x", "sg_s", "su_s"]
+    if per_row_signs:
+        ins.append("sidx")
+    if has_src_rows:
+        ins.append("src_rows")
+    return mx.fast.metal_kernel(
+        name=name,
+        input_names=ins,
+        output_names=["xqg", "xscaleg", "xqu", "xscaleu"],
+        source=_rot_quant_dual_source(width, per_row_signs, has_src_rows),
+        ensure_row_contiguous=True,
+    )
+
+
+def rotate_and_quantize_dual(
+    x: mx.array,
+    signs_g: mx.array,
+    signs_u: mx.array,
+    *,
+    row_experts: mx.array | None = None,
+    src_rows: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array] | None:
+    """1-launch dual H128 + INT8 quantization for independent gate/up signs (optional indirect src_rows)."""
+    if x.ndim != 2:
+        return None
+    width = int(x.shape[1])
+    per_row = row_experts is not None
+    has_src = src_rows is not None
+    out_rows = int(row_experts.size) if per_row else int(x.shape[0])
+    if out_rows <= 0 or width % 128 != 0 or width > 6144 or x.dtype not in _TNAME:
+        return None
+    k = _rot_quant_dual_kernel(width, _TNAME[x.dtype], per_row, has_src)
+    inputs = [
+        mx.contiguous(x),
+        mx.contiguous(signs_g.astype(mx.float32)),
+        mx.contiguous(signs_u.astype(mx.float32)),
+    ]
+    if per_row:
+        inputs.append(mx.contiguous(row_experts.astype(mx.uint32)))
+    if has_src:
+        inputs.append(mx.contiguous(src_rows.astype(mx.uint32)))
+    xqg, xsg, xqu, xsu = k(
+        inputs=inputs,
+        grid=(256, out_rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(out_rows, width), (out_rows,), (out_rows, width), (out_rows,)],
+        output_dtypes=[mx.int8, mx.float32, mx.int8, mx.float32],
+    )
+    return xqg, xsg, xqu, xsu
+
+
 # ---------------------------------------------------------------------------
 # 2. INT8xINT8 -> INT32 NAX Expert-Aligned Trellis Prefill Kernel (v3)
 # ---------------------------------------------------------------------------
@@ -260,23 +388,57 @@ def _kernel_source(
     down_outliers: int,
     rotate_h32: bool,
     bm: int = 64,
+    dual_x: bool = False,
+    per_expert_outliers: bool = False,
+    x_indirect: bool = True,
 ) -> str:
     """4-SG (128-thread) register-fed ct_a double-buffered 1-barrier INT8xINT8->INT32 NAX kernel.
 
     - Fused Gate+Up BM=64: BM=64, BN=32, BK=64, 4 vertical SGs, 10 KB Wg[2]+Wu[2], zero Xsh copy.
     - Fused Gate+Up BM=32: BM=32, BN=32, BK=64, 2x2 Row x Gate/Up SGs (ALL 4 SGs active on 17..32-row
-      experts like 384-expert DeepSeek-V4.1!), 10 KB smem reused for epilogue + register-local H32!
+      experts like 384/512-expert DeepSeek-V4.1 / Ling-3.3!), 10 KB smem reused for epilogue + H32!
+      With ``dual_x=True``, BM=32 selects ``xu``/``xscale_u`` directly per SG with ZERO overhead.
     - Single Down BM=64:   BM=64, BN=64, BK=64, 4 vertical SGs, 10 KB Wsh[2], register-prefetched ct_a.
     - Single Down BM=32:   BM=32, BN=64, BK=64, 2x2 Row x Col SGs (ALL 4 SGs active on 17..32-row
       experts!), 10 KB Wsh[2], HALF accumulator registers!
     """
     pl16 = MK._lane_bits(K)
     bn = 32 if fused else 64
+    use_src_for_x = has_src_rows and x_indirect
 
     if fused and bm == 32:
-        if gate_outliers > 0:
+        if gate_outliers > 0 and per_expert_outliers:
+            # G_ep (4 KB) + U_ep (4 KB) occupy smem[0..8191]; tg_oc (64 B) + tg_xo (<= 32*8*4 = 1024 B) sit in smem[8192..9280].
             gate_outl_setup = f"""\
-  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + 8192);
+  threadgroup int* tg_oc = reinterpret_cast<threadgroup int*>(smem + 8192);
+  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + 8256);
+  if (int(ltid) < {gate_outliers}) {{
+    tg_oc[ltid] = ocol[size_t(index) * {gate_outliers}u + ltid];
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 128) {{
+    const int rr = q / {gate_outliers};
+    const int oj = q % {gate_outliers};
+    const int oc = tg_oc[oj];
+    const size_t sr = {('size_t(src_rows[y_row + rr])' if has_src_rows else 'size_t(y_row + rr)')};
+    tg_xo[q] = (oc >= 0) ? float(x_raw[sr * K + uint(oc)]) : 0.0f;
+  }}"""
+            gate_outl_add_g = f"""\
+          const size_t wb = (size_t(index) * N + size_t(gc)) * {gate_outliers}u;
+          #pragma clang loop unroll(full)
+          for (int oj = 0; oj < {gate_outliers}; ++oj) {{
+            val = fma(tg_xo[lrow * {gate_outliers} + oj], float(wog[wb + oj]), val);
+          }}"""
+            gate_outl_add_u = f"""\
+          const size_t wb = (size_t(index) * N + size_t(gc)) * {gate_outliers}u;
+          #pragma clang loop unroll(full)
+          for (int oj = 0; oj < {gate_outliers}; ++oj) {{
+            val = fma(tg_xo[lrow * {gate_outliers} + oj], float(wou[wb + oj]), val);
+          }}"""
+        elif gate_outliers > 0:
+            _xo_off = 8192
+            gate_outl_setup = f"""\
+  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + {_xo_off});
   for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 128) {{
     const int rr = q / {gate_outliers};
     const int oj = q % {gate_outliers};
@@ -311,8 +473,10 @@ def _kernel_source(
             if rotate_h32
             else ""
         )
-        src_r0_expr = "size_t(src_rows[y_row + lr0])" if has_src_rows else "size_t(y_row + lr0)"
-        src_r1_expr = "size_t(src_rows[y_row + lr1])" if has_src_rows else "size_t(y_row + lr1)"
+        src_r0_expr = "size_t(src_rows[y_row + lr0])" if use_src_for_x else "size_t(y_row + lr0)"
+        src_r1_expr = "size_t(src_rows[y_row + lr1])" if use_src_for_x else "size_t(y_row + lr1)"
+        x_base_expr = "(sg_is_u ? xu : x)" if dual_x else "x"
+        xsc_base_expr = "(sg_is_u ? xscale_u : xscale)" if dual_x else "xscale"
 
         return f"""
   constexpr int BM = 32, BN = 32, BK = 64, PAD = 80;
@@ -342,7 +506,7 @@ def _kernel_source(
     return;
   }}
 
-  // 10 KB TG SRAM: Wg[2][32*80] (5 KB) + Wu[2][32*80] (5 KB); reused as G_ep[32*32] (4 KB) + U_ep[32*32] (4 KB) + tg_xo[32*4] (512 B)
+  // 10 KB TG SRAM: Wg[2][32*80] (5 KB) + Wu[2][32*80] (5 KB); reused as G_ep[32*32] (4 KB) + U_ep[32*32] (4 KB) + tg_oc/tg_xo
   threadgroup uchar smem[10240] __attribute__((aligned(16)));
   threadgroup int8_t* Wg0 = reinterpret_cast<threadgroup int8_t*>(smem);
   threadgroup int8_t* Wu0 = reinterpret_cast<threadgroup int8_t*>(smem + 5120);
@@ -380,8 +544,9 @@ def _kernel_source(
   const int lr1 = min(sm + fm + 8, max(0, tgp_bm - 1));
   const size_t sr0 = {src_r0_expr};
   const size_t sr1 = {src_r1_expr};
-  const device int8_t* x0 = x + sr0 * size_t(K) + fn;
-  const device int8_t* x1 = x + sr1 * size_t(K) + fn;
+  const device int8_t* xbase = {x_base_expr};
+  const device int8_t* x0 = xbase + sr0 * size_t(K) + fn;
+  const device int8_t* x1 = xbase + sr1 * size_t(K) + fn;
 
   uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
   if (sg_rows > 0) {{
@@ -455,8 +620,9 @@ def _kernel_source(
   threadgroup float* U_ep = reinterpret_cast<threadgroup float*>(smem + 4096);
   threadgroup float* my_ep = sg_is_u ? U_ep : G_ep;
   if (sg_rows > 0) {{
-    const float xsc0 = xscale[sr0] * {WEIGHT_INV_SCALE}f;
-    const float xsc1 = xscale[sr1] * {WEIGHT_INV_SCALE}f;
+    const device float* xsc_p = {xsc_base_expr};
+    const float xsc0 = xsc_p[sr0] * {WEIGHT_INV_SCALE}f;
+    const float xsc1 = xsc_p[sr1] * {WEIGHT_INV_SCALE}f;
     const bool v0 = (sm + fm) < tgp_bm;
     const bool v1 = (sm + fm + 8) < tgp_bm;
     const size_t sc_base = size_t(index) * N;
@@ -690,10 +856,37 @@ def _kernel_source(
 """
 
     if fused:
-        if gate_outliers > 0:
+        if gate_outliers > 0 and per_expert_outliers:
+            _oc_off = 8192 if rotate_h32 else 0
             gate_outl_setup = f"""\
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + 8192);
+  threadgroup int* tg_oc = reinterpret_cast<threadgroup int*>(smem + {_oc_off});
+  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + {_oc_off + 64});
+  if (int(ltid) < {gate_outliers}) {{
+    tg_oc[ltid] = ocol[size_t(index) * {gate_outliers}u + ltid];
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 128) {{
+    const int rr = q / {gate_outliers};
+    const int oj = q % {gate_outliers};
+    const int oc = tg_oc[oj];
+    const size_t sr = {('size_t(src_rows[y_row + rr])' if has_src_rows else 'size_t(y_row + rr)')};
+    tg_xo[q] = (oc >= 0) ? float(x_raw[sr * K + uint(oc)]) : 0.0f;
+  }}
+  threadgroup_barrier(mem_flags::mem_threadgroup);"""
+            gate_outl_add = f"""\
+          const size_t wb = (size_t(index) * N + size_t(gc)) * {gate_outliers}u;
+          #pragma clang loop unroll(full)
+          for (int oj = 0; oj < {gate_outliers}; ++oj) {{
+            const float xov = tg_xo[lrow * {gate_outliers} + oj];
+            gv = fma(xov, float(wog[wb + oj]), gv);
+            uv = fma(xov, float(wou[wb + oj]), uv);
+          }}"""
+        elif gate_outliers > 0:
+            _xo_off = 8192 if rotate_h32 else 0
+            gate_outl_setup = f"""\
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* tg_xo = reinterpret_cast<threadgroup float*>(smem + {_xo_off});
   for (int q = int(ltid); q < tgp_bm * {gate_outliers}; q += 128) {{
     const int rr = q / {gate_outliers};
     const int oj = q % {gate_outliers};
@@ -714,8 +907,6 @@ def _kernel_source(
             gate_outl_add = ""
 
         if rotate_h32:
-            # Reuse smem[0..8191] as float H_ep[64 * 32] (does not overlap tg_xo at smem + 8192!).
-            # Only need one pre-write barrier if gate_outliers == 0 (otherwise gate_outl_setup already synced).
             pre_hep_barrier = "" if gate_outliers > 0 else "  threadgroup_barrier(mem_flags::mem_threadgroup);"
             store_r0 = "H_ep[lrow * 32 + lc] = jt_act(gv, uv, lim_v);"
             store_r1 = "H_ep[lrow * 32 + lc] = jt_act(gv, uv, lim_v);"
@@ -741,8 +932,52 @@ def _kernel_source(
             store_r1 = f"y[size_t(y_row + lrow) * N + size_t(gc)] = {out_type}(jt_act(gv, uv, lim_v));"
             post_hep = ""
 
-        src_r0_expr = "size_t(src_rows[y_row + lr0])" if has_src_rows else "size_t(y_row + lr0)"
-        src_r1_expr = "size_t(src_rows[y_row + lr1])" if has_src_rows else "size_t(y_row + lr1)"
+        src_r0_expr = "size_t(src_rows[y_row + lr0])" if use_src_for_x else "size_t(y_row + lr0)"
+        src_r1_expr = "size_t(src_rows[y_row + lr1])" if use_src_for_x else "size_t(y_row + lr1)"
+        if dual_x:
+            xu_ptr_decl = (
+                "  const device int8_t* xu0 = xu + sr0 * size_t(K) + fn;\n"
+                "  const device int8_t* xu1 = xu + sr1 * size_t(K) + fn;\n"
+                "  uint u_lo0 = 0u, u_hi0 = 0u, u_lo1 = 0u, u_hi1 = 0u;\n"
+                "  if (sg_rows > 0) {\n"
+                "    u_lo0 = *reinterpret_cast<const device uint*>(xu0);\n"
+                "    u_hi0 = *reinterpret_cast<const device uint*>(xu0 + 16);\n"
+                "    u_lo1 = *reinterpret_cast<const device uint*>(xu1);\n"
+                "    u_hi1 = *reinterpret_cast<const device uint*>(xu1 + 16);\n"
+                "  }"
+            )
+            op_u_block = """\
+        {
+          const uint nu_lo0 = *reinterpret_cast<const device uint*>(xu0 + kn);
+          const uint nu_hi0 = *reinterpret_cast<const device uint*>(xu0 + kn + 16);
+          const uint nu_lo1 = *reinterpret_cast<const device uint*>(xu1 + kn);
+          const uint nu_hi1 = *reinterpret_cast<const device uint*>(xu1 + kn + 16);
+          const char4 cu_lo0 = as_type<char4>(u_lo0);
+          const char4 cu_hi0 = as_type<char4>(u_hi0);
+          const char4 cu_lo1 = as_type<char4>(u_lo1);
+          const char4 cu_hi1 = as_type<char4>(u_hi1);
+          #pragma clang loop unroll(full)
+          for (short c = 0; c < 4; ++c) {
+            ct_a[0 + c] = cu_lo0[c];
+            ct_a[4 + c] = cu_lo1[c];
+            ct_a[8 + c] = cu_hi0[c];
+            ct_a[12 + c] = cu_hi1[c];
+          }
+          op.run(ct_a, tBu, ct_u);
+          u_lo0 = nu_lo0; u_hi0 = nu_hi0; u_lo1 = nu_lo1; u_hi1 = nu_hi1;
+        }"""
+            xsc_u_decl = (
+                f"    const float xscu0 = xscale_u[sr0] * {WEIGHT_INV_SCALE}f;\n"
+                f"    const float xscu1 = xscale_u[sr1] * {WEIGHT_INV_SCALE}f;"
+            )
+            uv0_sc = "xscu0"
+            uv1_sc = "xscu1"
+        else:
+            xu_ptr_decl = ""
+            op_u_block = "        op.run(ct_a, tBu, ct_u);"
+            xsc_u_decl = ""
+            uv0_sc = "xsc0"
+            uv1_sc = "xsc1"
 
         return f"""
   constexpr int BM = 64, BN = 32, BK = 64, PAD = 80;
@@ -772,7 +1007,7 @@ def _kernel_source(
     return;
   }}
 
-  // 10 KB TG SRAM: Wg[2][32*80] (5 KB) + Wu[2][32*80] (5 KB); reused as H_ep[64*32] + tg_xo[64*4] in epilogue.
+  // 10 KB TG SRAM: Wg[2][32*80] (5 KB) + Wu[2][32*80] (5 KB); reused as H_ep[64*32] + tg_xo in epilogue.
   threadgroup uchar smem[10240] __attribute__((aligned(16)));
   threadgroup int8_t* Wg0 = reinterpret_cast<threadgroup int8_t*>(smem);
   threadgroup int8_t* Wu0 = reinterpret_cast<threadgroup int8_t*>(smem + 5120);
@@ -810,6 +1045,7 @@ def _kernel_source(
   const size_t sr1 = {src_r1_expr};
   const device int8_t* x0 = x + sr0 * size_t(K) + fn;
   const device int8_t* x1 = x + sr1 * size_t(K) + fn;
+{xu_ptr_decl}
 
   uint a_lo0 = 0u, a_hi0 = 0u, a_lo1 = 0u, a_hi1 = 0u;
   if (sg_rows > 0) {{
@@ -872,7 +1108,7 @@ def _kernel_source(
         b_tensor tBg(wgs + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
         b_tensor tBu(wus + 32 * s, b_extents(), array<int, 2>{{1, PAD}});
         op.run(ct_a, tBg, ct_g);
-        op.run(ct_a, tBu, ct_u);
+{op_u_block}
         a_lo0 = n_lo0; a_hi0 = n_hi0; a_lo1 = n_lo1; a_hi1 = n_hi1;
       }}
     }}
@@ -888,6 +1124,7 @@ def _kernel_source(
     const float lim_v = lim[0];
     const float xsc0 = xscale[sr0] * {WEIGHT_INV_SCALE}f;
     const float xsc1 = xscale[sr1] * {WEIGHT_INV_SCALE}f;
+{xsc_u_decl}
     const bool v0 = (sm + fm) < tgp_bm;
     const bool v1 = (sm + fm + 8) < tgp_bm;
     const size_t sc_base = size_t(index) * N;
@@ -903,14 +1140,14 @@ def _kernel_source(
           if (v0) {{
             const int lrow = lr0;
             float gv = float(ct_g[n * 8 + e]) * (xsc0 * gsc);
-            float uv = float(ct_u[n * 8 + e]) * (xsc0 * usc);
+            float uv = float(ct_u[n * 8 + e]) * ({uv0_sc} * usc);
 {gate_outl_add}
             {store_r0}
           }}
           if (v1) {{
             const int lrow = lr1;
             float gv = float(ct_g[n * 8 + 4 + e]) * (xsc1 * gsc);
-            float uv = float(ct_u[n * 8 + 4 + e]) * (xsc1 * usc);
+            float uv = float(ct_u[n * 8 + 4 + e]) * ({uv1_sc} * usc);
 {gate_outl_add}
             {store_r1}
           }}
@@ -1128,23 +1365,32 @@ def _kernel(
     act: str,
     alpha,
     bm: int = 64,
+    dual_x: bool = False,
+    per_expert_outliers: bool = False,
+    x_indirect: bool = True,
 ):
     eff_act = MK.check_act(act) if fused else "silu"
     eff_alpha = MK.act_param(eff_act, alpha) if fused else 0.0
     act_sfx = MK.act_tag(eff_act, 0.0, eff_alpha) if fused else ""
+    dx_sfx = f"_dx{int(dual_x)}_po{int(per_expert_outliers)}_xi{int(x_indirect)}" if (dual_x or per_expert_outliers or not x_indirect) else ""
     name = (
         f"vmlx_jt_pf_i8_v5reg_bm{bm}_K{_tag(K)}_w{words}_{out_tname}"
         f"_f{1 if fused else 0}_sr{1 if has_src_rows else 0}"
-        f"_go{gate_outliers}_do{down_outliers}_r{1 if rotate_h32 else 0}{act_sfx}"
+        f"_go{gate_outliers}_do{down_outliers}_r{1 if rotate_h32 else 0}{act_sfx}{dx_sfx}"
     )
     inputs = [
         "x", "xscale", "wg", "sg", "wu", "su",
         "indices", "meta", "lim", "expert_offsets", "tile_offsets",
     ]
+    if dual_x:
+        inputs += ["xu", "xscale_u"]
     if has_src_rows:
         inputs.append("src_rows")
     if fused and gate_outliers > 0:
-        inputs += ["xo", "wog", "wou"]
+        if per_expert_outliers:
+            inputs += ["x_raw", "ocol", "wog", "wou"]
+        else:
+            inputs += ["xo", "wog", "wou"]
     if (not fused) and down_outliers > 0:
         inputs += ["h_raw", "ocol", "wout"]
     header = _MPP_HEADER + _decode16_int8_source(K) + "\n" + _activation_helper(eff_act, eff_alpha) + "\n"
@@ -1154,7 +1400,8 @@ def _kernel(
         output_names=["y"],
         header=header,
         source=_kernel_source(
-            K, words, out_tname, fused, has_src_rows, gate_outliers, down_outliers, rotate_h32, bm=bm
+            K, words, out_tname, fused, has_src_rows, gate_outliers, down_outliers, rotate_h32, bm=bm,
+            dual_x=dual_x, per_expert_outliers=per_expert_outliers, x_indirect=x_indirect,
         ),
         ensure_row_contiguous=False,
     )
@@ -1169,7 +1416,9 @@ def project_gate_up_int8(
     idx_sorted: mx.array,
     plan: tuple[mx.array, mx.array],
     *,
+    signs_u: mx.array | None = None,
     shared_outlier_cols: mx.array | None = None,
+    per_expert_outliers: bool = False,
     limit: float = 0.0,
     act: str = "silu",
     alpha=0.0,
@@ -1177,28 +1426,60 @@ def project_gate_up_int8(
     out_dtype=mx.bfloat16,
     bm: int = 64,
 ) -> mx.array | None:
-    """Fused gate+up INT8 NAX trellis prefill with indirect ``source_rows`` and optional inline H32."""
+    """Fused gate+up INT8 NAX trellis prefill with indirect ``source_rows``, optional dual gate/up
+    signs (``signs_u``), optional per-expert outlier columns, and optional inline H32."""
     if not enabled() or plan is None or bm not in (32, 64):
         return None
     g_out = int(Pg["n_out"])
     u_out = int(Pu["n_out"])
     E, N, W = Pg["packed"].shape
     Kin = int(Pg["kin"])
+    if per_expert_outliers and bm == 64 and rotate_h32:
+        max_gate_out = 7
+    elif bm == 32 or rotate_h32:
+        max_gate_out = 8
+    else:
+        max_gate_out = 16
     if (
         Pg["K"] != Pu["K"]
         or int(Pu["packed"].shape[2]) != W
         or Kin % 64 != 0
         or g_out != u_out
-        or g_out > 4
-        or (g_out > 0 and shared_outlier_cols is None)
+        or g_out > max_gate_out
+        or (g_out > 0 and shared_outlier_cols is None and not per_expert_outliers)
         or (rotate_h32 and N % 32 != 0)
         or out_dtype not in (mx.bfloat16, mx.float16)
     ):
         return None
-    rq = rotate_and_quantize(x, signs)
-    if rq is None:
-        return None
-    xq, xscale = rq
+    dual_x = signs_u is not None
+    per_row_signs = (signs.ndim == 2) or (dual_x and signs_u.ndim == 2)
+    x_indirect = not per_row_signs
+    if dual_x:
+        sg_in = signs
+        su_in = signs_u
+        if per_row_signs:
+            if sg_in.ndim == 1:
+                sg_in = mx.broadcast_to(sg_in[None, :], (E, Kin))
+            if su_in.ndim == 1:
+                su_in = mx.broadcast_to(su_in[None, :], (E, Kin))
+            rq_d = rotate_and_quantize_dual(
+                x, sg_in, su_in, row_experts=idx_sorted, src_rows=source_rows
+            )
+        else:
+            rq_d = rotate_and_quantize_dual(x, sg_in, su_in)
+        if rq_d is None:
+            return None
+        xq, xscale, xqu, xscale_u = rq_d
+    else:
+        if per_row_signs:
+            rq = rotate_and_quantize(x[source_rows], signs, row_experts=idx_sorted)
+        else:
+            rq = rotate_and_quantize(x, signs)
+        if rq is None:
+            return None
+        xq, xscale = rq
+        xqu = xscale_u = None
+
     starts, tiles = plan
     if int(starts.size) < 8:
         starts = mx.concatenate([starts, mx.broadcast_to(starts[-1:], (8 - int(starts.size),))])
@@ -1209,30 +1490,45 @@ def project_gate_up_int8(
     meta = mx.array([M, N, Kin, E, segments], dtype=mx.int32)
     idx = _pad_idx(idx_sorted)
     src_r = _pad_idx(source_rows)
+    use_per_exp_oc = bool(g_out > 0 and per_expert_outliers)
+    need_src_rows = bool(x_indirect or use_per_exp_oc or (g_out > 0 and shared_outlier_cols is not None))
     k = _kernel(
         Pg["K"],
         int(W),
         _TNAME[out_dtype],
         True,
-        True,
+        need_src_rows,
         g_out,
         0,
         bool(rotate_h32),
         MK.check_act(act),
         MK.act_param(MK.check_act(act), alpha),
         bm=int(bm),
+        dual_x=dual_x,
+        per_expert_outliers=use_per_exp_oc,
+        x_indirect=x_indirect,
     )
     inputs = [
         xq, xscale, Pg["packed"], Pg["scale"], Pu["packed"], Pu["scale"],
         idx, meta, mx.array([float(limit)], dtype=mx.float32),
-        starts, tiles, src_r,
+        starts, tiles,
     ]
+    if dual_x:
+        inputs += [xqu, xscale_u]
+    if need_src_rows:
+        inputs.append(src_r)
     if g_out > 0:
-        xo = mx.contiguous(x[:, shared_outlier_cols].astype(mx.float32))
         wog, wou = Pg["wout"], Pu["wout"]
         if wou.dtype != wog.dtype:
             wou = wou.astype(wog.dtype)
-        inputs += [xo, wog, wou]
+        if use_per_exp_oc:
+            ocol_i32 = Pg["ocol"].astype(mx.int32).reshape(-1)
+            if ocol_i32.size < 8:
+                ocol_i32 = mx.concatenate([ocol_i32, mx.full((8 - ocol_i32.size,), -1, dtype=mx.int32)])
+            inputs += [mx.contiguous(x), ocol_i32, wog, wou]
+        else:
+            xo = mx.contiguous(x[:, shared_outlier_cols].astype(mx.float32))
+            inputs += [xo, wog, wou]
     return k(
         inputs=inputs,
         grid=(((N + 31) // 32) * 128, (M + bm - 1) // bm + segments, 1),

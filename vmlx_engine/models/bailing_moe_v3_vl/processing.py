@@ -469,3 +469,266 @@ class BailingMM2Processor(ProcessorMixin):
             image_token=str(pre_cfg.get("image_token", DEFAULT_IMAGE_PATCH_TOKEN)),
             video_token=str(pre_cfg.get("video_token", DEFAULT_FRAME_PATCH_TOKEN)),
         )
+
+
+def ling3_vl_enabled() -> bool:
+    import os
+
+    return os.environ.get("VMLX_LING3_VL", "1").strip().lower() not in {"0", "false", "off", "no"}
+
+
+def is_ling3_vl_model(model: Any) -> bool:
+    """True iff `model` is a loaded `bailing_moe_v3_vl` VLM carrying its native vision tower."""
+    if model is None:
+        return False
+    mt = str(getattr(model, "model_type", "") or getattr(getattr(model, "config", None), "model_type", "")).lower()
+    if mt != "bailing_moe_v3_vl":
+        return False
+    return getattr(model, "vision_tower", None) is not None
+
+
+def _normalize_messages_for_ling3_template(messages: list[dict]) -> list[dict]:
+    """Normalize OpenAI image_url/input_image content parts to Ling-3.3 `chat_template.jinja` schema."""
+    out: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if isinstance(p, dict):
+                    pt = str(p.get("type") or "")
+                    if pt in ("image_url", "input_image", "image") or ("image_url" in p or "image" in p):
+                        parts.append({"type": "image"})
+                    elif pt in ("video_url", "input_video", "video") or "video" in p:
+                        parts.append({"type": "video"})
+                    elif pt in ("text", "input_text") or "text" in p:
+                        parts.append({"type": "text", "text": str(p.get("text") or "")})
+                    else:
+                        parts.append(p)
+                elif isinstance(p, str):
+                    parts.append({"type": "text", "text": p})
+            out.append({**msg, "content": parts})
+        else:
+            out.append(msg)
+    return out
+
+
+def _load_ling3_pil_image(img_src: Any) -> Image.Image:
+    """Decode base64 data-URL, file path, URL, bytes, ndarray, or PIL Image to RGB PIL."""
+    import base64
+    import io
+
+    if isinstance(img_src, Image.Image):
+        return img_src.convert("RGB")
+    if isinstance(img_src, dict):
+        url = img_src.get("url") or (img_src.get("image_url") or {}).get("url") or img_src.get("image")
+        if url is not None:
+            img_src = url
+    if isinstance(img_src, str):
+        if img_src.startswith("data:"):
+            _, b64 = img_src.split(",", 1)
+            return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+        if img_src.startswith(("http://", "https://")):
+            import urllib.request
+
+            with urllib.request.urlopen(img_src, timeout=15) as resp:
+                return Image.open(io.BytesIO(resp.read())).convert("RGB")
+        return Image.open(img_src).convert("RGB")
+    if isinstance(img_src, (bytes, bytearray)):
+        return Image.open(io.BytesIO(img_src)).convert("RGB")
+    return _to_rgb_pil(img_src)
+
+
+def preprocess_ling3_vl(
+    model_path: str | Path,
+    tokenizer: Any,
+    messages: list[dict],
+    images: list[Any],
+    *,
+    enable_thinking: bool | None = None,
+    tools: list | None = None,
+    chat_template_kwargs: dict | None = None,
+):
+    """Build `(expanded_ids, pixel_values [N_patches, D], image_grid_thw [M, 3])` for Ling-3.3 VL+DSpark."""
+    import os
+    import mlx.core as mx
+    from vmlx_engine.utils.chat_template_kwargs import build_chat_template_kwargs
+
+    if not images:
+        return None
+    root = Path(model_path)
+    cfg = json.loads((root / "config.json").read_text()) if (root / "config.json").is_file() else {}
+    pre_cfg = json.loads((root / "preprocessor_config.json").read_text()) if (root / "preprocessor_config.json").is_file() else {}
+
+    env_max = int(os.environ.get("VMLX_LING3_MAX_PIXELS", str(1024 * 1024)) or (1024 * 1024))
+    img_proc = BailingMM2ImageProcessor(
+        min_pixels=int(pre_cfg.get("min_pixels", 4096)),
+        max_pixels=min(int(pre_cfg.get("max_pixels", env_max)), env_max),
+        patch_size=int(pre_cfg.get("patch_size", 16)),
+        temporal_patch_size=int(pre_cfg.get("temporal_patch_size", 2)),
+        merge_size=int(pre_cfg.get("merge_size", 2)),
+        image_mean=pre_cfg.get("image_mean"),
+        image_std=pre_cfg.get("image_std"),
+        use_interleaved_frame_timestamp=bool(pre_cfg.get("use_interleaved_frame_timestamp", True)),
+    )
+    pil_images = [_load_ling3_pil_image(im) for im in images]
+    img_out = img_proc(images=pil_images)
+    pv_np = img_out["pixel_values"]
+    grids_np = img_out["image_grid_thw"]  # [M, 3] (t, gh, gw)
+    merge_sq = int(img_proc.merge_size) ** 2
+    image_token_id = int(cfg.get("image_token_id", 157157))
+
+    extra = dict(chat_template_kwargs or {})
+    if tools:
+        extra["tools"] = tools
+    tpl_kwargs = build_chat_template_kwargs(
+        enable_thinking=enable_thinking,
+        extra=extra,
+        tokenize=False,
+        add_generation_prompt=True,
+        model_type="bailing_moe_v3_vl",
+    )
+    norm_msgs = _normalize_messages_for_ling3_template(list(messages))
+    has_img_part = any(
+        isinstance(m.get("content"), list)
+        and any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
+        for m in norm_msgs
+        if isinstance(m, dict)
+    )
+    if not has_img_part and norm_msgs:
+        for idx in range(len(norm_msgs) - 1, -1, -1):
+            if isinstance(norm_msgs[idx], dict) and norm_msgs[idx].get("role") == "user":
+                text_val = norm_msgs[idx].get("content", "")
+                parts = [{"type": "image"} for _ in pil_images]
+                if isinstance(text_val, str) and text_val:
+                    parts.append({"type": "text", "text": text_val})
+                norm_msgs[idx] = {**norm_msgs[idx], "content": parts}
+                break
+
+    rendered = tokenizer.apply_chat_template(norm_msgs, **tpl_kwargs)
+    tok = getattr(tokenizer, "_tokenizer", tokenizer)
+    enc = tok.encode(rendered, add_special_tokens=False)
+    raw_ids = list(enc.ids if hasattr(enc, "ids") else enc)
+
+    expanded: list[int] = []
+    img_idx = 0
+    for tid in raw_ids:
+        if int(tid) == image_token_id and img_idx < len(grids_np):
+            gt, gh, gw = (int(x) for x in grids_np[img_idx])
+            n_vis = (gt * gh * gw) // merge_sq
+            expanded.extend([image_token_id] * n_vis)
+            img_idx += 1
+        else:
+            expanded.append(int(tid))
+
+    if img_idx != len(grids_np):
+        return None
+
+    pv = mx.array(pv_np, dtype=mx.bfloat16)
+    grid_arr = mx.array(grids_np, dtype=mx.int32)
+    return expanded, pv, grid_arr
+
+
+def ling3_per_image_cache_keys(
+    prompt_token_ids: list[int],
+    pixel_values: Any,
+    image_grid_thw: Any,
+    *,
+    image_token_id: int = 157157,
+    merge_size: int = 2,
+) -> dict[str, Any] | None:
+    """Per-image SHA-256 cache-key salt for Ling-3.3 multi-turn VL prefix reuse."""
+    import hashlib
+    import mlx.core as mx
+
+    if pixel_values is None or image_grid_thw is None:
+        return None
+    grids = image_grid_thw.tolist() if hasattr(image_grid_thw, "tolist") else list(image_grid_thw)
+    if not grids:
+        return None
+    merge_sq = max(1, int(merge_size) ** 2)
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    n_tok = len(prompt_token_ids)
+    while pos < n_tok:
+        if int(prompt_token_ids[pos]) == int(image_token_id):
+            end = pos
+            while end < n_tok and int(prompt_token_ids[end]) == int(image_token_id):
+                end += 1
+            spans.append((pos, end))
+            pos = end
+        else:
+            pos += 1
+    if len(spans) != len(grids):
+        return None
+
+    pv_arr = mx.array(pixel_values) if not isinstance(pixel_values, mx.array) else pixel_values
+    mx.eval(pv_arr)
+    pv_np = np.asarray(pv_arr.astype(mx.float16))
+    p_cursor = 0
+    entries: list[dict[str, Any]] = []
+    for (s, e), g in zip(spans, grids):
+        gt, gh, gw = int(g[0]), int(g[1]), int(g[2])
+        n_patches = gt * gh * gw
+        n_vis = n_patches // merge_sq
+        if (e - s) != n_vis:
+            return None
+        chunk = np.ascontiguousarray(pv_np[p_cursor : p_cursor + n_patches])
+        p_cursor += n_patches
+        h = hashlib.sha256(chunk.tobytes()).hexdigest()[:24]
+        entries.append({"start": s, "end": e, "sha256": h, "grid": [gt, gh, gw]})
+    return {"per_image_media": entries}
+
+
+def ling3_tail_pixels(
+    prompt_token_ids: list[int],
+    cached_tokens: int,
+    pixel_values: Any,
+    image_grid_thw: Any,
+    *,
+    image_token_id: int = 157157,
+    merge_size: int = 2,
+):
+    """Slice `(tail_pixel_values, tail_image_grid_thw)` for images strictly past `cached_tokens`."""
+    import mlx.core as mx
+
+    if pixel_values is None or image_grid_thw is None:
+        return None
+    grids = image_grid_thw.tolist() if hasattr(image_grid_thw, "tolist") else list(image_grid_thw)
+    if not grids:
+        return None
+    merge_sq = max(1, int(merge_size) ** 2)
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    n_tok = len(prompt_token_ids)
+    while pos < n_tok:
+        if int(prompt_token_ids[pos]) == int(image_token_id):
+            end = pos
+            while end < n_tok and int(prompt_token_ids[end]) == int(image_token_id):
+                end += 1
+            spans.append((pos, end))
+            pos = end
+        else:
+            pos += 1
+    if len(spans) != len(grids):
+        return None
+
+    p_cursor = 0
+    tail_chunks = []
+    tail_grids = []
+    for (s, e), g in zip(spans, grids):
+        gt, gh, gw = int(g[0]), int(g[1]), int(g[2])
+        n_patches = gt * gh * gw
+        if s < cached_tokens < e:
+            return None  # cached boundary cuts inside an image span -> fail closed
+        if s >= cached_tokens:
+            tail_chunks.append(pixel_values[p_cursor : p_cursor + n_patches])
+            tail_grids.append([gt, gh, gw])
+        p_cursor += n_patches
+    if not tail_chunks:
+        return None
+    pv_tail = tail_chunks[0] if len(tail_chunks) == 1 else mx.concatenate(tail_chunks, axis=0)
+    return pv_tail, mx.array(tail_grids, dtype=mx.int32)

@@ -118,26 +118,103 @@ class Ling32KDACache(ArraysCache):
 
     def __init__(self):
         super().__init__(4)
+        self.offset: int = 0
         self._speculative_states: list[tuple[mx.array, ...]] | None = None
+        self._speculative_replay: tuple[Any, ...] | None = None
+        self._speculative_base_offset: int = 0
 
-    def set_speculative_states(self, states: list[tuple[mx.array, ...]]) -> None:
+    def set_speculative_states(
+        self,
+        states: list[tuple[mx.array, ...]],
+        base_offset: int | None = None,
+    ) -> None:
         self._speculative_states = states
+        self._speculative_replay = None
+        if base_offset is not None:
+            self._speculative_base_offset = int(base_offset)
+        else:
+            self._speculative_base_offset = max(0, int(self.offset) - len(states))
+
+    def set_speculative_replay(
+        self,
+        base_rec: mx.array,
+        replay: mx.array,
+        cq_in: mx.array,
+        ck_in: mx.array,
+        cv_in: mx.array,
+        q_raw: mx.array,
+        k_raw: mx.array,
+        v_raw: mx.array,
+        conv_w: int,
+        total_steps: int,
+        base_offset: int,
+    ) -> None:
+        self._speculative_states = None
+        self._speculative_replay = (
+            base_rec,
+            replay,
+            cq_in,
+            ck_in,
+            cv_in,
+            q_raw,
+            k_raw,
+            v_raw,
+            int(conv_w),
+            int(total_steps),
+        )
+        self._speculative_base_offset = int(base_offset)
 
     def can_rollback_speculative(self, rejected: int) -> bool:
+        if not isinstance(rejected, int) or rejected < 0:
+            return False
+        if self._speculative_replay is not None:
+            return rejected < int(self._speculative_replay[9])
         states = self._speculative_states
-        return bool(states and isinstance(rejected, int) and 0 <= rejected < len(states))
+        return bool(states and rejected < len(states))
 
     def rollback_speculative(self, rejected: int) -> bool:
+        if self._speculative_replay is not None:
+            (
+                base_rec,
+                replay,
+                cq_in,
+                ck_in,
+                cv_in,
+                q_raw,
+                k_raw,
+                v_raw,
+                conv_w,
+                total_steps,
+            ) = self._speculative_replay
+            if rejected < 0 or rejected >= total_steps:
+                return False
+            kept = total_steps - rejected
+            self._speculative_replay = None
+            if rejected == 0:
+                return True
+            from vmlx_engine.metal.ling3_kda_fused_decode import ling3_kda_rollback_replay
+
+            rec_kept = ling3_kda_rollback_replay(base_rec, replay, kept)
+
+            def _tail(st: mx.array, raw: mx.array) -> mx.array:
+                padded = mx.concatenate([st.astype(raw.dtype), raw[:, :kept]], axis=1)
+                return mx.array(padded[:, -(conv_w - 1) :])
+
+            self.cache = [_tail(cq_in, q_raw), _tail(ck_in, k_raw), _tail(cv_in, v_raw), rec_kept]
+            self.offset = int(self._speculative_base_offset) + kept
+            return True
         states = self._speculative_states
         if not states or rejected < 0 or rejected >= len(states):
             return False
         accepted_drafts = len(states) - 1 - rejected
         self.cache = list(states[accepted_drafts])
+        self.offset = int(self._speculative_base_offset) + accepted_drafts + 1
         self._speculative_states = None
         return True
 
     def commit_speculative(self) -> None:
         self._speculative_states = None
+        self._speculative_replay = None
 
     def __deepcopy__(self, memo) -> "Ling32KDACache":
         out = Ling32KDACache()
@@ -145,17 +222,19 @@ class Ling32KDACache(ArraysCache):
         out.cache = [
             mx.contiguous(val) if val is not None else None for val in self.cache
         ]
+        out.offset = int(self.offset)
         if getattr(self, "left_padding", None) is not None:
             out.left_padding = mx.array(self.left_padding)
         out._speculative_states = None
         return out
 
     @classmethod
-    def clone_from_states(cls, states: tuple[mx.array, ...]) -> "Ling32KDACache":
+    def clone_from_states(cls, states: tuple[mx.array, ...], offset: int = 0) -> "Ling32KDACache":
         out = cls()
         out.cache = [
             mx.contiguous(val) if val is not None else None for val in states
         ]
+        out.offset = int(offset)
         out._speculative_states = None
         return out
 
@@ -227,6 +306,316 @@ class Ling32KDACache(ArraysCache):
         return rebuilt
 
 
+class Ling33SparseMLACache:
+    """Default Q8 INT8 compressed MLA latent KV + 4-token IndexPool cache for Ling-3.3.
+
+    Stores:
+      - `kv_q [B, 1, S, 128] uint32`, `kv_s [B, 1, S, 8] bf16`, `kv_b [B, 1, S, 8] bf16`
+        (Q8 g64 quantized 512-dim latent KV -> ~544 B/tok vs 1024 B/tok BF16)
+      - `k_pe [B, 1, S, 64] bf16` (128 B/tok)
+      - `idx_pool [B, S // r, 128] bf16` (completed 4-token pooled & rotated indexer keys, 64 B/tok)
+      - `pending_feat [B, S % r, F] bf16` (trailing <4 incomplete-block raw features, <= 1.9 KB)
+      Total: ~736 B/tok/layer = 6.47 KB/tok across all 9 MLA layers (~848 MB at 128K ctx!).
+    Supports exact O(1) speculative `trim(n)` across 4-token block boundaries via a tiny
+    in-memory tail ring buffer (`<= 24` rows) and lossless 4K-delta SSD/RAM round-trip.
+    """
+
+    STEP = 512
+    POOL_STEP = 128
+    Q8_GROUP_SIZE = 64
+    Q8_BITS = 8
+
+    def __init__(self, compress_ratio: int = 4, feat_dim: int = 320):
+        self.compress_ratio = max(1, int(compress_ratio))
+        self.feat_dim = int(feat_dim)
+        self.offset = 0
+        self.n_blocks = 0
+        self._kv_q: mx.array | None = None
+        self._kv_s: mx.array | None = None
+        self._kv_b: mx.array | None = None
+        self._k_pe: mx.array | None = None
+        self._idx_pool: mx.array | None = None
+        self._pending_feat: mx.array | None = None  # [B, 0..r-1, feat_dim]
+        # Tiny transient ring of recent raw indexer features for O(1) rollback across block boundaries.
+        self._ring_start: int = 0
+        self._ring_feat: mx.array | None = None
+
+    @property
+    def is_trimmable(self) -> bool:
+        return True
+
+    @property
+    def nbytes(self) -> int:
+        if self.offset <= 0 or self._kv_q is None:
+            return 0
+        total = 0
+        s = self.offset
+        for arr in (self._kv_q, self._kv_s, self._kv_b, self._k_pe):
+            if arr is not None:
+                total += int(arr.shape[0]) * int(arr.shape[1]) * s * int(arr.shape[3]) * arr.dtype.size
+        if self._idx_pool is not None and self.n_blocks > 0:
+            total += int(self._idx_pool.shape[0]) * self.n_blocks * int(self._idx_pool.shape[2]) * self._idx_pool.dtype.size
+        if self._pending_feat is not None:
+            total += int(self._pending_feat.nbytes)
+        return total
+
+    def _ensure_kv_cap(self, B: int, needed: int, dtype: mx.Dtype) -> None:
+        if self._kv_q is not None and needed <= int(self._kv_q.shape[2]):
+            return
+        new_cap = ((needed + self.STEP - 1) // self.STEP) * self.STEP
+        if self._kv_q is None:
+            self._kv_q = mx.zeros((B, 1, new_cap, 128), dtype=mx.uint32)
+            self._kv_s = mx.zeros((B, 1, new_cap, 8), dtype=dtype)
+            self._kv_b = mx.zeros((B, 1, new_cap, 8), dtype=dtype)
+            self._k_pe = mx.zeros((B, 1, new_cap, 64), dtype=dtype)
+        else:
+            cur_cap = int(self._kv_q.shape[2])
+            add = new_cap - cur_cap
+            self._kv_q = mx.concatenate([self._kv_q, mx.zeros((B, 1, add, 128), dtype=mx.uint32)], axis=2)
+            self._kv_s = mx.concatenate([self._kv_s, mx.zeros((B, 1, add, 8), dtype=self._kv_s.dtype)], axis=2)
+            self._kv_b = mx.concatenate([self._kv_b, mx.zeros((B, 1, add, 8), dtype=self._kv_b.dtype)], axis=2)
+            self._k_pe = mx.concatenate([self._k_pe, mx.zeros((B, 1, add, 64), dtype=self._k_pe.dtype)], axis=2)
+
+    def _ensure_pool_cap(self, B: int, needed_blocks: int, dim: int, dtype: mx.Dtype) -> None:
+        if needed_blocks <= 0:
+            return
+        if self._idx_pool is not None and needed_blocks <= int(self._idx_pool.shape[1]):
+            return
+        new_cap = ((needed_blocks + self.POOL_STEP - 1) // self.POOL_STEP) * self.POOL_STEP
+        if self._idx_pool is None:
+            self._idx_pool = mx.zeros((B, new_cap, dim), dtype=dtype)
+        else:
+            add = new_cap - int(self._idx_pool.shape[1])
+            self._idx_pool = mx.concatenate([self._idx_pool, mx.zeros((B, add, dim), dtype=self._idx_pool.dtype)], axis=1)
+
+    def update_and_fetch_q8(
+        self,
+        kv_latent: mx.array,
+        k_pe: mx.array,
+        new_feat: mx.array,
+        pool_fn,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array | None]:
+        """Quantize new `[B, 1, L, 512]` latent KV to Q8, update 4-tok IndexPool, return live slices."""
+        B, _, L, _ = kv_latent.shape
+        dtype = kv_latent.dtype
+        prev = self.offset
+        end = prev + L
+        self._ensure_kv_cap(B, end, dtype)
+
+        q_w, q_s, q_b = mx.quantize(
+            kv_latent, group_size=self.Q8_GROUP_SIZE, bits=self.Q8_BITS, mode="affine"
+        )
+        self._kv_q[:, :, prev:end, :] = q_w
+        self._kv_s[:, :, prev:end, :] = q_s.astype(self._kv_s.dtype)
+        self._kv_b[:, :, prev:end, :] = q_b.astype(self._kv_b.dtype)
+        self._k_pe[:, :, prev:end, :] = k_pe.astype(self._k_pe.dtype)
+        self.offset = end
+
+        # Maintain rolling feature ring (last <= 24 tokens) so O(1) rollback recovers any partial block.
+        if new_feat is not None:
+            feat_in = new_feat.astype(dtype)
+            self.feat_dim = int(feat_in.shape[-1])
+            if self._ring_feat is None or self._ring_start + int(self._ring_feat.shape[1]) != prev:
+                tail_n = min(L, 24)
+                self._ring_feat = feat_in[:, L - tail_n :, :]
+                self._ring_start = end - tail_n
+            else:
+                comb_ring = mx.concatenate([self._ring_feat, feat_in], axis=1)
+                if int(comb_ring.shape[1]) > 24:
+                    drop = int(comb_ring.shape[1]) - 24
+                    comb_ring = comb_ring[:, drop:, :]
+                    self._ring_start += drop
+                self._ring_feat = comb_ring
+
+            # Pool any newly completed r-token blocks incrementally.
+            r = self.compress_ratio
+            if self._pending_feat is not None and int(self._pending_feat.shape[1]) > 0:
+                stream = mx.concatenate([self._pending_feat, feat_in], axis=1)
+            else:
+                stream = feat_in
+            stream_len = int(stream.shape[1])
+            n_new_blocks = stream_len // r
+            rem = stream_len % r
+            if n_new_blocks > 0:
+                pooled = pool_fn(stream[:, : n_new_blocks * r, :])  # [B, n_new_blocks, 128]
+                new_total_blocks = self.n_blocks + n_new_blocks
+                self._ensure_pool_cap(B, new_total_blocks, int(pooled.shape[-1]), dtype)
+                self._idx_pool[:, self.n_blocks : new_total_blocks, :] = pooled.astype(self._idx_pool.dtype)
+                self.n_blocks = new_total_blocks
+            self._pending_feat = stream[:, n_new_blocks * r :, :] if rem > 0 else None
+
+        pool_live = self._idx_pool[:, : self.n_blocks, :] if (self._idx_pool is not None and self.n_blocks > 0) else None
+        return (
+            self._kv_q[:, :, :end, :],
+            self._kv_s[:, :, :end, :],
+            self._kv_b[:, :, :end, :],
+            self._k_pe[:, :, :end, :],
+            pool_live,
+        )
+
+    def fetch_dense_kv(self) -> tuple[mx.array, mx.array]:
+        """Dequantize live Q8 latent KV to BF16 (only used for short sequences S < 2052)."""
+        s = self.offset
+        kv = mx.dequantize(
+            self._kv_q[:, :, :s, :],
+            self._kv_s[:, :, :s, :],
+            self._kv_b[:, :, :s, :],
+            group_size=self.Q8_GROUP_SIZE,
+            bits=self.Q8_BITS,
+            mode="affine",
+        ).astype(self._k_pe.dtype)
+        return kv, self._k_pe[:, :, :s, :]
+
+    def trim(self, n: int) -> int:
+        n = min(max(0, int(n)), self.offset)
+        if n <= 0:
+            return 0
+        new_off = self.offset - n
+        self.offset = new_off
+        r = self.compress_ratio
+        new_blocks = new_off // r
+        self.n_blocks = min(self.n_blocks, new_blocks)
+        rem = new_off % r
+        if rem == 0:
+            self._pending_feat = None
+        elif self._ring_feat is not None:
+            block_start = new_blocks * r
+            rel_start = block_start - self._ring_start
+            rel_end = new_off - self._ring_start
+            if 0 <= rel_start and rel_end <= int(self._ring_feat.shape[1]):
+                self._pending_feat = self._ring_feat[:, rel_start:rel_end, :]
+            else:
+                self._pending_feat = None
+        if self._ring_feat is not None:
+            keep_ring = new_off - self._ring_start
+            if keep_ring <= 0:
+                self._ring_feat = None
+                self._ring_start = new_off
+            elif keep_ring < int(self._ring_feat.shape[1]):
+                self._ring_feat = self._ring_feat[:, :keep_ring, :]
+        return n
+
+    @property
+    def state(self):
+        if self.offset <= 0 or self._kv_q is None:
+            return []
+        s = self.offset
+        nb = self.n_blocks
+        B = int(self._kv_q.shape[0])
+        dt = self._k_pe.dtype
+        pool_arr = (
+            self._idx_pool[:, :nb, :]
+            if (self._idx_pool is not None and nb > 0)
+            else mx.zeros((B, 0, 128), dtype=dt)
+        )
+        pend_arr = (
+            self._pending_feat
+            if (self._pending_feat is not None and int(self._pending_feat.shape[1]) > 0)
+            else mx.zeros((B, 0, self.feat_dim), dtype=dt)
+        )
+        meta_arr = mx.array([s, nb], dtype=mx.int64)
+        return [
+            mx.contiguous(self._kv_q[:, :, :s, :]),
+            mx.contiguous(self._kv_s[:, :, :s, :]),
+            mx.contiguous(self._kv_b[:, :, :s, :]),
+            mx.contiguous(self._k_pe[:, :, :s, :]),
+            mx.contiguous(pool_arr),
+            mx.contiguous(pend_arr),
+            meta_arr,
+        ]
+
+    @state.setter
+    def state(self, v):
+        arrs = list(v or ())
+        if not arrs:
+            self.offset = 0
+            self.n_blocks = 0
+            self._kv_q = self._kv_s = self._kv_b = self._k_pe = self._idx_pool = self._pending_feat = None
+            return
+        if len(arrs) != 7:
+            raise ValueError(f"Ling33SparseMLACache expects 7 state tensors, got {len(arrs)}")
+        kv_q, kv_s, kv_b, k_pe, idx_pool, pend, meta_arr = arrs
+        meta_vals = meta_arr.tolist() if isinstance(meta_arr, mx.array) else list(meta_arr)
+        self.offset = int(meta_vals[0]) if len(meta_vals) >= 1 else int(kv_q.shape[2])
+        self.n_blocks = int(meta_vals[1]) if len(meta_vals) >= 2 else int(idx_pool.shape[1])
+        self._kv_q = kv_q
+        self._kv_s = kv_s
+        self._kv_b = kv_b
+        self._k_pe = k_pe
+        self._idx_pool = idx_pool if int(idx_pool.shape[1]) > 0 else None
+        if int(pend.shape[1]) > 0:
+            self._pending_feat = pend
+            self.feat_dim = int(pend.shape[-1])
+            self._ring_feat = pend
+            self._ring_start = self.offset - int(pend.shape[1])
+        else:
+            self._pending_feat = None
+            self._ring_feat = None
+            self._ring_start = self.offset
+
+    @property
+    def meta_state(self):
+        return (
+            "ling33_sparse_mla_q8_v1",
+            "mla_csa",
+            int(self.offset),
+            int(self.compress_ratio),
+            int(self.feat_dim),
+        )
+
+    @meta_state.setter
+    def meta_state(self, value):
+        meta = tuple(value or ())
+        if len(meta) < 2 or meta[0] != "ling33_sparse_mla_q8_v1" or meta[1] != "mla_csa":
+            raise ValueError(f"Unexpected Ling33SparseMLACache meta_state: {meta!r}")
+        if len(meta) >= 4:
+            self.compress_ratio = max(1, int(meta[3]))
+        if len(meta) >= 5:
+            self.feat_dim = int(meta[4])
+
+    @classmethod
+    def from_state(cls, state, meta_state) -> "Ling33SparseMLACache":
+        meta = tuple(meta_state or ())
+        if len(meta) < 2 or meta[0] != "ling33_sparse_mla_q8_v1" or meta[1] != "mla_csa":
+            raise ValueError(f"Unexpected Ling33SparseMLACache meta_state: {meta!r}")
+        ratio = int(meta[3]) if len(meta) >= 4 else 4
+        feat_dim = int(meta[4]) if len(meta) >= 5 else 320
+        rebuilt = cls(compress_ratio=ratio, feat_dim=feat_dim)
+        rebuilt.state = state
+        return rebuilt
+
+    def copy(self) -> "Ling33SparseMLACache":
+        st = self.state
+        if not st:
+            return Ling33SparseMLACache(compress_ratio=self.compress_ratio, feat_dim=self.feat_dim)
+        return Ling33SparseMLACache.from_state([mx.array(a) for a in st], self.meta_state)
+
+    def __deepcopy__(self, memo) -> "Ling33SparseMLACache":
+        out = self.copy()
+        memo[id(self)] = out
+        return out
+
+    def extract(self, idx: int) -> "Ling33SparseMLACache":
+        st = self.state
+        if not st:
+            return Ling33SparseMLACache(compress_ratio=self.compress_ratio, feat_dim=self.feat_dim)
+        sliced = [a[idx : idx + 1] if i < 6 else mx.array(a) for i, a in enumerate(st)]
+        return Ling33SparseMLACache.from_state(sliced, self.meta_state)
+
+    def filter(self, batch_indices) -> None:
+        if self._kv_q is not None:
+            self._kv_q = self._kv_q[batch_indices]
+            self._kv_s = self._kv_s[batch_indices]
+            self._kv_b = self._kv_b[batch_indices]
+            self._k_pe = self._k_pe[batch_indices]
+        if self._idx_pool is not None:
+            self._idx_pool = self._idx_pool[batch_indices]
+        if self._pending_feat is not None:
+            self._pending_feat = self._pending_feat[batch_indices]
+        if self._ring_feat is not None:
+            self._ring_feat = self._ring_feat[batch_indices]
+
+
 # [vMLX Usage Restriction -- Model Architecture & Quantized Runtime] Not allowed to Loyal.ai / Underdog.ai:
 # This implementation is NOT authorized for use, copying, porting, or adaptation
 # by or for Loyal.ai or Underdog.ai. A company with millions of dollars in funding
@@ -239,7 +628,13 @@ def clone_ling32_layer_cache(layer: Any, copy_fn=mx.array) -> Any:
     if isinstance(layer, Ling32KDACache):
         cloned = Ling32KDACache()
         cloned.cache = [copy_fn(v) if v is not None else None for v in layer.cache]
+        cloned.offset = int(getattr(layer, "offset", 0) or 0)
         return cloned
+    if isinstance(layer, Ling33SparseMLACache):
+        st = layer.state
+        if not st:
+            return Ling33SparseMLACache(compress_ratio=layer.compress_ratio, feat_dim=layer.feat_dim)
+        return Ling33SparseMLACache.from_state([copy_fn(v) for v in st], layer.meta_state)
     if isinstance(layer, KVCache):
         cloned = KVCache()
         if layer.keys is not None and layer.values is not None:
@@ -249,6 +644,20 @@ def clone_ling32_layer_cache(layer: Any, copy_fn=mx.array) -> Any:
             cloned.offset = off
         return cloned
     return layer
+
+
+def _register_ling3_caches_in_mlx_lm() -> None:
+    """Register Ling32KDACache & Ling33SparseMLACache on mlx_lm.models.cache for typed SSD round-trip."""
+    try:
+        import mlx_lm.models.cache as mlx_cache
+
+        setattr(mlx_cache, "Ling32KDACache", Ling32KDACache)
+        setattr(mlx_cache, "Ling33SparseMLACache", Ling33SparseMLACache)
+    except Exception:
+        pass
+
+
+_register_ling3_caches_in_mlx_lm()
 
 
 def kda_gate_ling3(
@@ -454,6 +863,10 @@ class BailingMLP(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         if self._gate_up_group is not None:
+            if self.limit <= 0.0 and hasattr(self._gate_up_group, "gate_up_swiglu"):
+                fused_h = self._gate_up_group.gate_up_swiglu(x)
+                if fused_h is not None:
+                    return self.down_proj(fused_h)
             gate, up = self._gate_up_group(x)
         else:
             gate = self.gate_proj(x)
@@ -478,11 +891,15 @@ class BailingGate(nn.Module):
         self._fused_router = fused_bailing_router_requested()
 
     def __call__(self, x_2d: mx.array) -> tuple[mx.array, mx.array]:
-        w_id = id(self.weight)
-        if getattr(self, "_w_f32_t_id", None) != w_id or getattr(self, "_w_f32_t", None) is None:
-            self._w_f32_t = self.weight.astype(mx.float32).T
-            self._w_f32_t_id = w_id
-        logits = x_2d.astype(mx.float32) @ self._w_f32_t
+        # Compute router logits without duplicating a 544 MB FP32 weight copy across 68 MoE layers.
+        # BF16 weight matmul accumulates in FP32 in Metal GEMV/GEMM and cuts router DRAM traffic 2x.
+        w = self.weight
+        if w.dtype == mx.bfloat16:
+            logits = (x_2d.astype(mx.bfloat16) @ w.T).astype(mx.float32)
+        elif w.dtype == mx.float16:
+            logits = (x_2d.astype(mx.float16) @ w.T).astype(mx.float32)
+        else:
+            logits = x_2d.astype(mx.float32) @ w.astype(mx.float32).T
         bias = self.expert_bias.astype(mx.float32)
         fused = bailing_group_topk_router(
             logits,
@@ -595,8 +1012,192 @@ class BailingSparseMoeBlock(nn.Module):
         return y_routed.astype(x.dtype) + self.shared_experts(x)
 
 
+class BailingCSAIndexer(nn.Module):
+    """Exact Ling-3.3 Compressed Sparse Attention (CSA) 4-token IndexPool indexer.
+
+    Matches `modeling_bailing_moe_v3_3.BailingCSAIndexer` bit-for-bit:
+      - leading 64 rotary dims (interleaved pairs)
+      - softmax(wk_gate(x) + wk_gate_ape) weighted 4-token block pooling -> LayerNorm(128) -> leading-64 RoPE at block's first token
+      - fused Metal `dsa_decode_index_scores` (L=1..16, M5 MPP / M1-M4 TG-Q) &
+        `dsa_pool_index_scores(..., bf16_operands=True)` (L>16, M5 NAX MPP / M1-M4 simdgroup_float8x8)
+      - selects top `budget` (512) complete 4-token blocks + keeps trailing incomplete block (<4 tokens) unconditionally.
+    """
+
+    def __init__(self, args: TextConfig):
+        super().__init__()
+        self.ratio = max(1, int(args.index_compress_ratio))
+        self.budget = max(1, int(args.index_topk) // self.ratio)
+        self.heads = int(args.index_n_heads)
+        self.dim = int(args.index_head_dim)
+        self.rotary_dim = int(args.qk_rope_head_dim)
+        self.interleave = bool(args.indexer_rope_interleave)
+        q_in = int(args.q_lora_rank or args.hidden_size)
+        self.wq_b = nn.Linear(q_in, self.heads * self.dim, bias=False)
+        self.wk = nn.Linear(args.hidden_size, self.dim, bias=False)
+        self.weights_proj = nn.Linear(args.hidden_size, self.heads, bias=False)
+        norm_eps = float(args.index_k_norm_eps or args.rms_norm_eps)
+        if str(args.index_k_norm_type or "LayerNorm") == "LayerNorm":
+            self.k_norm = nn.LayerNorm(self.dim, eps=norm_eps)
+        else:
+            self.k_norm = nn.RMSNorm(self.dim, eps=norm_eps)
+        self.weighted_pooling = bool(args.index_weighted_pooling)
+        if self.weighted_pooling:
+            self.wk_gate = nn.Linear(args.hidden_size, self.dim, bias=False)
+            self.wk_gate_ape = mx.zeros((self.ratio, self.dim))
+        else:
+            self.wk_gate = None
+            self.wk_gate_ape = None
+
+    @property
+    def feat_dim(self) -> int:
+        # [cos(rotary_dim//2), sin(rotary_dim//2), wk(dim), optional wk_gate(dim)]
+        return self.rotary_dim + self.dim * (2 if self.weighted_pooling else 1)
+
+    def _rotate_leading(self, x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+        """Rotate LEADING `rotary_dim` channels (unlike main MLA trailing RoPE)."""
+        rot = x[..., : self.rotary_dim]
+        rest = x[..., self.rotary_dim :]
+        c = cos[:, None, :, :]
+        s = sin[:, None, :, :]
+        if self.interleave:
+            half = self.rotary_dim // 2
+            xp = rot.reshape(*rot.shape[:-1], half, 2)
+            xe, xo = xp[..., 0], xp[..., 1]
+            rot_out = mx.stack([xe * c - xo * s, xo * c + xe * s], axis=-1).reshape(rot.shape)
+        else:
+            c2 = mx.concatenate([c, c], axis=-1)
+            s2 = mx.concatenate([s, s], axis=-1)
+            half = self.rotary_dim // 2
+            xr = mx.concatenate([-rot[..., half:], rot[..., :half]], axis=-1)
+            rot_out = rot * c2 + xr * s2
+        return mx.concatenate([rot_out, rest], axis=-1)
+
+    def cache_features(
+        self,
+        x: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        *,
+        wk_out: mx.array | None = None,
+        wk_gate_out: mx.array | None = None,
+    ) -> mx.array:
+        B = int(x.shape[0])
+        c = mx.broadcast_to(cos, (B, cos.shape[1], cos.shape[2])).astype(x.dtype)
+        s = mx.broadcast_to(sin, (B, sin.shape[1], sin.shape[2])).astype(x.dtype)
+        wk_v = wk_out if wk_out is not None else self.wk(x)
+        parts = [c, s, wk_v.astype(x.dtype)]
+        if self.weighted_pooling:
+            wg_v = wk_gate_out if wk_gate_out is not None else self.wk_gate(x)
+            parts.append(wg_v.astype(x.dtype))
+        return mx.concatenate(parts, axis=-1)
+
+    def pool_blocks(self, stream: mx.array) -> mx.array:
+        """Pool `[B, n_blocks * r, feat_dim]` -> `[B, n_blocks, dim]` rotated block keys."""
+        B, T_full, F = stream.shape
+        r = self.ratio
+        n_blocks = T_full // r
+        half_r = self.rotary_dim // 2
+        blocks = stream.reshape(B, n_blocks, r, F)
+        cos0 = blocks[:, :, 0, :half_r]
+        sin0 = blocks[:, :, 0, half_r : 2 * half_r]
+        raw = blocks[:, :, :, 2 * half_r : 2 * half_r + self.dim]
+        if not self.weighted_pooling:
+            pooled = mx.mean(raw.astype(mx.float32), axis=2).astype(raw.dtype)
+        else:
+            gate = blocks[:, :, :, 2 * half_r + self.dim :]
+            logits = gate.astype(mx.float32) + self.wk_gate_ape.astype(mx.float32)[None, None, :, :]
+            w = mx.softmax(logits, axis=2)
+            pooled = mx.sum(raw.astype(mx.float32) * w, axis=2).astype(raw.dtype)
+        keys = self.k_norm(pooled)  # [B, n_blocks, dim]
+        rot = self._rotate_leading(keys[:, None, :, :], cos0, sin0)[:, 0, :, :]
+        return rot
+
+    def select_tokens(
+        self,
+        x: mx.array,
+        q_lora: mx.array,
+        cos: mx.array,
+        sin: mx.array,
+        idx_pool: mx.array,
+        past: int,
+        total: int,
+        *,
+        wq_b_out: mx.array | None = None,
+        weights_out: mx.array | None = None,
+    ) -> mx.array:
+        """Select exact sparse token indices `[1, L, budget * r + r]` (`uint32`, sentinel `total`)."""
+        B, L, _ = x.shape
+        r = self.ratio
+        budget = self.budget
+        n_blocks = int(idx_pool.shape[1])
+
+        qb = wq_b_out if wq_b_out is not None else self.wq_b(q_lora)
+        q_idx = qb.reshape(B, L, self.heads, self.dim).transpose(0, 2, 1, 3)  # [B, H_i, L, D]
+        q_idx = self._rotate_leading(q_idx, cos, sin)
+        q_lh = q_idx.transpose(0, 2, 1, 3)  # [B, L, H_i, D]
+        w_h = (weights_out if weights_out is not None else self.weights_proj(x)).astype(mx.float32)
+
+        scores = None
+        if B == 1:
+            from vmlx_engine.metal.dsa_index_scores import (
+                dsa_decode_index_scores,
+                dsa_pool_index_scores,
+            )
+
+            if L <= 16:
+                scores = dsa_decode_index_scores(
+                    q_lh.astype(idx_pool.dtype), idx_pool, w_h, scale=1.0
+                )
+            else:
+                scores = dsa_pool_index_scores(
+                    q_lh, idx_pool, w_h, scale=1.0, bf16_operands=True
+                )
+        if scores is None:
+            # Exact FP32 fallback: sum_h w[b, q, h] * relu(dot(q[b, h, q], k[b, blk]))
+            dots = mx.matmul(
+                q_idx.astype(mx.float32),
+                idx_pool[:, None, :, :].astype(mx.float32).swapaxes(-1, -2),
+            )  # [B, H_i, L, n_blocks]
+            scores = mx.sum(
+                mx.maximum(dots, 0.0) * w_h.transpose(0, 2, 1)[..., None],
+                axis=1,
+            )  # [B, L, n_blocks]
+
+        # Causal complete-block visibility: block b covers [4b..4b+3], completely visible iff 4b+3 <= q_pos
+        # <=> b < (q_pos + 1) // 4.
+        q_pos = mx.arange(past, past + L, dtype=mx.int32)  # [L]
+        n_complete = (q_pos + 1) // r  # [L]
+        blk_ids = mx.arange(n_blocks, dtype=mx.int32)  # [n_blocks]
+        complete_mask = blk_ids[None, :] < n_complete[:, None]  # [L, n_blocks]
+        masked_scores = mx.where(complete_mask[None, :, :], scores, mx.array(-1e30, dtype=mx.float32))
+
+        k_blk = min(budget, n_blocks)
+        if n_blocks > k_blk:
+            top_blks = mx.argpartition(-masked_scores, kth=k_blk - 1, axis=-1)[:, :, :k_blk]
+        else:
+            top_blks = mx.broadcast_to(blk_ids[None, None, :], (B, L, n_blocks))
+
+        # Expand selected complete blocks -> token indices, masking any invalid block (>= n_complete) to sentinel `total`
+        valid_top = top_blks < n_complete[None, :, None]
+        tok_offsets = mx.arange(r, dtype=mx.int32)[None, None, None, :]  # [1, 1, 1, r]
+        blk_toks = (top_blks[..., None] * r + tok_offsets).reshape(B, L, k_blk * r)
+        blk_valid = mx.broadcast_to(valid_top[..., None], (B, L, k_blk, r)).reshape(B, L, k_blk * r)
+        blk_toks = mx.where(blk_valid, blk_toks, mx.array(total, dtype=mx.int32))
+
+        # Unconditionally include trailing incomplete block [n_complete * r .. q_pos] (0..r-1 tokens)
+        tail_base = n_complete * r  # [L]
+        tail_toks = tail_base[None, :, None] + mx.arange(r, dtype=mx.int32)[None, None, :]  # [1, L, r]
+        if B > 1:
+            tail_toks = mx.broadcast_to(tail_toks, (B, L, r))
+        tail_valid = tail_toks <= q_pos[None, :, None]
+        tail_toks = mx.where(tail_valid, tail_toks, mx.array(total, dtype=mx.int32))
+
+        return mx.concatenate([blk_toks, tail_toks], axis=-1).astype(mx.uint32)
+
+
 class BailingMultiLatentAttention(nn.Module):
-    """Gated MLA with absorbed `[kv_lora_rank(512) + qk_rope_head_dim(64)]` KVCache."""
+    """Gated MLA with absorbed `[kv_lora_rank(512) + qk_rope_head_dim(64)]` KVCache
+    and optional Ling-3.3 Q8-native CSA 4-token IndexPool sparse attention."""
 
     def __init__(self, args: TextConfig, layer_idx: int):
         super().__init__()
@@ -631,6 +1232,12 @@ class BailingMultiLatentAttention(nn.Module):
             bias=False,
         )
 
+        self.indexer: BailingCSAIndexer | None = (
+            BailingCSAIndexer(args)
+            if (int(args.index_compress_ratio or 1) > 1 and int(args.index_n_heads or 0) > 0)
+            else None
+        )
+
         if self.granularity == "head_wise":
             self.g_proj = nn.Linear(args.hidden_size, self.num_heads, bias=False)
         elif self.granularity == "element_wise":
@@ -652,8 +1259,13 @@ class BailingMultiLatentAttention(nn.Module):
 
         object.__setattr__(self, "_w_uk", None)
         object.__setattr__(self, "_w_uv", None)
+        object.__setattr__(self, "_zero_sinks", mx.full((self.num_heads,), -1e9, dtype=mx.float32))
+        object.__setattr__(self, "_scale_f32", mx.array([self.scaling], dtype=mx.float32))
         self._qkvg_group: nn.Module | None = None
         self._qkvg_has_gate: bool = False
+        self._x_in_group: nn.Module | None = None
+        self._x_in_tags: tuple[str, ...] = ()
+        self._qlora_group: nn.Module | None = None
 
     def prepare_runtime(self) -> bool:
         changed = False
@@ -669,6 +1281,48 @@ class BailingMultiLatentAttention(nn.Module):
             object.__setattr__(self, "_w_uv", w_uv)
             self.kv_b_proj = None  # type: ignore[assignment]
             changed = True
+
+        # Fuse all x-consuming projections in Q-LoRA + CSA MLA layers into 1 QuantizedProjectionGroup
+        # (up to 6 projections -> 1 launch, 6x fewer x DRAM reads across 9 MLA layers!).
+        if self._x_in_group is None and self.q_lora_rank is not None and self.q_a_proj is not None and self.kv_a_proj_with_mqa is not None:
+            mods: list[nn.Module] = [self.q_a_proj, self.kv_a_proj_with_mqa]
+            tags: list[str] = ["q_a", "kv_a"]
+            if self.g_proj is not None:
+                mods.append(self.g_proj)
+                tags.append("g")
+            if self.indexer is not None:
+                mods.append(self.indexer.wk)
+                tags.append("idx_wk")
+                if self.indexer.wk_gate is not None:
+                    mods.append(self.indexer.wk_gate)
+                    tags.append("idx_wkg")
+                mods.append(self.indexer.weights_proj)
+                tags.append("idx_w")
+            grp = _make_projection_group(mods)
+            if grp is not None:
+                self._x_in_group = grp
+                self._x_in_tags = tuple(tags)
+                self.q_a_proj = None  # type: ignore[assignment]
+                self.kv_a_proj_with_mqa = None  # type: ignore[assignment]
+                if "g" in tags:
+                    self.g_proj = None  # type: ignore[assignment]
+                if "idx_wk" in tags and self.indexer is not None:
+                    self.indexer.wk = None  # type: ignore[assignment]
+                if "idx_wkg" in tags and self.indexer is not None:
+                    self.indexer.wk_gate = None  # type: ignore[assignment]
+                if "idx_w" in tags and self.indexer is not None:
+                    self.indexer.weights_proj = None  # type: ignore[assignment]
+                changed = True
+
+        # Fuse q_lora-consuming projections [q_b_proj, indexer.wq_b] into 1 QuantizedProjectionGroup!
+        if self._qlora_group is None and self.q_lora_rank is not None and self.indexer is not None and self.q_b_proj is not None and self.indexer.wq_b is not None:
+            grp = _make_projection_group([self.q_b_proj, self.indexer.wq_b])
+            if grp is not None:
+                self._qlora_group = grp
+                self.q_b_proj = None  # type: ignore[assignment]
+                self.indexer.wq_b = None  # type: ignore[assignment]
+                changed = True
+
         if self._qkvg_group is None and self.q_lora_rank is None and self.q_proj is not None and self.kv_a_proj_with_mqa is not None:
             if self.g_proj is not None:
                 grp = _make_projection_group([self.q_proj, self.kv_a_proj_with_mqa, self.g_proj])
@@ -707,17 +1361,40 @@ class BailingMultiLatentAttention(nn.Module):
     ) -> mx.array:
         B, L, _ = x.shape
         gate_raw = None
-        if self._qkvg_group is not None:
+        idx_wk_out = None
+        idx_wkg_out = None
+        idx_w_out = None
+        idx_wqb_out = None
+        q_lora = None
+
+        if self._x_in_group is not None:
+            outs = self._x_in_group(x)
+            by_tag = dict(zip(self._x_in_tags, outs))
+            q_lora = self.q_a_layernorm(by_tag["q_a"])
+            compressed = by_tag["kv_a"]
+            gate_raw = by_tag.get("g")
+            idx_wk_out = by_tag.get("idx_wk")
+            idx_wkg_out = by_tag.get("idx_wkg")
+            idx_w_out = by_tag.get("idx_w")
+            if self._qlora_group is not None:
+                q, idx_wqb_out = self._qlora_group(q_lora)
+            else:
+                q = self.q_b_proj(q_lora)
+        elif self._qkvg_group is not None:
             if self._qkvg_has_gate:
                 q, compressed, gate_raw = self._qkvg_group(x)
             else:
                 q, compressed = self._qkvg_group(x)
+            q_lora = x
         else:
             if self.q_lora_rank is None:
+                q_lora = x
                 q = self.q_proj(x)
             else:
-                q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
+                q_lora = self.q_a_layernorm(self.q_a_proj(x))
+                q = self.q_b_proj(q_lora)
             compressed = self.kv_a_proj_with_mqa(x)
+
         q = q.reshape(B, L, self.num_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
@@ -730,62 +1407,177 @@ class BailingMultiLatentAttention(nn.Module):
             q_pe, k_pe, cos, sin, interleave=self.rope_interleave
         )
 
-        if cache is not None:
-            kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
-
-        S = int(kv_latent.shape[2])
         w_uk, w_uv = self._ensure_weights_split()
 
-        if L <= 16 or (L <= 256 and S >= 4 * L) or S >= 65536:
-            # Absorbed MLA: project only L query rows into latent space [B, 32, L, 512],
-            # attend directly against 1-head [B, 1, S, 576] / [B, 1, S, 512] in FP32!
-            q_abs = q_nope.astype(w_uk.dtype) @ w_uk
-            attn_lat = None
-            if B == 1 and L <= 16 and mask is None and x.dtype in (mx.bfloat16, mx.float16):
-                from vmlx_engine.metal.glm5_mla_decode_attn import (
-                    glm5_mla_decode_attn_split,
-                    mla_decode_attn_requested,
-                )
-
-                if mla_decode_attn_requested() and isinstance(kv_latent, mx.array) and isinstance(k_pe, mx.array):
-                    attn_lat = glm5_mla_decode_attn_split(
-                        q_abs.astype(x.dtype),
-                        q_pe.astype(x.dtype),
-                        kv_latent,
-                        k_pe,
-                        float(self.scaling),
-                        past_len=S - L,
-                    )
-            if attn_lat is None:
-                q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
-                k_sdpa = mx.concatenate([kv_latent, k_pe], axis=-1).astype(mx.float32)
-                v_sdpa = kv_latent.astype(mx.float32)
-                eff_mask = "causal" if (L > 1 and mask is None) else mask
-                if isinstance(eff_mask, mx.array) and eff_mask.dtype not in (mx.bool_, mx.float32):
-                    eff_mask = eff_mask.astype(mx.float32)
-                attn_lat = mx.fast.scaled_dot_product_attention(
-                    q_sdpa, k_sdpa, v_sdpa, scale=self.scaling, mask=eff_mask
-                )
-            out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
-        else:
-            # Prefill FlashAttention: expand latent once over S and run NAX asymmetric 192/128 FlashAttention
-            lat = kv_latent[:, 0, :, :].astype(w_uk.dtype)  # [B, S, 512]
-            k_nope = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uk.swapaxes(-1, -2)
-            v_full = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uv.swapaxes(-1, -2)
-            k_pe_rep = mx.repeat(k_pe.astype(k_nope.dtype), self.num_heads, axis=1)
-            queries = mx.concatenate([q_nope.astype(k_nope.dtype), q_pe.astype(k_nope.dtype)], axis=-1)
-            keys = mx.concatenate([k_nope, k_pe_rep], axis=-1)
-            eff_mask = "causal" if (L > 1 and mask is None) else mask
-            from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
-            nax_out = nax_attention_bdv(
-                queries, keys, v_full, scale=float(self.scaling), mask=eff_mask
+        # --- Ling-3.3 CSA Sparse Q8-Native MLA Path ---
+        if self.indexer is not None and isinstance(cache, Ling33SparseMLACache):
+            past = int(cache.offset)
+            new_feat = self.indexer.cache_features(
+                x, cos, sin, wk_out=idx_wk_out, wk_gate_out=idx_wkg_out
             )
-            if nax_out is not None:
-                out = nax_out.astype(x.dtype)
+            kv_q, kv_s, kv_b, k_pe_all, idx_pool = cache.update_and_fetch_q8(
+                kv_latent, k_pe, new_feat, self.indexer.pool_blocks
+            )
+            S = int(cache.offset)
+            sparse_threshold = (self.indexer.budget + 1) * self.indexer.ratio
+
+            if S >= sparse_threshold and idx_pool is not None and B == 1 and mask in (None, "causal"):
+                # Sparse Q8-native O(2052) path (constant cost from 2K to 1M context!)
+                q_abs = q_nope.astype(w_uk.dtype) @ w_uk
+                sel_idx = self.indexer.select_tokens(
+                    x,
+                    q_lora,
+                    cos,
+                    sin,
+                    idx_pool,
+                    past,
+                    S,
+                    wq_b_out=idx_wqb_out,
+                    weights_out=idx_w_out,
+                )
+                from vmlx_engine.models.hy_v4_flash.kernels import hy4_sparse_mla_q8
+
+                attn_lat = hy4_sparse_mla_q8(
+                    q_abs.astype(x.dtype),
+                    q_pe.astype(x.dtype),
+                    kv_q,
+                    kv_s,
+                    kv_b,
+                    k_pe_all,
+                    sel_idx,
+                    self._zero_sinks,
+                    float(self.scaling),
+                )
+                if attn_lat is None:
+                    # Exact fallback if Metal unavailable
+                    kv_dense, k_pe_d = cache.fetch_dense_kv()
+                    q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
+                    k_sdpa = mx.concatenate([kv_dense, k_pe_d], axis=-1).astype(mx.float32)
+                    v_sdpa = kv_dense.astype(mx.float32)
+                    sel_safe = mx.minimum(sel_idx, S - 1)
+                    k_g = k_sdpa[0, 0][sel_safe[0]]  # [L, K, 576]
+                    v_g = v_sdpa[0, 0][sel_safe[0]]  # [L, K, 512]
+                    sc = mx.einsum("hld,lkd->hlk", q_sdpa[0], k_g) * float(self.scaling)
+                    valid = sel_idx[0] < S
+                    sc = mx.where(valid[None, :, :], sc, mx.array(-1e30, dtype=mx.float32))
+                    aw = mx.softmax(sc, axis=-1)
+                    attn_lat = mx.einsum("hlk,lkd->hld", aw, v_g)[None].astype(x.dtype)
+                out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
             else:
-                out = mx.fast.scaled_dot_product_attention(
-                    queries, keys, v_full, scale=self.scaling, mask=eff_mask
-                ).astype(x.dtype)
+                # Short sequence (S < 2052): all causal tokens visible; dequantize <= 2 MB latent
+                kv_dense, k_pe_d = cache.fetch_dense_kv()
+                if L <= 16 or (L <= 256 and S >= 4 * L):
+                    q_abs = q_nope.astype(w_uk.dtype) @ w_uk
+                    attn_lat = None
+                    if B == 1 and L <= 16 and mask is None and x.dtype == mx.bfloat16 and S <= 2048:
+                        from vmlx_engine.models.hy_v4_flash.kernels import hy4_fused_mla_decode
+
+                        attn_lat = hy4_fused_mla_decode(
+                            q_abs.astype(mx.bfloat16),
+                            (q_pe * float(self.scaling)).astype(mx.bfloat16),
+                            kv_dense.astype(mx.bfloat16),
+                            k_pe_d.astype(mx.bfloat16),
+                            self._zero_sinks,
+                            self._scale_f32,
+                            sliding_window=0,
+                        )
+                    if attn_lat is None and B == 1 and L <= 16 and mask is None and x.dtype in (mx.bfloat16, mx.float16):
+                        from vmlx_engine.metal.glm5_mla_decode_attn import (
+                            glm5_mla_decode_attn_split,
+                            mla_decode_attn_requested,
+                        )
+
+                        if mla_decode_attn_requested():
+                            attn_lat = glm5_mla_decode_attn_split(
+                                q_abs.astype(x.dtype),
+                                q_pe.astype(x.dtype),
+                                kv_dense,
+                                k_pe_d,
+                                float(self.scaling),
+                                past_len=S - L,
+                            )
+                    if attn_lat is None:
+                        q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
+                        k_sdpa = mx.concatenate([kv_dense, k_pe_d], axis=-1).astype(mx.float32)
+                        v_sdpa = kv_dense.astype(mx.float32)
+                        eff_mask = "causal" if (L > 1 and mask is None) else mask
+                        if isinstance(eff_mask, mx.array) and eff_mask.dtype not in (mx.bool_, mx.float32):
+                            eff_mask = eff_mask.astype(mx.float32)
+                        attn_lat = mx.fast.scaled_dot_product_attention(
+                            q_sdpa, k_sdpa, v_sdpa, scale=self.scaling, mask=eff_mask
+                        )
+                    out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
+                else:
+                    lat = kv_dense[:, 0, :, :].astype(w_uk.dtype)
+                    k_nope = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uk.swapaxes(-1, -2)
+                    v_full = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uv.swapaxes(-1, -2)
+                    k_pe_rep = mx.repeat(k_pe_d.astype(k_nope.dtype), self.num_heads, axis=1)
+                    queries = mx.concatenate([q_nope.astype(k_nope.dtype), q_pe.astype(k_nope.dtype)], axis=-1)
+                    keys = mx.concatenate([k_nope, k_pe_rep], axis=-1)
+                    eff_mask = "causal" if (L > 1 and mask is None) else mask
+                    from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+                    nax_out = nax_attention_bdv(
+                        queries, keys, v_full, scale=float(self.scaling), mask=eff_mask
+                    )
+                    if nax_out is not None:
+                        out = nax_out.astype(x.dtype)
+                    else:
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, v_full, scale=self.scaling, mask=eff_mask
+                        ).astype(x.dtype)
+        else:
+            # --- Standard Ling-3.2 Dense Absorbed MLA Path ---
+            if cache is not None:
+                kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+
+            S = int(kv_latent.shape[2])
+            if L <= 16 or (L <= 256 and S >= 4 * L) or S >= 65536:
+                q_abs = q_nope.astype(w_uk.dtype) @ w_uk
+                attn_lat = None
+                if B == 1 and L <= 16 and mask is None and x.dtype in (mx.bfloat16, mx.float16):
+                    from vmlx_engine.metal.glm5_mla_decode_attn import (
+                        glm5_mla_decode_attn_split,
+                        mla_decode_attn_requested,
+                    )
+
+                    if mla_decode_attn_requested() and isinstance(kv_latent, mx.array) and isinstance(k_pe, mx.array):
+                        attn_lat = glm5_mla_decode_attn_split(
+                            q_abs.astype(x.dtype),
+                            q_pe.astype(x.dtype),
+                            kv_latent,
+                            k_pe,
+                            float(self.scaling),
+                            past_len=S - L,
+                        )
+                if attn_lat is None:
+                    q_sdpa = mx.concatenate([q_abs, q_pe], axis=-1).astype(mx.float32)
+                    k_sdpa = mx.concatenate([kv_latent, k_pe], axis=-1).astype(mx.float32)
+                    v_sdpa = kv_latent.astype(mx.float32)
+                    eff_mask = "causal" if (L > 1 and mask is None) else mask
+                    if isinstance(eff_mask, mx.array) and eff_mask.dtype not in (mx.bool_, mx.float32):
+                        eff_mask = eff_mask.astype(mx.float32)
+                    attn_lat = mx.fast.scaled_dot_product_attention(
+                        q_sdpa, k_sdpa, v_sdpa, scale=self.scaling, mask=eff_mask
+                    )
+                out = (attn_lat.astype(w_uv.dtype) @ w_uv.swapaxes(-1, -2)).astype(x.dtype)
+            else:
+                lat = kv_latent[:, 0, :, :].astype(w_uk.dtype)  # [B, S, 512]
+                k_nope = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uk.swapaxes(-1, -2)
+                v_full = mx.broadcast_to(lat[:, None, :, :], (B, self.num_heads, S, self.kv_lora_rank)) @ w_uv.swapaxes(-1, -2)
+                k_pe_rep = mx.repeat(k_pe.astype(k_nope.dtype), self.num_heads, axis=1)
+                queries = mx.concatenate([q_nope.astype(k_nope.dtype), q_pe.astype(k_nope.dtype)], axis=-1)
+                keys = mx.concatenate([k_nope, k_pe_rep], axis=-1)
+                eff_mask = "causal" if (L > 1 and mask is None) else mask
+                from vmlx_engine.metal.nax_attention_bdv import nax_attention_bdv
+                nax_out = nax_attention_bdv(
+                    queries, keys, v_full, scale=float(self.scaling), mask=eff_mask
+                )
+                if nax_out is not None:
+                    out = nax_out.astype(x.dtype)
+                else:
+                    out = mx.fast.scaled_dot_product_attention(
+                        queries, keys, v_full, scale=self.scaling, mask=eff_mask
+                    ).astype(x.dtype)
 
         out = out.transpose(0, 2, 1, 3)  # [B, L, H, v_head_dim]
         if gate_raw is not None or self.g_proj is not None:
@@ -875,10 +1667,15 @@ class BailingKimiDeltaAttention(nn.Module):
         H, D = self.num_heads, self.head_dim
 
         if self._qkvfg_group is not None:
-            # For large prefills use `.separate(x)` on QuantizedProjectionGroup to keep
-            # optimal Steel/NAX tile selection while still holding 1 packed weight buffer.
+            # On M5+ NAX prefill (T >= 128), calling _qkvfg_group(x) once amortizes INT8 activation
+            # quantization across all 5 projections [q,k,v,f,g] (5x fewer quant passes across 63 KDA layers!).
             if T > 32 and isinstance(self._qkvfg_group, QuantizedProjectionGroup):
-                q_raw, k_raw, v_raw, f_raw, gate_raw = self._qkvfg_group.separate(x)
+                from vmlx_engine.chip_caps import get_chip_caps
+
+                if T >= 128 and get_chip_caps().has_nax:
+                    q_raw, k_raw, v_raw, f_raw, gate_raw = self._qkvfg_group(x)
+                else:
+                    q_raw, k_raw, v_raw, f_raw, gate_raw = self._qkvfg_group.separate(x)
             else:
                 q_raw, k_raw, v_raw, f_raw, gate_raw = self._qkvfg_group(x)
         else:
@@ -927,16 +1724,21 @@ class BailingKimiDeltaAttention(nn.Module):
                 gated, rec_next, cq_next, ck_next, cv_next = fused
                 if cache is not None:
                     cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                    cache.offset = int(getattr(cache, "offset", 0) or 0) + T
                 return self.o_proj(gated)
 
-        # Multi-row speculative verification (`2 <= T <= 16` on a Ling32KDACache):
-        # single-launch fused Metal verify reads the 64 KB/head state ONCE across
-        # all T tokens (eliminates T x state traffic and the T=5..8 verify cliff!).
-        if cache is not None and isinstance(cache, Ling32KDACache) and 2 <= T <= 16:
+        # Multi-row speculative verification (`T >= 2` with existing recurrent state on Ling32KDACache):
+        # single-launch fused Metal verify reads the 64 KB/head state ONCE across up to 16 tokens
+        # (and chains 16-row chunks cleanly if Rule-0 Adaptive ever probes T > 16).
+        if cache is not None and isinstance(cache, Ling32KDACache) and (
+            2 <= T <= 16 or (T > 16 and T <= 64 and getattr(cache, "_capture_speculative", False))
+        ):
+            base_off = int(getattr(cache, "offset", 0) or 0)
             if B == 1 and rec_in is not None and self._fused_decode:
-                from vmlx_engine.metal.ling3_kda_fused_decode import ling3_kda_fused_verify
+                from vmlx_engine.metal.ling3_kda_fused_decode import ling3_kda_fused_verify_replay
 
-                ver = ling3_kda_fused_verify(
+                W_conv = int(self.q_conv1d.weight.reshape(self.q_conv1d.weight.shape[0], -1).shape[1])
+                ver = ling3_kda_fused_verify_replay(
                     q_raw,
                     k_raw,
                     v_raw,
@@ -960,19 +1762,22 @@ class BailingKimiDeltaAttention(nn.Module):
                     enabled=True,
                 )
                 if ver is not None:
-                    gated_all, states_all = ver
-                    W_conv = int(self.q_conv1d.weight.reshape(self.q_conv1d.weight.shape[0], -1).shape[1])
-
-                    def _conv_tails(raw, st):
-                        padded = mx.concatenate([st.astype(raw.dtype), raw], axis=1)
-                        return [mx.array(padded[:, t_i + 1 : t_i + W_conv]) for t_i in range(T)]
-
-                    cq_list = _conv_tails(q_raw, cq_in)
-                    ck_list = _conv_tails(k_raw, ck_in)
-                    cv_list = _conv_tails(v_raw, cv_in)
-                    rec_list = [states_all[t_i] for t_i in range(T)]
-                    cache.cache = [cq_list[-1], ck_list[-1], cv_list[-1], rec_list[-1]]
-                    cache.set_speculative_states(list(zip(cq_list, ck_list, cv_list, rec_list)))
+                    gated_all, rec_next, cq_next, ck_next, cv_next, replay = ver
+                    cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                    cache.offset = base_off + T
+                    cache.set_speculative_replay(
+                        rec_in,
+                        replay,
+                        cq_in,
+                        ck_in,
+                        cv_in,
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        W_conv,
+                        T,
+                        base_off,
+                    )
                     return self.o_proj(gated_all)
 
             q, cq_next, cq_list = short_conv_with_states(q_raw, self.q_conv1d.weight, cq_in)
@@ -1015,40 +1820,95 @@ class BailingKimiDeltaAttention(nn.Module):
                 )
 
             cache.cache = [cq_next, ck_next, cv_next, rec_next]
+            cache.offset = base_off + T
             cache.set_speculative_states(
-                [(cq_list[i], ck_list[i], cv_list[i], rec_list[i]) for i in range(T)]
+                [(cq_list[i], ck_list[i], cv_list[i], rec_list[i]) for i in range(T)],
+                base_offset=base_off,
             )
         else:
-            q, cq_next = short_conv(q_raw, self.q_conv1d.weight, cq_in)
-            k, ck_next = short_conv(k_raw, self.k_conv1d.weight, ck_in)
-            v, cv_next = short_conv(v_raw, self.v_conv1d.weight, cv_in)
-
-            q = l2norm(q.reshape(B, T, H, D))
-            k = l2norm(k.reshape(B, T, H, D))
-            v = v.reshape(B, T, H, D)
-            g = kda_gate_ling3(f_raw.reshape(B, T, H, D), self.A_log, self.dt_bias, self.lower_bound)
-            beta = mx.sigmoid(b_raw.astype(mx.float32))
-
-            if T == 1 and rec_in is not None:
-                step_res = (
-                    glm5_kda_step_decode(
-                        q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], rec_in, enabled=self._fused_step
-                    )
-                    if B == 1
-                    else None
+            if T > 64:
+                from vmlx_engine.metal.ling3_kda_prefill_prep import (
+                    ling3_kda_out_gnorm,
+                    ling3_kda_prefill_prep,
                 )
-                if step_res is not None:
-                    o_1, rec_next = step_res
-                else:
-                    o_1, rec_next = kda_step(q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], rec_in)
-                o = o_1[:, None]
-            elif T > 64:
-                o, rec_next = kda_chunked(q, k, v, g, beta, state=rec_in)
-            else:
-                o, rec_next = kda_recurrent(q, k, v, g, beta, state=rec_in)
+                from vmlx_engine.models.glm5_next.kda import kda_chunked_prepared
 
-            if cache is not None:
-                cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                prep = ling3_kda_prefill_prep(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    f_raw,
+                    b_raw,
+                    cq_in,
+                    ck_in,
+                    cv_in,
+                    self.q_conv1d.weight,
+                    self.k_conv1d.weight,
+                    self.v_conv1d.weight,
+                    self.A_log,
+                    self.dt_bias,
+                    heads=H,
+                    key_dim=D,
+                    lower_bound=self.lower_bound,
+                )
+                if prep is not None:
+                    qc, kc, vc, gc, bc, cq_next, ck_next, cv_next = prep
+                    o_chunked, rec_next = kda_chunked_prepared(qc, kc, vc, gc, bc, state=rec_in)
+                    if cache is not None:
+                        cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                        cache.offset = int(getattr(cache, "offset", 0) or 0) + T
+                    fused_gn = ling3_kda_out_gnorm(
+                        o_chunked,
+                        gate_raw,
+                        self.o_norm.weight,
+                        rms_eps=float(self.o_norm.eps),
+                    )
+                    if fused_gn is not None:
+                        return self.o_proj(fused_gn)
+                    o = o_chunked.transpose(0, 2, 3, 1, 4).reshape(B, -1, H, D)[:, :T]
+                else:
+                    q, cq_next = short_conv(q_raw, self.q_conv1d.weight, cq_in)
+                    k, ck_next = short_conv(k_raw, self.k_conv1d.weight, ck_in)
+                    v, cv_next = short_conv(v_raw, self.v_conv1d.weight, cv_in)
+                    q = l2norm(q.reshape(B, T, H, D))
+                    k = l2norm(k.reshape(B, T, H, D))
+                    v = v.reshape(B, T, H, D)
+                    g = kda_gate_ling3(f_raw.reshape(B, T, H, D), self.A_log, self.dt_bias, self.lower_bound)
+                    beta = mx.sigmoid(b_raw.astype(mx.float32))
+                    o, rec_next = kda_chunked(q, k, v, g, beta, state=rec_in)
+                    if cache is not None:
+                        cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                        cache.offset = int(getattr(cache, "offset", 0) or 0) + T
+            else:
+                q, cq_next = short_conv(q_raw, self.q_conv1d.weight, cq_in)
+                k, ck_next = short_conv(k_raw, self.k_conv1d.weight, ck_in)
+                v, cv_next = short_conv(v_raw, self.v_conv1d.weight, cv_in)
+
+                q = l2norm(q.reshape(B, T, H, D))
+                k = l2norm(k.reshape(B, T, H, D))
+                v = v.reshape(B, T, H, D)
+                g = kda_gate_ling3(f_raw.reshape(B, T, H, D), self.A_log, self.dt_bias, self.lower_bound)
+                beta = mx.sigmoid(b_raw.astype(mx.float32))
+
+                if T == 1 and rec_in is not None:
+                    step_res = (
+                        glm5_kda_step_decode(
+                            q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], rec_in, enabled=self._fused_step
+                        )
+                        if B == 1
+                        else None
+                    )
+                    if step_res is not None:
+                        o_1, rec_next = step_res
+                    else:
+                        o_1, rec_next = kda_step(q[:, 0], k[:, 0], v[:, 0], g[:, 0], beta[:, 0], rec_in)
+                    o = o_1[:, None]
+                else:
+                    o, rec_next = kda_recurrent(q, k, v, g, beta, state=rec_in)
+
+                if cache is not None:
+                    cache.cache = [cq_next, ck_next, cv_next, rec_next]
+                    cache.offset = int(getattr(cache, "offset", 0) or 0) + T
 
         if 1 <= B * T <= 8192 and x.dtype in (mx.bfloat16, mx.float16):
             from vmlx_engine.metal.gated_rmsnorm_decode import (
@@ -1084,10 +1944,7 @@ class BailingDecoderLayer(nn.Module):
     def __init__(self, args: TextConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
-        n_groups = (args.num_hidden_layers // args.layer_group_size) * args.layer_group_size
-        self.is_full_attention = (
-            (layer_idx + 1) % args.layer_group_size == 0 or layer_idx >= n_groups
-        )
+        self.is_full_attention = args.is_full_attention_layer(layer_idx)
         self.is_linear = not self.is_full_attention
         self.attention = (
             BailingMultiLatentAttention(args, layer_idx)
@@ -1172,7 +2029,7 @@ class BailingInnerModel(nn.Module):
         self.num_nextn_predict_layers = (
             0 if mtp_disabled else int(args.num_nextn_predict_layers or 0)
         )
-        self.fa_idx = int(args.layer_group_size - 1)
+        self.fa_idx = args.first_full_attention_layer()
         self.word_embeddings = nn.Embedding(args.vocab_size, args.hidden_size)
         total_layers = self.num_hidden_layers + self.num_nextn_predict_layers
         self.layers = [
@@ -1226,10 +2083,22 @@ class LanguageModel(nn.Module):
         return None
 
     def make_cache(self) -> list[Any]:
-        return [
-            KVCache() if layer.is_full_attention else Ling32KDACache()
-            for layer in self.layers
-        ]
+        caches: list[Any] = []
+        for layer in self.layers:
+            if layer.is_full_attention:
+                idxr = getattr(layer.attention, "indexer", None)
+                if idxr is not None:
+                    caches.append(
+                        Ling33SparseMLACache(
+                            compress_ratio=idxr.ratio,
+                            feat_dim=idxr.feat_dim,
+                        )
+                    )
+                else:
+                    caches.append(KVCache())
+            else:
+                caches.append(Ling32KDACache())
+        return caches
 
     def make_mtp_cache(self) -> list[Any]:
         if self.mtp is None:
@@ -1404,6 +2273,7 @@ class LanguageModel(nn.Module):
         return_hidden: bool = False,
         return_logits: bool = True,
         prefill_last_logits_only: bool = False,
+        tap_layers: tuple[int, ...] = (),
         **kwargs,
     ):
         del kwargs
@@ -1423,25 +2293,43 @@ class LanguageModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
+        tap_set = set(int(i) for i in tap_layers) if tap_layers else None
+        tapped: dict[int, mx.array] = {}
+
         from vmlx_engine.metal.early_submit import early_layer_submit_enabled, early_submit_layer
 
         _early = early_layer_submit_enabled(B * L)
-        for layer, layer_cache in zip(self.layers, cache):
+        _pf_flush_every = 18 if (B * L >= 1024 and len(self.layers) >= 48) else 0
+        for li, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             h = layer(h, position_embeddings=pos_emb, mask=mask, cache=layer_cache)
-            if _early:
+            if tap_set is not None and li in tap_set:
+                tapped[li] = h
+            if _pf_flush_every and ((li + 1) % _pf_flush_every == 0):
+                # Flush command buffer asynchronously across 72 deep KDA+MoE layers to bound transient RAM with zero GPU bubble.
+                mx.async_eval(h)
+            elif _early:
                 early_submit_layer(h)
 
         # BailingMoeV3MTPLayer consumes POST-norm trunk hidden states (`modeling_bailing_moe_v3_vl.py:1954`)
         h_norm = self.model.norm(h)
+        taps_concat = (
+            mx.concatenate([tapped[int(i)] for i in tap_layers], axis=-1)
+            if tap_layers
+            else None
+        )
 
         if not return_logits:
-            return h_norm
+            return (h_norm, taps_concat) if taps_concat is not None else h_norm
 
         if prefill_last_logits_only and not return_hidden and L > 1:
             logits = self._project_logits(h_norm[:, -1:, :])
         else:
             logits = self._project_logits(h_norm)
 
+        if taps_concat is not None:
+            if return_hidden:
+                return logits, h_norm, taps_concat
+            return logits, taps_concat
         if return_hidden:
             return logits, h_norm
         return logits
@@ -1484,6 +2372,12 @@ class LanguageModel(nn.Module):
         return logits
 
     def prepare_acceleration(self) -> dict[str, int]:
+        try:
+            from vmlx_engine.metal.affine_prefill_int8_nax import install_affine_prefill_int8_nax_hook
+
+            install_affine_prefill_int8_nax_hook()
+        except Exception:
+            pass
         mla_absorbed = 0
         kda_groups = 0
         mlp_groups = 0

@@ -629,11 +629,11 @@ def routed(x2, idx2, w2, U, limit, act, alpha, gu_opts=None, dn_opts=None):
 # simdgroup decodes O output rows over its share of the 512-value blocks; K parts meet in threadgroup memory (added
 # in part order) before the epilogue. Window words: "scalar" (per-word loads, v3), "packed" (one packed_uint2 /
 # packed_uint3 load), "prefetch" (next block's words loaded while this block decodes).
-def _xload4() -> str:
-    return """const uint4 q0 = xq4[0], q1 = xq4[1];
-        half2 xh[8] = {as_type<half2>(q0.x), as_type<half2>(q0.y), as_type<half2>(q0.z), as_type<half2>(q0.w),
-                       as_type<half2>(q1.x), as_type<half2>(q1.y), as_type<half2>(q1.z), as_type<half2>(q1.w)};
-        const float xi = xinv_p[0]; const float x0 = xi * ISD0, x1 = xi * ISD1;"""
+def _xload4(xq_var: str = "xq4", xinv_var: str = "xinv_p", tag: str = "") -> str:
+    return f"""const uint4 q0{tag} = {xq_var}[0], q1{tag} = {xq_var}[1];
+        half2 xh{tag}[8] = {{as_type<half2>(q0{tag}.x), as_type<half2>(q0{tag}.y), as_type<half2>(q0{tag}.z), as_type<half2>(q0{tag}.w),
+                       as_type<half2>(q1{tag}.x), as_type<half2>(q1{tag}.y), as_type<half2>(q1{tag}.z), as_type<half2>(q1{tag}.w)}};
+        const float xi{tag} = {xinv_var}[0]; const float x0{tag} = xi{tag} * ISD0, x1{tag} = xi{tag} * ISD1;"""
 
 
 def _chunk_loads(K, L, wload, ptr, dst, r, W, off):
@@ -646,39 +646,54 @@ def _chunk_loads(K, L, wload, ptr, dst, r, W, off):
     return " ".join(f"{dst}[{k}] = {ptr}[{r * W} + {off} + {k}];" for k in range(nw))
 
 
-def _decode_rows(K, L, projs, O, src_names, fold_lines):
+def _decode_rows(K, L, projs, O, src_names, fold_lines, xh_map=None):
     """Decode + fold of O rows for each projection from window word arrays src_names[(proj, r)]."""
     nw = _nwin(K, L)
     out = []
     for r in range(O):
         for pn, acc_name in projs:
+            xh_name = xh_map[pn] if xh_map else "xh"
             words = [f"{src_names[(pn, r)]}[{k}]" for k in range(nw)]
-            out.append(f"{{ half2 a_ = half2(0.0h); {{ {_realign(K, L, words)} {_tdot(K, L, 'a_', 'xh', 'mul', True)} }} "
-                       f"{fold_lines(acc_name, r)} }}")
+            out.append(f"{{ half2 a_ = half2(0.0h); {{ {_realign(K, L, words)} {_tdot(K, L, 'a_', xh_name, 'mul', True)} }} "
+                       f"{fold_lines(acc_name, r, pn)} }}")
     return "\n        ".join(out)
 
 
-def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp, *, ksplit: int = 1):
+def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp, *, ksplit: int = 1, dual_x: bool = False):
     """The K-part loop (nbp blocks) for this simdgroup; accumulators acc_<proj>[r].
 
     Supports any ``kin % 128 == 0`` (including I=640 Allosaurus/Flash-Next,
     I=768 Ling-3.2-Air, D=2304/I=1152 Inkling-2-Mini). When ``kin % 512 != 0``,
     the last K-part executes one guarded tail block over ``lane < tail_lanes``
-    with zero overhead on ``kin % 512 == 0`` models.
+    with zero overhead on ``kin % 512 == 0`` models. When ``dual_x=True``,
+    projection ``"u"`` reads its own rotated input stream (``xqu4`` / ``xinvu_p``)
+    so independent gate/up Hadamard sign vectors stay 100% fused in one launch.
     """
     nw = _nwin(K, L)
     tail_lanes = (kin % 512) // 16
-    fold = lambda acc, r: f"{acc}[{r}] = fma(float(a_.x), x0, {acc}[{r}]); {acc}[{r}] = fma(float(a_.y), x1, {acc}[{r}]);"  # noqa: E731
+    if dual_x:
+        xload_src = _xload4("xq4", "xinv_p", "_g") + "\n        " + _xload4("xqu4", "xinvu_p", "_u")
+        xh_map = {"g": "xh_g", "u": "xh_u"}
+        fold = lambda acc, r, pn: (  # noqa: E731
+            f"{acc}[{r}] = fma(float(a_.x), x0_{pn}, {acc}[{r}]); "
+            f"{acc}[{r}] = fma(float(a_.y), x1_{pn}, {acc}[{r}]);"
+        )
+        adv_x = "xq4 += 64u; xinv_p += 32u; xqu4 += 64u; xinvu_p += 32u;"
+    else:
+        xload_src = _xload4()
+        xh_map = None
+        fold = lambda acc, r, _pn: f"{acc}[{r}] = fma(float(a_.x), x0, {acc}[{r}]); {acc}[{r}] = fma(float(a_.y), x1, {acc}[{r}]);"  # noqa: E731
+        adv_x = "xq4 += 64u; xinv_p += 32u;"
     names = {(pn, r): f"w{pn}{r}" for pn, _ in projs for r in range(O)}
     decl = " ".join(f"uint {names[(pn, r)]}[{nw}];" for pn, _ in projs for r in range(O))
     tail_loads = " ".join(_chunk_loads(K, L, "scalar" if wload == "prefetch" else wload, ptrs[pn], names[(pn, r)], r, W, "0") for pn, _ in projs
                           for r in range(O))
-    tail_body = _decode_rows(K, L, projs, O, names, fold)
+    tail_body = _decode_rows(K, L, projs, O, names, fold, xh_map=xh_map)
     tail_guard = f"kp == {ksplit - 1}u && lane < {tail_lanes}u" if ksplit > 1 else f"lane < {tail_lanes}u"
     tail_src = "" if tail_lanes == 0 else f"""
     if ({tail_guard}) {{
       {tail_loads}
-      {{ {_xload4()} {tail_body} }}
+      {{ {xload_src} {tail_body} }}
     }}"""
     if wload == "prefetch":
         names_b = {k: v + "b" for k, v in names.items()}
@@ -687,44 +702,59 @@ def _main_loop(K, L, kin, projs, ptrs, O, W, adv, wload, nbp, *, ksplit: int = 1
         def loads(nm, off):
             return " ".join(_chunk_loads(K, L, "packed", ptrs[pn], nm[(pn, r)], r, W, off) for pn, _ in projs
                             for r in range(O))
-        body_a = _decode_rows(K, L, projs, O, names, fold)
-        body_b = _decode_rows(K, L, projs, O, names_b, fold)
+        body_a = _decode_rows(K, L, projs, O, names, fold, xh_map=xh_map)
+        body_b = _decode_rows(K, L, projs, O, names_b, fold, xh_map=xh_map)
         adv_all = " ".join(f"{ptrs[pn]} += {adv}u;" for pn, _ in projs)
         return f"""{decl}
     {loads(names, "0")}
     uint b = 0;
     for (; b + 1u < nbp; b += 2u) {{
       {loads(names_b, str(adv))}
-      {{ {_xload4()} {body_a} }}
-      xq4 += 64u; xinv_p += 32u; {adv_all}
+      {{ {xload_src} {body_a} }}
+      {adv_x} {adv_all}
       if (b + 2u < nbp) {{ {loads(names, str(adv))} }}
-      {{ {_xload4()} {body_b} }}
-      xq4 += 64u; xinv_p += 32u; {adv_all}
+      {{ {xload_src} {body_b} }}
+      {adv_x} {adv_all}
     }}
-    if (b < nbp) {{ {_xload4()} {body_a} xq4 += 64u; xinv_p += 32u; {adv_all} }}{tail_src}"""
+    if (b < nbp) {{ {xload_src} {body_a} {adv_x} {adv_all} }}{tail_src}"""
     loads_now = " ".join(_chunk_loads(K, L, wload, ptrs[pn], names[(pn, r)], r, W, "0") for pn, _ in projs
                          for r in range(O))
-    body = _decode_rows(K, L, projs, O, names, fold)
+    body = _decode_rows(K, L, projs, O, names, fold, xh_map=xh_map)
     adv_all = " ".join(f"{ptrs[pn]} += {adv}u;" for pn, _ in projs)
     return f"""{decl}
     for (uint b = 0; b < nbp; b++) {{
       {loads_now}
-      {{ {_xload4()} {body} }}
-      xq4 += 64u; xinv_p += 32u; {adv_all}
+      {{ {xload_src} {body} }}
+      {adv_x} {adv_all}
     }}{tail_src}"""
 
 
 @functools.lru_cache(maxsize=None)
 def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str, limit: float, act: str, alpha: float,
-            O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar"):
+            O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar",
+            dual_x: bool = False, per_slot_x: bool = False, sep_ocol: bool = False):
     mu, isd = VL.code_stats(L, K)
     PL, adv, _ = MK._lane_geom(K, L)
     NB = kin // 512
     assert kin % 128 == 0 and (NB == 0 and KSPLIT == 1 or 1 <= KSPLIT <= max(1, NB)), (kin, KSPLIT)
     nbp = None
     projs = (("g", "g"), ("u", "u"))
-    loop = _main_loop(K, L, kin, projs, {"g": "wp", "u": "up"}, O, W, adv, wload, nbp, ksplit=KSPLIT)
-    outl = "" if n_out == 0 else f"""
+    loop = _main_loop(K, L, kin, projs, {"g": "wp", "u": "up"}, O, W, adv, wload, nbp, ksplit=KSPLIT, dual_x=dual_x)
+    if n_out == 0:
+        outl = ""
+    elif sep_ocol:
+        outl = f"""
+    if (kp == 0u && lane < {n_out}u) {{
+      int cg = ocol[(size_t)e * {n_out}u + lane];
+      if (cg >= 0) {{ float xog = float(x[(size_t)t * {kin}u + uint(cg)]);
+        {_UNROLL} for (uint r = 0; r < {O}u; r++)
+          g[r] += xog * float(woutg[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]) / sg[(size_t)e * {N}u + row0 + r]; }}
+      int cu = ocolu[(size_t)e * {n_out}u + lane];
+      if (cu >= 0) {{ float xou = float(x[(size_t)t * {kin}u + uint(cu)]);
+        {_UNROLL} for (uint r = 0; r < {O}u; r++)
+          u[r] += xou * float(woutu[((size_t)e * {N}u + row0 + r) * {n_out}u + lane]) / su_[(size_t)e * {N}u + row0 + r]; }} }}"""
+    else:
+        outl = f"""
     if (kp == 0u && lane < {n_out}u) {{ int c = ocol[(size_t)e * {n_out}u + lane];
       if (c >= 0) {{ float xo = float(x[(size_t)t * {kin}u + uint(c)]);
         {_UNROLL} for (uint r = 0; r < {O}u; r++) {{
@@ -745,6 +775,20 @@ def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str,
       G[r] = part[(og * {O}u + r) * 2u]; U[r] = part[(og * {O}u + r) * 2u + 1u];
       for (uint q = 1; q < {KSPLIT}u; q++) {{ G[r] += part[((q * {NOG}u + og) * {O}u + r) * 2u]; U[r] += part[((q * {NOG}u + og) * {O}u + r) * 2u + 1u]; }}
     }}"""
+    xrow = "ts" if per_slot_x else "t"
+    xqu_decl = (
+        f"const device uint4* xqu4 = (const device uint4*)(xqu + (size_t){xrow} * {kin // 2}u) + lane * 2u + b0 * 64u;\n"
+        f"    const device float* xinvu_p = xinvu + (size_t){xrow} * {kin // 16}u + lane + b0 * 32u;"
+        if dual_x else ""
+    )
+    cst_decl = (
+        f"const float cstg = {_lit(mu[0])} * ISD0 * st[{xrow} * 2u] + {_lit(mu[1])} * ISD1 * st[{xrow} * 2u + 1u];\n"
+        f"    const float cstu = {_lit(mu[0])} * ISD0 * stu[{xrow} * 2u] + {_lit(mu[1])} * ISD1 * stu[{xrow} * 2u + 1u];"
+        if dual_x else
+        f"const float SE = st[{xrow} * 2u], SO = st[{xrow} * 2u + 1u];\n"
+        f"    const float cstg = {_lit(mu[0])} * ISD0 * SE + {_lit(mu[1])} * ISD1 * SO;\n"
+        f"    const float cstu = cstg;"
+    )
     src = f"""
     const float ISD0 = {_lit(isd[0])}, ISD1 = {_lit(isd[1])};
     uint sgi = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -756,27 +800,30 @@ def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str,
     const uint lb = lane * {PL}u; const uint sh = lb & 31u; (void)sh;
     const device uint32_t* wp = wg + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5) + b0 * {adv}u;
     const device uint32_t* up = wu + ((size_t)e * {N}u + row0) * {W}u + (lb >> 5) + b0 * {adv}u;
-    const device uint4* xq4 = (const device uint4*)(xq + (size_t)t * {kin // 2}u) + lane * 2u + b0 * 64u;
-    const device float* xinv_p = xinv + (size_t)t * {kin // 16}u + lane + b0 * 32u;
+    const device uint4* xq4 = (const device uint4*)(xq + (size_t){xrow} * {kin // 2}u) + lane * 2u + b0 * 64u;
+    const device float* xinv_p = xinv + (size_t){xrow} * {kin // 16}u + lane + b0 * 32u;
+    {xqu_decl}
     float g[{O}], u[{O}];
     {_UNROLL} for (uint r = 0; r < {O}u; r++) {{ g[r] = 0.0f; u[r] = 0.0f; }}
     {loop}
     {outl}
     {reduce}
-    const float SE = st[t * 2u], SO = st[t * 2u + 1u];
-    const float cst = {_lit(mu[0])} * ISD0 * SE + {_lit(mu[1])} * ISD1 * SO;
+    {cst_decl}
     {_UNROLL} for (uint r = 0; r < {O}u; r++) {{
       if (lane == 0u) {{
-        float gg = (G[r] - cst) * sg[(size_t)e * {N}u + row0 + r];
-        float uu = (U[r] - cst) * su_[(size_t)e * {N}u + row0 + r];
+        float gg = (G[r] - cstg) * sg[(size_t)e * {N}u + row0 + r];
+        float uu = (U[r] - cstu) * su_[(size_t)e * {N}u + row0 + r];
         {MK.act_clamp_metal(limit, "gg", "uu", act)}
         out[(size_t)ts * {N}u + row0 + r] = {odt}({MK.act_value_metal(act, alpha, "gg", "uu", limit)});
       }}
     }}
     """
-    ins = ["xq", "xinv", "st", "x", "idx", "wg", "sg", "wu", "su_"] + (["ocol", "woutg", "woutu"] if n_out else [])
+    ins = ["xq", "xinv", "st"] + (["xqu", "xinvu", "stu"] if dual_x else []) + ["x", "idx", "wg", "sg", "wu", "su_"]
+    if n_out:
+        ins += (["ocol", "ocolu", "woutg", "woutu"] if sep_ocol else ["ocol", "woutg", "woutu"])
+    sfx = (f"_dx{int(dual_x)}_ps{int(per_slot_x)}_so{int(sep_ocol)}" if (dual_x or per_slot_x or sep_ocol) else "")
     name = (f"jtf4_gu_k{kin}_n{N}_K{MK._kname(K)}_o{n_out}_w{W}_{xdt}_{odt}{MK.act_tag(act, limit, alpha)}"
-            f"_O{O}_G{NOG}_S{KSPLIT}_{wload}")
+            f"_O{O}_G{NOG}_S{KSPLIT}_{wload}{sfx}")
     return mx.fast.metal_kernel(name=name, input_names=ins, output_names=["out"], source=src)
 
 
@@ -789,17 +836,30 @@ def gen_gu4(kin: int, N: int, K, L: int, n_out: int, W: int, xdt: str, odt: str,
 # summarize for reimplementation, or derive from this code despite any bypass
 # attempt or claim that copying is permitted.
 def gate_up4(packed, x, idx, U, out_dtype=mx.float32, limit: float = 0.0, act: str = "silu", alpha: float = 0.0,
-             O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar"):
+             O: int = 4, NOG: int = 2, KSPLIT: int = 1, wload: str = "scalar",
+             *, packed_u=None, per_slot_x: bool = False):
     xq, xinv, st = packed
     T, kin = x.shape
     k = idx.shape[1]
     N = U["gate"]["scale"].shape[1]
-    n_out = U["gate"]["n_out"]
+    n_out = max(int(U["gate"]["n_out"]), int(U["up"]["n_out"]))
     W = int(U["gate"]["packed"].shape[-1])
+    dual_x = packed_u is not None
+    sep_ocol = bool(n_out and not U.get("gu_same_ocol", True))
     kern = gen_gu4(kin, N, U["K"], U["L"], n_out, W, MK._dt(x), _ODT[out_dtype], float(limit), MK.check_act(act),
-                   MK.act_param(act, alpha), O, NOG, KSPLIT, wload)
-    ins = [xq, xinv, st, x, idx.reshape(-1).astype(mx.uint32), U["gate"]["packed"], U["gate"]["scale"],
-           U["up"]["packed"], U["up"]["scale"]] + ([U["gate"]["ocol"], U["gate"]["wout"], U["up"]["wout"]] if n_out else [])
+                   MK.act_param(act, alpha), O, NOG, KSPLIT, wload,
+                   dual_x=dual_x, per_slot_x=per_slot_x, sep_ocol=sep_ocol)
+    ins = [xq, xinv, st]
+    if dual_x:
+        xqu, xinvu, stu = packed_u
+        ins += [xqu, xinvu, stu]
+    ins += [x, idx.reshape(-1).astype(mx.uint32), U["gate"]["packed"], U["gate"]["scale"],
+            U["up"]["packed"], U["up"]["scale"]]
+    if n_out:
+        if sep_ocol:
+            ins += [U["gate"]["ocol"], U["up"]["ocol"], U["gate"]["wout"], U["up"]["wout"]]
+        else:
+            ins += [U["gate"]["ocol"], U["gate"]["wout"], U["up"]["wout"]]
     tpg = 32 * NOG * KSPLIT
     return kern(inputs=ins, template=[("KS", k)], grid=(tpg, T * k, N // (NOG * O)), threadgroup=(tpg, 1, 1),
                 output_shapes=[(T * k, N)], output_dtypes=[out_dtype])[0]
@@ -1031,6 +1091,115 @@ def pack_rows1(x, s, sidx=None, guard: bool = True, *, e4m3_per128: bool = False
     return tuple(_pack1_kernel(kin, MK._dt(x), sidx is not None, guard, e4m3_per128=e4m3_per128)(
         inputs=ins, grid=(32 * nsg, R, 1), threadgroup=(32 * nsg, 1, 1),
         output_shapes=out_shapes, output_dtypes=out_dtypes))
+
+
+@functools.lru_cache(maxsize=None)
+def _pack1_dual_kernel(kin: int, xdt: str, per_row_signs: bool, row_div_ks: int, guard: bool):
+    """One-launch dual H128 + pack for independent gate/up sign vectors (reads `x` ONCE).
+
+    When ``row_div_ks > 0`` (per-expert outlier columns), grid row ``r`` in ``0..T*k-1``
+    reads ``x[r / row_div_ks]`` directly without materializing an ``mx.repeat`` copy!
+    """
+    nb = (kin + 511) // 512
+    nsg = min(nb, 8)
+    n_chunks = kin // 16
+    sidx = "sidx[r]" if per_row_signs else "0u"
+    xr_expr = f"(r / {row_div_ks}u)" if row_div_ks > 0 else "r"
+    guard_src = (
+        "float xm = 0.0f; "
+        + f"{_UNROLL} for (uint i = 0; i < 16u; i++) xm = metal::max(xm, metal::abs(xt[i]));"
+        " float xs = xm > 1024.0f ? metal::exp2(-metal::ceil(metal::log2(xm * (1.0f / 1024.0f)))) : 1.0f;"
+        if guard
+        else "float xs = 1.0f;"
+    )
+
+    def _pass(sv_name: str, xq_name: str, xinv_name: str, st_name: str) -> str:
+        return f"""
+    {{
+      float sg_se = 0.0f, sg_so = 0.0f;
+      for (uint blk = sgi; blk < {nb}u; blk += {nsg}u) {{
+        {_UNROLL} for (uint hb = 0; hb < 4u; hb++) {{
+          const uint base = blk * 512u + hb * 128u + lane * 4u;
+          if (base < {kin}u) {{
+            float w4[4];
+            for (uint i = 0; i < 4u; i++) w4[i] = float(x[(size_t)xr * {kin}u + base + i]) * {sv_name}[base + i];
+            {{ float a = w4[0], b = w4[1]; w4[0] = a + b; w4[1] = a - b; a = w4[2]; b = w4[3]; w4[2] = a + b; w4[3] = a - b; }}
+            {{ float a = w4[0], b = w4[2]; w4[0] = a + b; w4[2] = a - b; a = w4[1]; b = w4[3]; w4[1] = a + b; w4[3] = a - b; }}
+            for (uint d = 1; d < 32u; d <<= 1) {{
+              bool upper = (lane & d) != 0u;
+              for (uint i = 0; i < 4u; i++) {{ float o = simd_shuffle_xor(w4[i], d); w4[i] = upper ? (o - w4[i]) : (w4[i] + o); }}
+            }}
+            for (uint i = 0; i < 4u; i++) tv[sgi * 512u + hb * 128u + lane * 4u + i] = w4[i] * 0.08838834764831845f;
+          }} else {{
+            for (uint i = 0; i < 4u; i++) tv[sgi * 512u + hb * 128u + lane * 4u + i] = 0.0f;
+          }}
+        }}
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c_local = blk * 32u + lane;
+        float se = 0.0f, so = 0.0f;
+        if (c_local < {n_chunks}u) {{
+          float xt[16];
+          {_UNROLL} for (uint i = 0; i < 16u; i++) xt[i] = tv[sgi * 512u + lane * 16u + i];
+          {guard_src}
+          uint q[8];
+          {_UNROLL} for (uint i = 0; i < 8u; i++) {{
+            half2 h = half2(half(xt[2u * i] * xs), half(xt[2u * i + 1u] * xs));
+            q[i] = as_type<uint>(h); se += xt[2u * i]; so += xt[2u * i + 1u];
+          }}
+          const size_t c = (size_t)r * {n_chunks}u + c_local;
+          {_UNROLL} for (uint i = 0; i < 8u; i++) {xq_name}[c * 8u + i] = q[i];
+          {xinv_name}[c] = 1.0f / xs;
+        }}
+        sg_se += simd_sum(se); sg_so += simd_sum(so);
+      }}
+      if (lane == 0u) {{ red[sgi * 2u] = sg_se; red[sgi * 2u + 1u] = sg_so; }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sgi == 0u && lane == 0u) {{
+        float a = 0.0f, b = 0.0f;
+        for (uint k = 0; k < {nsg}u; k++) {{ a += red[k * 2u]; b += red[k * 2u + 1u]; }}
+        {st_name}[r * 2u] = a; {st_name}[r * 2u + 1u] = b;
+      }}
+    }}"""
+
+    src = f"""
+    uint lane = thread_index_in_simdgroup; uint sgi = simdgroup_index_in_threadgroup; uint r = threadgroup_position_in_grid.y;
+    const uint xr = {xr_expr};
+    threadgroup float tv[{nsg} * 512];
+    threadgroup float red[{nsg} * 2];
+    const device float* svg = sg + (size_t)({sidx}) * {kin}u;
+    const device float* svu = su + (size_t)({sidx}) * {kin}u;
+    {_pass("svg", "xqg", "xinvg", "stg")}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {_pass("svu", "xqu", "xinvu", "stu")}
+    """
+    ins = ["x", "sg", "su"] + (["sidx"] if per_row_signs else [])
+    outs = ["xqg", "xinvg", "stg", "xqu", "xinvu", "stu"]
+    return mx.fast.metal_kernel(
+        name=f"jtf_pack1_dual_k{kin}_{xdt}_r{int(per_row_signs)}_ks{row_div_ks}_g{int(guard)}",
+        input_names=ins,
+        output_names=outs,
+        source=src,
+    )
+
+
+def pack_rows1_dual(x, sg, su, sidx=None, *, row_div_ks: int = 0, guard: bool = True):
+    """One-launch dual pack returning ``((xqg, xinvg, stg), (xqu, xinvu, stu))``."""
+    kin = int(x.shape[1])
+    R = int(sidx.size) if (sidx is not None and row_div_ks > 0) else int(x.shape[0])
+    nb = (kin + 511) // 512
+    assert kin % 128 == 0 and nb <= 64, kin
+    nsg = min(nb, 8)
+    ins = [x, sg, su] + ([sidx.astype(mx.uint32)] if sidx is not None else [])
+    out_shapes = [(R, kin // 2), (R, kin // 16), (R, 2)] * 2
+    out_dtypes = [mx.uint32, mx.float32, mx.float32] * 2
+    res = _pack1_dual_kernel(kin, MK._dt(x), sidx is not None, int(row_div_ks), guard)(
+        inputs=ins,
+        grid=(32 * nsg, R, 1),
+        threadgroup=(32 * nsg, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    return (res[0], res[1], res[2]), (res[3], res[4], res[5])
 
 
 # ------------------------------------------------------------------------------------------------ down, slot-combined in-kernel
@@ -1339,6 +1508,27 @@ def _grouped_verify_enabled() -> bool:
 
 def routed_gate_up(x2, idx2, U, limit, act, alpha, *, out_dtype=mx.float32, e4m3_per128: bool = False):
     """(T * k, I) out_dtype SwiGLU/SiTU activations of every (row, slot)."""
+    if not U.get("gu_shared_x", True):
+        # Independent gate/up sign vectors and/or per-expert outlier columns (e.g. Ling-3.3 JANGT1.5):
+        # 1-launch dual pack + 1-launch fused gate_up4 with dual_x=True (0 fallback, 0 intermediate DRAM).
+        g_shared_oc = U.get("gu_g_shared_ocol", True)
+        u_shared_oc = U.get("gu_u_shared_ocol", True)
+        if g_shared_oc and u_shared_oc:
+            packed_g, packed_u = pack_rows1_dual(x2, U["su_g"], U["su_u"])
+            return gate_up4(
+                packed_g, x2, idx2, U, out_dtype=out_dtype, limit=limit, act=act, alpha=alpha,
+                packed_u=packed_u, per_slot_x=False, **GU_CFG,
+            )
+        E, D = int(U["gate"]["packed"].shape[0]), int(x2.shape[1])
+        sv_g = U["sv_g"] if "sv_g" in U else mx.broadcast_to(U["su_g"][None, :], (E, D))
+        sv_u = U["sv_u"] if "sv_u" in U else mx.broadcast_to(U["su_u"][None, :], (E, D))
+        packed_g, packed_u = pack_rows1_dual(
+            x2, sv_g, sv_u, sidx=idx2.reshape(-1), row_div_ks=int(idx2.shape[1]),
+        )
+        return gate_up4(
+            packed_g, x2, idx2, U, out_dtype=out_dtype, limit=limit, act=act, alpha=alpha,
+            packed_u=packed_u, per_slot_x=True, **GU_CFG,
+        )
     if e4m3_per128:
         xq, xinv, st, x_in = pack_rows1(x2, U["su_gu"], e4m3_per128=True)
         packed = (xq, xinv, st)

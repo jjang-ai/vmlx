@@ -746,7 +746,7 @@ class SSMCompanionCache:
                         _mx_materialize(*arrays)
                     cloned_states.append(c)
                     continue
-                if type(s).__name__ == "Ling32KDACache":
+                if type(s).__name__ in {"Ling32KDACache", "Ling33SparseMLACache"}:
                     from ..models.bailing_moe_v3_vl.language import (
                         clone_ling32_layer_cache,
                     )
@@ -754,7 +754,8 @@ class SSMCompanionCache:
                     c = clone_ling32_layer_cache(
                         s, copy_fn=lambda value: mx.contiguous(mx.array(value))
                     )
-                    arrays = [value for value in c.cache if value is not None]
+                    src_arrs = getattr(c, "cache", None) if hasattr(c, "cache") else getattr(c, "state", ())
+                    arrays = [value for value in (src_arrs or ()) if value is not None]
                     if arrays:
                         _mx_materialize(*arrays)
                     cloned_states.append(c)

@@ -686,6 +686,10 @@ class ModelConfigRegistry:
             # HF model_type, but the registry family is "ling" and carries
             # the required dual-EOS list + sampling defaults. Treating the
             # stamp as a brand-new family silently drops those fields.
+            model_type_from_config = str(local_model_config.get("model_type") or "").lower()
+            text_model_type_from_config = str(
+                (local_model_config.get("text_config") or {}).get("model_type") or ""
+            ).lower()
             base = None
             for c in self._configs:
                 if c.family_name == family:
@@ -696,6 +700,25 @@ class ModelConfigRegistry:
                 for c in self._configs:
                     if family_l in {str(mt).lower() for mt in c.model_types}:
                         base = c
+                        break
+            if base is None or (
+                model_type_from_config == "bailing_moe_v3_vl"
+                and base.family_name == "ling"
+            ):
+                # Also match authoritative config.json model_type (e.g., Ling-3.3
+                # bundles whose converter stamped "family": "ling3" or "ling" while
+                # config.json declares "model_type": "bailing_moe_v3_vl").
+                for mt_cfg in (model_type_from_config, text_model_type_from_config):
+                    if not mt_cfg:
+                        continue
+                    for c in self._configs:
+                        if mt_cfg in {str(mt).lower() for mt in c.model_types}:
+                            base = c
+                            break
+                    if base is not None and not (
+                        model_type_from_config == "bailing_moe_v3_vl"
+                        and base.family_name == "ling"
+                    ):
                         break
             if base is None:
                 # Fall back to a fresh ModelConfig only when the stamp names a
@@ -756,6 +779,10 @@ class ModelConfigRegistry:
             has_config_media = _config_declares_media(local_model_config)
             base_supports_thinking = getattr(base, "supports_thinking", None)
             is_ling_family = base.family_name == "ling"
+            is_ling3_vl_family = (
+                base.family_name == "ling3_vl"
+                or model_type_from_config == "bailing_moe_v3_vl"
+            )
             is_zaya_family = base.family_name == "zaya"
             is_zaya1_vl_family = base.family_name == "zaya1_vl"
             is_hy3_family = base.family_name == "hy_v3"
@@ -828,6 +855,19 @@ class ModelConfigRegistry:
                 updates["supports_thinking"] = False
                 updates["reasoning_parser"] = None
                 updates["think_in_template"] = False
+            elif is_ling3_vl_family:
+                # Ling-3.2-Air / Ling-3.3-Flash (`bailing_moe_v3_vl`) templates
+                # open `<think>` when `enable_thinking=True`, emit `<think></think>`
+                # when `enable_thinking=False`, and emit GLM-4.7 XML tool calls.
+                # Older JANG converter stamps wrote legacy Ling-2.x capabilities
+                # (`family="ling3"`, `reasoning_parser="deepseek_r1"`,
+                # `tool_parser="deepseek"`, `think_in_template=False`). Pin the
+                # canonical contract regardless of stale converter stamps.
+                updates["supports_thinking"] = True
+                updates["reasoning_parser"] = "qwen3"
+                updates["tool_parser"] = "glm47"
+                updates["supports_native_tools"] = True
+                updates["think_in_template"] = True
             elif is_hy3_family:
                 # Hy3's template defaults to `reasoning_effort=no_think` and
                 # emits a closed `<think></think>` prefill. It only opens
@@ -891,6 +931,7 @@ class ModelConfigRegistry:
                     is_zaya_family
                     or is_zaya1_vl_family
                     or is_ling_family
+                    or is_ling3_vl_family
                     or is_hy3_family
                     or is_minimax_family
                     or is_mimo_v2_family
@@ -903,12 +944,14 @@ class ModelConfigRegistry:
                 and not is_mimo_v2_family
                 and not is_zaya_family
                 and not is_zaya1_vl_family
+                and not is_ling3_vl_family
             ):
                 updates["tool_parser"] = tp if tp != "none" else None
             if isinstance(tin, bool) and not (
                 is_zaya_family
                 or is_zaya1_vl_family
                 or is_ling_family
+                or is_ling3_vl_family
                 or is_hy3_family
             ) and (
                 base_supports_thinking is not False or preserve_template_metadata_when_no_thinking
@@ -984,8 +1027,12 @@ class ModelConfigRegistry:
             elif mod == "omni":
                 updates["is_mllm"] = False
             elif mod == "text":
-                if base.family_name == "zaya1_vl" and (
-                    model_type_from_config == "zaya1_vl" or has_config_vision
+                if (
+                    base.family_name == "zaya1_vl"
+                    and (model_type_from_config == "zaya1_vl" or has_config_vision)
+                ) or (
+                    is_ling3_vl_family
+                    and (model_type_from_config == "bailing_moe_v3_vl" or has_config_vision)
                 ):
                     updates["is_mllm"] = True
                 else:
@@ -1000,6 +1047,7 @@ class ModelConfigRegistry:
                 is_zaya_family
                 or is_zaya1_vl_family
                 or is_ling_family
+                or is_ling3_vl_family
                 or is_hy3_family
                 or is_mimo_v2_family
             )

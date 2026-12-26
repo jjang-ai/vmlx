@@ -4954,6 +4954,20 @@ def _hy4_vl_media_ok(engine) -> bool:
     return is_hy4_vl_model(model)
 
 
+def _ling3_vl_media_ok(engine) -> bool:
+    """True iff a text-routed Ling-3.3 (`bailing_moe_v3_vl`) model carries its native vision tower."""
+    try:
+        from .models.bailing_moe_v3_vl.processing import is_ling3_vl_model, ling3_vl_enabled
+    except Exception:
+        return False
+    if not ling3_vl_enabled():
+        return False
+    model = getattr(engine, "_model", None)
+    if model is None:
+        return False
+    return is_ling3_vl_model(model)
+
+
 def _messages_have_multimodal(messages) -> bool:
     for msg in messages or []:
         if hasattr(msg, "model_dump"):
@@ -5076,8 +5090,8 @@ def _responses_modalities_unsupported_after_m3_vl_carveout(
     engine,
     modalities: set[str],
 ) -> set[str]:
-    if modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine)):
-        # DeepSeek-V4.1 / Hy4-flash VL: images served on the text route (same gate as /v1/chat/completions).
+    if modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine) or _ling3_vl_media_ok(engine)):
+        # DeepSeek-V4.1 / Hy4-flash / Ling-3.3 VL: images served on the text route (same gate as /v1/chat/completions).
         return {m for m in modalities if str(m).lower() not in ("image", "vision")}
     if not modalities or not _m3_vl_media_ok(engine):
         return set(modalities or set())
@@ -5712,7 +5726,7 @@ def _loaded_runtime_modalities() -> list[str]:
     # DeepSeek-V4.1 runs its in-bundle vision tower on the text route (not an MLLM engine), so the MLLM check
     # below never saw it: /capabilities said ["text"] and the panel refused image attachments although
     # /v1/chat/completions serves them (_dsv41_vl_media_ok gates the same requests). Image-only (no video config).
-    if _dsv41_vl_media_ok(_engine) or _hy4_vl_media_ok(_engine):
+    if _dsv41_vl_media_ok(_engine) or _hy4_vl_media_ok(_engine) or _ling3_vl_media_ok(_engine):
         return ["text", "vision"]
     modalities = _loaded_mllm_modalities()
     if modalities is not None:
@@ -14525,6 +14539,55 @@ def _native_cache_status(
         })
 
     if (
+        family_name in {"ling3_vl", "bailing_moe_v3_vl"}
+        or scheduler_family == "bailing_moe_v3_vl"
+        or cache_subtype == "ling3_kda_mla_q8"
+    ):
+        prefix_configured = bool(
+            getattr(
+                scheduler,
+                "_prefix_cache_requested",
+                getattr(getattr(scheduler, "config", None), "enable_prefix_cache", False),
+            )
+        )
+        return _with_runtime_layout({
+            "family": "bailing_moe_v3_vl",
+            "schema": "ling33_sparse_mla_q8_v1",
+            "cache_type": "native_exact_kda_mla_q8",
+            "cache_subtype": "ling3_kda_mla_q8",
+            "kv_cache_quantization": "q8",
+            "components": [
+                "kda_recurrent_and_causal_conv",
+                "mla_latent_kv_q8_g64",
+                "csa_4tok_compressed_index_pool",
+            ],
+            "generic_turboquant_kv": {
+                "enabled": False,
+                "reason": "native_kda_and_q8_mla_compressed_state",
+            },
+            "cache_store_policy": {
+                "prompt_boundary_snapshot": "exact_typed_n_minus_1",
+                "state_roundtrip": "kda_conv_recurrent_and_q8_mla_csa_pool",
+                "generic_paged_blocks": "unsupported",
+                "prompt_disk_l2": "exact_typed_q8_latent_4k_delta",
+                "reuse": "exact_or_forward_prefix_from_typed_boundary",
+            },
+            "prefix_configured": prefix_configured,
+            "prefix": bool(
+                getattr(scheduler, "memory_aware_cache", None) is not None
+            ),
+            "paged": False,
+            "prompt_disk_l2_configured": bool(
+                getattr(scheduler, "_prompt_disk_cache_requested", disk_cache is not None)
+            ),
+            "block_disk_l2_configured": bool(
+                getattr(scheduler, "_block_disk_cache_requested", block_disk_store is not None)
+            ),
+            "prompt_disk_l2": bool(disk_cache is not None),
+            "block_disk_l2": False,
+        })
+
+    if (
         family_name == "openpangu_v2"
         or scheduler_family == "openpangu_v2"
         or cache_subtype == "openpangu_v2_composite"
@@ -15938,7 +16001,11 @@ def _text_lane_dspark_health_status(engine) -> dict | None:
     growable = bool(runtime.get("grow_draft_ladder") and runtime.get("fixed_width") is None)
     method = str(runtime.get("kind") or "dspark")
     rt_model_type = str(runtime.get("model_type") or "")
-    lane = "hy_v4_flash-text" if rt_model_type == "hy_v4_flash" else "text"
+    lane = (
+        "hy_v4_flash-text"
+        if rt_model_type == "hy_v4_flash"
+        else ("ling3-text" if rt_model_type == "bailing_moe_v3_vl" else "text")
+    )
     return {
         "enabled": True,
         "method": method,
@@ -20002,6 +20069,7 @@ async def create_anthropic_message(
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
         and not _hy4_vl_media_ok(engine)
+        and not _ling3_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/v1/messages")
 
@@ -21185,6 +21253,7 @@ async def ollama_chat(fastapi_request: Request):
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
         and not _hy4_vl_media_ok(engine)
+        and not _ling3_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/api/chat")
     chat_kwargs = {
@@ -21397,7 +21466,7 @@ async def ollama_chat(fastapi_request: Request):
 
     # Extract messages (same logic as create_chat_completion)
     if engine.is_mllm or (
-        (_m3_vl_media_ok(engine) or _dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
+        (_m3_vl_media_ok(engine) or _dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine) or _ling3_vl_media_ok(engine))
         and _messages_have_multimodal(chat_req.messages)
     ):
         messages = []
@@ -24408,8 +24477,8 @@ async def create_chat_completion(
             m for m in _chat_requested_modalities
             if str(m).lower() not in ("image", "vision", "video")
         }
-    elif _chat_requested_modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine)):
-        # DeepSeek-V4.1-Flash / Hy4-flash VL (images) served by the text-routed path.
+    elif _chat_requested_modalities and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine) or _ling3_vl_media_ok(engine)):
+        # DeepSeek-V4.1-Flash / Hy4-flash / Ling-3.3 VL (images) served by the text-routed path.
         _chat_requested_modalities = {
             m for m in _chat_requested_modalities
             if str(m).lower() not in ("image", "vision")
@@ -24485,6 +24554,7 @@ async def create_chat_completion(
         and not _m3_vl_media_ok(engine)
         and not _dsv41_vl_media_ok(engine)
         and not _hy4_vl_media_ok(engine)
+        and not _ling3_vl_media_ok(engine)
     ):
         _reject_unsupported_multimodal("/v1/chat/completions")
 
@@ -24740,7 +24810,7 @@ async def create_chat_completion(
             images
             and not engine.is_mllm
             and hasattr(engine, "_dsv41_vl_preprocess")  # the engine that pops this kwarg
-            and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
+            and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine) or _ling3_vl_media_ok(engine))
         ):
             # DeepSeek-V4.1 VL renders images in their ORIGINAL turns; the text route above
             # stripped them out of `messages`, so hand the engine the client's placement.
@@ -28271,7 +28341,7 @@ async def create_response(
     _dsv41_resp_vl = bool(
         _responses_has_media
         and not engine.is_mllm
-        and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine))
+        and (_dsv41_vl_media_ok(engine) or _hy4_vl_media_ok(engine) or _ling3_vl_media_ok(engine))
         and _normalize_modality_set(_responses_input_requested_modalities(request.input)) <= {"image", "vision"}
     )
     if (

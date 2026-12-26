@@ -46,7 +46,7 @@ export function bundledDsparkDefault(modelPath: string | undefined | null): bool
 // --max-num-seqs 1 with continuous batching and its own cache stack: like the text lane, the choice only selects
 // --dspark.
 const DSPARK_SINGLE_REQUEST_MODEL_TYPES = new Set(['minicpmv4_7'])
-const DSPARK_TEXT_LANE_MODEL_TYPES = new Set(['minimax_m3', 'minimax_m3_vl', 'ernie5_5_moe', 'hy_v4_flash', 'ergo'])
+const DSPARK_TEXT_LANE_MODEL_TYPES = new Set(['minimax_m3', 'minimax_m3_vl', 'ernie5_5_moe', 'hy_v4_flash', 'ergo', 'bailing_moe_v3_vl'])
 const DSPARK_INKLING_MODEL_TYPES = new Set(['inkling2', 'inkling2_loop'])
 const DSPARK_DSV41_MODEL_TYPES = new Set(['deepseek_v41'])
 
@@ -175,6 +175,16 @@ function findErnieDraft(root: string, cfg: any): string | null {
   return null
 }
 
+function findLing3Draft(root: string, cfg: any): string | null {
+  const dc = cfg?.dspark_config
+  if (!dc || typeof dc !== 'object' || !configDeclaresDspark(dc)) return null
+  const dir = resolve(root, 'dspark')
+  if (existsSync(join(dir, 'dspark.safetensors')) && existsSync(join(dir, 'dspark_config.json'))) {
+    return dir
+  }
+  return null
+}
+
 function findHy4Draft(root: string, cfg: any): string | null {
   let numLayers = Number(
     cfg?.dfly_num_hidden_layers ??
@@ -220,6 +230,7 @@ export function findBundledDsparkDrafter(modelPath: string | undefined | null): 
   if (modelType && DSPARK_INKLING_MODEL_TYPES.has(modelType)) return findInklingDraft(root, cfg)
   if (modelType && DSPARK_DSV41_MODEL_TYPES.has(modelType)) return findDsv41Draft(root, cfg)
   if (modelType === 'ernie5_5_moe') return findErnieDraft(root, cfg)
+  if (modelType === 'bailing_moe_v3_vl') return findLing3Draft(root, cfg)
   if (modelType === 'hy_v4_flash') return findHy4Draft(root, cfg)
   if (modelType === 'lyber_hy4_text' || modelType === 'lyber_hy4' || String(cfg?.text_config?.model_type || '').toLowerCase() === 'lyber_hy4_text') {
     const dir = resolve(root, 'dfly2')

@@ -44,24 +44,68 @@ _SOURCE = r"""
  uint lane=thread_index_in_simdgroup;
  uint sg=simdgroup_index_in_threadgroup;
  size_t group=threadgroup_position_in_grid.x;
- threadgroup float mat[4096];
+ // Stride 65 eliminates 32-way shared-memory bank conflicts on mat[lane * 65 + col]!
+ threadgroup float mat[64 * 65];
  threadgroup float oldrow[64];
- for(uint x=tid;x<4096;x+=256) mat[x]=a[group*4096+x];
+ for(uint x=tid;x<4096;x+=256) {
+   uint r = x >> 6;
+   uint c = x & 63u;
+   mat[r * 65u + c] = a[group * 4096 + x];
+ }
  threadgroup_barrier(mem_flags::mem_threadgroup);
  for(uint i=1;i<64;++i){
-   if(tid<64) oldrow[tid]=mat[i*64+tid];
+   if(tid<i) oldrow[tid]=mat[i*65u+tid];
    threadgroup_barrier(mem_flags::mem_threadgroup);
    for(uint col=sg;col<i;col+=8){
-     float p0=oldrow[lane]*mat[lane*64+col];
-     float acc=p0+0.0f;
-     float p1=oldrow[lane+32]*mat[(lane+32)*64+col];
-     acc=p1+acc;
+     float acc = 0.0f;
+     if (lane < i) acc = oldrow[lane] * mat[lane * 65u + col];
+     if (lane + 32u < i) acc = (oldrow[lane + 32u] * mat[(lane + 32u) * 65u + col]) + acc;
      float sum=metal::simd_sum(acc);
-     if(lane==0) mat[i*64+col]=oldrow[col]+sum;
+     if(lane==0) mat[i*65u+col]=oldrow[col]+sum;
    }
    threadgroup_barrier(mem_flags::mem_threadgroup);
  }
- for(uint x=tid;x<4096;x+=256) b[group*4096+x]=mat[x];
+ for(uint x=tid;x<4096;x+=256) {
+   uint r = x >> 6;
+   uint c = x & 63u;
+   b[group * 4096 + x] = mat[r * 65u + c];
+ }
+"""
+
+_SOURCE_SCALED = r"""
+ uint tid=thread_index_in_threadgroup;
+ uint lane=thread_index_in_simdgroup;
+ uint sg=simdgroup_index_in_threadgroup;
+ size_t group=threadgroup_position_in_grid.x;
+ // Stride 65 eliminates 32-way shared-memory bank conflicts on mat[lane * 65 + col]!
+ threadgroup float mat[64 * 65];
+ threadgroup float oldrow[64];
+ threadgroup float bc_sh[64];
+ if (tid < 64u) bc_sh[tid] = bc[group * 64u + tid];
+ for(uint x=tid;x<4096;x+=256) {
+   uint r = x >> 6;
+   uint c = x & 63u;
+   mat[r * 65u + c] = a[group * 4096 + x];
+ }
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ for(uint i=1;i<64;++i){
+   if(tid<i) oldrow[tid]=mat[i*65u+tid];
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+   for(uint col=sg;col<i;col+=8){
+     float acc = 0.0f;
+     if (lane < i) acc = oldrow[lane] * mat[lane * 65u + col];
+     if (lane + 32u < i) acc = fma(oldrow[lane + 32u], mat[(lane + 32u) * 65u + col], acc);
+     float sum=metal::simd_sum(acc);
+     if(lane==0) mat[i*65u+col]=oldrow[col]+sum;
+   }
+   threadgroup_barrier(mem_flags::mem_threadgroup);
+ }
+ for(uint x=tid;x<4096;x+=256) {
+   uint r = x >> 6;
+   uint c = x & 63u;
+   float v = mat[r * 65u + c] + (r == c ? 1.0f : 0.0f);
+   b[group * 4096 + x] = v * bc_sh[c];
+ }
 """
 
 @lru_cache(maxsize=1)
@@ -81,9 +125,47 @@ def _compatible_runtime():
 @lru_cache(maxsize=1)
 def _kernel():
     return mx.fast.metal_kernel(
-        name="vmlx_glm5_kda_substitution_v2", input_names=["a"], output_names=["b"],
+        name="vmlx_glm5_kda_substitution_v3", input_names=["a"], output_names=["b"],
         ensure_row_contiguous=True, compile_options={"math_mode": "safe"}, source=_SOURCE,
     )
+
+
+@lru_cache(maxsize=1)
+def _kernel_scaled():
+    return mx.fast.metal_kernel(
+        name="vmlx_glm5_kda_substitution_scaled_v1", input_names=["a", "bc"], output_names=["b"],
+        ensure_row_contiguous=True, source=_SOURCE_SCALED,
+    )
+
+
+def kda_substitution_scaled(a, bc, *, enabled=None):
+    """Fused substitution + `(A + I) * bc[..., None, :]` in one bank-conflict-free Metal dispatch."""
+    global _FAILED, _OBSERVED, _CALLS
+    if enabled is None:
+        enabled = glm5_kda_substitution_requested()
+    if (not enabled or _FAILED or a.ndim != 5 or a.shape[0] < 1
+            or a.shape[1] < 1
+            or a.shape[-2:] != (64, 64) or a.shape[2] < 1
+            or a.dtype != mx.float32 or bc.dtype != mx.float32
+            or bc.shape != a.shape[:-1]
+            or mx.default_device() != mx.gpu
+            or not _compatible_runtime()):
+        return None
+    try:
+        result = _kernel_scaled()(
+            inputs=[a, bc], grid=(a.size // 4096 * 256, 1, 1),
+            threadgroup=(256, 1, 1), output_shapes=[a.shape], output_dtypes=[mx.float32],
+        )[0]
+        if not _OBSERVED:
+            mx.eval(result)
+            _OBSERVED = True
+            logger.info("GLM KDA scaled substitution active: shape=%s", tuple(a.shape))
+        _CALLS += 1
+        return result
+    except (RuntimeError, ValueError) as exc:
+        _FAILED = True
+        logger.warning("GLM KDA scaled substitution unavailable; retaining stock solver: %s", exc)
+        return None
 
 def kda_substitution(a, *, enabled=None):
     global _FAILED, _OBSERVED, _CALLS

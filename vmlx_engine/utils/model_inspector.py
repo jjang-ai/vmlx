@@ -101,8 +101,15 @@ def _detect_turboquant_layer_types(
     # mlx_lm.models.bailing_hybrid deterministically chooses MLA attention
     # layers by layer_group_size and uses ArraysCache for every other GLA/SSM
     # layer. Treat it as a hybrid TQ cache, not as all-attention.
-    if model_type in ("bailing_hybrid", "bailing_moe_v2_5"):
-        group = int(text_cfg.get("layer_group_size") or 0)
+    if model_type in ("bailing_hybrid", "bailing_moe_v2_5", "bailing_moe_v3_vl"):
+        raw_group = text_cfg.get("layer_group_size")
+        if isinstance(raw_group, (list, tuple)) and len(raw_group) >= n_layers:
+            layer_types = [
+                "attention" if int(raw_group[i]) == 0 else "ssm"
+                for i in range(n_layers)
+            ]
+            return layer_types, key_dim, val_dim
+        group = int(raw_group or 0)
         if group > 0:
             layer_types = []
             full_groups = n_layers // group

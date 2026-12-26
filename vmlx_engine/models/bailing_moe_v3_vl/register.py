@@ -37,9 +37,10 @@ def _register_prompt_cache_classes() -> None:
     try:
         import mlx_lm.models.cache as mlx_cache
 
-        from .language import Ling32KDACache
+        from .language import Ling32KDACache, Ling33SparseMLACache
 
         setattr(mlx_cache, "Ling32KDACache", Ling32KDACache)
+        setattr(mlx_cache, "Ling33SparseMLACache", Ling33SparseMLACache)
     except Exception as exc:
         logger.debug("Ling32KDACache registration skipped: %s", exc)
 
@@ -53,7 +54,7 @@ def register_bailing_moe_v3_vl_runtime() -> bool:
     _register_prompt_cache_classes()
 
     from .config import ModelConfig, TextConfig, VisionConfig
-    from .language import LanguageModel as TextLanguageModel, Ling32KDACache
+    from .language import LanguageModel as TextLanguageModel, Ling32KDACache, Ling33SparseMLACache
     from .processing import BailingMM2ImageProcessor, BailingMM2Processor
     from .vision import VisionModel
     from .vlm import LanguageModel, Model
@@ -66,6 +67,7 @@ def register_bailing_moe_v3_vl_runtime() -> bool:
             lm_mod.Model = TextLanguageModel
             lm_mod.ModelArgs = TextConfig
             lm_mod.Ling32KDACache = Ling32KDACache
+            lm_mod.Ling33SparseMLACache = Ling33SparseMLACache
             lm_mod.__file__ = str(Path(__file__).resolve())
             lm_mod.__package__ = _LM_PACKAGE
             sys.modules[_LM_PACKAGE] = lm_mod
@@ -92,6 +94,7 @@ def register_bailing_moe_v3_vl_runtime() -> bool:
         "ImageProcessor": BailingMM2ImageProcessor,
         "Processor": BailingMM2Processor,
         "Ling32KDACache": Ling32KDACache,
+        "Ling33SparseMLACache": Ling33SparseMLACache,
     }
     for name, val in exports.items():
         setattr(module, name, val)

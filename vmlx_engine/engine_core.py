@@ -584,6 +584,23 @@ class EngineCore:
                         )
                     except Exception as exc:
                         logger.warning("Hy4 per-image cache keys failed (%s); using one key for the request", exc)
+                elif media_extra is None and getattr(self.scheduler, "_uses_ling3_cache", False):
+                    try:
+                        from .models.bailing_moe_v3_vl.processing import ling3_per_image_cache_keys
+
+                        cfg = getattr(self.model, "config", None)
+                        img_tok = int(getattr(cfg, "image_token_id", 157157))
+                        vcfg = getattr(cfg, "vision_config", None)
+                        msz = int(getattr(vcfg, "spatial_merge_size", 2) if vcfg is not None else 2)
+                        media_extra = ling3_per_image_cache_keys(
+                            prompt_token_ids,
+                            pixel_values,
+                            image_grid_thw,
+                            image_token_id=img_tok,
+                            merge_size=msz,
+                        )
+                    except Exception as exc:
+                        logger.warning("Ling-3.3 per-image cache keys failed (%s); using one key for the request", exc)
             media_extra = media_extra or _mllm_media_cache_extra_keys(request)
             if media_extra:
                 from .cache_key import merge_cache_extra_keys

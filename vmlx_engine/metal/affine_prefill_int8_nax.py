@@ -1807,14 +1807,37 @@ def install_affine_prefill_int8_nax_hook() -> bool:
         return True
 
     def _affine_i8_nax_call(self, x):
+        bits = int(self.bits)
+        mode = getattr(self, "mode", "affine")
+        biases = getattr(self, "biases", None)
+        if bits == 8 and mode == "affine" and biases is not None and x.ndim >= 2:
+            k = int(x.shape[-1])
+            if k > 0:
+                m = int(x.size) // k
+                if 2 <= m <= 16:
+                    from .q8_multirow_gemv import q8_verify_fast_matmul
+
+                    y_q8 = q8_verify_fast_matmul(
+                        x,
+                        self.weight,
+                        self.scales,
+                        biases,
+                        group_size=int(self.group_size),
+                        bits=8,
+                        mode="affine",
+                    )
+                    if y_q8 is not None:
+                        if "bias" in self:
+                            y_q8 = y_q8 + self["bias"]
+                        return y_q8
         y = maybe_matmul(
             x,
             self.weight,
             self.scales,
-            getattr(self, "biases", None),
+            biases,
             group_size=int(self.group_size),
-            bits=int(self.bits),
-            mode=getattr(self, "mode", "affine"),
+            bits=bits,
+            mode=mode,
             outlier_guard=True,
         )
         if y is not None:

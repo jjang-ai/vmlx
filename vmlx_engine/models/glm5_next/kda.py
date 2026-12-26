@@ -382,6 +382,118 @@ def _substitution_sliced(A):
     return mx.concatenate(parts, axis=2)
 
 
+def _substitution_scaled_sliced(A, bc):
+    """Fused bank-conflict-free substitution + `(A + I) * bc[..., None, :]` (<=32 chunks/launch)."""
+    from vmlx_engine.metal.glm5_kda_substitution import kda_substitution_scaled
+
+    NT = A.shape[2]
+    if NT <= 32:
+        return kda_substitution_scaled(A, bc)
+    parts = []
+    for lo in range(0, NT, 32):
+        part = kda_substitution_scaled(A[:, :, lo:lo + 32], bc[:, :, lo:lo + 32])
+        if part is None:
+            return None
+        parts.append(part)
+    return mx.concatenate(parts, axis=2)
+
+
+def kda_chunked_prepared(
+    qc: mx.array,
+    kc: mx.array,
+    vc: mx.array,
+    gc: mx.array,
+    bc: mx.array,
+    state: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Chunked KDA core operating directly on pre-chunked `[B, H, NT, 64, D]` FP32 tensors.
+
+    Returns `(o_chunked [B, H, NT, 64, V], final_state [B, H, K, V])` without forcing a
+    transpose copy so fused callers (`ling3_kda_out_gnorm`) can stream straight to `[B, T0, H*V]`.
+    """
+    B, H, NT, BT, K = (int(v) for v in qc.shape)
+    V = int(vc.shape[-1])
+    Aqk_all = None
+    A = None
+    if BT == 64 and K == 128:
+        from vmlx_engine.metal.glm5_kda_pairwise_tri import kda_pairwise_tri
+        tri = kda_pairwise_tri(qc, kc, gc, bc)
+        if tri is not None:
+            A, Aqk_all = tri
+    if A is None:
+        lower = mx.tril(mx.ones((BT, BT), dtype=mx.bool_), k=-1)
+        batched_enabled = _REGISTER_PAIRWISE_REQUESTED and (_REGISTER_PAIRWISE_EXPLICIT or B == 1)
+        Akk = glm5_pairwise_sum(kc, kc, gc, enabled=batched_enabled)
+        if Akk is None:
+            akk_chunks = []
+            for ci in range(NT):
+                g_c = gc[:, :, ci]
+                k_c = kc[:, :, ci]
+                akk_chunks.append(_pairwise_sum(k_c, k_c, g_c))
+            Akk = mx.stack(akk_chunks, axis=2)
+        A = mx.where(lower, -(Akk * bc[..., None]), mx.zeros_like(Akk))
+
+    A_scaled = _substitution_scaled_sliced(A, bc) if BT == 64 else None
+    if A_scaled is not None:
+        A = A_scaled
+    else:
+        solved = _substitution_sliced(A) if BT == 64 else None
+        if solved is not None:
+            A = solved
+        else:
+            for i in range(1, BT):
+                upd = mx.sum(A[..., i, :, None] * A[..., :, :i], axis=-2)
+                A[..., i, :i] = A[..., i, :i] + upd
+        A = (A + mx.eye(BT, dtype=mx.float32)) * bc[..., None, :]
+
+    w = u = None
+    if BT == 64 and K == 128 and V % 32 == 0:
+        from vmlx_engine.metal.glm5_kda_recurrence import kda_wu_nax
+        wu_res = kda_wu_nax(A, kc, gc, vc)
+        if wu_res is not None:
+            w, u = wu_res
+    if w is None or u is None:
+        w = A @ (mx.exp(gc) * kc)
+        u = A @ vc
+
+    S = mx.zeros((B, H, K, V), dtype=mx.float32) if state is None else state.astype(mx.float32)
+    if Aqk_all is None:
+        strict_upper = mx.triu(mx.ones((BT, BT), dtype=mx.bool_), k=1)
+        batched_enabled = _REGISTER_PAIRWISE_REQUESTED and (_REGISTER_PAIRWISE_EXPLICIT or B == 1)
+        Aqk_all = glm5_pairwise_sum(qc, kc, gc, enabled=batched_enabled)
+        if Aqk_all is not None:
+            Aqk_all = mx.where(strict_upper, mx.zeros_like(Aqk_all), Aqk_all)
+
+    fused_recur = None
+    if Aqk_all is not None and BT == 64 and K == 128 and V % 32 == 0:
+        from vmlx_engine.metal.glm5_kda_recurrence import kda_recurrence_metal3, kda_recurrence_nax
+        fused_recur = kda_recurrence_nax(qc, kc, gc, w, u, Aqk_all, S)
+        if fused_recur is None:
+            fused_recur = kda_recurrence_metal3(qc, kc, gc, w, u, Aqk_all, S)
+    if fused_recur is not None:
+        return fused_recur
+
+    q_exp_all = qc * mx.exp(gc)
+    g_last_all = gc[:, :, :, -1]
+    decay_all = mx.exp(g_last_all)[..., None]
+    k_dec_all = (
+        mx.exp(g_last_all[:, :, :, None, :] - gc) * kc
+    ).transpose(0, 1, 2, 4, 3)
+    outs = []
+    strict_upper = mx.triu(mx.ones((BT, BT), dtype=mx.bool_), k=1) if Aqk_all is None else None
+    for i in range(NT):
+        if Aqk_all is not None:
+            Aqk = Aqk_all[:, :, i]
+        else:
+            q_i, k_i, g_i = qc[:, :, i], kc[:, :, i], gc[:, :, i]
+            Aqk = _pairwise_sum(q_i, k_i, g_i)
+            Aqk = mx.where(strict_upper, mx.zeros_like(Aqk), Aqk)
+        v_i = u[:, :, i] - w[:, :, i] @ S
+        outs.append(q_exp_all[:, :, i] @ S + Aqk @ v_i)
+        S = S * decay_all[:, :, i] + (k_dec_all[:, :, i] @ v_i)
+    return mx.stack(outs, axis=2), S
+
+
 def kda_chunked(
     q: mx.array,
     k: mx.array,
@@ -430,78 +542,6 @@ def kda_chunked(
     gc = mx.cumsum(chunked(g, K), axis=-2)                 # within-chunk cumsum
     bc = beta.reshape(B, NT, BT, H).transpose(0, 3, 1, 2).astype(mx.float32)
 
-    # Akk[..., c, j] = sum_d k[c,d] * exp(g[c,d]-g[j,d]) * k[j,d] for c > j.
-    # Clamp BEFORE exp: lossless on the used lower-triangular region (g is a
-    # cumsum of non-positives); the upper region would produce inf otherwise.
-    # Fast fused triangular path computes strictly-lower A_in (-Akk * beta) and
-    # lower Aqk in one single chunk-tiled Metal dispatch (3.4x faster, 0 upper work).
-    Aqk_all = None
-    A = None
-    if BT == 64 and K == 128:
-        from vmlx_engine.metal.glm5_kda_pairwise_tri import kda_pairwise_tri
-        tri = kda_pairwise_tri(qc, kc, gc, bc)
-        if tri is not None:
-            A, Aqk_all = tri
-    if A is None:
-        lower = mx.tril(mx.ones((BT, BT), dtype=mx.bool_), k=-1)
-        batched_enabled = _REGISTER_PAIRWISE_REQUESTED and (_REGISTER_PAIRWISE_EXPLICIT or B == 1)
-        Akk = glm5_pairwise_sum(kc, kc, gc, enabled=batched_enabled)
-        if Akk is None:
-            akk_chunks = []
-            for ci in range(NT):
-                g_c = gc[:, :, ci]                              # [B,H,BT,K]
-                k_c = kc[:, :, ci]
-                akk_chunks.append(_pairwise_sum(k_c, k_c, g_c))
-            Akk = mx.stack(akk_chunks, axis=2)                  # [B,H,NT,BT,BT]
-        A = mx.where(lower, -(Akk * bc[..., None]), mx.zeros_like(Akk))
-
-    # forward substitution: (I - lower(A))^{-1}-style accumulation
-    solved = _substitution_sliced(A) if BT == 64 else None
-    if solved is not None:
-        A = solved
-    else:
-        for i in range(1, BT):
-            upd = mx.sum(A[..., i, :, None] * A[..., :, :i], axis=-2)
-            A[..., i, :i] = A[..., i, :i] + upd
-    A = (A + mx.eye(BT, dtype=mx.float32)) * bc[..., None, :]
-
-    w = A @ (mx.exp(gc) * kc)                               # [B,H,NT,BT,K]
-    u = A @ vc                                              # [B,H,NT,BT,V]
-
-    S = mx.zeros((B, H, K, V), dtype=mx.float32) if state is None else state.astype(mx.float32)
-    if Aqk_all is None:
-        strict_upper = mx.triu(mx.ones((BT, BT), dtype=mx.bool_), k=1)
-        batched_enabled = _REGISTER_PAIRWISE_REQUESTED and (_REGISTER_PAIRWISE_EXPLICIT or B == 1)
-        Aqk_all = glm5_pairwise_sum(qc, kc, gc, enabled=batched_enabled)
-        if Aqk_all is not None:
-            Aqk_all = mx.where(strict_upper, mx.zeros_like(Aqk_all), Aqk_all)
-
-    fused_recur = None
-    if Aqk_all is not None and BT == 64 and K == 128 and V % 32 == 0:
-        from vmlx_engine.metal.glm5_kda_recurrence import kda_recurrence_nax
-        fused_recur = kda_recurrence_nax(qc, kc, gc, w, u, Aqk_all, S)
-    if fused_recur is not None:
-        o, S = fused_recur
-    else:
-        q_exp_all = qc * mx.exp(gc)
-        g_last_all = gc[:, :, :, -1]                            # [B,H,NT,K]
-        decay_all = mx.exp(g_last_all)[..., None]               # [B,H,NT,K,1]
-        k_dec_all = (
-            mx.exp(g_last_all[:, :, :, None, :] - gc) * kc
-        ).transpose(0, 1, 2, 4, 3)                              # [B,H,NT,K,BT]
-        outs = []
-        strict_upper = mx.triu(mx.ones((BT, BT), dtype=mx.bool_), k=1) if Aqk_all is None else None
-        for i in range(NT):
-            if Aqk_all is not None:
-                Aqk = Aqk_all[:, :, i]
-            else:
-                q_i, k_i, g_i = qc[:, :, i], kc[:, :, i], gc[:, :, i]
-                Aqk = _pairwise_sum(q_i, k_i, g_i)
-                Aqk = mx.where(strict_upper, mx.zeros_like(Aqk), Aqk)
-            v_i = u[:, :, i] - w[:, :, i] @ S
-            outs.append(q_exp_all[:, :, i] @ S + Aqk @ v_i)
-            S = S * decay_all[:, :, i] + (k_dec_all[:, :, i] @ v_i)
-        o = mx.stack(outs, axis=2)                              # [B,H,NT,BT,V]
-
+    o, S = kda_chunked_prepared(qc, kc, vc, gc, bc, state=state)
     o = o.transpose(0, 2, 3, 1, 4).reshape(B, T, H, V)
     return o[:, :T0], S

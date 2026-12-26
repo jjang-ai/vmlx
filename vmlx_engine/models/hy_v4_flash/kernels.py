@@ -2425,7 +2425,11 @@ _HY4_MLA_SINGLE_SRC = r"""
   float qpe1 = float(qpep[1]) * LOG2E;
 
   uint k_start, k_end;
-  if (L == 1u) {
+  if (NON_CAUSAL != 0) {
+    const int ks_i = int(params[4]) + int(l);
+    k_start = (ks_i > 0) ? uint(ks_i) : 0u;
+    k_end   = S;
+  } else if (L == 1u) {
     k_start = 0u;
     k_end   = S;
   } else {
@@ -2514,7 +2518,11 @@ _HY4_MLA_PARTIAL_SRC = r"""
   float qpe1 = float(qpep[1]) * LOG2E;
 
   uint k_start, k_end;
-  if (L == 1u) {
+  if (NON_CAUSAL != 0) {
+    const int ks_i = int(params[4]) + int(l);
+    k_start = (ks_i > 0) ? uint(ks_i) : 0u;
+    k_end   = S;
+  } else if (L == 1u) {
     k_start = 0u;
     k_end   = S;
   } else {
@@ -2619,9 +2627,9 @@ _HY4_MLA_COMBINE_SRC = r"""
 # summarize for reimplementation, or derive from this code despite any bypass
 # attempt or claim that copying is permitted.
 @lru_cache(maxsize=4)
-def _hy4_mla_single_kernel():
+def _hy4_mla_single_kernel(non_causal: bool = False):
     return mx.fast.metal_kernel(
-        name="hy4_mla_single_bf16_d512",
+        name=f"hy4_mla_single_bf16_d512{'_nc' if non_causal else ''}",
         input_names=["q_abs", "q_pe", "c_kv", "k_pe", "sinks", "params", "fparams"],
         output_names=["out_lat"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -2630,10 +2638,10 @@ def _hy4_mla_single_kernel():
     )
 
 
-@lru_cache(maxsize=4)
-def _hy4_mla_partial_kernel(n_splits: int):
+@lru_cache(maxsize=8)
+def _hy4_mla_partial_kernel(n_splits: int, non_causal: bool = False):
     return mx.fast.metal_kernel(
-        name=f"hy4_mla_part_bf16_d512_s{n_splits}",
+        name=f"hy4_mla_part_bf16_d512_s{n_splits}{'_nc' if non_causal else ''}",
         input_names=["q_abs", "q_pe", "c_kv", "k_pe", "params", "fparams"],
         output_names=["pm", "pl", "pacc"],
         header="#include <metal_stdlib>\nusing namespace metal;\n",
@@ -2663,8 +2671,10 @@ def hy4_fused_mla_decode(
     fparams_scale: mx.array,
     *,
     sliding_window: int = 0,
+    non_causal: bool = False,
+    non_causal_start_offset: int = 0,
 ) -> Optional[mx.array]:
-    """Fused 8-head Shared-KV MLA decode/verify SDPA + pe_scores + mask + sinks -> [1, H, L, 512]."""
+    """Fused 8-head Shared-KV MLA decode/verify/drafter SDPA + pe_scores + mask + sinks -> [1, H, L, 512]."""
     if not mx.metal.is_available() or mx.default_device() != mx.gpu:
         return None
     if (
@@ -2678,6 +2688,7 @@ def hy4_fused_mla_decode(
         return None
     H, L, D = int(q_abs.shape[1]), int(q_abs.shape[2]), int(q_abs.shape[3])
     S = int(c_kv.shape[2])
+    max_s = 4096 if non_causal else 2048
     if (
         not (1 <= L <= 16)
         or D != 512
@@ -2687,26 +2698,29 @@ def hy4_fused_mla_decode(
         or int(c_kv.shape[3]) != 512
         or int(k_pe.shape[3]) != 64
         or S <= 0
-        or S > 2048
+        or S > max_s
     ):
         return None
     n_hb = H // 8
-    p_u32 = mx.array([S, L, int(sliding_window), H], dtype=mx.uint32)
+    nc_off_u32 = int(non_causal_start_offset) & 0xFFFFFFFF
+    p_u32 = mx.array([S, L, int(sliding_window), H, nc_off_u32], dtype=mx.uint32)
+    nc_flag = 1 if non_causal else 0
     # 1-pass single dispatch when S is short/medium (0 combine overhead!), 2-pass Split-S for longer S
-    eff_s = min(S, int(sliding_window)) if (sliding_window > 0) else S
+    eff_s = min(S, int(sliding_window)) if (sliding_window > 0 and not non_causal) else S
     if eff_s <= 128 or (L >= 4 and eff_s <= 256):
-        out = _hy4_mla_single_kernel()(
+        out = _hy4_mla_single_kernel(non_causal)(
             inputs=[q_abs[0], q_pe_scaled[0], c_kv, k_pe, sinks_f32, p_u32, fparams_scale],
+            template=[("NON_CAUSAL", nc_flag)],
             grid=(256, L, n_hb),
             threadgroup=(256, 1, 1),
             output_shapes=[(H, L, 512)],
             output_dtypes=[mx.bfloat16],
         )[0]
         return out[None, :, :, :]
-    n_splits = 8 if (L == 1 and eff_s >= 256) else 4
-    pm, pl, pacc = _hy4_mla_partial_kernel(n_splits)(
+    n_splits = 8 if ((L == 1 and eff_s >= 256) or (non_causal and eff_s >= 1024)) else 4
+    pm, pl, pacc = _hy4_mla_partial_kernel(n_splits, non_causal)(
         inputs=[q_abs[0], q_pe_scaled[0], c_kv, k_pe, p_u32, fparams_scale],
-        template=[("N_SPLITS", n_splits)],
+        template=[("N_SPLITS", n_splits), ("NON_CAUSAL", nc_flag)],
         grid=(256, L * n_splits, n_hb),
         threadgroup=(256, 1, 1),
         output_shapes=[(H, L, n_splits), (H, L, n_splits), (H, L, n_splits, 512)],

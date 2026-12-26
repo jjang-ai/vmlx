@@ -2083,14 +2083,15 @@ class DiskCacheManager:
                 {"Glm5KDACache", "Glm5MLACache"}.issubset(set(cache_classes))
                 or "ErnieLayerCache" in cache_classes
                 or "HyV4LayerCache" in cache_classes
+                or "Ling33SparseMLACache" in cache_classes
             )
             # ─── 4K-Block Content-Addressed Delta Path (eliminates O(N^2) SSD rewrites) ───
             # Enabled in BOTH standalone mode and managed SSD pool mode (--disk-cache-pool).
-            # HyV4LayerCache uses compact Q8 latent MLA (~8.6 KB/tok) and slices cleanly into 4K blocks.
+            # HyV4LayerCache and Ling33SparseMLACache use compact Q8 latent MLA (~6.5-8.6 KB/tok) and slice cleanly into 4K blocks.
             if (
                 _disk_delta_blocks_enabled()
                 and self._delta_block_size > 0
-                and (not glm_typed_payload or "HyV4LayerCache" in cache_classes)
+                and (not glm_typed_payload or "HyV4LayerCache" in cache_classes or "Ling33SparseMLACache" in cache_classes)
                 and len(tokens) >= self._delta_block_size
             ):
                 delta_plan = self._try_prepare_delta_store(
@@ -2304,6 +2305,36 @@ class DiskCacheManager:
                         sliced_keys.append(k)
                         key_axes[k] = 1
                         key_divs[k] = ratio
+                continue
+
+            if cls_name == "Ling33SparseMLACache":
+                raw_meta = cache_info[idx] if idx < len(cache_info) else None
+                if not isinstance(raw_meta, (list, tuple)) or len(raw_meta) < 4:
+                    continue
+                hdr, mode = str(raw_meta[0]), str(raw_meta[1])
+                if hdr != "ling33_sparse_mla_q8_v1" or mode != "mla_csa":
+                    continue
+                pos = int(raw_meta[2])
+                ratio = int(raw_meta[3])
+                if pos < BS or pos not in (n_tok, n_tok - 1) or ratio < 1 or BS % ratio != 0:
+                    continue
+                if seq_len is None:
+                    seq_len = pos
+                elif pos != seq_len:
+                    return None
+                for s_i in (0, 1, 2, 3):
+                    k = f"{idx}.{s_i}"
+                    v = cache_data_flat.get(k)
+                    if isinstance(v, mx.array) and v.ndim == 4 and int(v.shape[2]) == pos:
+                        sliced_keys.append(k)
+                        key_axes[k] = 2
+                        key_divs[k] = 1
+                k_pool = f"{idx}.4"
+                v_pool = cache_data_flat.get(k_pool)
+                if isinstance(v_pool, mx.array) and v_pool.ndim == 3 and int(v_pool.shape[1]) == pos // ratio:
+                    sliced_keys.append(k_pool)
+                    key_axes[k_pool] = 1
+                    key_divs[k_pool] = ratio
                 continue
 
             if cls_name == "HyV4LayerCache":

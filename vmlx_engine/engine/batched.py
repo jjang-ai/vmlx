@@ -699,6 +699,43 @@ class BatchedEngine(BaseEngine):
             return False
         return is_hy4_vl_model(self._model)
 
+    def _ling3_vl_active(self, images: list | None) -> bool:
+        """True iff a text-routed Ling-3.3 (`bailing_moe_v3_vl`) model with vision_tower is serving an image request."""
+        if not images or self._is_mllm:
+            return False
+        try:
+            from ..models.bailing_moe_v3_vl.processing import is_ling3_vl_model, ling3_vl_enabled
+        except Exception:
+            return False
+        if not ling3_vl_enabled():
+            return False
+        return is_ling3_vl_model(self._model)
+
+    def _ling3_vl_preprocess(
+        self,
+        messages: list[dict],
+        images: list | None,
+        *,
+        enable_thinking: bool | None = None,
+        tools: list | None = None,
+        chat_template_kwargs: dict | None = None,
+        source_messages: list | None = None,
+    ):
+        """Return (expanded_ids, pixel_values, image_grid_thw) for Ling-3.3 VL+DSpark, or None."""
+        from ..models.bailing_moe_v3_vl.processing import preprocess_ling3_vl
+
+        model_path = getattr(self._scheduler_config, "model_path", None) or self._model_name
+        src_msgs = source_messages if source_messages is not None else messages
+        return preprocess_ling3_vl(
+            model_path,
+            self._tokenizer,
+            self._normalize_tool_call_arguments_for_template(src_msgs),
+            images or [],
+            enable_thinking=enable_thinking,
+            tools=tools,
+            chat_template_kwargs=chat_template_kwargs,
+        )
+
     def _hy4_vl_preprocess(
         self,
         messages: list[dict],
@@ -3423,6 +3460,20 @@ class BatchedEngine(BaseEngine):
                 kwargs["_m3vl_prompt_token_ids"] = _h_ids
                 kwargs["_m3vl_pixel_values"] = _h_pv
                 kwargs["_m3vl_image_grid_thw"] = _h_grid
+        elif self._ling3_vl_active(all_images):
+            _l3 = self._ling3_vl_preprocess(
+                messages,
+                all_images,
+                enable_thinking=thinking_enabled,
+                tools=template_tools,
+                chat_template_kwargs=extra_tpl,
+                source_messages=_dsv41_vl_source_messages,
+            )
+            if _l3 is not None:
+                _l_ids, _l_pv, _l_grid = _l3
+                kwargs["_m3vl_prompt_token_ids"] = _l_ids
+                kwargs["_m3vl_pixel_values"] = _l_pv
+                kwargs["_m3vl_image_grid_thw"] = _l_grid
 
         return await self.generate(
             prompt=prompt,
@@ -3660,6 +3711,20 @@ class BatchedEngine(BaseEngine):
                 kwargs["_m3vl_prompt_token_ids"] = _h_ids
                 kwargs["_m3vl_pixel_values"] = _h_pv
                 kwargs["_m3vl_image_grid_thw"] = _h_grid
+        elif self._ling3_vl_active(all_images):
+            _l3 = self._ling3_vl_preprocess(
+                messages,
+                all_images,
+                enable_thinking=thinking_enabled,
+                tools=template_tools,
+                chat_template_kwargs=extra_tpl,
+                source_messages=_dsv41_vl_source_messages,
+            )
+            if _l3 is not None:
+                _l_ids, _l_pv, _l_grid = _l3
+                kwargs["_m3vl_prompt_token_ids"] = _l_ids
+                kwargs["_m3vl_pixel_values"] = _l_pv
+                kwargs["_m3vl_image_grid_thw"] = _l_grid
 
         async for output in self.stream_generate(
             prompt=prompt,
