@@ -3444,7 +3444,26 @@ def _response_format_to_dict(
     return response_format
 
 
-def _balanced_json_substrings(text: str) -> Tuple[List[str], Optional[str]]:
+_QUOTED_JSON_TEXT = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_ROWS_START = re.compile(r'\[\s*\{\s*["}]')
+_GROUP_START = re.compile(r"\[\s*\[")
+_AFTER_ITEM = re.compile(r"(\s*)([^\s,\]}])")
+
+
+def _prose_follows_item(text: str, end: int) -> bool:
+    # A comma after whitespace (even a blank line) continues the same batch.
+    match = _AFTER_ITEM.match(text, end)
+    if not match:
+        return False
+    gap, token = match.groups()
+    return token in ".;。；—" or (
+        "\n" in gap and (token != "[" or gap.count("\n") > 1)
+    )
+
+
+def _balanced_json_substrings(
+    text: str, *, item_type: str | None = None
+) -> Tuple[List[str], Optional[str]]:
     # Try enclosing arrays before their objects, but keep standalone arrays
     # (e.g. a [1] citation before an object) as fallbacks.
     candidates: List[str] = []
@@ -3452,10 +3471,21 @@ def _balanced_json_substrings(text: str) -> Tuple[List[str], Optional[str]]:
     outer_blocks: Dict[str, int] = {}
     covered_until = 0
     closers = {"{": "}", "[": "]"}
+    skip_until = quote_end = 0
     for start, opener in enumerate(text):
+        if start < skip_until:
+            continue
+        if opener == '"' and start >= quote_end:
+            if quoted := _QUOTED_JSON_TEXT.match(text, start):
+                quote_end = quoted.end()
+            continue
         if opener not in closers:
             continue
         closer = closers[opener]
+        group = item_type == "array" and _GROUP_START.match(text, start)
+        rows = item_type == "object" and _ROWS_START.match(text, start)
+        prose_start = 0
+        saw_item = False
         contains_object = False
         depth = 0
         in_string = False
@@ -3480,36 +3510,74 @@ def _balanced_json_substrings(text: str) -> Tuple[List[str], Optional[str]]:
             elif ch == closer:
                 depth -= 1
                 if depth == 0:
-                    target = candidates if contains_object else standalone_arrays
-                    target.append(text[start : i + 1])
                     break
+            if depth == 1 and not prose_start and (
+                (group and ch == "]") or (rows and ch == "}")
+            ):
+                if _prose_follows_item(text, i + 1):
+                    prose_start = i + 1
+                else:
+                    saw_item = True
 
-        # Count distinct outer blocks, including malformed ones. A nested
-        # match in a broken parent is not an independent answer.
-        if start >= covered_until:
-            covered_until = i + 1
-            if contains_object:
-                outer_blocks.setdefault(text[start:covered_until], start)
+        # Quotes in prose can enclose punctuation, but also denote inches
+        # or introduce a whole answer. Never skip a complete JSON value
+        # just because its first key appears to close a quotation.
+        if start < quote_end and (depth or i < quote_end):
+            continue
+
+        # Only an unclosed batch may end early at a prose boundary.
+        end = prose_start if depth and prose_start else i + 1
+        if not depth:
+            block = text[start:end]
+            target = candidates if contains_object else standalone_arrays
+            target.append(block)
+        if start < covered_until:
+            continue
+        covered_until = end
+        if contains_object:
+            if depth:
+                block = text[start:end]
+            outer_blocks.setdefault(block, start)
+            # Do not coerce a single child into a successful batch when
+            # its siblings are malformed. Try repairing the whole batch.
+            # Keep the existing singleton fallback for "Rows: [{...}.".
+            if group or (rows and (not depth or not prose_start or saw_item)):
+                if depth:
+                    candidates.append(block)
+                skip_until = end
+                continue
+        if not depth:
+            # A valid outer value always wins over its children. Avoid
+            # rescanning every nested bracket and every string literal.
+            try:
+                json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            skip_until = end
 
     # Only a single balanced array of records in prose can be unwrapped.
     prose_array = None
-    if len(outer_blocks) == 1 and candidates and candidates[0] in outer_blocks:
-        block = candidates[0]
-        prefix = text[: outer_blocks[block]]
-        if block.startswith("[") and not any(
-            prefix.count(fence) % 2 for fence in ("```", "~~~")
+    if len(outer_blocks) == 1:
+        block, start = next(iter(outer_blocks.items()))
+        prefix = _QUOTED_JSON_TEXT.sub(" ", text[:start])
+        if (
+            block.startswith("[")
+            and block in candidates
+            and not any(prefix.count(fence) % 2 for fence in ("```", "~~~"))
         ):
             prose_array = block
     return candidates + standalone_arrays, prose_array
 
 
-def _json_candidates_from_text(text: str) -> Tuple[List[str], Optional[str]]:
+def _json_candidates_from_text(
+    text: str, *, item_type: str | None = None
+) -> Tuple[List[str], Optional[str]]:
     stripped = text.strip()
     candidates: List[str] = [stripped]
 
     code_block_pattern = r"```(?:json|JSON)?\s*([\s\S]*?)\s*```"
     candidates.extend(match.strip() for match in re.findall(code_block_pattern, stripped))
-    blocks, prose_array = _balanced_json_substrings(stripped)
+    blocks, prose_array = _balanced_json_substrings(stripped, item_type=item_type)
     if prose_array in candidates:
         prose_array = None
     candidates.extend(blocks)
@@ -3706,7 +3774,14 @@ def _parse_json_with_repair_report(
     except json.JSONDecodeError:
         pass
 
-    candidates, prose_array = _json_candidates_from_text(text)
+    items = (
+        schema.get("items")
+        if isinstance(schema, dict) and schema.get("type") == "array"
+        else None
+    )
+    candidates, prose_array = _json_candidates_from_text(
+        text, item_type=items.get("type") if isinstance(items, dict) else None
+    )
     for candidate in candidates:
         attempts: List[Tuple[str, str]] = [("raw_candidate", candidate)]
         repaired_candidate = _repair_json_candidate(candidate, schema)

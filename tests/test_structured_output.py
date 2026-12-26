@@ -122,6 +122,11 @@ class TestExtractJsonFromText:
     def test_standalone_array_before_an_object_is_not_the_result(self, prefix):
         assert extract_json_from_text(prefix + ': {"id": 42}.') == {"id": 42}
 
+    @pytest.mark.parametrize("prefix", ['The 19" result is ', 'He wrote "Results: '])
+    def test_prose_quote_before_records_does_not_hide_the_first_key(self, prefix):
+        rows = [{"id": 1}, {"id": 2}]
+        assert extract_json_from_text(prefix + json.dumps(rows)) == rows
+
     def test_no_json(self):
         """Test returns None when no JSON found."""
         text = "This is just plain text with no JSON."
@@ -484,6 +489,14 @@ class TestRepairJsonOutput:
         "text, schema, expected",
         [
             ('See [1]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See ["~~~"]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See ["{}"]. Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            ('See "test ] {". Answer: [{"id":42}].', {"type": "object"}, {"id": 42}),
+            (
+                'See ["[id] {key}"]. Answer: [{"id":42}].',
+                {"type": "object"},
+                {"id": 42},
+            ),
             ('Answer: [[{"id":42}]].', {"type": "object"}, {"id": 42}),
             (
                 'Row: [{"labels":"x"}].',
@@ -515,6 +528,7 @@ class TestRepairJsonOutput:
             'Example: [{"id":1}].\n~~~json\n[{"id":2},{"id":3}]\n~~~',
             'Example: [{"id":1}].\n```json\nRows: [{"id":2}]\n```',
             'Result: ~~~json\n[{"id":1}]\n~~~',
+            'See ["~~~"]. Result: ~~~json\n[{"id":1}]\n~~~',
             'Result: ```json\nRows: [{"id":1}]\n```',
             '[{"id":1}]',
             'Result: ```json\n[{"id":1}]\n```',
@@ -528,6 +542,48 @@ class TestRepairJsonOutput:
         )
         assert report["is_valid"] is False
         assert isinstance(report["parsed"], list)
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('Groups: [[{"id":1}],[{"id":bad}]].', None),
+            ('Groups: [[undefined],[{"id":2}]].', None),
+            ('Groups: [[{"id":1}],[{"id":bad}]', None),
+            ('Groups: [[{"id":1}],[{"id":2}]', [[{"id": 1}], [{"id": 2}]]),
+            ('Groups: [[{"id":1}]\n\n,[{"id":2}]', [[{"id": 1}], [{"id": 2}]]),
+            (
+                'Bad: [[{"id":bad}],[{"id":bad}]; final: [[{"id":1}],[{"id":2}]].',
+                [[{"id": 1}], [{"id": 2}]],
+            ),
+        ],
+    )
+    def test_nested_array_repair_keeps_sibling_groups(self, text, expected):
+        rows = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+        schema = {"type": "array", "items": rows}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is (expected is not None)
+        assert report["parsed"] == expected
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('Rows: [{"id":1},{"id":bad}].', None),
+            ('Rows: [{"id":1},{"id":', None),
+            ('Rows: [{"id":1},{"id":2}', [{"id": 1}, {"id": 2}]),
+            ('Rows: [{"id":1},{"id":2}.', [{"id": 1}, {"id": 2}]),
+            ('Rows: [{"id":1}\n\n,{"id":bad}', None),
+            ('See ["{}"]. Rows: [{"id":1},{"id":2}', [{"id": 1}, {"id": 2}]),
+        ],
+    )
+    def test_embedded_batch_does_not_silently_lose_a_row(self, text, expected):
+        schema = {"type": "array", "items": {"type": "object", "required": ["id"]}}
+        report = repair_json_output(
+            text, {"type": "json_schema", "json_schema": {"schema": schema}}
+        )
+        assert report["is_valid"] is (expected is not None)
+        assert report["parsed"] == expected
 
     def test_nested_number_arrays_are_not_object_wrappers(self):
         schema = {"type": "array", "items": {"type": "integer"}}
