@@ -209,6 +209,9 @@ class ExtractedToolCallInformation:
     content: str | None = None
     """Any content that wasn't part of tool calls."""
 
+    invalid_json_tools: tuple[str, ...] = ()
+    """Names of calls omitted because their arguments cannot be encoded as JSON."""
+
 
 class ToolParser(ABC):
     """

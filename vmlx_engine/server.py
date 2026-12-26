@@ -9122,6 +9122,12 @@ def _parse_tool_calls_with_parser(
             kind == "validation" for kind in _filter_drop_kinds
         )
 
+    def _drop_invalid_json_arguments(name: str) -> None:
+        _record_tool_call_drop(
+            f"A tool call to '{name}' was dropped because its arguments "
+            "are not a valid JSON object."
+        )
+
     def _filter_to_request_tools(tool_calls: list | None) -> list | None:
         _filter_drop_kinds.clear()
         if not tool_calls:
@@ -9215,9 +9221,7 @@ def _parse_tool_calls_with_parser(
                     # deliver a different, non-object argument payload.
                     logger.warning("Dropping parsed tool call %s for %r: arguments are not a valid JSON object",
                                    call_id or "<no-id>", name)
-                    _record_tool_call_drop(
-                        f"A tool call to '{name}' was dropped because its arguments are not a valid JSON object."
-                    )
+                    _drop_invalid_json_arguments(name)
                     _filter_drop_kinds.append("validation")
                     continue
                 missing = _missing_required_args(name, raw_args)
@@ -9579,6 +9583,13 @@ def _parse_tool_calls_with_parser(
                     safe_content = safe_content_fn(output_text) or ""
             return safe_content, None
         result = parser_instance.extract_tool_calls(output_text, request=parser_request)
+        # A recognized call with invalid JSON cannot be repaired as prose or
+        # retried by the generic parser. Keep any valid parallel calls.
+        invalid_json_tools = getattr(result, "invalid_json_tools", ())
+        for name in invalid_json_tools:
+            _drop_invalid_json_arguments(name)
+        if invalid_json_tools and not result.tools_called:
+            return result.content or "", None
         # Raw model tool syntax -> parsed call is otherwise invisible: log a
         # bounded head/tail of the raw text whenever the parser saw a native
         # tool block (Muse ATEM multi-parameter values arrived mangled and
