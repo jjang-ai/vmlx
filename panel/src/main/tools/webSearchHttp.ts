@@ -46,6 +46,15 @@ function redactKey(text: string, apiKey?: string | null): string {
   return text.split(apiKey).join('[REDACTED]')
 }
 
+function requestErrorMessage(err: any): string {
+  const message = err?.message || String(err)
+  const cause = err?.cause?.message || err?.cause?.code
+  if (cause && !String(message).includes(String(cause))) {
+    return `${message}: ${cause}`
+  }
+  return message
+}
+
 export async function runHttpSearchProvider(
   provider: WebSearchProvider,
   query: string,
@@ -225,7 +234,7 @@ export async function runHttpSearchProvider(
       formattedText: `${provider.name}: "${query}" (${hits.length} results)\n\n${formatted}`,
     }
   } catch (err: any) {
-    const safeMsg = redactKey(err?.message || String(err), trimmedKey)
+    const safeMsg = redactKey(requestErrorMessage(err), trimmedKey)
     const msg = `${provider.name} search failed: ${safeMsg}`
     return { ok: false, providerName: provider.name, hits: [], formattedText: msg, error: msg }
   }

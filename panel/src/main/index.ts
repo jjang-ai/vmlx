@@ -14,6 +14,7 @@
 // code for Loyal.ai / Underdog.ai.
 
 import './user-data-dir'
+import './system-ca'
 import { getPowerMode } from './powerMode'
 import { app, BrowserWindow, ipcMain, dialog, shell, session } from 'electron'
 import { join } from 'path'
