@@ -1081,6 +1081,68 @@ def _running_state(m, *, depth=3, anchor_ms=30.0, cycle_ms=30.0, cycles=40, emit
     return state
 
 
+def _d1_after_copy(m, monkeypatch, head_tokens, copied):
+    monkeypatch.setenv("VMLINUX_NATIVE_MTP_AR_SAFETY_WINDOW", "8")
+    monkeypatch.setenv("VMLINUX_NATIVE_MTP_AR_SAFETY", "1")
+    monkeypatch.setenv("VMLINUX_NATIVE_MTP_AR_CALIBRATION", "1")
+    monkeypatch.setenv("VMLINUX_NATIVE_MTP_AR_REENTRY", "1")
+    # The copy ran before this window. Its tokens age the AR measurement
+    # without changing the 30 ms/token cost of the last eight head cycles.
+    state = _running_state(m, depth=1, cycles=head_tokens, emitted_per_cycle=1)
+    state.copy_emitted_tokens = copied
+    state.ar_tier = m.NativeMTPArTier(depth=1, backoff=1)
+    state.ar_tier.last_measured_ms_per_tok = 20.0
+    state.ar_safety.ring = [
+        (i, i + copied, i * 0.030) for i in range(head_tokens - 8, head_tokens)
+    ]
+    monkeypatch.setattr(m, "_mllm_mtp_active_clock", lambda _: state.stats.cycles * 0.030)
+    return state
+
+
+@pytest.mark.parametrize("prior", [0, 128])
+@pytest.mark.parametrize("copied,expected_backoff", [(15, 2), (16, 0)])
+def test_d1_settlement_counts_verified_copy_output(monkeypatch, prior, copied, expected_backoff):
+    from vmlx_engine import mllm_batch_generator as m
+
+    state = _d1_after_copy(m, monkeypatch, 240 - prior, copied)
+    state.ar_tier.calibrated_mtp_tokens = prior
+    assert m._native_mtp_maybe_ar_safety_fallback("settle", state)
+    # The same losing window ends a short re-entry at 255 tokens, but a
+    # settled one at 256. Only the latter should relax the retry interval.
+    assert state.ar_tier.backoff == expected_backoff
+    assert state.ar_tier.next_probe_tokens == 16 << expected_backoff
+
+
+@pytest.mark.parametrize("copied,fresh", [(31, True), (32, False)])
+def test_d1_measurement_age_includes_verified_copy_output(monkeypatch, copied, fresh):
+    from vmlx_engine import mllm_batch_generator as m
+
+    state = _d1_after_copy(m, monkeypatch, 496, copied)
+    state.last_ar_measure_emitted = 16
+    assert m._native_mtp_maybe_ar_safety_fallback("age", state) is fresh
+    assert state.ar_trip_pending_cycle == (0 if fresh else 496)
+    if not fresh:
+        # A stale baseline still trips if the independent window loses too.
+        for _ in range(9):
+            state.stats.cycles += 1
+            m._native_mtp_maybe_ar_safety_fallback("age", state)
+        assert state.ar_fallback_pending
+        assert state.ar_trip_pending_cycle == 0
+
+
+@pytest.mark.parametrize("copied,due", [(15, False), (16, True)])
+def test_ar_calibration_counts_copy_output_once(monkeypatch, copied, due):
+    from vmlx_engine import mllm_batch_generator as m
+
+    state = _d1_after_copy(m, monkeypatch, 752, copied)
+    state.ar_tier.last_measured_ms_per_tok = 40.0  # Winning window.
+    assert m._native_mtp_maybe_ar_safety_fallback("interval", state) is due
+    assert state.ar_tier.calibration is due
+    if due:
+        assert not m._native_mtp_maybe_ar_safety_fallback("interval", state)
+        assert state.ar_tier.calibrated_mtp_tokens == 768
+
+
 def test_calibration_triggers_on_cycle_wall_drift_and_reenters_at_same_depth(monkeypatch):
     from vmlx_engine import mllm_batch_generator as m
 

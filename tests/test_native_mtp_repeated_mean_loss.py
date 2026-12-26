@@ -93,7 +93,9 @@ def test_confirmed_loss_uses_existing_adjacent_depth_and_direct_ar_owner():
     fn = ast.FunctionDef(name='transition', args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=x) for x in ['state','trip','depth_now','cycles','measured_ar']], kwonlyargs=[],kw_defaults=[],defaults=[]), body=owner.body[first:],decorator_list=[])
     module = ast.fix_missing_locations(ast.Module(body=[fn],type_ignores=[]))
     import os
+    # This slice starts after the measurement age is computed (24 cycles, no copies).
     ns = dict(ar_safety_window_cycles=lambda:8, _NATIVE_MTP_PROMOTE_FIRST_CYCLES=32,
+              output_tokens=24, measurement_age=24,
               _NATIVE_MTP_CALIBRATION_MIN_SPACING_TOKENS=512,
               _NATIVE_MTP_D1_TRIP_CONFIRM_WINDOWS=2, os=os,
               logger=logging.getLogger(__name__), request_id='unit', tier=None)

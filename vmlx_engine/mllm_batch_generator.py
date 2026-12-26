@@ -7203,6 +7203,13 @@ def _native_mtp_calibration_drift(
     return (cur / anchor - 1.0) if cur > 0.0 else 0.0
 
 
+def _mllm_mtp_output_tokens(state: MLLMNativeMTPState) -> int:
+    # Verified copies return before the head's cycle and acceptance counters advance.
+    return _native_mtp_confirmed_tokens_from_cycles(state.stats) + int(
+        getattr(state, "copy_emitted_tokens", 0) or 0
+    )
+
+
 def _mllm_mtp_active_clock(state: Any) -> float:
     """Active wall clock for MLLM Native MTP with consumer/SSE idle wait removed."""
     return time.perf_counter() - float(getattr(state, "consumer_wait_s", 0.0) or 0.0)
@@ -7299,12 +7306,7 @@ def _native_mtp_reentry_total_cost(
     if trial is None:
         return None
     started, initial_tokens = trial
-    confirmed = (
-        initial_tokens
-        + int(state.stats.cycles)
-        + int(state.stats.accepted_tokens)
-        + int(getattr(state, "copy_emitted_tokens", 0) or 0)
-    )
+    confirmed = initial_tokens + _mllm_mtp_output_tokens(state)
     wall_ms = (now - started) * 1000.0
     if initial_tokens < 0 or confirmed <= 0 or not math.isfinite(wall_ms) or wall_ms <= 0.0:
         return None
@@ -7437,6 +7439,9 @@ def _native_mtp_maybe_ar_safety_fallback(
             )
             return False
 
+    output_tokens = _mllm_mtp_output_tokens(state)
+    measurement_age = output_tokens - int(state.last_ar_measure_emitted)
+
     # Bounded AR calibration from a running (non-probe) phase: when the judged
     # window's cycle wall has drifted from the anchor (thermal/context), or a
     # long stretch passed since any AR measurement, the seed-or-stale baseline
@@ -7449,17 +7454,15 @@ def _native_mtp_maybe_ar_safety_fallback(
         and _native_mtp_calibration_enabled()
         and _native_mtp_reentry_enabled()
     ):
-        _emitted = cycles + int(state.stats.accepted_tokens)
         _active_now = _mllm_mtp_active_clock(state)
         _drift = _native_mtp_calibration_drift(state, depth_now, _active_now, cycles)
-        _since = _emitted - int(state.last_ar_measure_emitted)
         _interval = int(state.calibration_interval_tokens or _NATIVE_MTP_CALIBRATION_INTERVAL_TOKENS)
-        _stale = _since >= _interval
-        _spaced = _since >= _NATIVE_MTP_CALIBRATION_MIN_SPACING_TOKENS
+        _stale = measurement_age >= _interval
+        _spaced = measurement_age >= _NATIVE_MTP_CALIBRATION_MIN_SPACING_TOKENS
         _seed_refresh = (
             measured_ar <= 0.0
             and state.calibrations == 0
-            and _since >= _NATIVE_MTP_SEED_REFRESH_TOKENS
+            and measurement_age >= _NATIVE_MTP_SEED_REFRESH_TOKENS
             and len(state.ar_safety.ring) > ar_safety_window_cycles()
         )
         if _seed_refresh or _stale or (_spaced and abs(_drift) >= _NATIVE_MTP_CALIBRATION_DRIFT):
@@ -7467,7 +7470,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             tier.calibration = True
             tier.reenter_depth = depth_now
             tier.calibration_schedule = NativeMTPCalibrationSchedule.capture(state)
-            tier.calibrated_mtp_tokens += max(0, _emitted)
+            tier.calibrated_mtp_tokens += max(0, output_tokens)
             tier.next_probe_tokens = _NATIVE_MTP_CALIBRATION_TOKENS
             tier.tokens_since_fallback = 0
             tier.step_walls_ms = []
@@ -7478,7 +7481,7 @@ def _native_mtp_maybe_ar_safety_fallback(
             state.ar_fallback_pending = True
             state.ar_fallback_reason = (
                 f"ar_calibration drift={_drift:+.2f} stale={_stale} seed_refresh={_seed_refresh} "
-                f"emitted={_emitted} window_ms_per_tok={_native_mtp_recent_ms_per_tok(state):.1f}"
+                f"emitted={output_tokens} window_ms_per_tok={_native_mtp_recent_ms_per_tok(state):.1f}"
             )
             logger.info(
                 "MLLM MTP[%s] AR calibration #%d at cycle=%d from D%d: %s "
@@ -7497,11 +7500,7 @@ def _native_mtp_maybe_ar_safety_fallback(
     any_probe = probing or promoting or depth_probing
     head_probe = promoting or depth_probing
     _safety_now = _mllm_mtp_head_clock(state) if head_probe else _mllm_mtp_active_clock(state)
-    _safety_emitted = (
-        cycles
-        + int(state.stats.accepted_tokens)
-        + (0 if head_probe else int(getattr(state, "copy_emitted_tokens", 0) or 0))
-    )
+    _safety_emitted = cycles + int(state.stats.accepted_tokens) if head_probe else output_tokens
     _probe_hysteresis = (
         _NATIVE_MTP_PROMOTE_HYSTERESIS
         if head_probe
@@ -7741,8 +7740,7 @@ def _native_mtp_maybe_ar_safety_fallback(
     pending = int(state.ar_trip_pending_cycle or 0)
     fresh_measured_loss = (
         measured_ar > 0.0
-        and 0 <= cycles + int(state.stats.accepted_tokens)
-        - int(state.last_ar_measure_emitted) < _NATIVE_MTP_CALIBRATION_MIN_SPACING_TOKENS
+        and 0 <= measurement_age < _NATIVE_MTP_CALIBRATION_MIN_SPACING_TOKENS
         and trip.window >= window
         and trip.mtp_ms_per_tok > measured_ar
         and (trip.cycle_median_ms_per_tok > measured_ar or trip.confirmed_mean_loss)
@@ -7784,8 +7782,8 @@ def _native_mtp_maybe_ar_safety_fallback(
             trip.cycle_median_ms_per_tok, measured_ar,
         )
     if tier is not None:
-        survived = cycles + int(state.stats.accepted_tokens) + tier.calibrated_mtp_tokens
-        tier.settled_trip(cycles + int(state.stats.accepted_tokens))
+        survived = output_tokens + tier.calibrated_mtp_tokens
+        tier.settled_trip(output_tokens)
         logger.info(
             "MLLM MTP[%s] loss recovery schedule: survived_mtp_tokens=%d "
             "backoff=%d next_probe_ar_tokens=%d",
@@ -8022,11 +8020,7 @@ def _native_mtp_maybe_adapt_depth(request_id: str, state: MLLMNativeMTPState) ->
         if ar_ms > 0.0 and span_start > 0.0 and cycles_done >= cost_sample:
             # Match the AR safety window: include copy work and its verified
             # output, but exclude time waiting for the consumer.
-            emitted = (
-                cycles_done
-                + int(state.stats.accepted_tokens)
-                + int(getattr(state, "copy_emitted_tokens", 0) or 0)
-            )
+            emitted = _mllm_mtp_output_tokens(state)
             span_ms = (_mllm_mtp_active_clock(state) - span_start) * 1000.0
             if emitted > 0 and span_ms > 0.0:
                 mtp_ms_per_tok = span_ms / emitted
@@ -20459,7 +20453,7 @@ class MLLMBatchGenerator:
         state.ar_tier = tier
         state.ladder_depth = max(1, int(tier.depth or state.depth_ceiling or 1))
         state.epoch = int(tier.probes) + int(tier.calibrations) + 1
-        state.last_ar_measure_emitted = int(state.stats.cycles) + int(state.stats.accepted_tokens)
+        state.last_ar_measure_emitted = _mllm_mtp_output_tokens(state)
         state.calibrations = int(getattr(tier, "calibrations", 0) or 0)
         _prev = float(getattr(tier, "prev_measured_ar_ms", 0.0) or 0.0)
         state.prev_measured_ar_ms = float(measured or 0.0)
