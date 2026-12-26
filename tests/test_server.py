@@ -5901,7 +5901,9 @@ class TestOpenAILogprobsFormatting:
         assert visible == ""
         assert incomplete["output_text"] == ""
         assert incomplete["incomplete_details"] == {
-            "reason": "tool_calls_rejected"
+            "reason": "tool_calls_rejected",
+            "recoverable": True,
+            "recovery_action": "send_followup",
         }
         assert function_items == []
         assert "<tool_call>" not in json.dumps(incomplete)
@@ -6486,6 +6488,9 @@ class TestOpenAILogprobsFormatting:
                     think_in_template=False,
                     reasoning_parser="minimax_m3",
                     tool_parser="minimax_m3",
+                    architecture_hints={
+                        "native_thinking_modes": ["enabled", "disabled", "adaptive"],
+                    },
                 )
 
         monkeypatch.setattr(server, "_default_timeout", 5.0)
