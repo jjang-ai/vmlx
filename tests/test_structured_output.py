@@ -465,6 +465,33 @@ class TestRepairJsonOutput:
         assert report["repair_needed"] is True
         assert "syntax_repair" in report["repair_actions"]
 
+    @pytest.mark.parametrize(
+        "label",
+        [
+            "if True then False else None.",
+            "Examples: [1, ] and {2,}",
+            'He said "use None here" at C:\\path\\',
+        ],
+    )
+    def test_syntax_repair_preserves_quoted_data(self, label):
+        text = '{"label": ' + json.dumps(label) + ', "flags": [True, False, None,],}'
+        report = repair_json_output(text, {"type": "json_object"})
+
+        assert report["parsed"] == {"label": label, "flags": [True, False, None]}
+        assert report["is_valid"] is True
+        assert report["repair_actions"] == ["syntax_repair"]
+
+    def test_syntax_repair_preserves_required_property_name(self):
+        report = repair_json_output(
+            '{"is None allowed": False,}',
+            {
+                "type": "json_schema",
+                "json_schema": {"schema": {"required": ["is None allowed"]}},
+            },
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == {"is None allowed": False}
+
     def test_reports_adjacent_string_array_repair_against_schema(self):
         response_format = {
             "type": "json_schema",

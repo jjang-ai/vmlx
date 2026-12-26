@@ -3457,12 +3457,22 @@ def _array_property_names(schema: Optional[Dict[str, Any]]) -> List[str]:
     ]
 
 
-def _replace_python_json_literals(candidate: str) -> str:
-    def repl(match: re.Match[str]) -> str:
-        value = match.group(0)
-        return {"True": "true", "False": "false", "None": "null"}[value]
+def _repair_json_tokens(candidate: str) -> str:
+    """Repair Python literals and trailing commas outside quoted JSON strings."""
+    literals = {"True": "true", "False": "false", "None": "null"}
 
-    return re.sub(r"(?<![\w\"])(True|False|None)(?![\w\"])", repl, candidate)
+    def repl(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(","):
+            return ""
+        return literals.get(token, token)
+
+    # Consume each string (including escaped quotes) before matching syntax.
+    return re.sub(
+        r'"[^"\\]*(?:\\.[^"\\]*)*"|,\s*(?=[}\]])|\b(?:True|False|None)\b',
+        repl,
+        candidate,
+    )
 
 
 def _close_obvious_json(candidate: str) -> str:
@@ -3530,8 +3540,7 @@ def _repair_json_candidate(
 ) -> str:
     repaired = candidate.strip()
     repaired = _repair_adjacent_array_strings(repaired, schema)
-    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
-    repaired = _replace_python_json_literals(repaired)
+    repaired = _repair_json_tokens(repaired)
     repaired = _close_obvious_json(repaired)
     return repaired
 
