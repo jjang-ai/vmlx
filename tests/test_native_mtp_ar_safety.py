@@ -1143,6 +1143,16 @@ def test_ar_calibration_counts_copy_output_once(monkeypatch, copied, due):
         assert state.ar_tier.calibrated_mtp_tokens == 768
 
 
+def test_mllm_mtp_output_tokens_clamps_negative_copy_counter():
+    from vmlx_engine import mllm_batch_generator as m
+
+    state = _running_state(m, depth=1, cycles=10, emitted_per_cycle=2)
+    state.copy_emitted_tokens = -5
+    assert m._mllm_mtp_output_tokens(state) == 20
+    state.copy_emitted_tokens = None
+    assert m._mllm_mtp_output_tokens(state) == 20
+
+
 def test_calibration_triggers_on_cycle_wall_drift_and_reenters_at_same_depth(monkeypatch):
     from vmlx_engine import mllm_batch_generator as m
 

@@ -3467,11 +3467,12 @@ def _repair_json_tokens(candidate: str) -> str:
             return ""
         return literals.get(token, token)
 
-    # Consume each string (including escaped quotes) before matching syntax.
+    # Consume each string (including escaped quotes/newlines) before matching syntax.
     return re.sub(
         r'"[^"\\]*(?:\\.[^"\\]*)*"|,\s*(?=[}\]])|\b(?:True|False|None)\b',
         repl,
         candidate,
+        flags=re.DOTALL,
     )
 
 
@@ -3540,8 +3541,8 @@ def _repair_json_candidate(
 ) -> str:
     repaired = candidate.strip()
     repaired = _repair_adjacent_array_strings(repaired, schema)
-    repaired = _repair_json_tokens(repaired)
     repaired = _close_obvious_json(repaired)
+    repaired = _repair_json_tokens(repaired)
     return repaired
 
 

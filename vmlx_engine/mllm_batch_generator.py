@@ -7205,8 +7205,8 @@ def _native_mtp_calibration_drift(
 
 def _mllm_mtp_output_tokens(state: MLLMNativeMTPState) -> int:
     # Verified copies return before the head's cycle and acceptance counters advance.
-    return _native_mtp_confirmed_tokens_from_cycles(state.stats) + int(
-        getattr(state, "copy_emitted_tokens", 0) or 0
+    return _native_mtp_confirmed_tokens_from_cycles(state.stats) + max(
+        0, int(getattr(state, "copy_emitted_tokens", 0) or 0)
     )
 
 

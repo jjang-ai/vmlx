@@ -492,6 +492,31 @@ class TestRepairJsonOutput:
         assert report["is_valid"] is True
         assert report["parsed"] == {"is None allowed": False}
 
+    def test_syntax_repair_handles_truncated_trailing_comma_and_preserves_strings(self):
+        report = repair_json_output(
+            '{"label": "Keep [True, None, ]", "items": [1, True,',
+            {"type": "json_object"},
+        )
+        assert report["is_valid"] is True
+        assert report["parsed"] == {
+            "label": "Keep [True, None, ]",
+            "items": [1, True],
+        }
+
+    def test_syntax_repair_preserves_escaped_newline_string_and_avoids_redos(self):
+        from vmlx_engine.api.tool_calling import _repair_json_tokens
+        import time
+
+        repaired = _repair_json_tokens('{"a": "line1\\\nTrue, ]", "b": None,}')
+        assert '"line1\\\nTrue, ]"' in repaired
+        assert '"b": null}' in repaired
+
+        t0 = time.perf_counter()
+        _repair_json_tokens('"' + "a" * 50_000)
+        _repair_json_tokens('"' + r"\a" * 25_000)
+        _repair_json_tokens(("," + " " * 250) * 200 + "x")
+        assert (time.perf_counter() - t0) < 1.0
+
     def test_reports_adjacent_string_array_repair_against_schema(self):
         response_format = {
             "type": "json_schema",
