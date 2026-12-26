@@ -52,6 +52,8 @@ from .cache import HyV4GrowingMLACache, HyV4LayerCache, rollback_hy4_caches, sna
 from .config import HyV4FlashConfig
 from .kernels import (
     hy4_embed_q_and_rope,
+    hy4_fast_linear,
+    hy4_fast_shared_gu_swiglu,
     hy4_fused_mla_decode,
     hy4_qkv_a_norm_rope,
     hy4_sigmoid_mul,
@@ -296,12 +298,13 @@ class HyV4DFly2Attention(nn.Module):
         self.scale = float(self.qk_head_dim ** -0.5)
         self.rope_theta = float(config.rope_theta_dsa)  # 1e7
 
-        self.q_a_proj = nn.Linear(config.hidden_size, self.q_lora_rank, bias=False)
+        self.q_a_proj: Any = nn.Linear(config.hidden_size, self.q_lora_rank, bias=False)
         self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
         self.q_b_proj: Any = nn.Linear(self.q_lora_rank, self.n_heads * self.qk_head_dim, bias=False)
-        self.kv_a_proj_with_mqa = nn.Linear(config.hidden_size, self.kv_lora_rank + self.qk_rope, bias=False)
+        self.kv_a_proj_with_mqa: Any = nn.Linear(config.hidden_size, self.kv_lora_rank + self.qk_rope, bias=False)
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
         self._qkv_a_weight: Optional[mx.array] = None
+        self._qkv_a_proj: Optional[Any] = None
         self.embed_q = mx.zeros((self.n_heads, self.kv_lora_rank, self.qk_nope), dtype=mx.bfloat16)
         self.unembed_out = mx.zeros((self.n_heads, self.v_head_dim, self.kv_lora_rank), dtype=mx.bfloat16)
         self.linear_gate: Any = nn.Linear(config.hidden_size, self.n_heads * self.v_head_dim, bias=False)
@@ -335,10 +338,13 @@ class HyV4DFly2Attention(nn.Module):
         """Parallel causal attention over `[target_reused_context, draft_block(0..W-1)]`."""
         B, W, _ = x.shape
         blk_pe_roped = False
-        if self._qkv_a_weight is not None:
-            qkv_a = bf16_multi_gemv(x, self._qkv_a_weight, allow_r1=True)
-            if qkv_a is None:
-                qkv_a = x @ self._qkv_a_weight.T
+        if self._qkv_a_proj is not None or self._qkv_a_weight is not None:
+            if self._qkv_a_proj is not None:
+                qkv_a = hy4_fast_linear(self._qkv_a_proj, x, allow_r1=True)
+            else:
+                qkv_a = bf16_multi_gemv(x, self._qkv_a_weight, allow_r1=True)
+                if qkv_a is None:
+                    qkv_a = x @ self._qkv_a_weight.T
             fused_nr = (
                 hy4_qkv_a_norm_rope(
                     qkv_a,
@@ -362,16 +368,22 @@ class HyV4DFly2Attention(nn.Module):
                 blk_kv = self.kv_a_layernorm(qkv_a[..., self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank])[:, None, :, :]
                 blk_pe = qkv_a[..., self.q_lora_rank + self.kv_lora_rank :][:, None, :, :]
         else:
-            q_c = self.q_a_layernorm(self.q_a_proj(x))
-            kva = self.kv_a_proj_with_mqa(x)
+            q_c = self.q_a_layernorm(hy4_fast_linear(self.q_a_proj, x, allow_r1=True))
+            kva = hy4_fast_linear(self.kv_a_proj_with_mqa, x, allow_r1=True)
             blk_kv, blk_pe = mx.split(kva, [self.kv_lora_rank], axis=-1)
             blk_kv = self.kv_a_layernorm(blk_kv)[:, None, :, :]  # [1, 1, W, 512]
             blk_pe = blk_pe[:, None, :, :]  # [1, 1, W, 64]
 
-        q_raw = fast_bf16_linear(self.q_b_proj, q_c)
-        ctx_kv, ctx_pe = target_kv_cache.fetch_kv()
+        q_raw = hy4_fast_linear(self.q_b_proj, q_c, allow_r1=True)
         topk_idx = target_kv_cache.last_topk_indices
-        use_sparse = ctx_kv is not None and topk_idx is not None and B == 1
+        S_ctx = int(target_kv_cache.offset)
+        use_sparse = S_ctx > 0 and topk_idx is not None and B == 1
+        ctx_kv: Optional[mx.array] = None
+        ctx_pe: Optional[mx.array] = None
+        if not use_sparse:
+            # Short context (S_ctx <= 2048): fetch small dense KV directly.
+            # Long context (use_sparse=True) gathers ONLY <=2048 Q8 rows via fetch_sparse_kv()!
+            ctx_kv, ctx_pe = target_kv_cache.fetch_kv()
 
         f_eq = (
             hy4_embed_q_and_rope(
@@ -397,11 +409,9 @@ class HyV4DFly2Attention(nn.Module):
             if use_sparse:
                 ctx_row = topk_idx[0, -1, :]
                 K_ctx = int(ctx_row.shape[0])
-                S_ctx = int(ctx_kv.shape[2])
                 valid_ctx = ctx_row < mx.array(S_ctx, dtype=mx.uint32)
                 safe_ctx = mx.where(valid_ctx, ctx_row, mx.array(0, dtype=mx.uint32)).astype(mx.int32)
-                gathered_kv = mx.take(ctx_kv, safe_ctx, axis=2)
-                gathered_pe = mx.take(ctx_pe, safe_ctx, axis=2)
+                gathered_kv, gathered_pe = target_kv_cache.fetch_sparse_kv(safe_ctx)
                 all_kv = mx.concatenate([gathered_kv, blk_kv], axis=2)
                 all_pe = mx.concatenate([gathered_pe, blk_pe], axis=2)
                 local_ctx = mx.where(valid_ctx, mx.arange(K_ctx, dtype=mx.uint32), mx.array(0xFFFFFFFF, dtype=mx.uint32))
@@ -443,7 +453,7 @@ class HyV4DFly2Attention(nn.Module):
                     out_lat = mx.fast.scaled_dot_product_attention(
                         q_abs, all_kv, all_kv, scale=self.scale, mask=pe_scores, sinks=sinks
                     )
-            gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+            gate_sig = hy4_fast_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
             out_gated = hy4_unembed_and_gate(out_lat, self.unembed_out, gate_sig)
             if out_gated is None:
                 out_gated = (
@@ -452,7 +462,7 @@ class HyV4DFly2Attention(nn.Module):
                     .reshape(B, W, self.n_heads * self.v_head_dim)
                     * gate_sig
                 )
-            o_out = fast_bf16_linear(self.o_proj, out_gated)
+            o_out = hy4_fast_linear(self.o_proj, out_gated, allow_r1=True)
             return self.post_proj_norm(o_out) if self.post_proj_norm is not None else o_out
 
         q = q_raw.reshape(B, W, self.n_heads, self.qk_head_dim).transpose(0, 2, 1, 3)
@@ -468,15 +478,12 @@ class HyV4DFly2Attention(nn.Module):
 
         # Build context + causal block KV using target's already-selected top-2048 indices!
         if use_sparse:
-            # Zero-copy O(2048) gather: gather ONLY the <=2048 active ctx rows BEFORE concatenating
-            # with blk_kv (eliminates 190-760 MB full-ctx concatenation copy storm on long context!).
+            # Zero-copy O(2048) gather: gather ONLY the <=2048 active Q8/BF16 ctx rows BEFORE dequant/concat!
             ctx_row = topk_idx[0, -1, :]  # [K_ctx] uint32 (0xFFFFFFFF sentinel for invalid)
             K_ctx = int(ctx_row.shape[0])
-            S_ctx = int(ctx_kv.shape[2])
             valid_ctx = ctx_row < mx.array(S_ctx, dtype=mx.uint32)
             safe_ctx = mx.where(valid_ctx, ctx_row, mx.array(0, dtype=mx.uint32)).astype(mx.int32)
-            gathered_kv = mx.take(ctx_kv, safe_ctx, axis=2)  # [1, 1, K_ctx, 512]
-            gathered_pe = mx.take(ctx_pe, safe_ctx, axis=2)  # [1, 1, K_ctx, 64]
+            gathered_kv, gathered_pe = target_kv_cache.fetch_sparse_kv(safe_ctx)  # [1, 1, K_ctx, 512/64]
             all_kv = mx.concatenate([gathered_kv, blk_kv], axis=2)
             all_pe = mx.concatenate([gathered_pe, blk_pe], axis=2)
             # Local indices: [0..K_ctx-1] masked by valid_ctx + causal block [K_ctx..K_ctx+W-1]
@@ -514,8 +521,8 @@ class HyV4DFly2Attention(nn.Module):
         out = (out_lat @ self.unembed_out.swapaxes(-1, -2)).transpose(0, 2, 1, 3).reshape(
             B, W, self.n_heads * self.v_head_dim
         )
-        gate_sig = fast_bf16_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
-        o_out = fast_bf16_linear(self.o_proj, out * gate_sig)
+        gate_sig = hy4_fast_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+        o_out = hy4_fast_linear(self.o_proj, out * gate_sig, allow_r1=True)
         return self.post_proj_norm(o_out) if self.post_proj_norm is not None else o_out
 
 
@@ -538,15 +545,8 @@ class HyV4DFly2MLP(nn.Module):
         self._gate_up_proj: Optional[Any] = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        if self._gate_up_proj is not None:
-            gu = fast_bf16_linear(self._gate_up_proj, x, allow_r1=True)
-            return fast_bf16_linear(self.down_proj, hy4_swiglu_split(gu), allow_r1=True)
-        return fast_bf16_linear(
-            self.down_proj,
-            nn.silu(fast_bf16_linear(self.gate_proj, x, allow_r1=True))
-            * fast_bf16_linear(self.up_proj, x, allow_r1=True),
-            allow_r1=True,
-        )
+        act = hy4_fast_shared_gu_swiglu(x, self.gate_proj, self.up_proj, self._gate_up_proj)
+        return hy4_fast_linear(self.down_proj, act, allow_r1=True)
 
 
 class HyV4DFly2Layer(nn.Module):

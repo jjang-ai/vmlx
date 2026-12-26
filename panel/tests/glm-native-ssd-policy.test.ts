@@ -129,7 +129,7 @@ describe('GLM native SSD defaults preserve runtime route and saved choices', () 
     expect(form).toContain('isMultimodal: detectedIsMultimodal, forceTextOnly: detectedForceTextOnly')
     // Native GLM and the text lane both get the same two choices; the exact typed lane just has no RAM copy next to SSD.
     expect(form).toContain('const cacheLane = { exactTypedPromptDiskCache }')
-    expect(form).toContain("{exactTypedPromptDiskCache && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}")
+    expect(form).toContain("{exactTypedPromptDiskCache && !exactTypedRamSsd && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}")
     for (const language of ['en', 'zh', 'ko', 'ja', 'es']) {
       const locale = JSON.parse(readFileSync(`src/renderer/src/i18n/locales/${language}.json`, 'utf8'))
       expect(locale.sessions.config.glmNativeSsdNote.length).toBeGreaterThan(40)

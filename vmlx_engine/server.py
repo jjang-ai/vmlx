@@ -14483,26 +14483,30 @@ def _native_cache_status(
                 getattr(getattr(scheduler, "config", None), "enable_prefix_cache", False),
             )
         )
+        from .models.hy_v4_flash.cache import _default_hy4_kv_quant
+
+        hy4_kvq = _default_hy4_kv_quant()
         return _with_runtime_layout({
             "family": "hy_v4_flash",
-            "schema": "hy4_swa_dsa_engram_v1",
+            "schema": "hy4_swa_dsa_engram_q8_v2" if hy4_kvq == "q8" else "hy4_swa_dsa_engram_v1",
             "cache_type": "native_exact_swa_dsa_engram",
             "cache_subtype": "hy4_swa_dsa_engram",
+            "kv_cache_quantization": hy4_kvq,
             "components": [
                 "swa_rotating_mla_kv",
-                "dsa_growing_mla_kv",
+                "dsa_growing_mla_kv_q8" if hy4_kvq == "q8" else "dsa_growing_mla_kv",
                 "indexpool_4tok_compressed_keys",
                 "engram_ngram_tail",
             ],
             "generic_turboquant_kv": {
                 "enabled": False,
-                "reason": "native_swa_dsa_engram_compressed_state",
+                "reason": "native_swa_dsa_engram_q8_compressed_state" if hy4_kvq == "q8" else "native_swa_dsa_engram_compressed_state",
             },
             "cache_store_policy": {
                 "prompt_boundary_snapshot": "exact_typed_n_minus_1",
                 "state_roundtrip": "swa_dsa_indexpool_and_engram_tail",
                 "generic_paged_blocks": "unsupported",
-                "prompt_disk_l2": "exact_typed_full_precision",
+                "prompt_disk_l2": "exact_typed_q8_latent" if hy4_kvq == "q8" else "exact_typed_full_precision",
                 "reuse": "exact_or_forward_prefix_from_typed_boundary",
             },
             "prefix_configured": prefix_configured,

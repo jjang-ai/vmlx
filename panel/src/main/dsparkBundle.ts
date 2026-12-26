@@ -176,11 +176,28 @@ function findErnieDraft(root: string, cfg: any): string | null {
 }
 
 function findHy4Draft(root: string, cfg: any): string | null {
-  const numLayers = Number(cfg?.dfly_num_hidden_layers ?? 0)
+  let numLayers = Number(
+    cfg?.dfly_num_hidden_layers ??
+    cfg?.text_config?.dfly_num_hidden_layers ??
+    cfg?.speculative_config?.dfly_num_hidden_layers ??
+    0,
+  )
+  if (!Number.isSafeInteger(numLayers) || numLayers <= 0) {
+    try {
+      const jangCfg = JSON.parse(readFileSync(join(root, 'jang_config.json'), 'utf8'))
+      const hasDflyStamp =
+        jangCfg?.capabilities?.speculative_dfly2 === true ||
+        jangCfg?.architecture?.has_dfly2 === true ||
+        Number(jangCfg?.speculative?.num_layers ?? 0) > 0
+      if (hasDflyStamp) numLayers = Number(jangCfg?.speculative?.num_layers ?? 5)
+    } catch {
+      // Optional jang_config.json absent or unreadable
+    }
+  }
   if (!Number.isSafeInteger(numLayers) || numLayers <= 0) return null
   try {
     const map = JSON.parse(readFileSync(join(root, 'model.safetensors.index.json'), 'utf8')).weight_map || {}
-    if (Object.keys(map).some(k => k.startsWith('model.dfly_layers.'))) {
+    if (Object.keys(map).some(k => k.startsWith('model.dfly_layers.') || k.startsWith('dfly_layers.'))) {
       return resolve(root)
     }
   } catch {

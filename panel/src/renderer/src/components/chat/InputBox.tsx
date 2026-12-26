@@ -14,10 +14,15 @@
 // code for Loyal.ai / Underdog.ai.
 
 import { useState, useRef, useCallback, useEffect, KeyboardEvent, DragEvent, ClipboardEvent } from 'react'
-import { Paperclip, Send, Square, ImagePlus, X, Film, Music, FileText } from 'lucide-react'
+import { Paperclip, Send, Square, ImagePlus, X, Film, Music, FileText, Brain } from 'lucide-react'
 import { VoiceChat } from './VoiceChat'
 import { useTranslation } from '../../i18n'
 import { apiCapabilityModalities } from '../../../../shared/apiModelCapabilities'
+import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '../../../../shared/reasoningEffortPolicy'
+import {
+  reasoningParserIsEnabled,
+  resolveEffectiveReasoningParser,
+} from '../../../../shared/reasoningParserAliases'
 
 export type AttachmentKind = 'image' | 'video' | 'audio' | 'text'
 
@@ -42,6 +47,9 @@ interface InputBoxProps {
   loading?: boolean
   sessionEndpoint?: { host: string; port: number }
   sessionId?: string
+  chatId?: string | null
+  overridesVersion?: number
+  onOverridesChanged?: () => void
 }
 
 // Caps: images up to 10 MB, videos up to 100 MB (engine extracts frames
@@ -114,12 +122,31 @@ export function attachmentAllowed(kind: AttachmentKind, modalities: string[] | n
   return names.includes(kind)
 }
 
-export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, sessionId }: InputBoxProps) {
+export function InputBox({
+  onSend,
+  onAbort,
+  disabled,
+  loading,
+  sessionEndpoint,
+  sessionId,
+  chatId,
+  overridesVersion,
+  onOverridesChanged,
+}: InputBoxProps) {
   const { t } = useTranslation()
   const [message, setMessage] = useState('')
   const [attachments, setAttachments] = useState<MediaAttachment[]>([])
   const [runtimeModalities, setRuntimeModalities] = useState<string[] | null>(null)
   const [attachNotice, setAttachNotice] = useState<string | null>(null)
+  const [chatOverrides, setChatOverrides] = useState<Record<string, any>>({})
+  const [reasoningCaps, setReasoningCaps] = useState<{
+    thinkingSupported: boolean
+    thinkingOffSupported: boolean
+    enableThinkingHonored: boolean
+    supportsAdaptive: boolean
+    efforts: ReasoningEffort[]
+    defaultEffort?: ReasoningEffort
+  } | null>(null)
 
   // Re-read on every engine start/stop of this session: a restart can change the modalities (e.g. Multimodal
   // Force Off -> Auto) without remounting the chat, which left a stale list refusing attachments.
@@ -144,6 +171,104 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
     return () => { cancelled = true }
   }, [sessionId, loading, engineGeneration])
 
+  // Hydrate live per-chat overrides for the quick Reasoning / Thinking bar
+  useEffect(() => {
+    let cancelled = false
+    if (!chatId || !(window as any).api?.chat?.getOverrides) {
+      setChatOverrides({})
+      return
+    }
+    void (window as any).api.chat.getOverrides(chatId).then((o: any) => {
+      if (!cancelled) setChatOverrides(o && typeof o === 'object' ? o : {})
+    }).catch(() => {
+      if (!cancelled) setChatOverrides({})
+    })
+    return () => { cancelled = true }
+  }, [chatId, overridesVersion])
+
+  // Hydrate model-derived thinking & reasoning effort capabilities (strictly from bundle/session metadata)
+  useEffect(() => {
+    let cancelled = false
+    setReasoningCaps(null)
+    if (!sessionId || !(window as any).api?.sessions?.get) return
+    void (async () => {
+      try {
+        const s = await (window as any).api.sessions.get(sessionId)
+        if (cancelled || !s) return
+        const isRemote = s.type === 'remote'
+        let parsedCfg: Record<string, any> = {}
+        try { parsedCfg = s.config ? JSON.parse(s.config) : {} } catch { parsedCfg = {} }
+        const detected = !isRemote && s.modelPath && (window as any).api?.models?.detectConfig
+          ? await (window as any).api.models.detectConfig(s.modelPath).catch(() => null)
+          : null
+        if (cancelled) return
+        const resolvedParser = resolveEffectiveReasoningParser({
+          configuredParser: parsedCfg.reasoningParser,
+          detectedParser: detected?.reasoningParser,
+          supportsThinking: detected?.supportsThinking,
+        })
+        const effectiveParser = reasoningParserIsEnabled(resolvedParser) ? resolvedParser : undefined
+        const thinkingSupported = isRemote
+          ? detected?.supportsThinking !== false
+          : resolvedParser !== 'none' && (
+              detected?.supportsThinking === true ||
+              (detected?.supportsThinking !== false && !!effectiveParser)
+            )
+        const thinkingOffSupported = detected?.supportsInstructMode !== false
+        const enableThinkingHonored = detected?.honorsEnableThinking !== false
+        const supportsAdaptive = detected?.supportsAdaptiveThinking === true
+        const rawEfforts: ReasoningEffort[] = Array.isArray(detected?.supportedReasoningEfforts)
+          ? detected.supportedReasoningEfforts
+          : detected?.family === 'hy3'
+            ? ['low', 'high']
+            : effectiveParser === 'openai_gptoss'
+              ? ['low', 'medium', 'high']
+              : effectiveParser === 'mistral'
+                ? ['high']
+                : isRemote ? [...REASONING_EFFORT_LEVELS] : []
+        if (!thinkingSupported && rawEfforts.length === 0) {
+          setReasoningCaps(null)
+          return
+        }
+        setReasoningCaps({
+          thinkingSupported,
+          thinkingOffSupported,
+          enableThinkingHonored,
+          supportsAdaptive,
+          efforts: rawEfforts,
+          defaultEffort: detected?.defaultReasoningEffort,
+        })
+      } catch {
+        if (!cancelled) setReasoningCaps(null)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [sessionId, engineGeneration])
+
+  const commitReasoningOverrides = useCallback(async (patch: Record<string, any>) => {
+    if (!chatId || !(window as any).api?.chat?.setOverrides) return
+    const latest = await (window as any).api.chat.getOverrides(chatId).catch(() => chatOverrides)
+    const next: Record<string, any> = { ...(latest && typeof latest === 'object' ? latest : chatOverrides), ...patch }
+    for (const k of Object.keys(patch)) {
+      if (patch[k] === undefined) delete next[k]
+    }
+    setChatOverrides(next)
+    try {
+      await (window as any).api.chat.setOverrides(chatId, next)
+      onOverridesChanged?.()
+    } catch (err) {
+      console.error('[InputBox] Failed to persist reasoning override:', err)
+    }
+  }, [chatId, chatOverrides, onOverridesChanged])
+
+  const effortPillLabel = (effort: ReasoningEffort): string => {
+    if (effort === 'none') return t('chat.settings.effortNone', { defaultValue: 'None' })
+    if (effort === 'minimal') return t('chat.settings.effortMinimal', { defaultValue: 'Min' })
+    if (effort === 'low') return t('chat.settings.effortLow', { defaultValue: 'Low' })
+    if (effort === 'medium') return t('chat.settings.effortMedium', { defaultValue: 'Med' })
+    return t('chat.settings.effortHigh', { defaultValue: 'High' })
+  }
+
   useEffect(() => {
     if (!attachNotice) return
     const timer = setTimeout(() => setAttachNotice(null), 8000)
@@ -160,6 +285,10 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
   const canAttachVideo = runtimeModalities !== null && attachmentAllowed('video', runtimeModalities)
   const canAttachAudio = runtimeModalities !== null && attachmentAllowed('audio', runtimeModalities)
   const showOmniBar = canAttachImage || canAttachVideo || canAttachAudio
+  const showReasoningBar = !!chatId && !!reasoningCaps && (
+    (reasoningCaps.thinkingSupported && reasoningCaps.enableThinkingHonored) ||
+    reasoningCaps.efforts.length > 0
+  )
 
   // Auto-resize textarea based on content
   useEffect(() => {
@@ -362,71 +491,208 @@ export function InputBox({ onSend, onAbort, disabled, loading, sessionEndpoint, 
         </div>
       )}
 
-      {/* Omnimodal quick-attach selector bar when the active session advertises image/audio/video */}
-      {showOmniBar && (
-        <div
-          className="mb-2 flex items-center gap-1.5 flex-wrap"
-          data-vmlx-control="chat-omnimodal-bar"
-        >
-          <input
-            ref={imageInputRef}
-            type="file"
-            accept={ACCEPTED_IMAGE_TYPES}
-            multiple
-            className="hidden"
-            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
-          />
-          <input
-            ref={audioInputRef}
-            type="file"
-            accept={ACCEPTED_AUDIO_TYPES}
-            multiple
-            className="hidden"
-            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
-          />
-          <input
-            ref={videoInputRef}
-            type="file"
-            accept={ACCEPTED_VIDEO_TYPES}
-            multiple
-            className="hidden"
-            onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
-          />
-          {canAttachImage && (
-            <button
-              type="button"
-              onClick={() => imageInputRef.current?.click()}
-              disabled={disabled && !loading}
-              data-vmlx-control="chat-attach-image"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+      {/* Compact composer quick-controls bar: Omnimodal attach + In-Chat Thinking / Reasoning Effort */}
+      {(showOmniBar || showReasoningBar) && (
+        <div className="mb-2 flex items-center justify-between gap-2 flex-wrap">
+          {showOmniBar ? (
+            <div
+              className="flex items-center gap-1.5 flex-wrap"
+              data-vmlx-control="chat-omnimodal-bar"
             >
-              <ImagePlus className="h-3 w-3" />
-              <span>{t('endpoints.images', { defaultValue: 'Image' })}</span>
-            </button>
-          )}
-          {canAttachAudio && (
-            <button
-              type="button"
-              onClick={() => audioInputRef.current?.click()}
-              disabled={disabled && !loading}
-              data-vmlx-control="chat-attach-audio"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept={ACCEPTED_IMAGE_TYPES}
+                multiple
+                className="hidden"
+                onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+              />
+              <input
+                ref={audioInputRef}
+                type="file"
+                accept={ACCEPTED_AUDIO_TYPES}
+                multiple
+                className="hidden"
+                onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+              />
+              <input
+                ref={videoInputRef}
+                type="file"
+                accept={ACCEPTED_VIDEO_TYPES}
+                multiple
+                className="hidden"
+                onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+              />
+              {canAttachImage && (
+                <button
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={disabled && !loading}
+                  data-vmlx-control="chat-attach-image"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+                >
+                  <ImagePlus className="h-3 w-3" />
+                  <span>{t('endpoints.images', { defaultValue: 'Image' })}</span>
+                </button>
+              )}
+              {canAttachAudio && (
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  disabled={disabled && !loading}
+                  data-vmlx-control="chat-attach-audio"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+                >
+                  <Music className="h-3 w-3" />
+                  <span>{t('endpoints.audio', { defaultValue: 'Audio' })}</span>
+                </button>
+              )}
+              {canAttachVideo && (
+                <button
+                  type="button"
+                  onClick={() => videoInputRef.current?.click()}
+                  disabled={disabled && !loading}
+                  data-vmlx-control="chat-attach-video"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
+                >
+                  <Film className="h-3 w-3" />
+                  <span>{t('endpoints.video', { defaultValue: 'Video' })}</span>
+                </button>
+              )}
+            </div>
+          ) : <div />}
+
+          {showReasoningBar && reasoningCaps && (
+            <div
+              className="flex items-center gap-1.5 flex-wrap"
+              data-vmlx-control="chat-reasoning-bar"
             >
-              <Music className="h-3 w-3" />
-              <span>{t('endpoints.audio', { defaultValue: 'Audio' })}</span>
-            </button>
-          )}
-          {canAttachVideo && (
-            <button
-              type="button"
-              onClick={() => videoInputRef.current?.click()}
-              disabled={disabled && !loading}
-              data-vmlx-control="chat-attach-video"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border/70 bg-muted/40 hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40"
-            >
-              <Film className="h-3 w-3" />
-              <span>{t('endpoints.video', { defaultValue: 'Video' })}</span>
-            </button>
+              <span className="inline-flex items-center gap-1 text-[10px] text-muted-foreground select-none">
+                <Brain className="h-3 w-3" />
+                <span>{t('chat.settings.reasoningQuickLabel', { defaultValue: 'Reasoning' })}</span>
+              </span>
+              {reasoningCaps.thinkingSupported && reasoningCaps.enableThinkingHonored && (
+                <div className="inline-flex items-center rounded-md border border-border/70 bg-muted/40 p-0.5 gap-0.5">
+                  <button
+                    type="button"
+                    disabled={disabled && !loading}
+                    data-vmlx-control="chat-thinking-auto"
+                    data-vmlx-state={chatOverrides.enableThinking == null && chatOverrides.thinkingMode !== 'adaptive' ? 'selected' : 'unselected'}
+                    onClick={() => void commitReasoningOverrides({ enableThinking: undefined, thinkingMode: undefined })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                      chatOverrides.enableThinking == null && chatOverrides.thinkingMode !== 'adaptive'
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                    }`}
+                  >
+                    {t('common.auto', { defaultValue: 'Auto' })}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={disabled && !loading}
+                    data-vmlx-control="chat-thinking-on"
+                    data-vmlx-state={chatOverrides.enableThinking === true ? 'selected' : 'unselected'}
+                    onClick={() => void commitReasoningOverrides({
+                      enableThinking: true,
+                      thinkingMode: undefined,
+                      ...(chatOverrides.reasoningEffort === 'none' ? { reasoningEffort: reasoningCaps.defaultEffort ?? undefined } : {}),
+                    })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                      chatOverrides.enableThinking === true
+                        ? 'bg-primary text-primary-foreground font-medium'
+                        : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                    }`}
+                  >
+                    {reasoningCaps.efforts.length === 1
+                      ? `${t('chat.settings.thinkingOn', { defaultValue: 'Think' })} (${effortPillLabel(reasoningCaps.efforts[0])})`
+                      : t('chat.settings.thinkingOn', { defaultValue: 'Think' })}
+                  </button>
+                  {reasoningCaps.supportsAdaptive && (
+                    <button
+                      type="button"
+                      disabled={disabled && !loading}
+                      data-vmlx-control="chat-thinking-adaptive"
+                      data-vmlx-state={chatOverrides.thinkingMode === 'adaptive' ? 'selected' : 'unselected'}
+                      onClick={() => void commitReasoningOverrides({ thinkingMode: 'adaptive', enableThinking: undefined })}
+                      className={`px-2 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                        chatOverrides.thinkingMode === 'adaptive'
+                          ? 'bg-primary text-primary-foreground font-medium'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                      }`}
+                    >
+                      {t('chat.settings.thinkingAdaptive', { defaultValue: 'Adaptive' })}
+                    </button>
+                  )}
+                  {reasoningCaps.thinkingOffSupported && (
+                    <button
+                      type="button"
+                      disabled={disabled && !loading}
+                      data-vmlx-control="chat-thinking-off"
+                      data-vmlx-state={chatOverrides.enableThinking === false ? 'selected' : 'unselected'}
+                      onClick={() => void commitReasoningOverrides({
+                        enableThinking: false,
+                        thinkingMode: undefined,
+                        reasoningEffort: undefined,
+                      })}
+                      className={`px-2 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                        chatOverrides.enableThinking === false
+                          ? 'bg-primary text-primary-foreground font-medium'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                      }`}
+                    >
+                      {t('common.off', { defaultValue: 'Off' })}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {chatOverrides.enableThinking !== false && reasoningCaps.efforts.length > 0 && (
+                !(reasoningCaps.thinkingSupported && reasoningCaps.enableThinkingHonored && reasoningCaps.efforts.length === 1) && (
+                  <div
+                    className="inline-flex items-center rounded-md border border-border/70 bg-muted/40 p-0.5 gap-0.5"
+                    data-vmlx-control="chat-reasoning-effort-pills"
+                  >
+                    <button
+                      type="button"
+                      disabled={disabled && !loading}
+                      data-vmlx-control="chat-effort-auto"
+                      data-vmlx-state={chatOverrides.reasoningEffort == null ? 'selected' : 'unselected'}
+                      onClick={() => void commitReasoningOverrides({ reasoningEffort: undefined })}
+                      className={`px-1.5 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                        chatOverrides.reasoningEffort == null
+                          ? 'bg-primary text-primary-foreground font-medium'
+                          : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                      }`}
+                    >
+                      {reasoningCaps.defaultEffort
+                        ? `${t('common.auto', { defaultValue: 'Auto' })} (${effortPillLabel(reasoningCaps.defaultEffort)})`
+                        : t('common.auto', { defaultValue: 'Auto' })}
+                    </button>
+                    {reasoningCaps.efforts.map((effort) => (
+                      <button
+                        key={effort}
+                        type="button"
+                        disabled={disabled && !loading}
+                        data-vmlx-control={`chat-effort-${effort}`}
+                        data-vmlx-state={chatOverrides.reasoningEffort === effort ? 'selected' : 'unselected'}
+                        onClick={() => void commitReasoningOverrides(
+                          chatOverrides.thinkingMode === 'adaptive' || !reasoningCaps.enableThinkingHonored || effort === 'none'
+                            ? { reasoningEffort: effort }
+                            : { enableThinking: true, thinkingMode: undefined, reasoningEffort: effort },
+                        )}
+                        className={`px-1.5 py-0.5 rounded text-[11px] transition-colors disabled:opacity-40 ${
+                          chatOverrides.reasoningEffort === effort
+                            ? 'bg-primary text-primary-foreground font-medium'
+                            : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
+                        }`}
+                      >
+                        {effortPillLabel(effort)}
+                      </button>
+                    ))}
+                  </div>
+                )
+              )}
+            </div>
           )}
         </div>
       )}

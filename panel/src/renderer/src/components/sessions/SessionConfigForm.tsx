@@ -41,6 +41,7 @@ import { resolveEffectiveModelFamily } from '../../../../shared/dsv4Env'
 import {
   isZayaCcaFamily,
   normalizeDetectedFamilyName,
+  supportsHybridExactTypedRamSsd,
   usesExactTypedPromptDiskCache,
   usesGlmNativeSsdPool,
   resolveGlmDiskCacheControls,
@@ -458,6 +459,7 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     isMultimodal: detectedIsMultimodal, forceTextOnly: detectedForceTextOnly,
   }, config)
   const exactTypedPromptDiskCache = usesExactTypedPromptDiskCache(normalizedDetectedFamily, nativeGlmSsdActive)
+  const exactTypedRamSsd = supportsHybridExactTypedRamSsd(normalizedDetectedFamily)
   const diskControls = resolveGlmDiskCacheControls(normalizedDetectedFamily, nativeGlmSsdActive, config)
   const effectiveSmeltActive = !!config.smelt && !dsv4Active
   const effectiveFlashMoeActive = !!config.flashMoe && !dsv4Active
@@ -607,14 +609,15 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
     nativeRamCache: dsparkSingleRequest && normalizedDetectedFamily === 'lyber-hy4',
     continuousBatching: effectiveContinuousBatching,
     enablePrefixCache: effectivePrefixCacheEnabled,
-    usePagedCache: exactTypedPromptDiskCache ? false : config.usePagedCache,
+    usePagedCache: (exactTypedPromptDiskCache && !exactTypedRamSsd) ? false : config.usePagedCache,
+    exactTypedRamSsd,
     enableDiskCache: dsv4Active || dflash2Speculative || dsparkSingleRequest ? false : !!diskControls.enableDiskCache,
     enableBlockDiskCache: dflash2Speculative || dsparkSingleRequest ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
     architectureRequiresPagedCache,
     architectureSupportsBlockDiskOnly: architectureBlockDiskOnlySupported,
   }
   // The two user-facing cache choices (SSD cache, RAM cache) over the saved keys. openPangu / native GLM keep their
-  // exact typed prompt store as the SSD choice; DFlash2 / DSpark single-request lanes own only an SSD store.
+  // exact typed prompt store as the SSD choice; Hy4-flash supports optional Q8 In-RAM L1 alongside SSD L2 (default OFF).
   const cacheLane = { exactTypedPromptDiskCache }
   const simpleCacheTier = resolveSimpleCacheTier(cacheControlState, cacheLane)
   const ssdCacheToggleDisabled = batchingOff && !nativeSpeculativeCache
@@ -1162,7 +1165,12 @@ export function SessionConfigForm({ config, onChange, onReset, detectedCacheType
             maxInput={100}
           />
         )}
-        {exactTypedPromptDiskCache && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}
+        {exactTypedPromptDiskCache && !exactTypedRamSsd && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}
+        {exactTypedRamSsd && (
+          <InfoNote text={t('sessions.config.hy4Q8CacheNote', {
+            defaultValue: 'Hy4-flash uses Q8 (INT8) latent KV compression by default (~8 KB/token across 12 DSA layers) for both SSD L2 and optional In-RAM L1 (off by default; grows linearly and evicts oldest at the RAM cap).',
+          })} />
+        )}
         {!batchingOff && !nativeSpeculativeCache && simpleCacheTier.tier === 'off' && <InfoNote text={t('sessions.config.cacheOffNote')} />}
       </Section>
 

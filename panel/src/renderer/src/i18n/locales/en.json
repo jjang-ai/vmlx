@@ -563,7 +563,10 @@
       "exactValueAria": "{label} exact value",
       "saveAsGlobalDefault": "Save as global default",
       "activeSearchProvider": "Provider: {{name}}",
-      "manageSearchProviders": "Manage"
+      "manageSearchProviders": "Manage",
+      "reasoningQuickLabel": "Reasoning",
+      "effortNone": "None",
+      "effortMinimal": "Min"
     },
     "input": {
       "dropOverlay": "Drop image, video, audio, or text file to attach",
@@ -1106,7 +1109,8 @@
       "fp8KvDisabledTurboQuant": "This bundle uses calibrated TurboQuant KV compression; Native FP8 KV Cache is bypassed automatically.",
       "fp8KvDisabledComposite": "This architecture uses a custom compressed/sparse attention cache (MLA/MSA/CSA/CCA) and keeps its native cache format automatically.",
       "fp8WeightsDetectedNote": "Detected native {{scheme}} weight metadata from config.json / safetensors headers (loaded directly without BF16 weight expansion).",
-      "additionalArgsIgnoredNote": "Ignored managed flag(s): {{flags}}. Managed flags are controlled by the session settings above or per-request options."
+      "additionalArgsIgnoredNote": "Ignored managed flag(s): {{flags}}. Managed flags are controlled by the session settings above or per-request options.",
+      "hy4Q8CacheNote": "Hy4-flash uses Q8 (INT8) latent KV compression by default (~8 KB/token across 12 DSA layers) for both SSD L2 and optional In-RAM L1 (off by default; grows linearly and evicts oldest at the RAM cap)."
     },
     "create": {
       "title": "Create Session",

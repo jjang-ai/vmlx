@@ -120,6 +120,7 @@ import {
 import {
   isZayaCcaFamily,
   normalizeDetectedFamilyName,
+  supportsHybridExactTypedRamSsd,
   usesExactTypedPromptDiskCache,
   usesGlmNativeSsdPool,
   resolveGlmDiskCacheControls,
@@ -750,6 +751,7 @@ function applyMissingCacheStackStartupDefaults(config: Partial<ServerConfig>, mo
   )
   const dsv4Active = effectiveFamily === 'deepseek-v4'
   const exactTypedPromptDiskCache = usesExactTypedPromptDiskCache(detectedFamily, nativeGlmSsd)
+  const exactTypedRamSsd = supportsHybridExactTypedRamSsd(detectedFamily)
   // In-RAM paged cache is OFF for EVERY family, DSV4 included. SSD block-disk
   // L2 is the only cache tier. Seeding a saved `true` here (even though the
   // launch choke point forces --no-paged-cache) would persist a config that
@@ -779,7 +781,7 @@ function applyMissingCacheStackStartupDefaults(config: Partial<ServerConfig>, mo
   if (mutable.cacheMemoryMb === undefined) changed = setConfigValue(mutable, 'cacheMemoryMb', 0) || changed
   if (mutable.cacheMemoryPercent === undefined) changed = setConfigValue(mutable, 'cacheMemoryPercent', 15) || changed
   if (mutable.noMemoryAwareCache === undefined || exactTypedPromptDiskCache) changed = setConfigValue(mutable, 'noMemoryAwareCache', false) || changed
-  if (mutable.usePagedCache === undefined || exactTypedPromptDiskCache) changed = setConfigValue(mutable, 'usePagedCache', exactTypedPromptDiskCache ? false : defaultUsePagedCache) || changed
+  if (mutable.usePagedCache === undefined || (exactTypedPromptDiskCache && !exactTypedRamSsd)) changed = setConfigValue(mutable, 'usePagedCache', exactTypedPromptDiskCache ? false : defaultUsePagedCache) || changed
   if (mutable.enableDiskCache === undefined) changed = setConfigValue(mutable, 'enableDiskCache', defaultEnableDiskCache) || changed
   if (mutable.diskCacheMaxGb === undefined) changed = setConfigValue(mutable, 'diskCacheMaxGb', 10) || changed
   if (mutable.pagedCacheBlockSize === undefined) changed = setConfigValue(mutable, 'pagedCacheBlockSize', dsv4Active ? DSV4_PAGED_CACHE_BLOCK_SIZE : 64) || changed
@@ -5561,6 +5563,7 @@ export class SessionManager extends EventEmitter {
     // stay an opt-out; do not silently re-enable cache because tools are present.
     const nativeGlmSsd = usesGlmNativeSsdPool(detected, config)
     const exactTypedPromptDiskCache = usesExactTypedPromptDiskCache(detectedFamily, nativeGlmSsd)
+    const exactTypedRamSsd = supportsHybridExactTypedRamSsd(detectedFamily)
     const diskControls = resolveGlmDiskCacheControls(detectedFamily, nativeGlmSsd, config)
     const effectivePagedCacheBlockSize = dsv4Active
       ? DSV4_PAGED_CACHE_BLOCK_SIZE
@@ -5574,9 +5577,10 @@ export class SessionManager extends EventEmitter {
       nativeRamCache: dsparkSingleRequest && detectedFamily === 'lyber-hy4',
       continuousBatching: cacheStackActive,
       enablePrefixCache: config.enablePrefixCache !== false,
-      // The user's "Keep a RAM copy" (RAM + SSD); the shared builder honours it only with Block Disk Cache, never
-      // for an exact typed prompt-snapshot family (no block store).
-      usePagedCache: !exactTypedPromptDiskCache && config.usePagedCache === true,
+      // The user's "RAM cache" choice (RAM + SSD): honoured with Block Disk Cache AND on hybrid exact-typed lanes
+      // (Hy4-flash Q8 L1 in RAM + SSD L2), never on SSD-only exact-typed families.
+      usePagedCache: (!exactTypedPromptDiskCache || exactTypedRamSsd) && config.usePagedCache === true,
+      exactTypedRamSsd,
       enableDiskCache: !dflash2Speculative && !dsparkSingleRequest && !!diskControls.enableDiskCache,
       enableBlockDiskCache: dflash2Speculative || dsparkSingleRequest ? config.enableBlockDiskCache !== false : exactTypedPromptDiskCache ? false : !!diskControls.enableBlockDiskCache,
       // The one RAM number ("RAM cache, max % of RAM"); mb / TTL / entry-count values saved by older panels are not

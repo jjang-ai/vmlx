@@ -407,6 +407,7 @@ function ChatModeContent({ activeChatId, sessionEndpoint, sessionStatus, activeS
           sessionId={activeSessionId || undefined}
           sessionStatus={sessionStatus}
           overridesVersion={overridesVersion}
+          onOverridesChanged={() => setOverridesVersion(v => v + 1)}
         />
       </div>
     </div>

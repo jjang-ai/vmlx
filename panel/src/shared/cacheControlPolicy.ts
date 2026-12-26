@@ -38,6 +38,8 @@ export interface CacheControlState {
   enableBlockDiskCache: boolean
   architectureRequiresPagedCache?: boolean
   architectureSupportsBlockDiskOnly?: boolean
+  /** Exact typed prompt-snapshot lane that also supports optional In-RAM L1 + SSD L2 (e.g. Hy4-flash Q8). */
+  exactTypedRamSsd?: boolean
 }
 
 export interface CacheLaunchPolicy {
@@ -47,9 +49,9 @@ export interface CacheLaunchPolicy {
   enableBlockDiskCache: boolean
   /**
    * A RAM tier the engine bounds with `--cache-memory-percent`: the memory-aware
-   * prefix cache (RAM only) or the paged RAM blocks in front of the block store
-   * (RAM + SSD). False for SSD only, for both-off, and for the native
-   * speculative and exact typed prompt-snapshot lanes.
+   * prefix cache (RAM only or hybrid exact-typed RAM + SSD) or the paged RAM
+   * blocks in front of the block store (RAM + SSD). False for SSD only, for
+   * both-off, and for the native speculative and SSD-only exact typed lanes.
    */
   ramCacheActive: boolean
 }
@@ -58,12 +60,13 @@ export type SimpleCacheTier = 'off' | 'ram' | 'ssd' | 'ram-ssd'
 
 export interface SimpleCacheLane {
   /**
-   * openPangu / native GLM: the SSD choice is the exact typed prompt store
-   * (`enableDiskCache`, `--enable-disk-cache --disk-cache-pool`). That lane
-   * keeps no RAM copy next to its SSD store (the launcher passes
-   * `--cache-memory-mb 0`), so RAM is offered only while SSD is off.
+   * openPangu / native GLM / Hy4-flash: the SSD choice is the exact typed prompt
+   * store (`enableDiskCache`, `--enable-disk-cache --disk-cache-pool`). Without
+   * `exactTypedRamSsd`, RAM is offered only while SSD is off.
    */
   exactTypedPromptDiskCache?: boolean
+  /** Hy4-flash supports optional Q8 In-RAM L1 alongside SSD L2 (default OFF). */
+  exactTypedRamSsd?: boolean
 }
 
 export interface SimpleCacheTierState {
@@ -83,7 +86,8 @@ function batchedPrefixActive(state: CacheControlState): boolean {
  *
  *   SSD on  = Block Disk Cache on (generic) / Disk Cache on (exact typed lane) / native SSD store on (speculative lane)
  *   RAM on  = Prefix Cache on with no SSD store (the memory-aware prefix cache, "RAM only"),
- *             or Prefix Cache + Block Disk Cache + the saved RAM copy (`usePagedCache`, "RAM + SSD")
+ *             or Prefix Cache + Block Disk Cache + the saved RAM copy (`usePagedCache`, "RAM + SSD"),
+ *             or Prefix Cache + Disk Cache + `usePagedCache` on hybrid exact-typed lanes (Hy4-flash Q8 "RAM + SSD")
  *   both off = Prefix Cache off (no reuse)
  */
 export function resolveSimpleCacheTier(state: CacheControlState, lane: SimpleCacheLane = {}): SimpleCacheTierState {
@@ -94,6 +98,11 @@ export function resolveSimpleCacheTier(state: CacheControlState, lane: SimpleCac
   const prefix = batchedPrefixActive(state)
   if (lane.exactTypedPromptDiskCache) {
     const ssdOn = prefix && !!state.enableDiskCache
+    if (lane.exactTypedRamSsd || state.exactTypedRamSsd) {
+      const ramOn = prefix && (!ssdOn || !!state.usePagedCache)
+      const tier: SimpleCacheTier = !prefix ? 'off' : ssdOn ? (ramOn ? 'ram-ssd' : 'ssd') : 'ram'
+      return { ssdOn, ramOn, ramAvailable: !!state.continuousBatching, tier }
+    }
     const ramOn = prefix && !ssdOn
     return { ssdOn, ramOn, ramAvailable: !!state.continuousBatching && !ssdOn, tier: ssdOn ? 'ssd' : ramOn ? 'ram' : 'off' }
   }
@@ -111,10 +120,11 @@ export function resolveCacheLaunchPolicy(state: CacheControlState): CacheLaunchP
   // is how 18 families ended up launching with --use-paged-cache nobody asked for.
   const effectiveUsePagedCache = !!state.usePagedCache && enableBlockDiskCache && !state.nativeSpeculativeCache
   const enableLegacyDiskCache = !!state.enableDiskCache && prefixEnabled && !enableBlockDiskCache
+  const hybridTypedRam = !!state.exactTypedRamSsd && enableLegacyDiskCache && !!state.usePagedCache && !state.nativeSpeculativeCache
   const ramCacheActive =
     prefixEnabled &&
     (!state.nativeSpeculativeCache || !!state.nativeRamCache) &&
-    (effectiveUsePagedCache || (!!state.nativeRamCache && !!state.usePagedCache) || (!enableBlockDiskCache && !enableLegacyDiskCache))
+    (effectiveUsePagedCache || hybridTypedRam || (!!state.nativeRamCache && !!state.usePagedCache) || (!enableBlockDiskCache && !enableLegacyDiskCache))
 
   return {
     prefixCacheOff: !prefixEnabled,
@@ -134,6 +144,24 @@ export function cacheControlUpdatesForSsdToggle(
   if (state.nativeSpeculativeCache && !state.nativeRamCache) return [['enableBlockDiskCache', enabled]]
   const current = resolveSimpleCacheTier(state, lane)
   if (lane.exactTypedPromptDiskCache) {
+    if (lane.exactTypedRamSsd || state.exactTypedRamSsd) {
+      if (enabled) {
+        return [
+          ['enablePrefixCache', true],
+          ['enableBlockDiskCache', false],
+          ['enableDiskCache', true],
+          // RAM only -> RAM + SSD keeps RAM ON; off -> SSD only keeps RAM OFF.
+          ['usePagedCache', current.ramOn],
+        ]
+      }
+      return [
+        ['enableDiskCache', false],
+        ['enableBlockDiskCache', false],
+        ['usePagedCache', false],
+        // RAM + SSD -> RAM only; SSD only -> off.
+        ['enablePrefixCache', current.ramOn],
+      ]
+    }
     if (enabled) {
       return [
         ['enablePrefixCache', true],
@@ -172,10 +200,10 @@ export function cacheControlUpdatesForRamToggle(
   if (state.nativeSpeculativeCache && !state.nativeRamCache) return []
   const current = resolveSimpleCacheTier(state, lane)
   if (enabled) {
-    if (current.ssdOn && lane.exactTypedPromptDiskCache) return []
+    if (current.ssdOn && lane.exactTypedPromptDiskCache && !(lane.exactTypedRamSsd || state.exactTypedRamSsd)) return []
     return [
       ['enablePrefixCache', true],
-      // With SSD on: the RAM copy in front of the block store (RAM + SSD). Without: the memory-aware cache (RAM only).
+      // With SSD on: the RAM copy in front of SSD (RAM + SSD). Without: the memory-aware cache (RAM only).
       ['usePagedCache', current.ssdOn],
     ]
   }

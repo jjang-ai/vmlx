@@ -563,7 +563,10 @@
       "resetToModelDefault": "Restablecer al predeterminado del modelo",
       "saveAsGlobalDefault": "Guardar como predeterminado global",
       "activeSearchProvider": "Proveedor: {{name}}",
-      "manageSearchProviders": "Administrar"
+      "manageSearchProviders": "Administrar",
+      "reasoningQuickLabel": "Razonamiento",
+      "effortNone": "Ninguno",
+      "effortMinimal": "Mín"
     },
     "input": {
       "dropOverlay": "Suelte una imagen, video, audio o archivo de texto para adjuntar",
@@ -1106,7 +1109,8 @@
       "lilicorrTopAvailable": "Este paquete incluye un borrador LiLiCorr, actualmente desactivado. Actívalo en Decodificación Especulativa.",
       "nativeMtpTopActive": "MTP nativo integrado detectado y activo por defecto (profundidad adaptativa). Ajústalo en Decodificación Especulativa.",
       "nativeMtpTopAvailable": "MTP nativo integrado detectado (actualmente desactivado). Activa MTP adaptativo en Decodificación Especulativa.",
-      "additionalArgsIgnoredNote": "Indicador(es) gestionado(s) ignorado(s): {{flags}}. Los indicadores gestionados se controlan desde la configuración de sesión superior o por solicitud."
+      "additionalArgsIgnoredNote": "Indicador(es) gestionado(s) ignorado(s): {{flags}}. Los indicadores gestionados se controlan desde la configuración de sesión superior o por solicitud.",
+      "hy4Q8CacheNote": "Hy4-flash usa compresión KV latente Q8 (INT8) por defecto (~8 KB/token en 12 capas DSA) tanto para SSD L2 como para RAM L1 opcional (desactivada por defecto; crece linealmente y descarta lo más antiguo al límite de RAM)."
     },
     "create": {
       "title": "Crear sesión",

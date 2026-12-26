@@ -216,9 +216,10 @@ interface ChatInterfaceProps {
   sessionId?: string
   sessionStatus?: string
   overridesVersion?: number
+  onOverridesChanged?: () => void
 }
 
-export function ChatInterface({ chatId, onNewChat, sessionEndpoint, sessionId, sessionStatus, overridesVersion }: ChatInterfaceProps) {
+export function ChatInterface({ chatId, onNewChat, sessionEndpoint, sessionId, sessionStatus, overridesVersion, onOverridesChanged }: ChatInterfaceProps) {
   const { showToast } = useToast()
   const { t } = useTranslation()
   // Live model-load/wake progress for the bound session: a sleeping model
@@ -911,6 +912,9 @@ export function ChatInterface({ chatId, onNewChat, sessionEndpoint, sessionId, s
         loading={loading}
         sessionEndpoint={sessionEndpoint}
         sessionId={sessionId}
+        chatId={chatId}
+        overridesVersion={overridesVersion}
+        onOverridesChanged={onOverridesChanged}
       />
     </div>
   )

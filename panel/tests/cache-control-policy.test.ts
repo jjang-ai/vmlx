@@ -141,4 +141,68 @@ describe('launch policy', () => {
     expect(policy.enableBlockDiskCache).toBe(false)
     expect(policy.ramCacheActive).toBe(true)
   })
+
+  it('Hy4-flash hybrid exact-typed lane defaults to Pure-SSD (--cache-memory-mb 0) and allows toggling RAM+SSD ON (--cache-memory-percent)', async () => {
+    const { buildCacheLaunchArgs } = await import('../src/shared/cacheLaunchArgs')
+    const lane = { exactTypedPromptDiskCache: true, exactTypedRamSsd: true }
+    const defaultHy4: CacheControlState = {
+      continuousBatching: true,
+      enablePrefixCache: true,
+      usePagedCache: false,
+      enableDiskCache: true,
+      enableBlockDiskCache: false,
+      exactTypedRamSsd: true,
+    }
+    expect(resolveSimpleCacheTier(defaultHy4, lane)).toEqual({
+      ssdOn: true,
+      ramOn: false,
+      ramAvailable: true,
+      tier: 'ssd',
+    })
+    const ssdOnlyLaunch = buildCacheLaunchArgs({
+      ...defaultHy4,
+      cacheMemoryPercent: 15,
+      typedPromptSsdPool: true,
+      blockDiskCacheMaxPercent: 20,
+    })
+    expect(ssdOnlyLaunch.policy.ramCacheActive).toBe(false)
+    expect(ssdOnlyLaunch.policy.enableLegacyDiskCache).toBe(true)
+    expect(ssdOnlyLaunch.args).toContain('--cache-memory-mb')
+    expect(ssdOnlyLaunch.args).toContain('0')
+    expect(ssdOnlyLaunch.args).toContain('--enable-disk-cache')
+    expect(ssdOnlyLaunch.args).toContain('--disk-cache-pool')
+    expect(ssdOnlyLaunch.args).not.toContain('--cache-memory-percent')
+
+    // User flips RAM cache toggle ON while SSD stays ON
+    const ramSsd = apply(defaultHy4, cacheControlUpdatesForRamToggle(true, defaultHy4, lane))
+    expect(resolveSimpleCacheTier(ramSsd, lane)).toEqual({
+      ssdOn: true,
+      ramOn: true,
+      ramAvailable: true,
+      tier: 'ram-ssd',
+    })
+    const ramSsdLaunch = buildCacheLaunchArgs({
+      ...ramSsd,
+      cacheMemoryPercent: 15,
+      typedPromptSsdPool: true,
+      blockDiskCacheMaxPercent: 20,
+    })
+    expect(ramSsdLaunch.policy.ramCacheActive).toBe(true)
+    expect(ramSsdLaunch.policy.effectiveUsePagedCache).toBe(false)
+    expect(ramSsdLaunch.policy.enableLegacyDiskCache).toBe(true)
+    expect(ramSsdLaunch.args).toContain('--no-paged-cache')
+    expect(ramSsdLaunch.args).toContain('--cache-memory-percent')
+    expect(ramSsdLaunch.args).toContain('0.15')
+    expect(ramSsdLaunch.args).not.toContain('--cache-memory-mb')
+    expect(ramSsdLaunch.args).toContain('--enable-disk-cache')
+    expect(ramSsdLaunch.args).toContain('--disk-cache-pool')
+
+    // Flipping RAM back OFF returns to Pure-SSD without touching SSD
+    const backSsd = apply(ramSsd, cacheControlUpdatesForRamToggle(false, ramSsd, lane))
+    expect(resolveSimpleCacheTier(backSsd, lane).tier).toBe('ssd')
+
+    // Flipping SSD OFF while RAM is ON stays RAM-only; flipping SSD OFF while RAM is OFF turns cache off
+    expect(resolveSimpleCacheTier(apply(ramSsd, cacheControlUpdatesForSsdToggle(false, ramSsd, lane)), lane).tier).toBe('ram')
+    expect(resolveSimpleCacheTier(apply(defaultHy4, cacheControlUpdatesForSsdToggle(false, defaultHy4, lane)), lane).tier).toBe('off')
+  })
 })

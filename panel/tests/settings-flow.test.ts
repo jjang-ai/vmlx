@@ -3009,7 +3009,7 @@ describe('Default IP and New Settings', () => {
         expect(enLocale).toContain('openPangu keeps its reusable prompts exactly as the model produced them')
         // The exact typed prompt store is the lane's SSD choice; it keeps no RAM copy next to it.
         expect(form).toContain('const cacheLane = { exactTypedPromptDiskCache }')
-        expect(form).toContain("{exactTypedPromptDiskCache && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}")
+        expect(form).toContain("{exactTypedPromptDiskCache && !exactTypedRamSsd && simpleCacheTier.ssdOn && <InfoNote text={t('sessions.config.ssdOnlyLaneNote')} />}")
     })
 
     it('GLM-5.3 preserves the text-only typed prompt L2 route across startup, reset, adoption, and launch', () => {

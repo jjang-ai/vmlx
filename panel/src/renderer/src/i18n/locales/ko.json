@@ -563,7 +563,10 @@
       "resetToModelDefault": "모델 기본값으로 재설정",
       "saveAsGlobalDefault": "전역 기본값으로 저장",
       "activeSearchProvider": "검색 공급자: {{name}}",
-      "manageSearchProviders": "관리"
+      "manageSearchProviders": "관리",
+      "reasoningQuickLabel": "추론",
+      "effortNone": "없음",
+      "effortMinimal": "최소"
     },
     "input": {
       "dropOverlay": "이미지, 비디오, 오디오 또는 텍스트 파일을 드래그하여 첨부",
@@ -1106,7 +1109,8 @@
       "lilicorrTopAvailable": "이 번들에는 LiLiCorr 드래프터가 포함되어 있습니다(현재 꺼짐). 추측 디코딩에서 활성화할 수 있습니다.",
       "nativeMtpTopActive": "내장 네이티브 MTP가 감지되어 기본 활성화되었습니다(적응형 깊이). 추측 디코딩에서 조정할 수 있습니다.",
       "nativeMtpTopAvailable": "내장 네이티브 MTP가 감지되었습니다(현재 꺼짐). 추측 디코딩에서 적응형 MTP를 활성화할 수 있습니다.",
-      "additionalArgsIgnoredNote": "관리되는 플래그가 무시되었습니다: {{flags}}. 관리되는 플래그는 위의 세션 설정이나 요청별 옵션으로 제어됩니다."
+      "additionalArgsIgnoredNote": "관리되는 플래그가 무시되었습니다: {{flags}}. 관리되는 플래그는 위의 세션 설정이나 요청별 옵션으로 제어됩니다.",
+      "hy4Q8CacheNote": "Hy4-flash는 기본으로 Q8 (INT8) 잠재 KV 압축(12개 DSA 레이어 기준 토큰당 ~8 KB)을 SSD L2와 선택적 RAM L1(기본 꺼짐, 선형 증가 및 RAM 한도 도달 시 오래된 항목 제거) 모두에 사용합니다."
     },
     "create": {
       "title": "세션 생성",
