@@ -428,7 +428,7 @@ class QwenToolParser(ToolParser):
     @staticmethod
     def _unframe_xml_param(raw: str) -> str:
         """Strip at most one framing newline + marker-line spaces/tabs per side."""
-        m = re.match(r"^[ \t]*\n?(.*?)\n?[ \t]*$", raw, re.DOTALL)
+        m = re.fullmatch(r"[ \t]*\n?(.*?)\n?[ \t]*", raw, re.DOTALL)
         return m.group(1) if m else raw
 
     @classmethod
