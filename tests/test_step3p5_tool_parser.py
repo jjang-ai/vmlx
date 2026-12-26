@@ -185,3 +185,39 @@ class TestStep3p5ToolParser:
                 )
                 assert "<function=" not in content
                 assert "<parameter=" not in content
+
+    @pytest.mark.parametrize(
+        "tools",
+        [
+            [{"type": "function", "function": {"name": "ping", "parameters": None}}],
+            [
+                {
+                    "type": "function",
+                    "function": {"name": "ping", "parameters": {"properties": None}},
+                }
+            ],
+            [{"type": "function", "function": None}],
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "parameters": {"properties": {"host": True}},
+                    },
+                }
+            ],
+        ],
+    )
+    def test_null_or_non_dict_tool_schema_does_not_crash(self, parser, tools):
+        """Missing/null/non-dict tool schemas must skip coercion instead of crashing."""
+        text = (
+            "<tool_call>\n"
+            "<function=ping>\n"
+            "<parameter=host>example.com</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        out = parser.extract_tool_calls(text, request={"tools": tools})
+        assert out.tools_called is True
+        assert out.tool_calls[0]["name"] == "ping"
+        assert json.loads(out.tool_calls[0]["arguments"]) == {"host": "example.com"}
