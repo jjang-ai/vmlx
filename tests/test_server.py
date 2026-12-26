@@ -2543,7 +2543,8 @@ class TestOpenAILogprobsFormatting:
         }
 
     @pytest.mark.asyncio
-    async def test_streaming_chat_emits_delta_logprobs(self, monkeypatch):
+    @pytest.mark.parametrize("logprobs", [True, False])
+    async def test_streaming_chat_emits_delta_logprobs(self, monkeypatch, logprobs):
         import json
 
         import vmlx_engine.server as server
@@ -2579,26 +2580,36 @@ class TestOpenAILogprobsFormatting:
             model="loaded-model",
             messages=[Message(role="user", content="hi")],
             stream=True,
-            logprobs=True,
-            top_logprobs=1,
+            logprobs=logprobs,
+            top_logprobs=1 if logprobs else None,
         )
-        chunks = []
+        data = []
         async for line in server.stream_chat_completion(
             _Engine(),
             [m.model_dump(exclude_none=True) for m in request.messages],
             request,
             fastapi_request=None,
-            logprobs=True,
-            top_logprobs=1,
+            logprobs=request.logprobs,
+            top_logprobs=request.top_logprobs,
         ):
-            if line.startswith("data: ") and line.strip() != "data: [DONE]":
-                chunks.append(json.loads(line.removeprefix("data: ")))
+            if line.startswith("data: "):
+                data.append(line.removeprefix("data: ").strip())
 
-        content_chunks = [
-            c for c in chunks
-            if c["choices"] and c["choices"][0]["delta"].get("content")
-        ]
-        assert content_chunks[0]["choices"][0]["logprobs"] == {
+        assert data and data[-1] == "[DONE]"
+        frames = [json.loads(item)["choices"] for item in data[:-1]]
+        assert all(len(frame) <= 1 for frame in frames)
+        choices = [c for frame in frames for c in frame]
+        assert all(c["index"] == 0 for c in choices)
+        assert "".join(c["delta"].get("content") or "" for c in choices) == "é"
+
+        # Token metadata is emitted independently of visible text, exactly once.
+        metadata = [c for c in choices if c.get("logprobs") is not None]
+        if not logprobs:
+            assert not metadata
+            return
+        assert len(metadata) == 1
+        assert metadata[0]["delta"] == {}
+        assert metadata[0]["logprobs"] == {
             "content": [
                 {
                     "token": "é",
@@ -5890,7 +5901,9 @@ class TestOpenAILogprobsFormatting:
         assert visible == ""
         assert incomplete["output_text"] == ""
         assert incomplete["incomplete_details"] == {
-            "reason": "tool_calls_rejected"
+            "reason": "tool_calls_rejected",
+            "recoverable": True,
+            "recovery_action": "send_followup",
         }
         assert function_items == []
         assert "<tool_call>" not in json.dumps(incomplete)
@@ -6475,6 +6488,9 @@ class TestOpenAILogprobsFormatting:
                     think_in_template=False,
                     reasoning_parser="minimax_m3",
                     tool_parser="minimax_m3",
+                    architecture_hints={
+                        "native_thinking_modes": ["enabled", "disabled", "adaptive"],
+                    },
                 )
 
         monkeypatch.setattr(server, "_default_timeout", 5.0)
