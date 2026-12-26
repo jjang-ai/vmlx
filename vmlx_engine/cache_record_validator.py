@@ -86,6 +86,7 @@ _LONG_CTX_SEQ_CACHE_CLASSES = frozenset({
     "QuantizedKVCache",
     "Fp8KVCache",
     "MiniMaxM3SparseCache",
+    "HyV4LayerCache",
 })
 
 _TQ_PACKED_HEADER_NAME = re.compile(

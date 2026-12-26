@@ -455,7 +455,7 @@ class ARFallback:
             if self.rounds == 1 and len(self.width_seconds) == 1:
                 r0, s0 = next(iter(self.width_seconds.items()))
                 est0 = per_step * (1.0 + self.prior_fixed + self.prior_per_row * max(r0 - 1, 1))
-                if s0 > max(0.25, self.ar_outlier_ratio * est0):
+                if s0 > max(0.10, 2.0 * est0):
                     self.width_seconds.clear()
                     self.draft_rate = None
                     self._ema_tokens = None

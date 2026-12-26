@@ -277,7 +277,7 @@ class HyV4CompressedIndexer(nn.Module):
         r = self.compress_ratio
 
         # 1. Compute token keys [B, L, 128] & update 4-token compressed group cache
-        k_tok = self.token_key_norm(self.token_key_projection(x))
+        k_tok = self.token_key_norm(fast_bf16_prefill_linear(self.token_key_projection, x, allow_r1=True))
         if cache is not None:
             cache._last_in_tok_keys = k_tok if L <= 32 else None
             if cache.tail_keys is not None and cache.tail_len > 0:
@@ -314,7 +314,7 @@ class HyV4CompressedIndexer(nn.Module):
             return None
 
         # 2. Compute indexer queries with trailing 64-dim interleaved RoPE
-        q_idx = self.query_projection(q_c).reshape(B, L, self.n_heads, self.head_dim)
+        q_idx = fast_bf16_prefill_linear(self.query_projection, q_c, allow_r1=True).reshape(B, L, self.n_heads, self.head_dim)
         q_nope = q_idx[..., : self.head_dim - self.rope_dim]
         q_pe = _apply_interleaved_rope(
             q_idx[..., self.head_dim - self.rope_dim :].transpose(0, 2, 1, 3),
@@ -325,7 +325,7 @@ class HyV4CompressedIndexer(nn.Module):
             mrope_section=self.mrope_section,
         ).transpose(0, 2, 1, 3)
         q_rot = mx.concatenate([q_nope, q_pe], axis=-1)  # [B, L, 16, 128]
-        weights = self.head_weight_projection(x).astype(mx.float32) * self.weight_scale  # [B, L, 16]
+        weights = fast_bf16_prefill_linear(self.head_weight_projection, x, allow_r1=True).astype(mx.float32) * self.weight_scale  # [B, L, 16]
 
         G = int(all_groups.shape[1])
         scores = None
@@ -334,8 +334,16 @@ class HyV4CompressedIndexer(nn.Module):
                 from vmlx_engine.metal.dsa_index_scores import dsa_decode_index_scores
                 scores = dsa_decode_index_scores(q_rot, all_groups, weights, scale=1.0)
             else:
-                from vmlx_engine.metal.dsa_index_scores import dsa_pool_index_scores
-                scores = dsa_pool_index_scores(q_rot, all_groups, weights, scale=1.0, bf16_operands=True)
+                if L >= 16 and G >= 256 and offset >= 1:
+                    from vmlx_engine.metal.dsa_index_scores_mpp import dsa_pool_index_scores_mpp
+                    bf_q = q_rot if q_rot.dtype == mx.bfloat16 else q_rot.astype(mx.bfloat16)
+                    bf_k = all_groups if all_groups.dtype == mx.bfloat16 else all_groups.astype(mx.bfloat16)
+                    scores = dsa_pool_index_scores_mpp(
+                        bf_q, bf_k, weights, 1.0, causal_start=offset - 1, causal_ratio=r
+                    )
+                if scores is None:
+                    from vmlx_engine.metal.dsa_index_scores import dsa_pool_index_scores
+                    scores = dsa_pool_index_scores(q_rot, all_groups, weights, scale=1.0, bf16_operands=True)
         if scores is None:
             # Generic fallback: [B, 16, L, 128] @ [B, 1, 128, G]
             q_t = q_rot.transpose(0, 2, 1, 3).astype(mx.float32)
@@ -705,38 +713,48 @@ class HyV4MLAAttention(nn.Module):
                             window=int(self.sliding_window) if self.sliding_window > 0 else 0,
                         )
                 if out is None:
-                    strip = 512
-                    prefix = S - L
-                    outs = []
-                    for s0 in range(0, L, strip):
-                        s1 = min(L, s0 + strip)
-                        sl = s1 - s0
-                        k_start = max(0, prefix + s0 - self.sliding_window + 1) if self.sliding_window > 0 else 0
-                        k_end = prefix + s1
-                        qn_s = q_nope[:, :, s0:s1, :]
-                        qp_s = q_pe[:, :, s0:s1, :]
-                        ks = k_full[:, :, k_start:k_end, :]
-                        vs = v_full[:, :, k_start:k_end, :]
-                        kpe_s = k_pe[:, :, k_start:k_end, :]
-                        pe_s = (qp_s * self.scale) @ kpe_s.swapaxes(-1, -2)
-                        q_pos = mx.arange(prefix + s0, prefix + s1, dtype=mx.int32)[:, None]
-                        k_pos = mx.arange(k_start, k_end, dtype=mx.int32)[None, :]
-                        if self.sliding_window > 0:
-                            vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
-                        else:
-                            vis = k_pos <= q_pos
-                        pe_s = mx.where(vis[None, None], pe_s, -mx.inf)
-                        outs.append(
-                            mx.fast.scaled_dot_product_attention(
-                                qn_s, ks, vs, scale=self.scale, mask=pe_s, sinks=sinks
-                            )
+                    # First-class M1-M4 Metal 3 fallback: concatenate [nope, pe] into 256-dim Q/K
+                    # with a tiny 1-head boolean sliding-window mask (or direct "causal" mask for
+                    # short DSA!), eliminating the 7.7 GB/chunk 64-head additive float pe_s tensor!
+                    k_pe_rep = mx.broadcast_to(k_pe, (B, self.n_heads, S, q_pe.shape[-1]))
+                    q_256 = mx.concatenate([q_nope, q_pe], axis=-1)
+                    k_256 = mx.concatenate([k_full, k_pe_rep], axis=-1)
+                    if self.sliding_window <= 0 and S == L:
+                        out = mx.fast.scaled_dot_product_attention(
+                            q_256, k_256, v_full, scale=self.scale, mask="causal", sinks=sinks
                         )
-                    out = mx.concatenate(outs, axis=2)
+                    else:
+                        strip = 512
+                        prefix = S - L
+                        outs = []
+                        for s0 in range(0, L, strip):
+                            s1 = min(L, s0 + strip)
+                            k_start = (
+                                max(0, prefix + s0 - self.sliding_window + 1)
+                                if self.sliding_window > 0
+                                else 0
+                            )
+                            k_end = prefix + s1
+                            q_s = q_256[:, :, s0:s1, :]
+                            k_s = k_256[:, :, k_start:k_end, :]
+                            v_s = v_full[:, :, k_start:k_end, :]
+                            q_pos = mx.arange(prefix + s0, prefix + s1, dtype=mx.int32)[:, None]
+                            k_pos = mx.arange(k_start, k_end, dtype=mx.int32)[None, :]
+                            if self.sliding_window > 0:
+                                vis = (k_pos <= q_pos) & (k_pos > (q_pos - self.sliding_window))
+                            else:
+                                vis = k_pos <= q_pos
+                            outs.append(
+                                mx.fast.scaled_dot_product_attention(
+                                    q_s, k_s, v_s, scale=self.scale, mask=vis[None, None], sinks=sinks
+                                )
+                            )
+                        out = mx.concatenate(outs, axis=2)
 
-        # Fused linear_gate+sigmoid (M1-M5 multi-gemv & M5 INT8 NAX prefill!) + o_proj!
-        gate_sig = hy4_fast_linear(self.linear_gate, x, allow_r1=True, apply_sigmoid=True)
+        # Fused linear_gate + sigmoid_mul (eliminates 42x hy4_sigmoid_mul launches & 4.8 GB/chunk DRAM on M5!)
         out_flat = out.transpose(0, 2, 1, 3).reshape(B, L, self.n_heads * self.v_head_dim)
-        o_out = hy4_fast_linear(self.o_proj, out_flat * gate_sig, allow_r1=True)
+        gated = hy4_fast_linear(self.linear_gate, x, allow_r1=True, mul_sigmoid_with=out_flat)
+        o_out = hy4_fast_linear(self.o_proj, gated, allow_r1=True)
         return o_out if skip_post_norm else self.post_proj_norm(o_out)
 
 
@@ -992,6 +1010,37 @@ class HyV4FlashModel(nn.Module):
     def set_engram_hasher(self, hasher: HyV4EngramHasher) -> None:
         self._engram_hasher = hasher
 
+    def start_engram_prefetch(
+        self,
+        raw_ids_np: np.ndarray,
+        prev_tail: Optional[np.ndarray],
+        *,
+        after_future: Optional[Future] = None,
+    ) -> Optional[Tuple[Dict[int, Any], Dict[int, Tuple[int, ...]], mx.array, np.ndarray, Optional[Future]]]:
+        """Hash token chunk on CPU and enqueue priority-chained background NVMe Engram prefetches.
+
+        Allows multi-chunk prefill (`HyV4DFly2Target.prefill`) to start Chunk `c+1`'s SSD
+        reads while GPU computes Chunk `c`, completely hiding ~250 ms/chunk NVMe latency!
+        """
+        if self._engram_hasher is None or raw_ids_np.size == 0:
+            return None
+        L = int(raw_ids_np.size)
+        layer_hashes, new_tail, valid_np = self._engram_hasher.hash_for_layers(raw_ids_np, prev_tail)
+        engram_mask_mx = mx.array(valid_np, dtype=mx.bool_).reshape(1, L)
+        engram_futures: Dict[int, Any] = {}
+        engram_shapes: Dict[int, Tuple[int, ...]] = {}
+        prev_fut: Optional[Future] = after_future
+        for zidx in self._engram_order:
+            tbl = self.layers[zidx].engram_layer._table if self.layers[zidx].engram_layer is not None else None
+            if tbl is None:
+                continue
+            h_ids = layer_hashes[zidx]  # [L, 16]
+            engram_shapes[zidx] = (1, L, int(h_ids.shape[1]))
+            fut = tbl.prefetch(h_ids, after=prev_fut)
+            prev_fut = fut if isinstance(fut, Future) else prev_fut
+            engram_futures[zidx] = (tbl, fut)
+        return engram_futures, engram_shapes, engram_mask_mx, new_tail, prev_fut
+
     def __call__(
         self,
         inputs: Optional[mx.array],
@@ -1002,39 +1051,32 @@ class HyV4FlashModel(nn.Module):
         tail_only: bool = False,
         return_last_hidden: bool = False,
         host_token_ids: Optional[np.ndarray] = None,
+        prefetched_engram: Optional[Tuple[Dict[int, Any], Dict[int, Tuple[int, ...]], mx.array, np.ndarray, Optional[Future]]] = None,
     ) -> mx.array | Tuple[mx.array, mx.array]:
         x = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
         B, L, D = x.shape
 
         # Compute Engram hash indices on CPU and launch parallel background NVMe prefetches
-        # (passing host_token_ids avoids synchronous GPU->CPU np.array(inputs[0]) stall before Layer 0!).
+        # (reusing next-chunk read-ahead `prefetched_engram` when supplied by chunked prefill!).
         engram_futures: Dict[int, Any] = {}
         engram_shapes: Dict[int, Tuple[int, ...]] = {}
         engram_mask_mx: Optional[mx.array] = None
-        if self._engram_hasher is not None and (host_token_ids is not None or inputs is not None) and B == 1:
+        if prefetched_engram is not None and B == 1:
+            engram_futures, engram_shapes, engram_mask_mx, new_tail, _ = prefetched_engram
+            if cache is not None and len(cache) > 0:
+                cache[0].engram_tail = new_tail
+        elif self._engram_hasher is not None and (host_token_ids is not None or inputs is not None) and B == 1:
             raw_ids_np = (
                 np.asarray(host_token_ids, dtype=np.int64).reshape(-1)
                 if host_token_ids is not None
                 else np.array(inputs[0], dtype=np.int64)
             )
             prev_tail = cache[0].engram_tail if (cache is not None and len(cache) > 0) else None
-            layer_hashes, new_tail, valid_np = self._engram_hasher.hash_for_layers(raw_ids_np, prev_tail)
-            if cache is not None and len(cache) > 0:
-                cache[0].engram_tail = new_tail
-            engram_mask_mx = mx.array(valid_np, dtype=mx.bool_).reshape(1, L)
-            prev_fut: Optional[Future] = None
-            for zidx in self._engram_order:
-                tbl = self.layers[zidx].engram_layer._table if self.layers[zidx].engram_layer is not None else None
-                if tbl is None:
-                    continue
-                h_ids = layer_hashes[zidx]  # [L, 16]
-                engram_shapes[zidx] = (1, L, int(h_ids.shape[1]))
-                # Priority-chain L1 -> L11 -> L21 -> L31 so Layer 1 gets 100% exclusive
-                # access to all 64 NVMe threads immediately (finishing during Layer 0!)
-                # and later Engram tables overlap cleanly behind Layers 1..30 GPU compute!
-                fut = tbl.prefetch(h_ids, after=prev_fut)
-                prev_fut = fut if isinstance(fut, Future) else prev_fut
-                engram_futures[zidx] = (tbl, fut)
+            pf = self.start_engram_prefetch(raw_ids_np, prev_tail)
+            if pf is not None:
+                engram_futures, engram_shapes, engram_mask_mx, new_tail, _ = pf
+                if cache is not None and len(cache) > 0:
+                    cache[0].engram_tail = new_tail
 
         # Hoist SWA causal visibility mask ONCE across all 30 SWA layers for L = 2..16 verify!
         shared_swa_vis: Optional[mx.array] = None
@@ -1168,6 +1210,9 @@ class HyV4FlashForCausalLM(nn.Module):
         input_ids: mx.array,
         pixel_values: mx.array,
         image_grid_thw: mx.array,
+        *,
+        base_pos: int = 0,
+        total_len: Optional[int] = None,
     ) -> Tuple[mx.array, mx.array, int]:
         """Encode images via `vision_tower` and scatter visual embeddings + 3D M-RoPE positions."""
         if self.vision_tower is None:
@@ -1195,7 +1240,12 @@ class HyV4FlashForCausalLM(nn.Module):
         merge_sz = int((self.config.vision_config or {}).get("spatial_merge_size", 2))
         grids = image_grid_thw.tolist() if isinstance(image_grid_thw, mx.array) else list(image_grid_thw)
         pos_3d, rope_delta = compute_hy4_mrope_positions(
-            ids_list, grids, image_token_id=img_tok, merge_size=merge_sz
+            ids_list,
+            grids,
+            image_token_id=img_tok,
+            merge_size=merge_sz,
+            base_pos=int(base_pos),
+            total_len=total_len,
         )
         return inputs_embeds, pos_3d, rope_delta
 
@@ -1257,6 +1307,8 @@ class HyV4FlashForCausalLM(nn.Module):
             inputs_embeds=inputs_embeds,
             position_ids_3d=pos_3d,
             tail_only=prefill_last_only,
+            host_token_ids=kwargs.pop("host_token_ids", None),
+            prefetched_engram=kwargs.pop("prefetched_engram", None),
         )
         return self.compute_logits(h)
 
@@ -1269,6 +1321,7 @@ class HyV4FlashForCausalLM(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         position_ids_3d: Optional[mx.array] = None,
         host_token_ids: Optional[np.ndarray] = None,
+        prefetched_engram: Optional[Any] = None,
     ) -> Tuple[mx.array, mx.array]:
         """Run target forward and return `(logits, post_norm_hidden)` for DFly2 MTPFusion."""
         h_logits, h_all = self.model(
@@ -1279,6 +1332,7 @@ class HyV4FlashForCausalLM(nn.Module):
             tail_only=tail_only,
             return_last_hidden=True,
             host_token_ids=host_token_ids,
+            prefetched_engram=prefetched_engram,
         )
         return self.compute_logits(h_logits), h_all
 

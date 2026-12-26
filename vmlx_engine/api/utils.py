@@ -701,6 +701,24 @@ def is_mllm_model(model_name: str, force_mllm: bool = False, force_text_only: bo
                         model_name,
                     )
                 return False
+            # Hy4 / Hy4.1-flash (hy_v4_flash): source-owned native runtime handles
+            # Engram SSD + Q8 KV + Adaptive DFly2 + native vision_tower directly on
+            # the LLM engine (mlx_vlm has no hy_v4_flash runtime, even on JANG_4M /
+            # JANGH2 bundles that include vision_config + jang_config.json).
+            if _mt_ernie == "hy_v4_flash":
+                if force_mllm:
+                    _logger.warning(
+                        "is_mllm_model(%s): Hy4-flash overrides force_mllm — "
+                        "mlx_vlm has no hy_v4_flash runtime; routing through the "
+                        "source-owned hy_v4_flash text+VL+DFly2 runtime",
+                        model_name,
+                    )
+                else:
+                    _logger.info(
+                        "is_mllm_model(%s): tier=hy_v4_flash_native_route result=False",
+                        model_name,
+                    )
+                return False
     except Exception:
         pass
 

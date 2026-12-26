@@ -197,3 +197,43 @@ def test_pooled_start_reclaims_only_stale_legacy_siblings_of_the_same_model(tmp_
         assert fresh.exists() and mixed.exists()
     finally:
         legacy.shutdown()
+
+
+def test_pool_protects_active_multiturn_and_prunes_stats(tmp_path):
+    """Active multi-turn conversation stays Tier-1 protected while stale sessions rotate out,
+    and stats() prunes dead SQLite rows to match actual live pool disk bytes."""
+    active_t1 = list(range(10, 74))
+    stale_keys = [list(range(1000 + i * 100, 1064 + i * 100)) for i in range(4)]
+    m = _manager(tmp_path, pool_gb=1.0)
+    try:
+        assert m.store(active_t1, _cache(1, n=64))
+        assert m.flush_pending_writes(active_t1)
+        one = sum(
+            p.stat().st_size
+            for p in (tmp_path / "pool").rglob("*")
+            if p.is_file() and p.suffix in (".safetensors", ".json") and "native_sessions" in p.parts
+        )
+        # Touch active_t1 via fetch() so it becomes the active multi-turn conversation (Tier 1).
+        assert m.fetch(active_t1) is not None
+        # Tight cap: fits ~2.5 records, forcing eviction as 4 stale sessions rotate through.
+        cap = int(one * 2.5)
+        m._pool_store.budget._publish_budget(cap)
+        m._pool_store.max_size_bytes = cap
+
+        for idx, sk in enumerate(stale_keys):
+            assert m.store(sk, _cache(idx + 2, n=64))
+            m._write_queue.join()
+            m._pool_store.budget.enforce(force=True)
+
+        # Even though active_t1 has the OLDEST mtime after 4 stale writes, Tier-1 protection
+        # kept it alive while oldest stale sessions were evicted!
+        assert m.fetch(active_t1) is not None
+        assert m.fetch(stale_keys[0]) is None
+        assert m.fetch(stale_keys[1]) is None
+
+        st = m.stats()
+        assert st["entries"] <= 2
+        assert st["total_size_mb"] <= (cap / 1e6) + 0.1
+        assert st.get("ssd_pool_evicted_entries", 0) >= 2
+    finally:
+        m.shutdown()

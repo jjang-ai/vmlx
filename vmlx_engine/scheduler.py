@@ -8137,6 +8137,17 @@ class Scheduler:
                     _disk_fetch_tokens,
                     cache_extra_keys=_cache_extra_keys,
                 )
+                if disk_cache is None and _cache_extra_keys:
+                    from .cache_key import per_item_key_fallbacks
+
+                    for _earlier_keys in per_item_key_fallbacks(_cache_extra_keys):
+                        disk_cache, _disk_matched_tokens = _call_with_optional_cache_extra(
+                            self.disk_cache.fetch_longest_prefix,
+                            _disk_fetch_tokens,
+                            cache_extra_keys=_earlier_keys,
+                        )
+                        if disk_cache is not None:
+                            break
                 _disk_matched_tokens = list(_disk_matched_tokens or [])
             else:
                 if _cache_extra_keys is None:
@@ -8146,6 +8157,16 @@ class Scheduler:
                         _disk_fetch_tokens,
                         cache_extra_keys=_cache_extra_keys,
                     )
+                    if disk_cache is None:
+                        from .cache_key import per_item_key_fallbacks
+
+                        for _earlier_keys in per_item_key_fallbacks(_cache_extra_keys):
+                            disk_cache = self.disk_cache.fetch(
+                                _disk_fetch_tokens,
+                                cache_extra_keys=_earlier_keys,
+                            )
+                            if disk_cache is not None:
+                                break
             if disk_cache is not None:
                 # Disk cache stores full-precision N-1 tokens (last prompt token re-fed on hit)
                 # Dequantize if KV cache quantization is active (disk stores full precision
@@ -10286,12 +10307,27 @@ class Scheduler:
                 from .models.minimax_m3 import prefill_geometry as _m3_geometry
 
                 if _m3_geometry.has_per_image_keys(getattr(request, "_cache_extra_keys", None)):
-                    _m3vl_tail = _m3_geometry.tail_pixels(
-                        request.prompt_token_ids,
-                        int(getattr(request, "cached_tokens", 0) or 0),
-                        _m3vl_pv,
-                        _m3vl_grid,
-                    )
+                    if getattr(self, "_uses_hy4_cache", False):
+                        from .models.hy_v4_flash.vision import hy4_tail_pixels
+
+                        _cfg = getattr(self.model, "config", None)
+                        _img_tok = int(getattr(_cfg, "image_token_id", 120120))
+                        _msz = int(((getattr(_cfg, "vision_config", None) or {}).get("spatial_merge_size", 2)))
+                        _m3vl_tail = hy4_tail_pixels(
+                            request.prompt_token_ids,
+                            int(getattr(request, "cached_tokens", 0) or 0),
+                            _m3vl_pv,
+                            _m3vl_grid,
+                            image_token_id=_img_tok,
+                            merge_size=_msz,
+                        )
+                    else:
+                        _m3vl_tail = _m3_geometry.tail_pixels(
+                            request.prompt_token_ids,
+                            int(getattr(request, "cached_tokens", 0) or 0),
+                            _m3vl_pv,
+                            _m3vl_grid,
+                        )
             if _m3vl_active and cache_to_use is not None and not _m3vl_cache_replay and _m3vl_tail is None:
                 logger.info(
                     "Request %s: M3 VL cache prefix ends before the final media "

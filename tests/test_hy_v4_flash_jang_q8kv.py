@@ -206,3 +206,208 @@ def test_infer_affine_bits_gs():
     assert _infer_affine_bits_gs(mx.zeros((512, 3072, 288), dtype=mx.uint32), mx.zeros((512, 3072, 24)), 1536) == (6, 64)
     assert _infer_affine_bits_gs(mx.zeros((512, 1536, 192), dtype=mx.uint32), mx.zeros((512, 1536, 48)), 1536) == (4, 32)
     assert _infer_affine_bits_gs(mx.zeros((3072, 768), dtype=mx.uint32), mx.zeros((3072, 48)), 3072) == (8, 64)
+
+
+def test_hy4_vl_per_image_cache_keys_tail_pixels_and_mrope_parity():
+    import numpy as np
+    from vmlx_engine.cache_key import per_item_key_fallbacks
+    from vmlx_engine.models.hy_v4_flash.vision import (
+        compute_hy4_mrope_positions,
+        hy4_per_image_cache_keys,
+        hy4_tail_pixels,
+    )
+
+    img_tok = 120120
+    # Two images: 4x4 patches (merged 2x2 -> 2*(2+1)=6 vis tokens each, 16 patches each)
+    grid = mx.array([[1, 4, 4], [1, 4, 4]], dtype=mx.int32)
+    pv_a = mx.zeros((16, 16, 16, 3), dtype=mx.bfloat16)
+    pv_b = mx.ones((16, 16, 16, 3), dtype=mx.bfloat16)
+    pv_ab = mx.concatenate([pv_a, pv_b], axis=0)
+    pv_ba = mx.concatenate([pv_b, pv_a], axis=0)
+
+    # Turn 1 text (5 toks), Image 0 (6 toks @ 5..11), middle text (4 toks @ 11..15), Image 1 (6 toks @ 15..21), tail (3 toks)
+    tokens = [1, 2, 3, 4, 5] + [img_tok] * 6 + [10, 11, 12, 13] + [img_tok] * 6 + [20, 21, 22]
+
+    k_ab = hy4_per_image_cache_keys(tokens, pv_ab, grid, image_token_id=img_tok, merge_size=2)
+    k_ba = hy4_per_image_cache_keys(tokens, pv_ba, grid, image_token_id=img_tok, merge_size=2)
+    assert k_ab is not None and k_ba is not None
+    assert k_ab["mllm_media"] == "per_image"
+    assert k_ab["media_item_0"] != k_ba["media_item_0"]
+    assert k_ab["media_item_1"] != k_ba["media_item_1"]
+
+    # Fallback keys strip newest image first so earlier turns hit L1/L2 cache cleanly
+    fallbacks = per_item_key_fallbacks(k_ab)
+    assert len(fallbacks) == 2
+    assert "media_item_0" in fallbacks[0] and "media_item_1" not in fallbacks[0]
+    assert "media_item_0" not in fallbacks[1] and "media_item_1" not in fallbacks[1]
+
+    # Tail pixel slicing: cached=14 covers Image 0 (5..11) and ends before Image 1 (15..21)
+    tail = hy4_tail_pixels(tokens, 14, pv_ab, grid, image_token_id=img_tok, merge_size=2)
+    assert tail is not None
+    tail_pv, tail_grid = tail
+    assert tail_pv.shape == (16, 16, 16, 3)
+    assert tail_grid.tolist() == [[1, 4, 4]]
+    assert float(mx.mean(tail_pv).item()) == 1.0  # Image 1 only!
+    # Inside an image span -> must refuse partial splice
+    assert hy4_tail_pixels(tokens, 8, pv_ab, grid, image_token_id=img_tok, merge_size=2) is None
+    # Past all images -> None (text-only replay)
+    assert hy4_tail_pixels(tokens, 22, pv_ab, grid, image_token_id=img_tok, merge_size=2) is None
+
+    # Multi-turn incremental M-RoPE parity: cached prefix (0..14) + tail (14..24) == full (0..24) bit-for-bit!
+    full_pos, full_delta = compute_hy4_mrope_positions(tokens, grid.tolist(), image_token_id=img_tok, merge_size=2)
+    p1_pos, p1_delta = compute_hy4_mrope_positions(tokens[:14], [[1, 4, 4]], image_token_id=img_tok, merge_size=2)
+    p2_pos, p2_delta = compute_hy4_mrope_positions(
+        tokens[14:],
+        tail_grid.tolist(),
+        image_token_id=img_tok,
+        merge_size=2,
+        base_pos=14 + p1_delta,
+        total_len=len(tokens),
+    )
+    assert p2_delta == full_delta
+    assert np.array_equal(np.array(full_pos[:, :, 14:]), np.array(p2_pos))
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_hy4_disk_cache_4k_delta_incremental_reuse_and_eviction(tmp_path, use_pool):
+    """Verify HyV4LayerCache (Q8 DSA + SWA ring + rope_delta + engram_tail) uses 4K-block
+    incremental SSD delta writes, reuses immutable blocks on Turn 2 with 0 redundant writes,
+    reassembles bit-exact across parallel NVMe reads, and survives cold restart."""
+    import numpy as np
+    from vmlx_engine.disk_cache import DiskCacheManager
+
+    mx.random.seed(77)
+    cache_dir = tmp_path / "hy4_ssd"
+    pool_dir = tmp_path / "hy4_pool" if use_pool else None
+
+    def _make_hy4_caches(n_tok: int, rope_delta: int = 0):
+        swa = HyV4RotatingMLACache(max_size=512)
+        swa.update_and_fetch(
+            mx.random.normal((1, 1, min(n_tok, 512), 512)).astype(mx.bfloat16),
+            mx.random.normal((1, 1, min(n_tok, 512), 64)).astype(mx.bfloat16),
+        )
+        swa.offset = n_tok
+        lc_swa = HyV4LayerCache(swa, is_dsa=False)
+        lc_swa.engram_tail = np.array([101, 202, 303], dtype=np.int64)
+        lc_swa.rope_delta = rope_delta
+
+        dsa = HyV4GrowingMLACache(compress_ratio=4, kv_quant="q8")
+        ckv = mx.random.normal((1, 1, n_tok, 512)).astype(mx.bfloat16) * 0.4
+        kpe = mx.random.normal((1, 1, n_tok, 64)).astype(mx.bfloat16) * 0.4
+        dsa.update_kv_only(ckv, kpe)
+        gk = mx.random.normal((1, n_tok // 4, 128)).astype(mx.bfloat16) * 0.4
+        dsa.append_group_keys(gk)
+        if n_tok % 4:
+            dsa.tail_keys = mx.random.normal((1, n_tok % 4, 128)).astype(mx.bfloat16)
+            dsa.tail_len = n_tok % 4
+            dsa.tail_base_pos = (n_tok // 4) * 4
+        lc_dsa = HyV4LayerCache(dsa, is_dsa=True)
+        lc_dsa.rope_delta = rope_delta
+        mx.eval(dsa.c_kv_q, dsa.c_kv_s, dsa.c_kv_b, dsa.k_pe, dsa.group_keys)
+        return [lc_swa, lc_dsa]
+
+    dm = DiskCacheManager(
+        str(cache_dir),
+        max_size_gb=1.0,
+        pool_root=str(pool_dir) if pool_dir else None,
+        pool_max_size_gb=1.0 if pool_dir else 0.0,
+        pool_model_key="hy4-delta-test",
+        delta_block_size=256,
+    )
+    try:
+        # Turn 1: 300 tokens -> 1 full 256-token immutable block + 44-token tail
+        t1_tokens = list(range(1000, 1000 + 300))
+        c1 = _make_hy4_caches(300, rope_delta=-12)
+        assert dm.store(t1_tokens, c1)
+        dm._write_queue.join()
+        assert dm.delta_blocks_written == 1
+
+        # Turn 2: extend SAME prefix to 600 tokens -> Block 0 reused, only Block 1 written!
+        t2_tokens = t1_tokens + list(range(50000, 50000 + 300))
+        c2 = _make_hy4_caches(600, rope_delta=-12)
+        c2[1].inner.c_kv_q[:, :, :256, :] = c1[1].inner.c_kv_q[:, :, :256, :]
+        c2[1].inner.c_kv_s[:, :, :256, :] = c1[1].inner.c_kv_s[:, :, :256, :]
+        c2[1].inner.c_kv_b[:, :, :256, :] = c1[1].inner.c_kv_b[:, :, :256, :]
+        c2[1].inner.k_pe[:, :, :256, :] = c1[1].inner.k_pe[:, :, :256, :]
+        c2[1].inner.group_keys[:, :64, :] = c1[1].inner.group_keys[:, :64, :]
+        mx.eval(c2[1].inner.c_kv_q, c2[1].inner.c_kv_s, c2[1].inner.c_kv_b, c2[1].inner.k_pe, c2[1].inner.group_keys)
+
+        assert dm.store(t2_tokens, c2)
+        dm._write_queue.join()
+        assert dm.delta_blocks_written == 2
+        assert dm.delta_blocks_reused == 1
+    finally:
+        dm.shutdown()
+
+    # Cold restart: new DiskCacheManager restores BOTH turns bit-exact via parallel NVMe reads!
+    dm2 = DiskCacheManager(
+        str(cache_dir),
+        max_size_gb=1.0,
+        pool_root=str(pool_dir) if pool_dir else None,
+        pool_max_size_gb=1.0 if pool_dir else 0.0,
+        pool_model_key="hy4-delta-test",
+        delta_block_size=256,
+    )
+    try:
+        got1 = dm2.fetch(t1_tokens)
+        assert got1 is not None and len(got1) == 2
+        assert got1[0].offset == 300 and got1[0].rope_delta == -12
+        assert got1[0].engram_tail is not None and got1[0].engram_tail.tolist() == [101, 202, 303]
+        assert got1[1].inner.is_q8 is True and got1[1].offset == 300 and got1[1].rope_delta == -12
+        assert bool(mx.array_equal(got1[1].inner.c_kv_q, c1[1].inner.c_kv_q[..., :300, :]).item())
+        assert bool(mx.array_equal(got1[1].inner.c_kv_s, c1[1].inner.c_kv_s[..., :300, :]).item())
+        assert bool(mx.array_equal(got1[1].inner.c_kv_b, c1[1].inner.c_kv_b[..., :300, :]).item())
+        assert bool(mx.array_equal(got1[1].inner.k_pe, c1[1].inner.k_pe[..., :300, :]).item())
+        assert bool(mx.array_equal(got1[1].inner.group_keys, c1[1].inner.group_keys[:, :75, :]).item())
+
+        got2 = dm2.fetch(t2_tokens)
+        assert got2 is not None
+        assert got2[1].offset == 600 and got2[1].inner.is_q8 is True and got2[1].rope_delta == -12
+        assert bool(mx.array_equal(got2[1].inner.c_kv_q, c2[1].inner.c_kv_q[..., :600, :]).item())
+        assert bool(mx.array_equal(got2[1].inner.k_pe, c2[1].inner.k_pe[..., :600, :]).item())
+        assert bool(mx.array_equal(got2[1].inner.group_keys, c2[1].inner.group_keys[:, :150, :]).item())
+    finally:
+        dm2.shutdown()
+
+
+def test_hy4_1m_context_safetensors_header_allowed(tmp_path):
+    """Verify cache_record_validator accepts 1M-context HyV4LayerCache Q8 DSA + IndexPool headers."""
+    import json, struct
+    from vmlx_engine.cache_record_validator import validate_safetensors_header
+
+    rows = 1_000_000
+    ckvq_bytes = rows * 128 * 4  # [1, 1, 1M, 128] uint32 = 512 MB (< 4 GB cap)
+    gk_bytes = (rows // 4) * 128 * 2  # [1, 250K, 128] uint16 = 64 MB
+    hdr = json.dumps({
+        "__metadata__": {"2.1": "HyV4LayerCache"},
+        "1.0": {"dtype": "U32", "shape": [1, 1, rows, 128], "data_offsets": [0, ckvq_bytes]},
+        "1.4": {"dtype": "U16", "shape": [1, rows // 4, 128], "data_offsets": [ckvq_bytes, ckvq_bytes + gk_bytes]},
+    }).encode("utf-8")
+    p = tmp_path / "hy4_1m_header.safetensors"
+    with open(p, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr)))
+        f.write(hdr)
+        f.truncate(8 + len(hdr) + ckvq_bytes + gk_bytes)
+    ok, reason = validate_safetensors_header(str(p))
+    assert ok, reason
+
+
+def test_is_mllm_model_routes_hy4_jang_to_native_runtime(tmp_path):
+    """Hy4.1-flash JANG_4M / JANGH2 bundles with vision_config + jang_config.json must route
+    to the source-owned hy_v4_flash LLM+VL+DFly2 runtime (never mlx_vlm)."""
+    import json
+    from vmlx_engine.api.utils import is_mllm_model
+
+    bundle = tmp_path / "hy4_jang_bundle"
+    bundle.mkdir()
+    (bundle / "config.json").write_text(json.dumps({
+        "model_type": "hy_v4_flash",
+        "vision_config": {"hidden_size": 1152, "spatial_merge_size": 2},
+    }))
+    (bundle / "jang_config.json").write_text(json.dumps({
+        "format": "jang-v2",
+        "profile": "JANG_4M",
+        "is_vlm": True,
+    }))
+    assert is_mllm_model(str(bundle), force_mllm=False) is False
+    assert is_mllm_model(str(bundle), force_mllm=True) is False

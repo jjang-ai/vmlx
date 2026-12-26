@@ -266,7 +266,9 @@ export function InputBox({
     if (effort === 'minimal') return t('chat.settings.effortMinimal', { defaultValue: 'Min' })
     if (effort === 'low') return t('chat.settings.effortLow', { defaultValue: 'Low' })
     if (effort === 'medium') return t('chat.settings.effortMedium', { defaultValue: 'Med' })
-    return t('chat.settings.effortHigh', { defaultValue: 'High' })
+    if (effort === 'high') return t('chat.settings.effortHigh', { defaultValue: 'High' })
+    if (effort === 'xhigh') return t('chat.settings.effortXhigh', { defaultValue: 'XHigh' })
+    return t('chat.settings.effortMax', { defaultValue: 'Max' })
   }
 
   useEffect(() => {

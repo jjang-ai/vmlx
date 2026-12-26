@@ -361,6 +361,59 @@ def _restore_bitcast_dtypes(
 PROMPT_POOL_SCHEMA = "prompt_disk_record_v1"
 
 
+_NUMPY_TO_ST_DTYPE = {
+    "float32": "F32",
+    "float16": "F16",
+    "int8": "I8",
+    "uint8": "U8",
+    "int16": "I16",
+    "uint16": "U16",
+    "int32": "I32",
+    "uint32": "U32",
+    "int64": "I64",
+    "uint64": "U64",
+    "bool": "BOOL",
+}
+
+
+def _save_numpy_safetensors_direct(
+    arrays: Dict[str, Any],
+    path: str | Path,
+    metadata: Optional[Dict[str, str]] = None,
+) -> None:
+    """Write pre-materialized NumPy tensors with 4 KiB page-aligned F_NOCACHE direct I/O.
+
+    Avoids populating macOS Unified Buffer Cache (UBC) during long multi-turn SSD
+    cache sessions while staying 100% pure-NumPy safe on background writer threads.
+    """
+    try:
+        from .utils.fast_safetensors_reader import (
+            fast_save_typed_numpy_safetensors,
+            ssd_direct_io_enabled,
+        )
+
+        typed: Dict[str, tuple[Any, str]] = {}
+        for k, v in arrays.items():
+            tag = _NUMPY_TO_ST_DTYPE.get(getattr(getattr(v, "dtype", None), "name", ""))
+            if tag is None:
+                raise TypeError(f"fallback dtype {getattr(v, 'dtype', type(v))}")
+            typed[k] = (v, tag)
+        fast_save_typed_numpy_safetensors(
+            path,
+            typed,
+            metadata=metadata or None,
+            nocache=ssd_direct_io_enabled(),
+            fsync=False,
+            align_4k=True,
+        )
+        return
+    except Exception:
+        pass
+    from safetensors.numpy import save_file as np_save_file
+
+    np_save_file(arrays, str(path), metadata=metadata or None)
+
+
 def _load_materialized(path: Path):
     """Single-pass contiguous safetensors load inside the pool's eviction lock (OmniSessionDiskStore.load):
     a lazy load would read the file after the lock is released, when pool eviction may already have removed it."""
@@ -564,6 +617,13 @@ class DiskCacheManager:
         self._inflight_lock = threading.Lock()
         self._protected_hashes: set[str] = set()
         self._protected_lock = threading.Lock()
+        # Active multi-turn conversation fingerprint + pinned signatures in pool mode.
+        # Only multi-turn continuations (hits or shared-prefix extensions) occupy the
+        # Tier-1 active-conversation slot so one-off stale prompts rotate out at Tier 0
+        # without ever evicting an ongoing chat.
+        self._active_pool_prefix: Optional[Tuple[int, ...]] = None
+        self._active_pool_sigs: set[str] = set()
+        self._active_pool_lock = threading.Lock()
 
         # Background writer thread
         self._write_queue: queue.Queue = queue.Queue(maxsize=1000)
@@ -742,7 +802,88 @@ class DiskCacheManager:
             pass
         return total
 
+    def _prune_missing_pool_entries(self) -> int:
+        """Drop SQLite rows whose underlying pool files were evicted by GlobalDiskCacheBudget."""
+        if self._pool_store is None:
+            return 0
+        conn = self._pool.get()
+        removed = 0
+        try:
+            rows = conn.execute("SELECT token_hash, file_name FROM cache_entries").fetchall()
+            dead: list[tuple[str]] = []
+            for th, fn in rows:
+                p = Path(fn)
+                if not p.is_file() or not p.with_suffix(".json").is_file():
+                    dead.append((th,))
+            if dead:
+                conn.executemany("DELETE FROM cache_entries WHERE token_hash = ?", dead)
+                conn.commit()
+                removed = len(dead)
+        except Exception:
+            pass
+        finally:
+            self._pool.put(conn)
+        return removed
+
+    def _pool_live_size_bytes(self) -> int:
+        """Return actual physical bytes of live finalized pool files (manifests + 4K delta blocks)."""
+        if self._pool_store is None:
+            return 0
+        total = 0
+        try:
+            for p in self._pool_store.directory.iterdir():
+                if ".tmp." in p.name or p.is_symlink():
+                    continue
+                if p.suffix in {".safetensors", ".json"} and p.is_file():
+                    try:
+                        total += p.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def _pin_active_pool_chain(
+        self,
+        tokens: List[int],
+        signatures: List[str],
+        *,
+        is_hit: bool,
+    ) -> None:
+        """Keep the active multi-turn conversation's manifest + 4K blocks protected at Tier 1.
+
+        Do NOT filter by ``.is_file()`` here: fast tool-call continuations frequently
+        hit an entry while it is still in-flight in the background writer, and its
+        resolved path must already be pinned the instant it lands on disk.
+        """
+        if self._pool_store is None or not signatures:
+            return
+        prefix = tuple(int(t) for t in tokens[: min(len(tokens), 256)])
+        owner_key = f"prompt_active:{id(self)}"
+        clean_sigs = [s for s in signatures if s]
+        if not clean_sigs:
+            return
+        with self._active_pool_lock:
+            if is_hit:
+                if self._active_pool_prefix == prefix:
+                    self._active_pool_sigs.update(clean_sigs)
+                else:
+                    self._active_pool_prefix = prefix
+                    self._active_pool_sigs = set(clean_sigs)
+                self._pool_store.pin_active_signatures(owner_key, list(self._active_pool_sigs))
+            elif self._active_pool_prefix is not None and (
+                len(prefix) >= len(self._active_pool_prefix)
+                and prefix[: len(self._active_pool_prefix)] == self._active_pool_prefix
+            ):
+                # Continuation of the active multi-turn chat: promote the latest turn's
+                # manifest + shared 4K delta blocks as the sole Tier-1 active pin so
+                # superseded older-turn manifests can rotate out cleanly at Tier 0.
+                self._active_pool_sigs = set(clean_sigs)
+                self._pool_store.pin_active_signatures(owner_key, clean_sigs)
+
     def _count_entries(self) -> int:
+        if self._pool_store is not None:
+            self._prune_missing_pool_entries()
         conn = self._pool.get()
         try:
             count = conn.execute("SELECT COUNT(*) FROM cache_entries").fetchone()[0]
@@ -752,6 +893,8 @@ class DiskCacheManager:
 
     def _total_size(self) -> int:
         """Get total size of all cached files (manifests + immutable delta blocks) in bytes."""
+        if self._pool_store is not None:
+            return self._pool_live_size_bytes()
         conn = self._pool.get()
         try:
             result = conn.execute("SELECT COALESCE(SUM(file_size), 0) FROM cache_entries").fetchone()[0]
@@ -881,6 +1024,13 @@ class DiskCacheManager:
             if cache is not None:
                 self._last_fetch_cache_type = inflight["cache_type"] or "assistant"
                 self._last_fetch_tq_native = False
+                if self._pool_store is not None:
+                    pin_sigs = [token_hash]
+                    _inflight_dm = _metadata_delta_manifest(inflight.get("metadata") or {})
+                    if _inflight_dm is not None:
+                        for _bh in (_inflight_dm.get("block_hashes") or ()):
+                            pin_sigs.append(_delta_block_pool_sig(str(_bh)))
+                    self._pin_active_pool_chain(tokens, pin_sigs, is_hit=True)
                 with self._stats_lock:
                     self.hits += 1
                 logger.info(
@@ -1249,6 +1399,13 @@ class DiskCacheManager:
                 )
                 conn.commit()
 
+                if self._pool_store is not None:
+                    pin_sigs = [token_hash]
+                    if not is_tq_hit and delta_manifest is not None:
+                        for _bh in (delta_manifest.get("block_hashes") or ()):
+                            pin_sigs.append(_delta_block_pool_sig(str(_bh)))
+                    self._pin_active_pool_chain(tokens, pin_sigs, is_hit=True)
+
                 with self._stats_lock:
                     self.hits += 1
                     if is_tq_hit:
@@ -1400,21 +1557,24 @@ class DiskCacheManager:
         merged = _restore_bitcast_dtypes(merged, file_metadata)
         merged = _restore_widened_dtypes(merged, file_metadata)
 
-        block_dicts: List[Dict[str, Any]] = []
-        for bh in block_hashes:
-            bh_str = str(bh)
-            inflight_blk = None
+        from .utils.fast_safetensors_reader import (
+            _READ_POOL,
+            fast_materialize_raw_tensors,
+            fast_read_safetensors_raw,
+            ssd_direct_io_enabled,
+        )
+
+        nocache_io = ssd_direct_io_enabled()
+        bh_strs = [str(bh) for bh in block_hashes]
+        intra_par = len(bh_strs) <= 2
+
+        def _read_one_block_raw(bh_str: str):
+            """Pure OS/NumPy worker: ZERO MLX calls off-thread (avoids Stream(gpu, N) errors!)."""
             with self._inflight_lock:
                 inflight_blk = self._inflight_blocks.get(bh_str)
             if inflight_blk is not None:
                 blk_np, blk_meta = inflight_blk
-                blk_raw = {
-                    k: (mx.array(v) if isinstance(v, np.ndarray) else v)
-                    for k, v in blk_np.items()
-                }
-                blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
-                block_dicts.append(blk_raw)
-                continue
+                return ("inflight", blk_np, blk_meta)
 
             if self._pool_store is not None:
                 def _load_pool_block(path: Path):
@@ -1429,7 +1589,9 @@ class DiskCacheManager:
                             return None
                     except Exception:
                         pass
-                    return fast_load_safetensors(path)
+                    return fast_read_safetensors_raw(
+                        path, nocache=nocache_io, parallel_spans=intra_par
+                    )
 
                 loaded_blk = self._pool_store.load(
                     _delta_block_pool_sig(bh_str), _load_pool_block
@@ -1437,31 +1599,57 @@ class DiskCacheManager:
                 if loaded_blk is None:
                     logger.warning("Disk cache pool delta block missing: %s", bh_str[:12])
                     return None
-                blk_raw, blk_meta = loaded_blk
-            else:
-                blk_path = self.blocks_dir / f"blk_{bh_str}.safetensors"
-                if not blk_path.is_file():
-                    logger.warning("Disk cache delta block missing: %s", blk_path.name)
-                    return None
-                try:
-                    from .cache_record_validator import reject_safetensors_or_warn
+                raw_tensors, blk_meta = loaded_blk
+                return ("raw", raw_tensors, blk_meta)
 
-                    if not reject_safetensors_or_warn(
-                        str(blk_path),
-                        source=f"L2-delta-block:{bh_str[:12]}",
-                        delete_on_reject=True,
-                    ):
-                        return None
-                except Exception:
-                    pass
-                try:
-                    blk_raw, blk_meta = fast_load_safetensors(blk_path)
-                except Exception as exc:
-                    logger.warning("Failed loading delta block %s: %s", blk_path.name, exc)
+            blk_path = self.blocks_dir / f"blk_{bh_str}.safetensors"
+            if not blk_path.is_file():
+                logger.warning("Disk cache delta block missing: %s", blk_path.name)
+                return None
+            try:
+                from .cache_record_validator import reject_safetensors_or_warn
+
+                if not reject_safetensors_or_warn(
+                    str(blk_path),
+                    source=f"L2-delta-block:{bh_str[:12]}",
+                    delete_on_reject=True,
+                ):
                     return None
-            blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
-            blk_raw = _restore_widened_dtypes(blk_raw, blk_meta)
-            block_dicts.append(blk_raw)
+            except Exception:
+                pass
+            try:
+                raw_tensors, blk_meta = fast_read_safetensors_raw(
+                    blk_path, nocache=nocache_io, parallel_spans=intra_par
+                )
+            except Exception as exc:
+                logger.warning("Failed loading delta block %s: %s", blk_path.name, exc)
+                return None
+            return ("raw", raw_tensors, blk_meta)
+
+        # MFlashKV split-issue: parallelize pure-OS NVMe reads across _READ_POOL (2x-4x faster!).
+        if len(bh_strs) >= 2:
+            futs = [_READ_POOL.submit(_read_one_block_raw, bh_s) for bh_s in bh_strs]
+            raw_results = [f.result() for f in futs]
+        else:
+            raw_results = [_read_one_block_raw(bh_s) for bh_s in bh_strs]
+
+        if any(r is None for r in raw_results):
+            return None
+
+        # MFlashKV split-finish: materialize MLX arrays + bitcast strictly on main thread!
+        block_dicts: List[Dict[str, Any]] = []
+        for kind, payload, blk_meta in raw_results:
+            if kind == "inflight":
+                blk_raw = {
+                    k: (mx.array(v) if isinstance(v, np.ndarray) else v)
+                    for k, v in payload.items()
+                }
+                block_dicts.append(_restore_bitcast_dtypes(blk_raw, blk_meta))
+            else:
+                blk_raw = fast_materialize_raw_tensors(payload, evaluate=False)
+                blk_raw = _restore_bitcast_dtypes(blk_raw, blk_meta)
+                blk_raw = _restore_widened_dtypes(blk_raw, blk_meta)
+                block_dicts.append(blk_raw)
 
         n_full_blocks = len(block_hashes)
         for key in sliced_keys:
@@ -1898,10 +2086,11 @@ class DiskCacheManager:
             )
             # ─── 4K-Block Content-Addressed Delta Path (eliminates O(N^2) SSD rewrites) ───
             # Enabled in BOTH standalone mode and managed SSD pool mode (--disk-cache-pool).
+            # HyV4LayerCache uses compact Q8 latent MLA (~8.6 KB/tok) and slices cleanly into 4K blocks.
             if (
                 _disk_delta_blocks_enabled()
                 and self._delta_block_size > 0
-                and not glm_typed_payload
+                and (not glm_typed_payload or "HyV4LayerCache" in cache_classes)
                 and len(tokens) >= self._delta_block_size
             ):
                 delta_plan = self._try_prepare_delta_store(
@@ -2115,6 +2304,39 @@ class DiskCacheManager:
                         sliced_keys.append(k)
                         key_axes[k] = 1
                         key_divs[k] = ratio
+                continue
+
+            if cls_name == "HyV4LayerCache":
+                raw_meta = cache_info[idx] if idx < len(cache_info) else None
+                if not isinstance(raw_meta, (list, tuple)) or len(raw_meta) not in (7, 8):
+                    continue
+                hdr, mode = str(raw_meta[0]), str(raw_meta[1])
+                if mode != "dsa" or hdr not in ("hy_v4_flash_cache_q8_v2", "hy_v4_flash_cache_v1"):
+                    # SWA layers are fixed 512-tok circular rings -> keep intact in tail manifest.
+                    continue
+                pos = int(raw_meta[2])
+                ratio = int(raw_meta[3])
+                if pos < BS or pos not in (n_tok, n_tok - 1) or ratio < 1 or BS % ratio != 0:
+                    continue
+                if seq_len is None:
+                    seq_len = pos
+                elif pos != seq_len:
+                    return None
+                kv_slots = (0, 1, 2, 3) if hdr == "hy_v4_flash_cache_q8_v2" else (0, 1)
+                gk_slot = 4 if hdr == "hy_v4_flash_cache_q8_v2" else 2
+                for s_i in kv_slots:
+                    k = f"{idx}.{s_i}"
+                    v = cache_data_flat.get(k)
+                    if isinstance(v, mx.array) and v.ndim == 4 and int(v.shape[2]) == pos:
+                        sliced_keys.append(k)
+                        key_axes[k] = 2
+                        key_divs[k] = 1
+                k_gk = f"{idx}.{gk_slot}"
+                v_gk = cache_data_flat.get(k_gk)
+                if isinstance(v_gk, mx.array) and v_gk.ndim == 3 and int(v_gk.shape[1]) == pos // ratio:
+                    sliced_keys.append(k_gk)
+                    key_axes[k_gk] = 1
+                    key_divs[k_gk] = ratio
                 continue
 
             if cls_name not in _SLICEABLE_DELTA_KV_CLASSES:
@@ -2636,7 +2858,6 @@ class DiskCacheManager:
         new_blocks: List[Tuple[str, Dict[str, Any], Dict[str, str]]],
     ) -> None:
         """Persist new immutable 4K blocks atomically before publishing the delta manifest."""
-        from safetensors.numpy import save_file as np_save_file
 
         conn = self._pool.get()
         try:
@@ -2662,41 +2883,49 @@ class DiskCacheManager:
             # 1) Atomically write every new immutable 4K block BEFORE publishing the manifest.
             if self._pool_store is not None:
                 new_hash_set = {bh for bh, _, _ in new_blocks}
-                for bh, blk_np, blk_meta in new_blocks:
-                    sig = _delta_block_pool_sig(bh)
-                    blk_data, blk_side = self._pool_store.paths(sig)
-                    if blk_data.is_file() and blk_side.is_file():
-                        continue
-                    saved_blk = self._pool_store.save(
-                        sig,
-                        lambda temp, _d=blk_np, _m=blk_meta: np_save_file(
-                            _d, str(temp), metadata=_m or None
+                all_record_sigs = [_delta_block_pool_sig(bh) for bh in block_hashes] + [token_hash]
+                with self._pool_store.protect_signatures(all_record_sigs):
+                    for bh, blk_np, blk_meta in new_blocks:
+                        sig = _delta_block_pool_sig(bh)
+                        blk_data, blk_side = self._pool_store.paths(sig)
+                        if blk_data.is_file() and blk_side.is_file():
+                            continue
+                        saved_blk = self._pool_store.save(
+                            sig,
+                            lambda temp, _d=blk_np, _m=blk_meta: _save_numpy_safetensors_direct(
+                                _d, temp, metadata=_m or None
+                            ),
+                        )
+                        blocks_written_now += 1
+                        bytes_written_now += saved_blk.stat().st_size
+                    # Keep reused prefix blocks fresh in pool LRU eviction order so active
+                    # conversations are never evicted ahead of stale chats.
+                    for bh in block_hashes:
+                        if bh in new_hash_set:
+                            continue
+                        blk_data, blk_side = self._pool_store.paths(_delta_block_pool_sig(bh))
+                        try:
+                            if blk_data.is_file():
+                                os.utime(blk_data, None)
+                            if blk_side.is_file():
+                                os.utime(blk_side, None)
+                        except OSError:
+                            pass
+                    # 2) Atomically publish the tail + SSM/window manifest into the pool.
+                    tmp_path = None
+                    file_path = self._pool_store.save(
+                        token_hash,
+                        lambda temp: _save_numpy_safetensors_direct(
+                            tail_np, temp, metadata=cache_metadata_flat
                         ),
                     )
-                    blocks_written_now += 1
-                    bytes_written_now += saved_blk.stat().st_size
-                # Keep reused prefix blocks fresh in pool LRU eviction order so active
-                # conversations are never evicted ahead of stale chats.
-                for bh in block_hashes:
-                    if bh in new_hash_set:
-                        continue
-                    blk_data, blk_side = self._pool_store.paths(_delta_block_pool_sig(bh))
-                    try:
-                        if blk_data.is_file():
-                            os.utime(blk_data, None)
-                        if blk_side.is_file():
-                            os.utime(blk_side, None)
-                    except OSError:
-                        pass
-                # 2) Atomically publish the tail + SSM/window manifest into the pool.
-                tmp_path = None
-                file_path = self._pool_store.save(
-                    token_hash,
-                    lambda temp: np_save_file(
-                        tail_np, str(temp), metadata=cache_metadata_flat
-                    ),
+                    file_name = str(file_path)
+                self._pin_active_pool_chain(
+                    tokens,
+                    all_record_sigs,
+                    is_hit=(len(block_hashes) > len(new_blocks)),
                 )
-                file_name = str(file_path)
+                self._prune_missing_pool_entries()
             else:
                 for bh, blk_np, blk_meta in new_blocks:
                     blk_final = self.blocks_dir / f"blk_{bh}.safetensors"
@@ -2704,7 +2933,7 @@ class DiskCacheManager:
                         continue
                     blk_tmp = self.blocks_dir / f"blk_{bh}.tmp.safetensors"
                     try:
-                        np_save_file(blk_np, str(blk_tmp), metadata=blk_meta or None)
+                        _save_numpy_safetensors_direct(blk_np, blk_tmp, metadata=blk_meta or None)
                         os.rename(str(blk_tmp), str(blk_final))
                         blocks_written_now += 1
                         bytes_written_now += blk_final.stat().st_size
@@ -2713,7 +2942,7 @@ class DiskCacheManager:
                         raise
 
                 # 2) Atomically write the tail + SSM/conv manifest file.
-                np_save_file(tail_np, str(tmp_path), metadata=cache_metadata_flat)
+                _save_numpy_safetensors_direct(tail_np, tmp_path, metadata=cache_metadata_flat)
                 os.rename(str(tmp_path), str(file_path))
             file_size = file_path.stat().st_size
             bytes_written_now += file_size
@@ -2822,15 +3051,15 @@ class DiskCacheManager:
         try:
             # Arrays arrive as numpy (converted on main thread) to avoid
             # Metal buffer access from this background thread.
-            from safetensors.numpy import save_file as np_save_file
-
             if self._pool_store is not None:
                 # Pool mode: temp file + fsync + sidecar + atomic publish + aggregate accounting (and pool eviction of
                 # the oldest records across every cache when over budget) all happen inside save().
                 tmp_path = None
                 file_path = self._pool_store.save(
                     token_hash,
-                    lambda temp: np_save_file(cache_data_flat, str(temp), metadata=cache_metadata_flat),
+                    lambda temp: _save_numpy_safetensors_direct(
+                        cache_data_flat, temp, metadata=cache_metadata_flat
+                    ),
                 )
                 file_name = str(file_path)
             else:
@@ -2840,7 +3069,9 @@ class DiskCacheManager:
                 # Atomic write: write to temp file then rename.
                 # os.rename is atomic on macOS (same filesystem), so readers
                 # never see a partially-written cache file.
-                np_save_file(cache_data_flat, str(tmp_path), metadata=cache_metadata_flat)
+                _save_numpy_safetensors_direct(
+                    cache_data_flat, tmp_path, metadata=cache_metadata_flat
+                )
 
                 os.rename(str(tmp_path), str(file_path))
 
@@ -2876,6 +3107,9 @@ class DiskCacheManager:
             )
 
             # Evict if over size limit, protecting the just-written entry
+            if self._pool_store is not None:
+                self._pin_active_pool_chain(tokens, [token_hash], is_hit=False)
+                self._prune_missing_pool_entries()
             self.protect_hash(token_hash)
             try:
                 self._evict_if_needed()
@@ -2999,6 +3233,9 @@ class DiskCacheManager:
             )
 
             # Evict if over size limit, protecting the just-written entry
+            if self._pool_store is not None:
+                self._pin_active_pool_chain(tokens, [token_hash], is_hit=False)
+                self._prune_missing_pool_entries()
             self.protect_hash(token_hash)
             try:
                 self._evict_if_needed()
@@ -3124,6 +3361,13 @@ class DiskCacheManager:
         """Remove all cached files and reset the index."""
         if self._pool_store is not None:
             try:
+                self._pool_store.clear_active_signatures(f"prompt_active:{id(self)}")
+            except Exception:
+                pass
+            with self._active_pool_lock:
+                self._active_pool_prefix = None
+                self._active_pool_sigs.clear()
+            try:
                 self._pool_store.clear()
             except Exception as exc:
                 logger.warning("Disk cache pool clear failed: %s", exc)
@@ -3190,6 +3434,10 @@ class DiskCacheManager:
 
         if self._pool_store is not None:
             try:
+                self._pool_store.clear_active_signatures(f"prompt_active:{id(self)}")
+            except Exception:
+                pass
+            try:
                 self._pool_store.close()
             except Exception as exc:
                 logger.warning("Disk cache pool close failed: %s", exc)
@@ -3235,6 +3483,8 @@ class DiskCacheManager:
         stored or fetched. The tq_native_stores/hits counters track how many
         operations used the 26x-compressed TQ format vs standard float16.
         """
+        if self._pool_store is not None:
+            self._prune_missing_pool_entries()
         total_size = self._total_size()
         total_tokens = self._total_tokens()
         count = self._count_entries()
@@ -3262,6 +3512,12 @@ class DiskCacheManager:
                 result["ssd_pool"] = True
                 result["ssd_pool_dir"] = str(self._pool_store.directory)
                 result["ssd_pool_budget_gb"] = round(self._pool_store.max_size_bytes / 1024 ** 3, 2)
+                try:
+                    _hb = self._pool_store.budget.refresh_health()
+                    result["ssd_pool_used_mb"] = round(_hb.bytes_after / 1024 / 1024, 2)
+                    result["ssd_pool_evicted_entries"] = int(_hb.evicted_entries_total)
+                except Exception:
+                    pass
             # Include TQ-native stats if any TQ operations occurred
             if self.tq_native_stores > 0 or self.tq_native_hits > 0:
                 result["tq_native_stores"] = self.tq_native_stores

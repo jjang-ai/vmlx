@@ -1993,7 +1993,7 @@ def _mb_proj_info(p: Any) -> tuple[int, int, int, int, int] | None:
     if bits not in (2, 3, 4, 6, 8):
         return None
     gs = int(getattr(p, "group_size", 64))
-    if gs not in (64, 128):
+    if gs not in (32, 64, 128):
         return None
     if not hasattr(p, "weight") or not hasattr(p, "scales") or getattr(p, "biases", None) is None:
         return None
@@ -2068,10 +2068,13 @@ def direct_affine_projs_reduced(
     lim_arr = _lim_buf(0.0 if lim_f is None else lim_f)
     res_dtype = x.dtype if out_dtype is None else out_dtype
 
-    # Fast zero-sort L2-swapped prescaled-x qdot16 + in-TG reduced down for 2 <= R <= 8
-    # (beats both dedup_v3 and stock gather_qmm by 1.3-2.2x on 2/3-bit verify with zero stragglers)
+    # Fast zero-sort L2-swapped prescaled-x qdot16 + in-TG reduced down for 2 <= R <= 6 (<=4-bit)
+    # 6-bit / 8-bit layers and R >= 7 win decisively on dedup_mb (avoids re-reading larger shared experts).
     use_l2sw = (
-        2 <= rows <= 8
+        2 <= rows <= 6
+        and g_bits <= 4
+        and u_bits <= 4
+        and d_bits <= 4
         and 1 <= routes <= 16
         and expert_dim % 8 == 0
         and input_dim % 4 == 0

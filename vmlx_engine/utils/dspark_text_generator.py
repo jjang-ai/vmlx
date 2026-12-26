@@ -220,9 +220,19 @@ class DSparkTextGenerator(SingleBatchGenerator):
                 req.pixel_values = None
                 req.image_grid_thw = None
                 with self._stream_context():
-                    vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
-                        mx.array([prompt_ids], dtype=mx.int32), pv, grid
-                    )
+                    if cached > 0:
+                        prev_delta = int(getattr(req.cache[0], "rope_delta", 0) or 0) if req.cache else 0
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids[cached:]], dtype=mx.int32),
+                            pv,
+                            grid,
+                            base_pos=cached + prev_delta,
+                            total_len=len(prompt_ids),
+                        )
+                    else:
+                        vl_embeds, vl_pos3d, vl_rope_delta = rt["model"].build_vl_inputs(
+                            mx.array([prompt_ids], dtype=mx.int32), pv, grid
+                        )
                     mx.eval(vl_embeds, vl_pos3d)
                 req._dfly2_had_media = True
 

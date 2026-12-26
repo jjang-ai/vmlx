@@ -2296,6 +2296,7 @@ def affine_projs_prefill(
     shared: mx.array | None = None,
     shared_gate: mx.array | None = None,
     return_unsort_parts: bool = False,
+    prefer_fused_gu: bool = False,
 ) -> mx.array | tuple[mx.array, mx.array, mx.array] | None:
     """Execute affine gated-MoE prefill directly on ``(gate, up, down)`` projections (NAX + Metal 3 Steel).
 
@@ -2408,7 +2409,8 @@ def affine_projs_prefill(
     if use_fullk_int_nax:
         use_int_nax = False
     use_dual_z = (
-        not use_int_nax
+        not prefer_fused_gu
+        and not use_int_nax
         and not use_fullk_int_nax
         and use_nax
         and (M >= 8192 or (g_bits in (2, 3) and M >= 192))
