@@ -360,7 +360,7 @@ class ResponseFormat(BaseModel):
 class StreamOptions(BaseModel):
     """Options for streaming responses."""
 
-    # Chat Completions option. Responses usage is already carried by its
+    # Chat and text Completions. Responses usage is already carried by its
     # terminal response object; this field does not enable a Responses event.
     include_usage: bool = False
     # Standard Responses option. vMLX does not add padding today, but accepts
@@ -799,6 +799,7 @@ class CompletionRequest(BaseModel):
     top_p: float | None = None
     max_tokens: int | None = None
     stream: bool = False
+    stream_options: StreamOptions | None = None
     stop: str | list[str] | None = None
     # Extended sampling parameters
     top_k: int | None = None
@@ -828,6 +829,14 @@ class CompletionRequest(BaseModel):
     # forced-off default; only an explicit value changes behavior.
     reasoning_effort: str | None = None
     enable_thinking: bool | None = None
+
+    @field_validator("stream_options", mode="before")
+    @classmethod
+    def normalize_stream_options(cls, value):
+        # Text completions previously ignored null usage flags.
+        if isinstance(value, dict) and value.get("include_usage", False) is None:
+            return {**value, "include_usage": False}
+        return value
 
     @model_validator(mode="after")
     def _normalize_prompt_context_alias(self):

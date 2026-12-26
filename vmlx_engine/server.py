@@ -29795,6 +29795,48 @@ async def stream_completions_multi(
     response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
     created = int(time.time())
 
+    # Only opt-in clients expect one choices-empty usage chunk for the whole
+    # batch. Raw Ollama and existing callers read usage from each final choice.
+    batch_usage = None
+    if request.stream_options and request.stream_options.include_usage:
+        batch_usage = Usage(completion_tokens_details=CompletionTokensDetails())
+    completed = 0
+
+    def has_final_usage(output: GenerationOutput) -> bool:
+        # An abort sentinel may be finished=True with all token counts reset.
+        reason = _normalize_responses_finish_reason(output.finish_reason)
+        return (
+            getattr(output, "finished", True)
+            and not getattr(output, "error", None)
+            and reason not in {"cancelled", "error"}
+        )
+
+    def terminal_usage(output: GenerationOutput) -> dict | None:
+        nonlocal completed
+        if batch_usage is None:
+            return get_usage(output).model_dump(exclude_none=True)
+        if not has_final_usage(output):
+            return None
+
+        usage = get_usage(output)
+        completed += 1
+        batch_usage.prompt_tokens += usage.prompt_tokens
+        batch_usage.completion_tokens += usage.completion_tokens
+        batch_usage.total_tokens += usage.total_tokens
+        if details := usage.prompt_tokens_details:
+            cached = batch_usage.prompt_tokens_details or PromptTokensDetails()
+            cached.cached_tokens += details.cached_tokens
+            cached.cache_detail = details.cache_detail or cached.cache_detail
+            batch_usage.prompt_tokens_details = cached
+        # An unreported reasoning count is unknown, not zero.
+        if usage.completion_tokens_details is None:
+            batch_usage.completion_tokens_details = None
+        elif batch_usage.completion_tokens_details is not None:
+            batch_usage.completion_tokens_details.reasoning_tokens += (
+                usage.completion_tokens_details.reasoning_tokens
+            )
+        return None
+
     # Use per-request timeout if provided, otherwise server default
     _stream_timeout = (
         request.timeout if request.timeout is not None else _default_timeout
@@ -29897,7 +29939,7 @@ async def stream_completions_multi(
                             "finish_reason": output.finish_reason,
                         }
                     ],
-                    "usage": get_usage(output).model_dump(exclude_none=True),
+                    "usage": terminal_usage(output),
                 }
                 yield f"data: {json.dumps(data, ensure_ascii=True)}\n\n"
                 continue
@@ -29933,10 +29975,11 @@ async def stream_completions_multi(
                             "finish_reason": output.finish_reason,
                         }
                     ],
-                    "usage": get_usage(output).model_dump(exclude_none=True),
+                    "usage": terminal_usage(output),
                 }
                 yield f"data: {json.dumps(data, ensure_ascii=True)}\n\n"
                 continue
+            terminal_output = None
             stream_logprob_offset = 0
             stream_text_offset = 0
             async for output in _stream_with_keepalive(
@@ -29981,9 +30024,17 @@ async def stream_completions_multi(
                     "model": request.model,
                     "choices": [choice],
                 }
-                if output.finished:
+                if batch_usage is not None:
+                    data["usage"] = None
+                    # SimpleEngine can append a synthetic stop after an abort.
+                    if terminal_output is None or has_final_usage(terminal_output):
+                        terminal_output = output if output.finished else None
+                elif output.finished:
                     data["usage"] = get_usage(output).model_dump(exclude_none=True)
                 yield f"data: {json.dumps(data, ensure_ascii=True)}\n\n"
+            # Count each prompt once, only after its stream closes cleanly.
+            if terminal_output is not None:
+                terminal_usage(terminal_output)
         # PrefillAdmissionError rides along: same class of client error (the
         # device cannot serve this context), and the body below uses only
         # str(e), so it needs no PromptTooLongError-specific fields.
@@ -30056,6 +30107,17 @@ async def stream_completions_multi(
             if isinstance(e, MetalResourceExhausted):
                 return
 
+    # A prompt that errored or never finished must not produce a partial total.
+    if batch_usage is not None and prompts and completed == len(prompts):
+        data = {
+            "id": response_id,
+            "object": "text_completion",
+            "created": created,
+            "model": request.model,
+            "choices": [],
+            "usage": batch_usage.model_dump(exclude_none=True),
+        }
+        yield f"data: {json.dumps(data, ensure_ascii=True)}\n\n"
     yield "data: [DONE]\n\n"
 
 
