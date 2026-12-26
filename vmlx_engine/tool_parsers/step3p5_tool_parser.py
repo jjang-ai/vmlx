@@ -99,16 +99,25 @@ class Step3p5ToolParser(ToolParser):
         self, func_name: str, param_name: str, request: dict[str, Any] | None
     ) -> dict[str, Any] | None:
         """Look up parameter schema from request tools for type coercion."""
-        if not request:
+        if not isinstance(request, dict):
             return None
         tools = request.get("tools")
         if not tools:
             return None
         for tool in tools:
-            func = tool.get("function", {})
-            if func.get("name") == func_name:
-                props = func.get("parameters", {}).get("properties", {})
-                return props.get(param_name)
+            if not isinstance(tool, dict):
+                continue
+            func = tool.get("function")
+            if not isinstance(func, dict) or func.get("name") != func_name:
+                continue
+            params = func.get("parameters")
+            if not isinstance(params, dict):
+                return None
+            props = params.get("properties")
+            if not isinstance(props, dict):
+                return None
+            param_schema = props.get(param_name)
+            return param_schema if isinstance(param_schema, dict) else None
         return None
 
     def _coerce_value(
